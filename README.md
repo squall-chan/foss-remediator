@@ -1,21 +1,69 @@
-# Polyglot Minimal-Impact FOSS Vulnerability Remediator (for OpenCode)
+# Polyglot Minimal-Impact FOSS Vulnerability Remediator
 
-A banking-grade, polyglot agentic remediation framework, OpenCode guardrail plugin, custom tool suite, and deterministic verification harness engineered to safely remediate FOSS vulnerabilities in low-test legacy applications (such as naive-MVC monoliths) **with minimal impact and zero big-bang refactoring**.
+A banking-grade, **zero-code polyglot** FOSS vulnerability remediation framework, **portable Agent Skill (`agentskills.io`)**, and **global OpenCode v2 Guardrail Plugin (`@hkbank/opencode-foss-guardrail`)**. Built for regulated enterprise teams (HKMA SPM **TM-G-1** / **C-RAF**, OWASP A03, NIST SSDF) who need to remediate CVEs in low-test, naive-MVC applications **with minimal impact, high test confidence, zero big-bang refactoring, and zero files copied into target application repos**.
+
+---
+
+## Documentation Hub
+
+| Guide | What You Will Learn |
+| :--- | :--- |
+| **[Background & Architecture Design](docs/ARCHITECTURE.md)** | Why naive upgrades/refactoring fail, 2-part global packaging (Portable Skill vs. Deterministic Plugin), zero-code polyglot registry, structural blast-radius scoring, 6-dimension confidence test math, and the independent adversarial review agent. |
+| **[Installation & Configuration Guide](docs/INSTALLATION.md)** | 3-step global OpenCode v2 install (zero repo pollution), Skill-only portable mode, Nexus/Artifactory rollout, adding any new language via 15-line JSON, and connecting custom CVE/EOL feeds. |
+| **[End-to-End Operational Workflow (SOP)](docs/workflow/remediation-workflow.md)** | Step-by-step Phase 0–6 playbook with exact OpenCode slash commands and standalone CLI commands, 5-track routing, guardrail reference (`GR-001`–`GR-009`), and HITL sign-off checklist. |
+| **[Industry Research Foundation](docs/research/2026-12-11-foss-remediation-industry-research.md)** | Deep-dive industry benchmarks (OpenVEX, Reachability, Feathers Characterization & Seams, Pact, ISTQB RBT/EP/BVA, SWE-agent ACI). |
 
 ---
 
 ## Key Capabilities
 
-- **CI SAST/SCA CSV Portfolio Intake (`/foss-batch`):** Ingests CI spreadsheets containing `(github_url, cve_id)` (plus optional scanner columns), groups CVEs per repository, isolates work on dedicated `foss-remediate/<run-id>` branches, enriches bare CVEs air-gapped, and exports a round-trip `portfolio-report.csv` + `PORTFOLIO_SUMMARY.md`.
-- **Context-Efficient Repository Source Map (`foss-repo-map`):** Indexes repository structure, HTTP/CLI entry points, call-graph centrality, and test coverage outside the LLM into `.foss-remediator/repo-map.json` and returns token-bounded dependency slices (`<= 1,500` tokens). Build/test logs are compacted to `<= 80` lines (SWE-agent ACI discipline).
-- **SemVer Minor-First & Minimum 3+ Month EOL Horizon:**
-  - Always tries the latest EOL-safe **minor/patch** version within the same major line first (**Track C**).
-  - Automatically skips imminent-EOL release lines (`< 90` days remaining OSS support, e.g., Spring Boot `4.0.x` near EOL) via `GR-009`.
-  - Requires a deep coverage/impact audit + supplemented test proposal before **major version** upgrades (**Track D**, `GR-007`).
-  - Produces a 5-option banking remediation plan and pauses for Architect/AppSec sign-off when **no upstream fix exists** (**Track E**, `GR-008`).
-- **Assisted Confidence Test Generation (`foss_test_gen` & `/foss-gen-tests`):** Automatically builds a 6-dimension test-case matrix (`TEST_GENERATION_PLAN.md`), emits runnable ecosystem-native test scaffolds (Spring `MockMvc` + offline loopback `HttpServer` wire-contract stubs + post-removal classpath/module absence checks across Java, Node, Python, and .NET), and computes a deterministic **0–100% Upgrade/Removal Confidence Score** before any Track D major upgrade or Track E EOL library removal.
-- **Code-Enforced OpenCode Guardrails (`GR-001`–`GR-009`):** Enforced via `.opencode/plugins/foss-guardrail.ts` (native OpenCode v2 `Plugin.define`) — blocking premature manifest edits, test-assertion weakening, test-skipping flags, secret/keystore access, blast-radius overrun, and imminent-EOL targets while writing an immutable JSONL audit log.
-- **Polyglot Ecosystem Adapter Architecture:** Ships a full runnable **`java-maven`** adapter plus blueprint adapters for **`node-npm`**, **`python-pip`**, and **`dotnet-nuget`**, all adhering to [`adapters/schema/adapter.schema.json`](adapters/schema/adapter.schema.json).
+- **Zero-Code Polyglot Support:** Ships **9 built-in declarative ecosystems** (`java-maven`, `java-gradle`, `node-npm`, `python-pip`, `go-mod`, `rust-cargo`, `dotnet-nuget`, `ruby-bundler`, `php-composer`) in [`adapters/registry.json`](adapters/registry.json) + CycloneDX/SPDX SBOM fallback + `<repo>/.foss-remediator/ecosystem.json` for any custom language or framework without writing JavaScript code.
+- **2-Part Global Distribution (Zero Repo Pollution):** Install once globally via `npm run install:global` — works across any repository on your machine without adding `.opencode/`, `harness/`, or `adapters/` into application repos.
+- **5-Track SemVer Minor-First + `>= 3`-Month EOL Routing:**
+  - **Track A:** Unreachable symbol → OpenVEX v0.2.0 `not_affected` (**0 edits**).
+  - **Track B:** Dead unused dependency → baseline lock & safe removal.
+  - **Track C (Try First):** Latest EOL-safe (`>= 90` days) same-major minor/patch upgrade.
+  - **Track D:** Major version jump → mandatory coverage/impact deep-dive (`GR-007`) + 6-dimension confidence test suite before editing.
+  - **Track E:** No upstream fix / all fixes `< 90` days EOL → 5-option architectural proposal pausing cleanly at `PROPOSAL_READY` (`GR-008`).
+- **Context-Efficient Structural Source Map & Blast-Radius Analysis:** Caches `.foss-remediator/repo-map.json`, serves token-bounded dependency slices (`<= 1,500` tokens), traces exact `Entry Point -> Hops -> Sink (file:line)` code paths with Mermaid diagrams, and generates ecosystem-neutral FMEA tables.
+- **6-Dimension Confidence Test Generation & Formula (`>= 80%` Gate):** Generates characterization, wire-contract seam, breaking-API delta, and offline exploit/clean-removal tests grounded in Michael Feathers, Pact, ISTQB, and OWASP ASVS, sealed by `GR-002`.
+- **Deterministic OpenCode v2 Guardrails (`GR-001`–`GR-009`) + Independent Review Agent:** Enforces hard pre/post tool blocks outside the LLM loop, writes tamper-evident `.foss-remediator/audit-log.jsonl`, and includes `/foss-review-brief` (`foss-review-summarizer`) to audit diffs + test files into a crisp **60-second Executive Review Brief**.
+
+---
+
+## 3-Step Quickstart
+
+```bash
+# 1. Build the portable Skill and global OpenCode v2 Plugin packages
+npm run build:packages
+
+# 2. Verify all 46 polyglot, guardrail, packaging, and zero-code generalization tests
+npm test
+
+# 3. Install globally once (adds ZERO files into your target app repositories)
+npm run install:global
+```
+
+Open any target repository in OpenCode v2 and invoke:
+- `/foss-run .` — Full Phase 1–5 end-to-end remediation on the current repo
+- `/foss-batch <ci-scan-report.csv>` — Multi-repo CI CSV portfolio intake & remediation
+- `/foss-gen-tests . <CVE-ID>` — Generate 6-dimension confidence test plan, native scaffold, and readiness score
+- `/foss-review-brief` — Run the independent read-only review agent to generate a 1-page Executive Review Brief
+
+---
+
+## Runnable Polyglot Examples Included
+
+| Example Application | Ecosystem | CI CSV Input | Live OpenCode v2 E2E Verified |
+| :--- | :--- | :--- | :--- |
+| [`examples/java-springboot-remittance/`](examples/java-springboot-remittance/) | Java 17 / Spring Boot 3.2 (Maven) | [`examples/sample-ci-scan-report.csv`](examples/sample-ci-scan-report.csv) | 5 Tracks A–E, 25/25 Maven tests, 2 files / 23 lines |
+| [`examples/react-remittance-portal/`](examples/react-remittance-portal/) | React 18 / Vite / Vitest (npm) | [`examples/sample-react-ci-scan-report.csv`](examples/sample-react-ci-scan-report.csv) | 5 Tracks A–E, 28/28 Vitest + Vite build, 2 source files |
+| [`examples/python-flask-remittance/`](examples/python-flask-remittance/) | Python 3 / Flask / pytest (pip) | [`examples/sample-python-ci-scan-report.csv`](examples/sample-python-ci-scan-report.csv) | 5 Tracks A–E, 39/40 pytest (1 Track E gate), 2 files / 11 lines |
+
+Run the automated Java E2E demo locally anytime:
+```bash
+npm run demo
+```
 
 ---
 
@@ -23,62 +71,28 @@ A banking-grade, polyglot agentic remediation framework, OpenCode guardrail plug
 
 ```text
 foss-remediator/
-├── opencode.json                         # OpenCode configuration & plugin wiring
-├── .opencode/
-│   ├── plugins/foss-guardrail.ts         # Hard policy guardrails (GR-001..GR-009) + audit logger
-│   ├── tools/                            # 7 custom tools (state, repo-map, sca, impact, vex, golden-master, audit)
-│   ├── skills/                           # 5 universal minimal-impact skills
-│   ├── agents/                           # 5 least-privilege SoD agents (orchestrator, triage, test-architect, remediator, verifier)
-│   └── commands/                         # 6 slash commands (/foss-batch, /foss-run, /foss-triage, /foss-characterize, /foss-remediate, /foss-verify)
+├── packages/
+│   ├── foss-remediator-skill/            # Part 1: Portable agentskills.io Skill (SKILL.md + references + standalone CLI)
+│   └── opencode-foss-guardrail/          # Part 2: Global OpenCode v2 Plugin (@hkbank/opencode-foss-guardrail)
+├── adapters/
+│   ├── registry.json                     # Zero-code declarative profiles for 9 ecosystems
+│   ├── schema/adapter.schema.json        # Universal adapter contract
+│   ├── java-maven/                       # Specialized Java/Maven adapter
+│   ├── node-npm/                         # Specialized Node/React/Vitest adapter
+│   ├── python-pip/                       # Specialized Python/Flask/pytest adapter
+│   └── dotnet-nuget/                     # .NET/NuGet adapter
 ├── harness/
 │   ├── cli.mjs                           # Language-agnostic deterministic CLI
-│   ├── run-java-demo.mjs                 # End-to-end automated verification runner (CSV -> Maven -> Evidence)
-│   ├── data/                             # Air-gapped CVE, EOL lifecycle, and vulnerable-symbol catalogs
-│   ├── lib/                              # Core engine (csv-intake, repo-map, sca-normalizer, impact-analyzer, openvex, golden-master, blast-radius, policy-engine)
-│   └── tests/                            # Node test suite (node --test)
-├── adapters/
-│   ├── schema/adapter.schema.json        # Universal 6-hook adapter contract
-│   ├── java-maven/                       # Full runnable Java/Maven adapter + SKILL-SUPPLEMENT.md
-│   ├── node-npm/                         # Blueprint Node/TypeScript adapter
-│   ├── python-pip/                       # Blueprint Python adapter
-│   └── dotnet-nuget/                     # Blueprint .NET/NuGet adapter
-├── examples/
-│   ├── sample-ci-scan-report.csv         # Sample CI SAST/SCA CSV report (5 CVEs covering Tracks A–E)
-│   └── java-springboot-remittance/       # Runnable naive-MVC HK banking Spring Boot 3.2.5 example (Java 17)
+│   ├── data/                             # Air-gapped CVE, EOL, and vulnerable-symbol catalogs (+ FOSS_CATALOG_DIR overlays)
+│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler)
+│   └── tests/                            # 46 automated Node unit & polyglot generalization tests
+├── .opencode/                            # Source definitions for OpenCode v2 plugin, 6 agents, 8 commands, and skills
+├── scripts/
+│   ├── build-packages.mjs                # Syncs single source of truth into packages/
+│   └── install-global.mjs                # Installs Skill + Global Plugin once (zero target-repo files)
+├── examples/                             # Runnable Java Spring Boot, React.js, and Python Flask examples
 └── docs/
-    ├── research/2026-12-11-foss-remediation-industry-research.md
-    ├── superpowers/specs/2026-12-11-foss-remediator-design.md
-    └── workflow/remediation-workflow.md
+    ├── ARCHITECTURE.md                   # Background & full architecture design
+    ├── INSTALLATION.md                   # Step-by-step installation & zero-code customization guide
+    └── workflow/remediation-workflow.md  # Phase 0–6 operational workflow SOP
 ```
-
----
-
-## Quickstart & Verification
-
-### 1. Run the Polyglot Harness & Guardrail Unit Test Suite
-```bash
-npm test
-```
-
-### 2. Run the End-to-End Java Spring Boot Demo (Real JDK 17 + Maven)
-```bash
-npm run demo
-```
-This ingests `examples/sample-ci-scan-report.csv`, clones `examples/java-springboot-remittance/` into an isolated temp workspace, runs real JDK 17 Maven baseline and post-remediation builds, proves all 5 tracks (**A: OpenVEX**, **B: Dead Removal**, **C: Minor-First**, **D: Major Deep-Dive + Supplemented Tests**, **E: No-Fix 5-Option Proposal**), verifies guardrails (`GR-001`–`GR-009`), proves 0 Golden Master diffs and blocked exploits (including an offline loopback Text4Shell canary), and outputs `.foss-remediator/portfolio/java-demo/portfolio-report.csv`.
-
-### 3. Using Directly Inside OpenCode
-Open this repository (or copy `.opencode/` + `opencode.json` + `harness/` + `adapters/` into your target bank repository) and invoke:
-- `/foss-batch examples/sample-ci-scan-report.csv` — Portfolio CSV intake & multi-repo orchestration
-- `/foss-run examples/java-springboot-remittance` — Full 6-phase workflow on one repo
-- `/foss-triage <target-dir>` — Phase 1 source map, reachability, SemVer/EOL routing, and OpenVEX
-- `/foss-gen-tests <target-dir> <cve-id>` — Generate 6-dimension test matrix, runnable scaffold & confidence score for major upgrades or EOL library removal
-- `/foss-characterize <target-dir> <cve-id>` — Phase 2 black-box Golden Master locking
-- `/foss-remediate <target-dir> <cve-id>` — Phase 3 checkpointed minimal-impact patch
-- `/foss-verify <target-dir> <cve-id>` — Phase 4/5 5-oracle verification & HKMA evidence bundle
-
----
-
-## Documentation
-- **Deep Industry Research Report:** [docs/research/2026-12-11-foss-remediation-industry-research.md](docs/research/2026-12-11-foss-remediation-industry-research.md)
-- **Architecture & Design Spec:** [docs/superpowers/specs/2026-12-11-foss-remediator-design.md](docs/superpowers/specs/2026-12-11-foss-remediator-design.md)
-- **HKMA-Aligned Workflow SOP:** [docs/workflow/remediation-workflow.md](docs/workflow/remediation-workflow.md)

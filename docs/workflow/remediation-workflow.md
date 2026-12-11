@@ -1,65 +1,179 @@
-# Standard Operating Procedure: Polyglot Minimal-Impact FOSS Vulnerability Remediation
+# End-to-End Operational Workflow (SOP)
 
-This SOP defines the auditable, HKMA-aligned (SPM **TM-G-1** and **TM-C-1 / C-RAF**) workflow enforced by the **FOSS Remediator** OpenCode plugin, custom tools, and deterministic harness across all bank programming languages.
+This guide walks developers, architects, QA leads, and AppSec reviewers step-by-step through the auditable, **HKMA-aligned (SPM TM-G-1 & TM-C-1 / C-RAF)** FOSS remediation workflow. Every step works identically across **Java, React/Node, Python, Go, Rust, .NET, Ruby, PHP, or custom ecosystems** using either **OpenCode v2** or the **standalone portable Skill CLI**.
 
 ---
 
-## 1. End-to-End 6-Phase Workflow
+## 1. End-to-End Workflow Diagram
 
 ```mermaid
 flowchart TD
-    P0["Phase 0: CI CSV Portfolio Intake<br/>(/foss-batch report.csv)<br/>Group by github_url, isolate branch"] --> P1
-    P1["Phase 1: Source Map, Reachability & SemVer/EOL Triage<br/>(@foss-triage, foss-repo-map <=1500 tokens)<br/>Enforce >= 3-month EOL horizon (GR-009)"]
+    P0["Phase 0: CI CSV / SCA Intake<br/>/foss-batch report.csv<br/>Group CVEs by repo, isolate branch"] --> P1
+    P1["Phase 1: Source Map, Reachability & 5-Track Triage<br/>/foss-triage (repo-map <=1,500 tokens)<br/>SemVer Minor-First + >=3m EOL (GR-009)"]
 
-    P1 -->|Track A: Symbol Unreachable| TA["OpenVEX v0.2.0 not_affected<br/>(0 code edits)"]
-    P1 -->|Track E: No Fix / EOL| TE["Deep Analysis -> 5-Option Proposal<br/>Pause at PROPOSAL_READY (GR-008)"]
-    P1 -->|Track D: Major Upgrade| P15["Phase 1.5: Coverage & Breaking-API Deep-Dive<br/>COVERAGE_IMPACT_AND_TEST_PROPOSAL.md (GR-007)"]
-    P1 -->|Track B Dead / Track C Minor First| P2
+    P1 -->|"Track A: Unreachable"| TA["OpenVEX v0.2.0 not_affected<br/>(0 code edits)"]
+    P1 -->|"Track E: No Fix / EOL"| TE["Phase 1.5: 5-Option Proposal + Seam Tests<br/>Pause cleanly at PROPOSAL_READY (GR-008)"]
+    P1 -->|"Track D: Major Jump"| P15["Phase 1.5: Coverage & Impact Deep-Dive<br/>+ 6-Dimension Confidence Test Gen (GR-007)"]
+    P1 -->|"Track B Dead / Track C Minor"| P2
 
-    P15 --> P2["Phase 2: Behavior Lock (@foss-test-architect)<br/>Black-Box Golden Master + Exploit PoC<br/>Seal SHA-256 Hashes (GR-001 / GR-002)"]
-    P2 --> P3["Phase 3: Checkpointed Minimal-Impact Patch (@foss-remediator)<br/>Save Checkpoint -> Apply Smallest Valid Fix<br/>Blast-Radius Budget: <=5 files, <=150 lines (GR-005)"]
-    P3 --> P4["Phase 4: 5 Deterministic Oracles (@foss-verifier)<br/>Compile/Tests, Golden Master Diff=0, Exploit Blocked,<br/>Post-Fix SCA/Transitive Check, Blast Radius"]
-    P4 -->|Fail & Attempt < 3| P3
-    P4 -->|Attempt 3 Exhausted| RB["Auto-Rollback to Baseline Checkpoint<br/>Escalate to Track E Proposal"]
-    P4 -->|All 5 Oracles Pass| P5["Phase 5: HKMA Evidence Bundle & Portfolio CSV<br/>bundle.json, SUMMARY.md, PR_DESCRIPTION.md"]
+    P15 --> P2["Phase 2: Baseline Behavior Lock<br/>/foss-gen-tests + /foss-characterize<br/>Run on unmodified baseline & Seal (GR-001 / GR-002)"]
+    P2 --> P3["Phase 3: Checkpointed Minimal-Impact Patch<br/>/foss-remediate<br/>Budget: <=5 non-test files, <=150 lines (GR-005)"]
+    P3 --> P4["Phase 4: 4 Deterministic Verification Oracles<br/>/foss-verify<br/>Build/Tests, Golden Master=0, Exploit/Removal, Rescan"]
+    P4 -->|"Fail & Attempt < 3"| P3
+    P4 -->|"Attempt 3 Exhausted"| RB["Auto-Rollback to Checkpoint<br/>Escalate to Track E Proposal"]
+    P4 -->|"All Oracles Pass"| P5["Phase 5: Compliance Evidence & Human Review Report<br/>bundle.json, SUMMARY.md, HUMAN_REVIEW_REPORT.md"]
     TA --> P5
-    P5 --> P6["Phase 6: Mandatory Human-in-the-Loop (HITL) PR & CAB Sign-Off"]
-    TE --> P6
-    RB --> P6
+    TE --> P5
+    RB --> P5
+    P5 --> P6["Phase 6: Independent Review Brief & HITL Sign-Off<br/>/foss-review-brief (read-only 3-lens audit)<br/>60-sec EXECUTIVE_REVIEW_BRIEF + PR / CAB Sign-Off"]
 ```
 
 ---
 
-## 2. SemVer Minor-First & ≥ 3-Month EOL Decision Matrix
+## 2. Step-by-Step User Playbook
 
-| Priority | Track | Trigger Condition | Action | Hard Gate |
-| :---: | :--- | :--- | :--- | :--- |
-| 1 | **Track A (Tier 0)** | Package used, vulnerable symbol proven unreachable, no reflection sink | Emit OpenVEX v0.2.0 (`vulnerable_code_not_in_execute_path`) | 0 code edits |
-| 2 | **Track B (Tier 1)** | 0 source/config references & 0 transitive dependents | Lock baseline → remove unused dependency | `GR-001`, `GR-002` |
-| 3 | **Track C (Tier 2 — Try First)** | EOL-safe (`>= 90d`) fix exists on **same major version line** | Lock baseline + exploit PoC → bump minor/patch version | `GR-001`, `GR-002`, `GR-009` |
-| 4 | **Track D (Tier 3)** | Only EOL-safe (`>= 90d`) fix requires a **major version jump** | Deep coverage/impact audit → seal supplemented tests → surgical call-site patch | `GR-007`, `GR-005`, `GR-009` |
-| 5 | **Track E (Tier 4)** | No upstream fix even on latest version (or all fixes `< 90d` EOL) | Deep 5-option `REMEDIATION_PLAN_PROPOSAL.md` → pause for Architect sign-off | `GR-008` |
+### Phase 0 — Portfolio CSV Intake (Optional for Multi-Repo Batches)
+Prepare your CI SAST/SCA CSV export with at least `github_url, cve_id` (plus optional `severity`, `component`, `fixed_versions`):
+
+```csv
+github_url,cve_id,severity,component
+https://github.internal/payments/hk-remittance-service,CVE-2022-1471,CRITICAL,org.yaml:snakeyaml
+https://github.internal/payments/hk-remittance-service,CVE-2022-42889,CRITICAL,org.apache.commons:commons-text
+```
+
+- **In OpenCode:** `/foss-batch path/to/ci-scan-report.csv`
+- **Standalone Skill CLI:**
+  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs batch-intake \
+    --csv path/to/ci-scan-report.csv \
+    --work-root .foss-remediator/workspaces
+  ```
+- **Outcome:** Groups CVEs per repository and isolates each repo onto a dedicated remediation branch (`foss-remediate/<run-id>`).
 
 ---
 
-## 3. Enforced OpenCode Guardrails (`GR-001`–`GR-009`)
+### Phase 1 — Source Map Indexing, Reachability & 5-Track Routing
+- **In OpenCode:** `/foss-triage .` *(or run the full workflow via `/foss-run .`)*
+- **Standalone Skill CLI:**
+  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs triage \
+    --target . \
+    --csv path/to/ci-scan-report.csv \
+    --min-eol-months 3
+  ```
+- **What Happens Automatically:**
+  1. Detects the ecosystem from `adapters/registry.json` (or `.foss-remediator/ecosystem.json`).
+  2. Builds `.foss-remediator/repo-map.json` (routes/endpoints, imports, centrality ranking, existing test coverage).
+  3. Runs comment-stripped static reachability analysis and checks every candidate fix against the **>= 3-month (`90`-day) OSS EOL horizon (`GR-009`)**.
+  4. Routes every CVE into one of **5 deterministic tracks**:
 
-| Rule | Scope | Enforcement |
+| Track | Meaning | Next Step |
 | :--- | :--- | :--- |
-| `GR-001` | Session | Blocks manifest edits before `BASELINE_LOCKED` |
-| `GR-002` | Session | Test-Integrity Lock — blocks editing or weakening sealed baseline characterization tests/snapshots |
-| `GR-003` | Global | Blocks `-DskipTests`, `-Dmaven.test.skip=true`, `--no-verify`, `git push --force`, deleting `.foss-remediator` |
-| `GR-004` | Global | Blocks reading/editing secrets, keystores, and prod configs (`.env`, `*.jks`, `*.p12`, `*.key`, `application-prod*`) |
-| `GR-005` | Session | Enforces per-CVE blast-radius budget (`maxNonTestFiles <= 5`, `maxNetLines <= 150`) |
-| `GR-006` | Session | Appends immutable JSONL audit trail to `.foss-remediator/audit-log.jsonl` |
-| `GR-007` | Session | Blocks Track D major-upgrade edits until `COVERAGE_IMPACT_AND_TEST_PROPOSAL.md` is generated and supplemented tests are sealed |
-| `GR-008` | Session | Blocks production/manifest edits on Track E `NO_FIX` CVEs until `humanApprovedPlan: true` is explicitly recorded |
-| `GR-009` | Session | Blocks manifest upgrades targeting versions whose OSS EOL is `< 3` months (`90` days) away |
+| **Track A (`OPENVEX_NOT_AFFECTED`)** | Vulnerable symbol has 0 reachable call paths | Emit OpenVEX v0.2.0 (`foss_vex` / `cli.mjs vex`) → skip to Phase 5 (**0 code edits**). |
+| **Track B (`DEAD_DEPENDENCY_REMOVAL`)** | 0 imports & 0 transitive dependents | Proceed to Phase 2 (seal smoke test) → remove dependency. |
+| **Track C (`MINOR_OR_PATCH_UPGRADE`)** | EOL-safe same-major fix exists (**tried first**) | Proceed to Phase 2 (seal baseline + exploit check) → minor bump. |
+| **Track D (`MAJOR_UPGRADE_DEEP_DIVE`)** | Only EOL-safe fix is a major jump | **Must run Phase 1.5** (`GR-007`) before any edit. |
+| **Track E (`NO_FIX_REMEDIATION_PLAN`)** | No upstream fix / all fixes `< 3m` EOL | **Must run Phase 1.5** → pause at `PROPOSAL_READY` (`GR-008`) for Architect/AppSec sign-off. |
 
 ---
 
-## 4. HKMA Regulatory Mapping
+### Phase 1.5 — Impact Deep-Dive & Confidence Test Generation (Tracks D & E)
+- **In OpenCode:**
+  - `foss_impact` (generates `COVERAGE_IMPACT_AND_TEST_PROPOSAL.md` for Track D or 5-option `REMEDIATION_PLAN_PROPOSAL.md` for Track E)
+  - `/foss-gen-tests . <CVE-ID>` (runs `foss_test_gen` `plan` → `scaffold` → `confidence`)
+- **Standalone Skill CLI:**
+  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs impact --target . --cve CVE-2022-1471
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs gen-tests --target . --cve CVE-2022-1471 --write-scaffold
+  ```
+- **What Gets Generated:**
+  - Quantitative **Structural Blast Score & Risk Tier**, concrete **Execution Code Paths (`Entry Point -> Hops -> Sink @ file:line`)**, Mermaid call-graph slice, and **FMEA** table.
+  - `TEST_GENERATION_PLAN.md` + `test-plan.json` explaining the **6 industry testing principles** (Characterization/Golden Master, Wire-Contract Seams, Risk-Based Testing, Equivalence Partitioning & BVA, Negative Security/Removal Proof, Anti-Tautology `GR-002`) and exact **Confidence Score Calculation**:
+    $$\text{Confidence Score (\%)} = \text{round}\left(\frac{\text{Satisfied Required Dimensions}}{\text{Total Required Dimensions}} \times 100\right)$$
+  - Runnable native test scaffold (JUnit 5, Vitest/Jest, pytest, Go `testing`, Rust, RSpec, PHPUnit, xUnit, or language-neutral `TEST_SPEC_<CVE>.md`).
 
-- **SPM TM-G-1 (Technology Risk & Patch Management):** Every change is bounded, behavior-locked pre- and post-patch, checkpoint-rollback protected, and requires Human-in-the-Loop review.
-- **SPM TM-C-1 / C-RAF (Cyber Resilience Assessment Framework):** Standardized CycloneDX 1.5 inventory, KEV/EPSS prioritization, machine-readable OpenVEX v0.2.0 statements, and round-trip `portfolio-report.csv` feed directly into C-RAF compliance reporting.
-- **Segregation of Duties (SoD):** Separate least-privilege OpenCode agent roles (`@foss-triage` read-only, `@foss-test-architect` test-only, `@foss-remediator` bounded patcher, `@foss-verifier` read-only oracle runner).
+---
+
+### Phase 2 — Baseline Characterization Lock (`GR-001` & `GR-002`)
+- **In OpenCode:** `/foss-characterize . <CVE-ID>`
+- **Standalone Skill CLI:**
+  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs characterize --target .
+  ```
+- **Mandatory Gate:**
+  1. Refine generated tests so they assert real observable outputs (happy path, blank/error boundaries, wire seams, and gated exploit/removal checks).
+  2. Run the full test suite against the **unmodified vulnerable baseline** until 100% green and verify confidence readiness (`>= 80%`).
+  3. Seal all baseline test files (`foss_state` `seal-baseline`) and transition to `BASELINE_LOCKED`. From this moment onward, **`GR-002` blocks any modification to sealed tests**.
+
+---
+
+### Phase 3 — Checkpointed Minimal-Impact Remediation (`GR-005` & `GR-009`)
+- **In OpenCode:** `/foss-remediate . <CVE-ID>`
+- **Standalone Skill CLI:**
+  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs remediate \
+    --target . --action UPDATE_VERSION --pkg <packageKey> --version <targetVersion>
+  ```
+- **Rules Enforced Automatically:**
+  - Saves a clean baseline checkpoint before editing.
+  - Applies **only** the manifest bump/removal and minimal local call-site adaptation (zero MVC refactoring).
+  - Enforces blast-radius budget (`<= 5` non-test files, `<= 150` net changed lines) and rejects imminent-EOL versions (`< 3` months remaining).
+  - **Track E stays untouched (`PROPOSAL_READY`)** unless an Architect/AppSec explicitly records `humanApprovedPlan: true` via `foss_state`.
+
+---
+
+### Phase 4 — 4 Deterministic Verification Oracles
+- **In OpenCode:** `/foss-verify . <CVE-ID>`
+- **Standalone Skill CLI:**
+  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs verify --target .
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs rescan --target . --cve <CVE-ID>
+  ```
+- **All 4 Oracles Must Pass:**
+  1. **Clean Build & Regression Tests:** 100% of existing + sealed characterization tests pass (`GR-003` forbids `-DskipTests` / `--no-verify`).
+  2. **Behavioral Parity (Golden Master Diff = 0):** Byte-identical normalized responses before and after the change.
+  3. **Security / Clean-Removal Proof:** Offline exploit PoC neutralized (`FOSS_VERIFY_EXPLOITS=true`) or removed package absent at runtime (`FOSS_VERIFY_REMOVED=true`).
+  4. **Post-Fix SCA Rescan & Blast Radius:** Package cleared above fixed floor (or removed) with zero `GR-002` / `GR-005` violations.
+- **Bounded Repair Loop:** If verification fails, at most **3 bounded repair attempts** are permitted before automatic rollback to the Phase 3 checkpoint and escalation to a Track E proposal.
+
+---
+
+### Phase 5 — Compliance Evidence Bundles & Consolidated Human Review Report
+- **In OpenCode:** `foss_audit` (`bundle-evidence` per CVE, then `human-review-report`)
+- **Standalone Skill CLI:**
+  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs evidence --target . --cve <CVE-ID> --summary "<concise rationale>"
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs review-report --target . --test-summary "<test oracle summary>"
+  ```
+- **Artifacts Generated under `.foss-remediator/evidence/`:**
+  - `HUMAN_REVIEW_REPORT.md` — Consolidated matrix, confidence scoring formula & per-dimension `PASS/GAP` breakdown, diff blast radius, per-CVE call paths + Mermaid slices + FMEA, and HITL sign-off checklist.
+  - `<CVE-ID>/bundle.json`, `SUMMARY.md`, `PR_DESCRIPTION.md`, `*.openvex.json`, `TEST_GENERATION_PLAN.md`, `REMEDIATION_PLAN_PROPOSAL.md`.
+  - `.foss-remediator/audit-log.jsonl` — Immutable tool & guardrail audit trail.
+
+---
+
+### Phase 6 — Independent Review Brief & Mandatory Human Sign-Off (HITL)
+1. **Run the Independent Read-Only Reviewer:**
+   - **In OpenCode:** `/foss-review-brief`
+   - Runs `foss-review-summarizer` in a **fresh, read-only context** directly against `git diff`, actual generated test files, and `HUMAN_REVIEW_REPORT.md` to emit a **60-second Executive Review Brief** (verdict, real production diff excluding lockfile churn, skeptical QA/AppSec audit findings, exact decisions required, and top UAT checks).
+2. **Human Review & Merge Gates (Never Auto-Pushed or Auto-Merged):**
+   - **Application Architect / Tech Lead:** Confirms minimal diff, blast radius, and code-path impact.
+   - **QA / Engineering Lead:** Reviews confidence score breakdown, real assertions, and staging UAT checks (live TLS/PKI, timeouts, concurrency).
+   - **AppSec / InfoSec:** Approves Track A OpenVEX attestations, verifies Track B–D clearance, and signs off Track E Option 1–5.
+   - **Authorizing Track E Execution (Optional):** Once Option 1 (Micro-Seam Replacement) is approved, record `humanApprovedPlan: true` via `foss_state` and run `/foss-remediate . <CVE-ID>` under the exact same sealed seam tests and blast-radius guardrails.
+
+---
+
+## 3. Enforced Guardrail Reference (`GR-001`–`GR-009`)
+
+| Rule | Scope | Deterministic Enforcement (`@hkbank/opencode-foss-guardrail`) |
+| :--- | :--- | :--- |
+| `GR-001` | Session | Blocks manifest/source edits before `BASELINE_LOCKED` |
+| `GR-002` | Session | Test-Integrity Lock — blocks modifying or deleting sealed baseline test files |
+| `GR-003` | Global | Blocks `-DskipTests`, `-Dmaven.test.skip`, `--no-verify`, `git push --force`, deleting `.foss-remediator` |
+| `GR-004` | Global | Blocks reading/leaking secrets, keystores, and prod configs (`.env`, `*.jks`, `*.p12`, `*.key`, `application-prod*`) |
+| `GR-005` | Session | Enforces minimal-impact diff budget (`maxNonTestFiles <= 5`, `maxNetLines <= 150`) |
+| `GR-006` | Session | Appends every tool call and guardrail verdict to `.foss-remediator/audit-log.jsonl` |
+| `GR-007` | Session | Blocks Track D major-upgrade edits until `impactAssessed` is recorded |
+| `GR-008` | Session | Blocks Track E no-fix code edits until `humanApprovedPlan: true` is explicitly recorded |
+| `GR-009` | Session | Blocks manifest upgrades targeting release lines with `< 3` months (`90` days) remaining OSS EOL |

@@ -42,6 +42,96 @@ const SECRET_FILE_PATTERNS = [
   /secrets?\.(json|ya?ml|properties|env)$/i
 ];
 
+const SHELL_SECRET_PATTERNS = [
+  /(?:^|[\s"'/])\.env(?:\.[a-z0-9._-]+)?(?=$|[\s"'|;&>])/i,
+  /(?:^|[\s"'/])[^\s"'/]*\.(?:jks|p12|pfx|pem|key|keystore)(?=$|[\s"'|;&>])/i,
+  /(?:^|[\s"'/])[^\s"'/]*credentials[^\s"'/]*(?=$|[\s"'|;&>])/i,
+  /(?:^|[\s"'/])application-prod\.(?:properties|ya?ml)(?=$|[\s"'|;&>])/i,
+  /(?:^|[\s"'/])secrets?\.(?:json|ya?ml|properties|env)(?=$|[\s"'|;&>])/i
+];
+
+function collectEditedText(args = {}) {
+  const chunks = [];
+  for (const key of ['newString', 'content', 'Replacement', 'replacement']) {
+    if (typeof args[key] === 'string' && args[key].length > 0) chunks.push(args[key]);
+  }
+  const editsList = args.edits || args.Edits;
+  if (Array.isArray(editsList)) {
+    for (const e of editsList) {
+      if (typeof e?.newString === 'string') chunks.push(e.newString);
+      if (typeof e?.Replacement === 'string') chunks.push(e.Replacement);
+      if (typeof e?.replacement === 'string') chunks.push(e.replacement);
+    }
+  }
+  return chunks.join('\n');
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Extracts target version changes scoped specifically to packageKey across Maven, npm, pip, Gradle, and NuGet
+ * so unrelated versions (e.g., <project><version>1.0.0-SNAPSHOT</version>) never trigger false positives,
+ * and property/multiedit mutations cannot bypass GR-009.
+ */
+function extractScopedCandidateVersions(editedText, packageKey, fallbackTargetVersion) {
+  const found = new Set();
+  if (!editedText) {
+    if (fallbackTargetVersion) found.add(fallbackTargetVersion);
+    return Array.from(found);
+  }
+
+  const [group, artifact] = packageKey.includes(':') ? packageKey.split(':') : [null, packageKey];
+  const shortTokens = new Set([artifact]);
+  if (group === 'org.springframework.boot' || artifact?.startsWith('spring-boot')) {
+    shortTokens.add('spring-boot');
+  }
+
+  // 1. Maven <dependency> block matching groupId + artifactId
+  if (group && artifact) {
+    const depBlockRe = new RegExp(
+      `<dependency>[\\s\\S]*?<groupId>\\s*${escapeRegExp(group)}\\s*</groupId>[\\s\\S]*?<artifactId>\\s*${escapeRegExp(artifact)}\\s*</artifactId>[\\s\\S]*?<version>\\s*([^<$\\s]+)\\s*</version>[\\s\\S]*?</dependency>`,
+      'gi'
+    );
+    for (const m of editedText.matchAll(depBlockRe)) found.add(m[1]);
+  }
+
+  // 2. Maven <properties> entry matching artifact/family token (e.g. <snakeyaml.version>2.2</snakeyaml.version> or <spring-boot.version>4.0.2</spring-boot.version>)
+  for (const tok of shortTokens) {
+    if (!tok) continue;
+    const propRe = new RegExp(`<${escapeRegExp(tok)}(?:\\.version|-version)>\\s*([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)\\s*</`, 'gi');
+    for (const m of editedText.matchAll(propRe)) found.add(m[1]);
+  }
+
+  // 3. package.json ("pkg": "ver"), requirements.txt (pkg==ver), Gradle ('group:artifact:ver'), .csproj (Include="pkg" Version="ver")
+  if (artifact) {
+    const npmRe = new RegExp(`["']${escapeRegExp(artifact)}["']\\s*:\\s*["'][~^>=<\\s]*([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)["']`, 'gi');
+    for (const m of editedText.matchAll(npmRe)) found.add(m[1]);
+
+    const pipRe = new RegExp(`(?:^|\\n)\\s*${escapeRegExp(artifact)}\\s*(?:==|>=|~=|<=)\\s*([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)`, 'gi');
+    for (const m of editedText.matchAll(pipRe)) found.add(m[1]);
+
+    const csprojRe = new RegExp(`Include=["']${escapeRegExp(artifact)}["'][^>]*Version=["']([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)["']`, 'gi');
+    for (const m of editedText.matchAll(csprojRe)) found.add(m[1]);
+  }
+  if (group && artifact) {
+    const gradleRe = new RegExp(`${escapeRegExp(group)}:${escapeRegExp(artifact)}:([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)`, 'gi');
+    for (const m of editedText.matchAll(gradleRe)) found.add(m[1]);
+  }
+
+  // 4. Single-fragment <version>X.Y.Z</version> edit (not a full <project> file)
+  if (found.size === 0 && !/<project[\s>]/i.test(editedText)) {
+    const singleVer = editedText.match(/<version>\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*<\/version>/);
+    if (singleVer) found.add(singleVer[1]);
+  }
+
+  if (found.size === 0 && fallbackTargetVersion) {
+    found.add(fallbackTargetVersion);
+  }
+  return Array.from(found);
+}
+
 function isManifestFile(relPath) {
   const base = path.basename(normalizeRelPath(relPath)).toLowerCase();
   return MANIFEST_BASENAMES.has(base) || base.endsWith('.csproj');
@@ -94,16 +184,17 @@ export function findTargetStateRoot(absPath) {
 export function evaluateBeforeTool({ tool, args = {}, cwd = process.cwd(), referenceDate = null, eolCatalog = null }) {
   const toolLower = String(tool || '').toLowerCase();
 
-  // GR-003: Globally block destructive / test-skipping shell commands
+  // GR-003 & GR-004: Globally block destructive/test-skipping shell commands and secret references
   if (toolLower === 'bash' || toolLower === 'shell' || toolLower === 'run_command') {
     const cmd = String(args.command || args.CommandLine || '');
+    const normalizedCmd = cmd.replace(/\\/g, '/');
     for (const rule of FORBIDDEN_CMD_PATTERNS) {
-      if (rule.pattern.test(cmd)) {
+      if (rule.pattern.test(normalizedCmd)) {
         return { allow: false, ruleId: 'GR-003', reason: rule.reason };
       }
     }
-    for (const re of SECRET_FILE_PATTERNS) {
-      if (re.test(cmd)) {
+    for (const re of SHELL_SECRET_PATTERNS) {
+      if (re.test(normalizedCmd)) {
         return { allow: false, ruleId: 'GR-004', reason: `Command references restricted secret/keystore pattern (${re})` };
       }
     }
@@ -141,16 +232,13 @@ export function evaluateBeforeTool({ tool, args = {}, cwd = process.cwd(), refer
   const activeCve = state.activeCveId ? state.cves?.[state.activeCveId] : null;
   if (!activeCve) return { allow: true };
 
-  // GR-002: Test-Integrity Lock — sealed baseline files cannot be edited or weakened
+  // GR-002: Persistent Test-Integrity Lock — sealed baseline files cannot be edited across any CVE phase
   const sealedSet = new Set((state.sealedBaselineFiles || []).map(normalizeRelPath));
-  if (
-    sealedSet.has(relPath) &&
-    [PHASES.BASELINE_LOCKED, PHASES.REMEDIATED, PHASES.VERIFIED].includes(activeCve.phase)
-  ) {
+  if (sealedSet.has(relPath)) {
     return {
       allow: false,
       ruleId: 'GR-002',
-      reason: `Test-Integrity Lock: cannot modify sealed baseline file '${relPath}' during ${activeCve.phase}. Fix the code regression instead of weakening baseline assertions.`
+      reason: `Test-Integrity Lock: cannot modify sealed baseline file '${relPath}'. Fix the code regression instead of weakening baseline assertions.`
     };
   }
 
@@ -180,27 +268,28 @@ export function evaluateBeforeTool({ tool, args = {}, cwd = process.cwd(), refer
     };
   }
 
-  // GR-001: Block manifest edits before BASELINE_LOCKED
+  // Track A zero-edit guarantee + GR-001: Block manifest and production source edits before BASELINE_LOCKED
   if (
-    isManifestFile(relPath) &&
-    ![PHASES.BASELINE_LOCKED, PHASES.REMEDIATED].includes(activeCve.phase)
+    !isTestFile(relPath) &&
+    (activeCve.track === TRACKS.OPENVEX_NOT_AFFECTED ||
+      ![PHASES.BASELINE_LOCKED, PHASES.REMEDIATED].includes(activeCve.phase))
   ) {
     return {
       allow: false,
       ruleId: 'GR-001',
-      reason: `Cannot edit manifest '${relPath}' while ${activeCve.cveId} is in phase ${activeCve.phase}. Lock behavior with characterization tests first (BASELINE_LOCKED).`
+      reason:
+        activeCve.track === TRACKS.OPENVEX_NOT_AFFECTED
+          ? `${activeCve.cveId} is Track A (OPENVEX_NOT_AFFECTED) — zero production/manifest edits are permitted.`
+          : `Cannot edit '${relPath}' while ${activeCve.cveId} is in phase ${activeCve.phase}. Lock behavior with characterization tests first (BASELINE_LOCKED).`
     };
   }
 
-  // GR-009: Imminent-EOL Target Block (< minEolMonths remaining support)
+  // GR-009: Imminent-EOL Target Block (< minEolMonths remaining support) scoped strictly to activeCve.packageKey
   if (isManifestFile(relPath) && activeCve.packageKey) {
-    const newText = String(args.newString || args.content || args.Replacement || '');
-    const candidateVersion =
-      newText.match(/<version>\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*<\/version>/)?.[1] ||
-      newText.match(/["']([0-9]+\.[0-9]+\.[0-9]+)["']/)?.[1] ||
-      activeCve.targetVersion;
+    const editedText = collectEditedText(args);
+    const candidateVersions = extractScopedCandidateVersions(editedText, activeCve.packageKey, activeCve.targetVersion);
 
-    if (candidateVersion) {
+    for (const candidateVersion of candidateVersions) {
       const eolCheck = evaluateEolHorizon(activeCve.packageKey, candidateVersion, {
         referenceDate,
         minEolMonths: state.policy?.minEolMonths ?? 3,

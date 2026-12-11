@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getStateDir, normalizeRelPath } from './state-machine.mjs';
@@ -51,17 +52,71 @@ function countLineDelta(beforeText, afterText) {
   return added + removed;
 }
 
+function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBaselineFiles = [] }) {
+  const absRoot = path.resolve(repoDir);
+  const args = ['diff', '--numstat', 'HEAD'];
+  if (targetSubdir) args.push('--', targetSubdir);
+  const out = execFileSync('git', args, { cwd: absRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const sealedSet = new Set(sealedBaselineFiles.map(normalizeRelPath));
+
+  const changedFiles = [];
+  const nonTestFiles = [];
+  const testFiles = [];
+  const sealedViolations = [];
+  let netChangedLines = 0;
+
+  for (const line of out.split(/\r?\n/)) {
+    const parts = line.trim().split(/\t/);
+    if (parts.length < 3) continue;
+    const added = parts[0] === '-' ? 0 : Number.parseInt(parts[0], 10) || 0;
+    const deleted = parts[1] === '-' ? 0 : Number.parseInt(parts[1], 10) || 0;
+    const rel = normalizeRelPath(parts[2]);
+    if (rel.startsWith('.foss-remediator/')) continue;
+
+    const delta = added + deleted;
+    changedFiles.push({ file: rel, deltaLines: delta, isTest: isTestPath(rel) });
+    if (sealedSet.has(rel)) {
+      sealedViolations.push({ file: rel, reason: 'Sealed baseline characterization file was modified or deleted' });
+    }
+    if (isTestPath(rel)) testFiles.push(rel);
+    else {
+      nonTestFiles.push(rel);
+      netChangedLines += delta;
+    }
+  }
+
+  const violations = [];
+  if (sealedViolations.length > 0) violations.push(`GR-002 violation: ${sealedViolations.length} sealed baseline file(s) tampered`);
+  if (nonTestFiles.length > policy.maxNonTestFiles) violations.push(`GR-005 violation: modified ${nonTestFiles.length} non-test files (max allowed: ${policy.maxNonTestFiles})`);
+  if (netChangedLines > policy.maxNetLines) violations.push(`GR-005 violation: ${netChangedLines} net non-test changed lines (max allowed: ${policy.maxNetLines})`);
+
+  return {
+    source: 'git-diff',
+    passed: violations.length === 0,
+    changedFiles,
+    nonTestFiles,
+    testFiles,
+    netChangedLines,
+    sealedViolations,
+    violations
+  };
+}
+
 /**
  * Measures blast radius deterministically across both git repositories and non-git temp copies.
  */
 export function measureBlastRadius(
   repoDir,
   {
-    baselineSnapshot,
+    baselineSnapshot = null,
+    targetSubdir = null,
     policy = { maxNonTestFiles: 5, maxNetLines: 150 },
     sealedBaselineFiles = []
-  }
+  } = {}
 ) {
+  if (!baselineSnapshot && fs.existsSync(path.join(path.resolve(repoDir), '.git'))) {
+    return measureGitBlastRadius(repoDir, { targetSubdir, policy, sealedBaselineFiles });
+  }
   const current = snapshotWorkspaceFiles(repoDir);
   const allPaths = new Set([...Object.keys(baselineSnapshot || {}), ...Object.keys(current)]);
   const sealedSet = new Set(sealedBaselineFiles.map(normalizeRelPath));

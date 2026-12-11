@@ -26,9 +26,11 @@ export async function inventory(repoDir) {
 export async function reachability(repoDir, finding) {
   const prefixes = finding.importPrefixes?.length ? finding.importPrefixes : [finding.packageKey];
   const symRes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
+  const refRes = (finding.reflectionSinks || []).map((s) => new RegExp(s));
   const evidence = [];
   let packageReferenceCount = 0;
   let symbolMatchCount = 0;
+  let reflectionHitCount = 0;
 
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -45,6 +47,10 @@ export async function reachability(repoDir, finding) {
             packageReferenceCount++;
             evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'import-or-ref' });
           }
+          if (refRes.some((re) => re.test(line))) {
+            reflectionHitCount++;
+            evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'reflection-or-config-sink' });
+          }
           if (imp && symRes.some((re) => re.test(line))) {
             symbolMatchCount++;
             evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'vulnerable-symbol' });
@@ -55,8 +61,12 @@ export async function reachability(repoDir, finding) {
   };
   walk(repoDir);
   const status =
-    symbolMatchCount > 0 ? 'REACHABLE' : packageReferenceCount > 0 && symRes.length === 0 ? 'POTENTIALLY_REACHABLE' : 'UNREACHABLE';
-  return { status, confidence: 0.85, packageReferenceCount, symbolMatchCount, reflectionHitCount: 0, transitiveDependents: 0, evidence };
+    symbolMatchCount > 0
+      ? 'REACHABLE'
+      : reflectionHitCount > 0 || (packageReferenceCount > 0 && symRes.length === 0)
+        ? 'POTENTIALLY_REACHABLE'
+        : 'UNREACHABLE';
+  return { status, confidence: 0.85, packageReferenceCount, symbolMatchCount, reflectionHitCount, transitiveDependents: 0, evidence };
 }
 
 export async function characterize() {

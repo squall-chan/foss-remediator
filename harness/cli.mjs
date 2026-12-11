@@ -5,10 +5,11 @@ import { detectAdapter } from './lib/adapter-loader.mjs';
 import { parseCiCsvFile, groupByRepo } from './lib/csv-intake.mjs';
 import { acquireRepo } from './lib/repo-manager.mjs';
 import { buildRepoMap, queryDependencySlice } from './lib/repo-map.mjs';
-import { classifyTrack, normalizeScaInput } from './lib/sca-normalizer.mjs';
+import { classifyTrack, compareVersions, normalizeScaInput } from './lib/sca-normalizer.mjs';
 import { analyzeMajorUpgradeImpact, generateNoFixProposal } from './lib/impact-analyzer.mjs';
 import { createOpenVexDocument, writeOpenVexFile } from './lib/openvex.mjs';
 import { diffGoldenMaster } from './lib/golden-master.mjs';
+import { writeEvidenceBundle } from './lib/evidence-bundler.mjs';
 import {
   PHASES,
   TRACKS,
@@ -52,9 +53,14 @@ async function main() {
 Usage:
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
   node harness/cli.mjs repo-map --target <repoDir> [--cve <CVE-ID>] [--max-tokens 1500]
-  node harness/cli.mjs triage --target <repoDir> [--sca <sca-report.json>] [--csv <report.csv>] [--min-eol-months 3]
-  node harness/cli.mjs impact --target <repoDir> --cve <CVE-ID>
+  node harness/cli.mjs triage --target <repoDir> [--sca <sca-report.json>] [--csv <report.csv>] [--repo-url <url>] [--min-eol-months 3]
+  node harness/cli.mjs impact --target <repoDir> --cve <CVE-ID> [--skip-maven]
+  node harness/cli.mjs characterize --target <repoDir> [--test-class <name>]
+  node harness/cli.mjs remediate --target <repoDir> --action <UPDATE_VERSION|REMOVE_DEPENDENCY> --pkg <pkgKey> [--version <ver>]
+  node harness/cli.mjs verify --target <repoDir> [--no-exploits]
+  node harness/cli.mjs rescan --target <repoDir> --cve <CVE-ID> [--skip-maven]
   node harness/cli.mjs vex --target <repoDir> --cve <CVE-ID> --purl <purl> --impact "<reason>"
+  node harness/cli.mjs evidence --target <repoDir> --cve <CVE-ID> [--summary "<text>"]
   node harness/cli.mjs diff-golden --baseline <base.json> --candidate <cand.json>
   node harness/cli.mjs status --target <repoDir>
 `);
@@ -72,6 +78,9 @@ Usage:
     const acquired = [];
     for (const [repoUrl, repoRows] of grouped.entries()) {
       const res = acquireRepo(repoUrl, { workRoot, repoMap, runId });
+      if (!loadState(res.repoDir)) {
+        initSession(res.repoDir, { ecosystem: 'pending', repoUrl, branch: res.branch });
+      }
       acquired.push({ ...res, cves: repoRows.map((r) => r.cveId) });
     }
     printJson({ runId, totalRows: rows.length, warnings, repositories: acquired });
@@ -105,23 +114,30 @@ Usage:
     const minEolMonths = Number(opts['min-eol-months'] || 3);
     const referenceDate = opts['ref-date'] || new Date().toISOString().slice(0, 10);
 
+    const existingState = loadState(target);
+    const filterRepoUrl = opts['repo-url'] || existingState?.repoUrl || null;
+
     let rawInput;
     let format = 'auto';
     if (opts.csv) {
-      rawInput = parseCiCsvFile(opts.csv).rows;
+      const parsed = parseCiCsvFile(opts.csv).rows;
+      rawInput = filterRepoUrl ? parsed.filter((r) => r.repoUrl === filterRepoUrl) : parsed;
       format = 'csv';
     } else {
       const scaPath = opts.sca || path.join(target, 'sca-report.json');
       rawInput = JSON.parse(fs.readFileSync(scaPath, 'utf8'));
     }
 
-    initSession(target, { ecosystem: det.ecosystem, policy: { minEolMonths } });
+    if (!existingState) {
+      initSession(target, { ecosystem: det.ecosystem, repoUrl: filterRepoUrl, policy: { minEolMonths } });
+    }
     const findings = normalizeScaInput(rawInput, { format, repoInventory: inv });
     const triaged = [];
 
     for (const f of findings) {
       const reach = await det.adapter.reachability(target, f, { coConsumers: inv.coConsumers });
       const route = classifyTrack(f, reach, { referenceDate, minEolMonths });
+      const prevPhase = loadState(target)?.cves?.[f.cveId]?.phase;
       registerCve(target, {
         cveId: f.cveId,
         packageKey: f.packageKey,
@@ -132,7 +148,9 @@ Usage:
         reachability: reach.status,
         rejectedImminentEol: route.rejectedImminentEol
       });
-      transitionPhase(target, f.cveId, PHASES.TRIAGED);
+      if (!prevPhase || prevPhase === PHASES.IDLE) {
+        transitionPhase(target, f.cveId, PHASES.TRIAGED);
+      }
       triaged.push({
         cveId: f.cveId,
         packageKey: f.packageKey,
@@ -143,7 +161,7 @@ Usage:
       });
     }
 
-    printJson({ ecosystem: det.ecosystem, repoSummary: repoMap.summary, triaged });
+    printJson({ ecosystem: det.ecosystem, repoUrl: filterRepoUrl, repoSummary: repoMap.summary, triaged });
     return;
   }
 
@@ -153,19 +171,83 @@ Usage:
     if (!cveId) throw new Error('--cve <CVE-ID> is required');
     const det = await detectAdapter(target);
     const repoMap = buildRepoMap(target, { ecosystem: det.ecosystem });
-    const inv = await det.adapter.inventory(target, { skipMavenExec: true });
-    const finding = normalizeScaInput([{ cveId }], { format: 'csv', repoInventory: inv })[0];
+    const inv = await det.adapter.inventory(target, { skipMavenExec: Boolean(opts['skip-maven']) });
+    const persisted = loadState(target)?.cves?.[cveId] || {};
+    const finding = normalizeScaInput(
+      [{ cveId, packageKey: persisted.packageKey, installedVersion: persisted.installedVersion }],
+      { format: 'csv', repoInventory: inv }
+    )[0];
     const reach = await det.adapter.reachability(target, finding, { coConsumers: inv.coConsumers });
-    const route = classifyTrack(finding, reach, { minEolMonths: 3 });
-    finding.targetVersion = route.targetVersion;
+    const route = classifyTrack(finding, reach, { minEolMonths: loadState(target)?.policy?.minEolMonths ?? 3 });
+    finding.targetVersion = persisted.targetVersion || route.targetVersion;
 
     if (route.track === TRACKS.NO_FIX_REMEDIATION_PLAN) {
       const prop = generateNoFixProposal({ repoDir: target, repoMap, finding, reachability: reach });
+      if (loadState(target)?.cves?.[cveId]?.phase === PHASES.TRIAGED) {
+        transitionPhase(target, cveId, PHASES.PROPOSAL_READY);
+      }
       printJson({ mode: 'NO_FIX_PROPOSAL', markdownPath: prop.markdownPath, jsonPath: prop.jsonPath, recommendedOption: prop.recommendedOption });
     } else {
       const imp = analyzeMajorUpgradeImpact({ repoDir: target, repoMap, finding, reachability: reach });
+      if (loadState(target)?.cves?.[cveId]?.phase === PHASES.TRIAGED) {
+        transitionPhase(target, cveId, PHASES.IMPACT_ASSESSED, { impactAssessed: true });
+      }
       printJson({ mode: 'MAJOR_IMPACT_DEEP_DIVE', ...imp });
     }
+    return;
+  }
+
+  if (cmd === 'characterize') {
+    const target = path.resolve(opts.target || '.');
+    const det = await detectAdapter(target);
+    const res = await det.adapter.characterize(target, { testClass: opts['test-class'] || null });
+    printJson(res);
+    if (!res.passed) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'remediate') {
+    const target = path.resolve(opts.target || '.');
+    const det = await detectAdapter(target);
+    const res = await det.adapter.remediate(target, {
+      action: opts.action,
+      packageKey: opts.pkg,
+      targetVersion: opts.version || null
+    });
+    printJson(res);
+    if (!res.applied) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'verify') {
+    const target = path.resolve(opts.target || '.');
+    const det = await detectAdapter(target);
+    const res = await det.adapter.verify(target, { verifyExploits: !opts['no-exploits'] });
+    printJson(res);
+    if (!res.testsPassed) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'rescan') {
+    const target = path.resolve(opts.target || '.');
+    const cveId = String(opts.cve || '').toUpperCase();
+    if (!cveId) throw new Error('--cve <CVE-ID> is required');
+    const det = await detectAdapter(target);
+    const inv = await det.adapter.inventory(target, { skipMavenExec: Boolean(opts['skip-maven']) });
+    const persisted = loadState(target)?.cves?.[cveId] || {};
+    const finding = normalizeScaInput([{ cveId, packageKey: persisted.packageKey }], { format: 'csv', repoInventory: inv })[0];
+    const minFixed = finding.fixedVersions?.length ? [...finding.fixedVersions].sort(compareVersions)[0] : null;
+    const cleared =
+      !finding.installedVersion || (minFixed ? compareVersions(finding.installedVersion, minFixed) >= 0 : false);
+    printJson({
+      cveId,
+      packageKey: finding.packageKey,
+      installedVersion: finding.installedVersion || 'REMOVED',
+      minFixedVersion: minFixed,
+      cleared,
+      coConsumers: inv.coConsumers?.[finding.packageKey] || []
+    });
+    if (!cleared) process.exitCode = 1;
     return;
   }
 
@@ -181,6 +263,23 @@ Usage:
     const outPath = path.join(getStateDir(target), 'evidence', String(opts.cve).toUpperCase(), `${opts.cve}.openvex.json`);
     writeOpenVexFile(outPath, doc);
     printJson({ written: outPath, valid: true });
+    return;
+  }
+
+  if (cmd === 'evidence') {
+    const target = path.resolve(opts.target || '.');
+    const cveId = String(opts.cve || '').toUpperCase();
+    if (!cveId) throw new Error('--cve <CVE-ID> is required');
+    const cveState = loadState(target)?.cves?.[cveId] || {};
+    const out = writeEvidenceBundle(target, cveId, {
+      packageKey: cveState.packageKey,
+      installedVersion: cveState.installedVersion,
+      targetVersion: cveState.targetVersion,
+      track: cveState.track,
+      status: cveState.phase || 'VERIFIED',
+      summary: opts.summary || 'Verified via polyglot FOSS remediator harness.'
+    });
+    printJson(out);
     return;
   }
 

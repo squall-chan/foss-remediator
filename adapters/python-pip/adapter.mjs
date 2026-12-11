@@ -20,15 +20,26 @@ export async function inventory(repoDir) {
       }
     }
   }
+  const pyprojPath = path.join(repoDir, 'pyproject.toml');
+  if (fs.existsSync(pyprojPath)) {
+    const toml = fs.readFileSync(pyprojPath, 'utf8');
+    for (const m of toml.matchAll(/["']([a-zA-Z0-9._-]+)\s*(?:==|>=|~=)\s*([a-zA-Z0-9._+-]+)["']/g)) {
+      if (!components.some((c) => c.name.toLowerCase() === m[1].toLowerCase())) {
+        components.push({ group: null, name: m[1], version: m[2], scope: 'runtime', direct: true, purl: `pkg:pypi/${m[1]}@${m[2]}` });
+      }
+    }
+  }
   return { format: 'cyclonedx-1.5', resolutionSource: 'requirements-static', components, coConsumers: {} };
 }
 
 export async function reachability(repoDir, finding) {
   const prefixes = finding.importPrefixes?.length ? finding.importPrefixes : [finding.packageKey];
   const symRes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
+  const refRes = (finding.reflectionSinks || []).map((s) => new RegExp(s));
   const evidence = [];
   let packageReferenceCount = 0;
   let symbolMatchCount = 0;
+  let reflectionHitCount = 0;
 
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -45,6 +56,10 @@ export async function reachability(repoDir, finding) {
             packageReferenceCount++;
             evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'import-or-ref' });
           }
+          if (refRes.some((re) => re.test(line))) {
+            reflectionHitCount++;
+            evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'reflection-or-config-sink' });
+          }
           if (imp && symRes.some((re) => re.test(line))) {
             symbolMatchCount++;
             evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'vulnerable-symbol' });
@@ -55,8 +70,12 @@ export async function reachability(repoDir, finding) {
   };
   walk(repoDir);
   const status =
-    symbolMatchCount > 0 ? 'REACHABLE' : packageReferenceCount > 0 && symRes.length === 0 ? 'POTENTIALLY_REACHABLE' : 'UNREACHABLE';
-  return { status, confidence: 0.85, packageReferenceCount, symbolMatchCount, reflectionHitCount: 0, transitiveDependents: 0, evidence };
+    symbolMatchCount > 0
+      ? 'REACHABLE'
+      : reflectionHitCount > 0 || (packageReferenceCount > 0 && symRes.length === 0)
+        ? 'POTENTIALLY_REACHABLE'
+        : 'UNREACHABLE';
+  return { status, confidence: 0.85, packageReferenceCount, symbolMatchCount, reflectionHitCount, transitiveDependents: 0, evidence };
 }
 
 export async function characterize() {

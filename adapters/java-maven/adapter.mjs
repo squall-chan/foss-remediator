@@ -58,10 +58,15 @@ function resolveProp(val, props) {
   return val.replace(/\$\{([^}]+)\}/g, (_, k) => props[k] || `\${${k}}`);
 }
 
+function stripXmlComments(xml) {
+  return String(xml || '').replace(/<!--[\s\S]*?-->/g, '');
+}
+
 function parsePomDependencies(pomText) {
-  const props = parsePomProperties(pomText);
+  const cleanPom = stripXmlComments(pomText);
+  const props = parsePomProperties(cleanPom);
   const deps = [];
-  const depsSection = pomText.replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/g, '');
+  const depsSection = cleanPom.replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/g, '');
   for (const m of depsSection.matchAll(/<dependency>([\s\S]*?)<\/dependency>/g)) {
     const block = m[1];
     const groupId = block.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
@@ -230,9 +235,10 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
     // Fail-safe conservatism: referenced package with unknown vulnerable symbol cannot be called UNREACHABLE
     status = 'POTENTIALLY_REACHABLE';
     confidence = 0.6;
-  } else if (packageReferenceCount === 0 && transitiveDependents > 0 && symbolRegexes.length === 0) {
+  } else if (packageReferenceCount === 0 && transitiveDependents > 0) {
+    // Fail-safe conservatism: a transitive dependency pulled in by a parent library may still be invoked inside that JAR
     status = 'POTENTIALLY_REACHABLE';
-    confidence = 0.55;
+    confidence = 0.6;
   } else {
     status = 'UNREACHABLE';
     confidence = packageReferenceCount === 0 ? 0.92 : 0.88;
@@ -292,22 +298,41 @@ export async function remediate(repoDir, plan) {
   }
 
   if (plan.action === 'UPDATE_VERSION' && plan.targetVersion) {
-    const depRe = new RegExp(
-      `(<dependency>\\s*<groupId>${groupId.replace(/\./g, '\\.')}</groupId>\\s*<artifactId>${artifactId.replace(/\./g, '\\.')}</artifactId>\\s*<version>)([^<]+)(</version>[\\s\\S]*?</dependency>)`,
-      'm'
-    );
-    const match = pom.match(depRe);
-    if (!match) {
-      return { applied: false, tier: 2, changedFiles: [], summary: `Versioned dependency ${plan.packageKey} not found in pom.xml` };
+    // Find the exact non-commented <dependency>...</dependency> block matching groupId + artifactId
+    const withoutComments = pom.replace(/<!--[\s\S]*?-->/g, (m) => ' '.repeat(m.length));
+    let matchedBlock = null;
+    for (const m of withoutComments.matchAll(/<dependency>[\s\S]*?<\/dependency>/g)) {
+      const candidate = pom.slice(m.index, m.index + m[0].length);
+      const g = candidate.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
+      const a = candidate.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
+      if (g === groupId && a === artifactId) {
+        matchedBlock = { start: m.index, end: m.index + m[0].length, text: candidate };
+        break;
+      }
     }
-    const currentExpr = match[2].trim();
+    if (!matchedBlock) {
+      return { applied: false, tier: 2, changedFiles: [], summary: `Dependency ${plan.packageKey} not found in pom.xml` };
+    }
+    const block = matchedBlock.text;
+    const verMatch = block.match(/<version>([^<]+)<\/version>/);
+    if (!verMatch) {
+      return { applied: false, tier: 2, changedFiles: [], summary: `Dependency ${plan.packageKey} has no explicit <version> tag` };
+    }
+    const currentExpr = verMatch[1].trim();
     const propMatch = currentExpr.match(/^\$\{([^}]+)\}$/);
     if (propMatch) {
       const propName = propMatch[1];
       const propRe = new RegExp(`(<${propName.replace(/\./g, '\\.')}>)([^<]+)(</${propName.replace(/\./g, '\\.')}>)`);
-      pom = pom.replace(propRe, `$1${plan.targetVersion}$3`);
+      if (propRe.test(pom)) {
+        pom = pom.replace(propRe, `$1${plan.targetVersion}$3`);
+      } else if (/<properties>/.test(pom)) {
+        pom = pom.replace(/<\/properties>/, `    <${propName}>${plan.targetVersion}</${propName}>\n    </properties>`);
+      } else {
+        pom = pom.replace(/<dependencies>/, `<properties>\n        <${propName}>${plan.targetVersion}</${propName}>\n    </properties>\n\n    <dependencies>`);
+      }
     } else {
-      pom = pom.replace(depRe, `$1${plan.targetVersion}$3`);
+      const updatedBlock = block.replace(/(<version>)([^<]+)(<\/version>)/, `$1${plan.targetVersion}$3`);
+      pom = pom.slice(0, matchedBlock.start) + updatedBlock + pom.slice(matchedBlock.end);
     }
     fs.writeFileSync(pomPath, pom, 'utf8');
     return {

@@ -4,7 +4,7 @@ import { detectAdapter } from "../../harness/lib/adapter-loader.mjs";
 import { analyzeMajorUpgradeImpact, generateNoFixProposal } from "../../harness/lib/impact-analyzer.mjs";
 import { buildRepoMap } from "../../harness/lib/repo-map.mjs";
 import { classifyTrack, normalizeScaInput } from "../../harness/lib/sca-normalizer.mjs";
-import { PHASES, TRACKS, transitionPhase } from "../../harness/lib/state-machine.mjs";
+import { PHASES, TRACKS, loadState, transitionPhase } from "../../harness/lib/state-machine.mjs";
 
 export default tool({
   description:
@@ -12,6 +12,7 @@ export default tool({
   args: {
     targetDir: tool.schema.string().describe("Target repository directory"),
     cveId: tool.schema.string().describe("Target CVE identifier"),
+    skipMavenExec: tool.schema.boolean().default(false).describe("Set true only when Maven dependency:tree cannot run"),
     apiDiffReport: tool.schema.string().optional().describe("Optional upstream japicmp/revapi/tsc API diff snippet"),
     failureDiagnostics: tool.schema.string().optional().describe("Optional diagnostics when escalating after 3 failed repair attempts")
   },
@@ -20,11 +21,16 @@ export default tool({
     const cveId = args.cveId.toUpperCase();
     const det = await detectAdapter(dir);
     const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem });
-    const inv = await det.adapter.inventory(dir, { skipMavenExec: true });
-    const finding = normalizeScaInput([{ cveId }], { format: "csv", repoInventory: inv })[0];
+    const inv = await det.adapter.inventory(dir, { skipMavenExec: Boolean(args.skipMavenExec) });
+    const state = loadState(dir);
+    const persisted = state?.cves?.[cveId] || {};
+    const finding = normalizeScaInput(
+      [{ cveId, packageKey: persisted.packageKey, installedVersion: persisted.installedVersion }],
+      { format: "csv", repoInventory: inv }
+    )[0];
     const reach = await det.adapter.reachability(dir, finding, { coConsumers: inv.coConsumers });
-    const route = classifyTrack(finding, reach, { minEolMonths: 3 });
-    finding.targetVersion = route.targetVersion;
+    const route = classifyTrack(finding, reach, { minEolMonths: state?.policy?.minEolMonths ?? 3 });
+    finding.targetVersion = persisted.targetVersion || route.targetVersion;
 
     if (route.track === TRACKS.NO_FIX_REMEDIATION_PLAN || args.failureDiagnostics) {
       const prop = generateNoFixProposal({

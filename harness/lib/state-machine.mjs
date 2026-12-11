@@ -155,6 +155,16 @@ export function transitionPhase(targetDir, cveId, nextPhase, patch = {}) {
     );
   }
   const prevPhase = cve.phase;
+  if (nextPhase === PHASES.REMEDIATED) {
+    const maxAttempts = state.policy?.maxRepairAttempts ?? DEFAULT_POLICY.maxRepairAttempts;
+    const nextAttempt = (cve.repairAttempts || 0) + 1;
+    if (nextAttempt > maxAttempts) {
+      throw new Error(
+        `Bounded repair limit reached for ${cveId}: maxRepairAttempts (${maxAttempts}) exceeded. Roll back to baseline checkpoint and escalate to PROPOSAL_READY.`
+      );
+    }
+    cve.repairAttempts = nextAttempt;
+  }
   Object.assign(cve, patch, { phase: nextPhase });
   cve.history = cve.history || [];
   cve.history.push({

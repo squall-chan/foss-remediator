@@ -261,6 +261,28 @@ export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = n
         });
       }
     }
+  } else if (rawInput?.results && Array.isArray(rawInput.results)) {
+    // Google OSV-Scanner JSON output
+    for (const r of rawInput.results) {
+      for (const pkgEntry of r.packages || []) {
+        const pkgName = pkgEntry.package?.name || null;
+        const installedVersion = pkgEntry.package?.version || null;
+        for (const v of pkgEntry.vulnerabilities || []) {
+          const cveAlias = (v.aliases || []).find((a) => /^CVE-\d{4}-\d+/i.test(a));
+          items.push({
+            cveId: cveAlias || v.id,
+            packageKey: pkgName,
+            installedVersion
+          });
+        }
+      }
+    }
+  } else if (rawInput?.vulns && Array.isArray(rawInput.vulns)) {
+    // Raw OSV API response
+    for (const v of rawInput.vulns) {
+      const cveAlias = (v.aliases || []).find((a) => /^CVE-\d{4}-\d+/i.test(a));
+      items.push({ cveId: cveAlias || v.id });
+    }
   } else if (rawInput?.runs && Array.isArray(rawInput.runs)) {
     // SARIF
     for (const run of rawInput.runs) {

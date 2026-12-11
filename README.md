@@ -18,7 +18,7 @@ A banking-grade, **zero-code polyglot** FOSS vulnerability remediation framework
 ## Key Capabilities
 
 - **Zero-Code Polyglot Support:** Ships **9 built-in declarative ecosystems** (`java-maven`, `java-gradle`, `node-npm`, `python-pip`, `go-mod`, `rust-cargo`, `dotnet-nuget`, `ruby-bundler`, `php-composer`) in [`adapters/registry.json`](adapters/registry.json) + CycloneDX/SPDX SBOM fallback + `<repo>/.foss-remediator/ecosystem.json` for any custom language or framework without writing JavaScript code.
-- **2-Part Global Distribution (Zero Repo Pollution):** Install once globally via `npm run install:global` — works across any repository on your machine without adding `.opencode/`, `harness/`, or `adapters/` into application repos.
+- **Multi-Platform Native Support (Zero Repo Pollution):** One zero-dependency core engine powers **OpenCode v2.5+** (`@opencode/plugin`), **OpenCode v1.19.x** (`@opencode-ai/plugin`), **VS Code GitHub Copilot** (zero-dep stdio MCP server + deterministic `PreToolUse`/`PostToolUse` hooks + custom `.agent.md`/`.prompt.md`/skills), and any `agentskills.io` agent or CI pipeline.
 - **5-Track SemVer Minor-First + `>= 3`-Month EOL Routing:**
   - **Track A:** Unreachable symbol → OpenVEX v0.2.0 `not_affected` (**0 edits**).
   - **Track B:** Dead unused dependency → baseline lock & safe removal.
@@ -40,8 +40,11 @@ npm run build:packages
 # 2. Verify all 46 polyglot, guardrail, packaging, and zero-code generalization tests
 npm test
 
-# 3. Install globally once (adds ZERO files into your target app repositories)
-npm run install:global
+# 3. Install globally once (choose your platform — ZERO files added to app repos)
+node scripts/install-global.mjs --target opencode-v2     # OpenCode v2.5+
+node scripts/install-global.mjs --target opencode-v1     # OpenCode v1.19.x
+node scripts/install-global.mjs --target vscode-copilot  # VS Code GitHub Copilot (MCP + Hooks + Agents)
+node scripts/install-global.mjs --target all             # OpenCode v2 + VS Code Copilot together
 ```
 
 Open any target repository in OpenCode v2 and invoke:
@@ -72,8 +75,10 @@ npm run demo
 ```text
 foss-remediator/
 ├── packages/
-│   ├── foss-remediator-skill/            # Part 1: Portable agentskills.io Skill (SKILL.md + references + standalone CLI)
-│   └── opencode-foss-guardrail/          # Part 2: Global OpenCode v2 Plugin (@hkbank/opencode-foss-guardrail)
+│   ├── foss-remediator-skill/            # Portable agentskills.io Skill (SKILL.md + references + standalone CLI)
+│   ├── opencode-foss-guardrail/          # Global OpenCode v2.5+ Plugin (@hkbank/opencode-foss-guardrail)
+│   ├── opencode-v1-foss-guardrail/       # Global OpenCode v1.19.x Plugin (@hkbank/opencode-v1-foss-guardrail)
+│   └── vscode-copilot-foss-remediator/   # VS Code GitHub Copilot (MCP + Hooks + Agents + Prompts + Skill)
 ├── adapters/
 │   ├── registry.json                     # Zero-code declarative profiles for 9 ecosystems
 │   ├── schema/adapter.schema.json        # Universal adapter contract

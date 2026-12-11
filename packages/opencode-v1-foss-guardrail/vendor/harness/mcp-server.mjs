@@ -1,0 +1,140 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency Model Context Protocol (MCP) stdio server (JSON-RPC 2.0)
+ * Exposes all 8 polyglot `foss_*` tools natively to:
+ *   - VS Code GitHub Copilot (via `.vscode/mcp.json` or global `Code/User/mcp.json`)
+ *   - OpenCode v1.19.x / v2.x (via `mcp` config)
+ *   - Cursor, Claude Desktop, Windsurf, or any MCP-compatible coding agent
+ *
+ * Supports both newline-delimited JSON-RPC (MCP 2025+) and Content-Length framed messages.
+ */
+import { FOSS_TOOL_SCHEMAS, executeFossTool } from './lib/tool-dispatcher.mjs';
+
+const SERVER_INFO = {
+  name: 'foss-remediator-mcp',
+  version: '2.0.0'
+};
+
+let useContentLength = false;
+
+function writeMessage(msg) {
+  const payload = JSON.stringify(msg);
+  if (useContentLength) {
+    const bytes = Buffer.byteLength(payload, 'utf8');
+    process.stdout.write(`Content-Length: ${bytes}\r\n\r\n${payload}`);
+  } else {
+    process.stdout.write(payload + '\n');
+  }
+}
+
+async function handleRequest(req) {
+  const { id, method, params } = req || {};
+  if (!method) return;
+
+  if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
+    return;
+  }
+
+  if (method === 'initialize') {
+    writeMessage({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: params?.protocolVersion || '2024-11-05',
+        capabilities: { tools: {} },
+        serverInfo: SERVER_INFO
+      }
+    });
+    return;
+  }
+
+  if (method === 'ping') {
+    writeMessage({ jsonrpc: '2.0', id, result: {} });
+    return;
+  }
+
+  if (method === 'tools/list') {
+    writeMessage({
+      jsonrpc: '2.0',
+      id,
+      result: { tools: FOSS_TOOL_SCHEMAS }
+    });
+    return;
+  }
+
+  if (method === 'tools/call') {
+    const toolName = params?.name;
+    const args = params?.arguments || {};
+    try {
+      const result = await executeFossTool(toolName, args, process.env.FOSS_WORKSPACE_DIR || process.cwd());
+      writeMessage({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          isError: false
+        }
+      });
+    } catch (err) {
+      writeMessage({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text: `ERROR: ${err.message}` }],
+          isError: true
+        }
+      });
+    }
+    return;
+  }
+
+  if (id !== undefined) {
+    writeMessage({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` }
+    });
+  }
+}
+
+let buffer = Buffer.alloc(0);
+
+function processBuffer() {
+  while (buffer.length > 0) {
+    const str = buffer.toString('utf8');
+    // Check for LSP/MCP Content-Length header framing
+    const headerMatch = str.match(/^Content-Length:\s*(\d+)\r?\n\r?\n/i);
+    if (headerMatch) {
+      useContentLength = true;
+      const contentLen = Number.parseInt(headerMatch[1], 10);
+      const headerByteLen = Buffer.byteLength(headerMatch[0], 'utf8');
+      if (buffer.length < headerByteLen + contentLen) return;
+      const body = buffer.subarray(headerByteLen, headerByteLen + contentLen).toString('utf8');
+      buffer = buffer.subarray(headerByteLen + contentLen);
+      try {
+        void handleRequest(JSON.parse(body));
+      } catch (err) {
+        process.stderr.write(`[foss-mcp] Invalid JSON: ${err.message}\n`);
+      }
+      continue;
+    }
+
+    // Newline-delimited JSON-RPC framing
+    const nlIdx = buffer.indexOf(0x0a);
+    if (nlIdx === -1) return;
+    const line = buffer.subarray(0, nlIdx).toString('utf8').trim();
+    buffer = buffer.subarray(nlIdx + 1);
+    if (!line) continue;
+    try {
+      void handleRequest(JSON.parse(line));
+    } catch (err) {
+      process.stderr.write(`[foss-mcp] Invalid JSON line: ${err.message}\n`);
+    }
+  }
+}
+
+process.stdin.on('data', (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  processBuffer();
+});
+process.stdin.on('end', () => process.exit(0));

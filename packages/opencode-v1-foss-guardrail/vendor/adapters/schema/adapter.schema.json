@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FOSS Remediator Ecosystem Adapter Contract",
+  "type": "object",
+  "required": [
+    "ecosystem",
+    "displayName",
+    "manifestPatterns",
+    "testPathPatterns",
+    "sourceExtensions",
+    "defaultCommands"
+  ],
+  "properties": {
+    "ecosystem": { "type": "string" },
+    "displayName": { "type": "string" },
+    "manifestPatterns": { "type": "array", "items": { "type": "string" } },
+    "testPathPatterns": { "type": "array", "items": { "type": "string" } },
+    "sourceExtensions": { "type": "array", "items": { "type": "string" } },
+    "reflectionRiskPatterns": { "type": "array", "items": { "type": "string" } },
+    "defaultCommands": {
+      "type": "object",
+      "required": ["compile", "test"],
+      "properties": {
+        "compile": { "type": "string" },
+        "test": { "type": "string" },
+        "dependencyTree": { "type": "string" },
+        "rewriteDryRun": { "type": "string" }
+      }
+    }
+  }
+}

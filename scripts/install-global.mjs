@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 /**
- * Global Installer for the 2-Part Enterprise FOSS Remediator Distribution:
- *   1. Portable Agent Skill (agentskills.io) -> <configHome>/opencode/skills/foss-remediator/ (+ optional ~/.agents/skills)
- *   2. Global OpenCode v2 Guardrail Plugin   -> <configHome>/opencode/extensions/opencode-foss-guardrail/
- *      wired into <configHome>/opencode/opencode.json ("plugins": [...]) + global commands/agents.
+ * Universal Global Installer for the Polyglot FOSS Remediator:
+ *   --target opencode-v2 (default) : Portable Skill + OpenCode v2.5+ deterministic guardrail plugin
+ *   --target opencode-v1           : Portable Skill + OpenCode v1.19.x (@opencode-ai/plugin) guardrail plugin + MCP
+ *   --target vscode-copilot        : Global Copilot Skill, Hooks (GR-001..GR-009), Agents, Prompts, + VS Code User mcp.json
+ *   --target all                   : Installs OpenCode v2 + VS Code GitHub Copilot globally
+ *   --skill-only                   : Installs only the portable agentskills.io Skill
+ *   --copilot-workspace <repoDir>  : Optional team-shared workspace install (.vscode/mcp.json + .github/*)
  *
- * Installs ONCE globally on a developer workstation or CI runner — ZERO files are added to target app repos.
+ * Installs ONCE globally on a developer workstation or CI runner — ZERO files added to target app repos.
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -44,47 +47,109 @@ function copyDir(src, dst) {
   }
 }
 
+function defaultVsCodeUserDir() {
+  if (process.platform === 'win32') {
+    return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Code', 'User');
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'Code', 'User');
+  }
+  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'Code', 'User');
+}
+
+function writeCopilotHooksFile(hooksFilePath, hookScriptPath) {
+  const escapedScript = hookScriptPath.replace(/\\/g, '/');
+  const hooksJson = {
+    version: 1,
+    hooks: {
+      PreToolUse: [
+        {
+          type: 'command',
+          command: `node "${escapedScript}" pre`,
+          timeout: 15
+        }
+      ],
+      PostToolUse: [
+        {
+          type: 'command',
+          command: `node "${escapedScript}" post`,
+          timeout: 15
+        }
+      ]
+    }
+  };
+  fs.mkdirSync(path.dirname(hooksFilePath), { recursive: true });
+  fs.writeFileSync(hooksFilePath, JSON.stringify(hooksJson, null, 2) + '\n', 'utf8');
+}
+
+function upsertVsCodeMcpJson(mcpJsonPath, mcpServerScriptPath) {
+  fs.mkdirSync(path.dirname(mcpJsonPath), { recursive: true });
+  const cfg = fs.existsSync(mcpJsonPath) ? JSON.parse(fs.readFileSync(mcpJsonPath, 'utf8')) : {};
+  cfg.servers = cfg.servers || {};
+  cfg.servers['foss-remediator'] = {
+    type: 'stdio',
+    command: 'node',
+    args: [mcpServerScriptPath]
+  };
+  fs.writeFileSync(mcpJsonPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+}
+
 const opts = parseArgs(process.argv.slice(2));
+const target = String(opts.target || 'opencode-v2').toLowerCase();
 const configHome = path.resolve(opts['config-home'] || process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'));
 const opencodeConfigDir = path.join(configHome, 'opencode');
-const skillSrc = path.join(ROOT, 'packages', 'foss-remediator-skill');
-const pluginSrc = path.join(ROOT, 'packages', 'opencode-foss-guardrail');
+const copilotHome = path.resolve(opts['copilot-home'] || path.join(os.homedir(), '.copilot'));
+const vscodeUserDir = path.resolve(opts['vscode-user-dir'] || defaultVsCodeUserDir());
 
-if (!fs.existsSync(path.join(skillSrc, 'scripts', 'harness', 'cli.mjs')) || !fs.existsSync(path.join(pluginSrc, 'plugins', 'foss-guardrail.ts'))) {
-  console.error('Packages not built yet. Run `node scripts/build-packages.mjs` first.');
+const skillSrc = path.join(ROOT, 'packages', 'foss-remediator-skill');
+const pluginV2Src = path.join(ROOT, 'packages', 'opencode-foss-guardrail');
+const pluginV1Src = path.join(ROOT, 'packages', 'opencode-v1-foss-guardrail');
+const copilotSrc = path.join(ROOT, 'packages', 'vscode-copilot-foss-remediator');
+
+if (!fs.existsSync(path.join(skillSrc, 'scripts', 'harness', 'cli.mjs'))) {
+  console.error('Packages not built yet. Run `npm run build:packages` first.');
   process.exit(1);
 }
 
-fs.mkdirSync(opencodeConfigDir, { recursive: true });
-
-// 1. Install Portable Agent Skill into <configHome>/opencode/skills/foss-remediator/
-const installedSkillDir = path.join(opencodeConfigDir, 'skills', 'foss-remediator');
-copyDir(skillSrc, installedSkillDir);
-
-let agentsSkillDir = null;
-if (opts['agents-skills-dir']) {
-  agentsSkillDir = path.join(path.resolve(opts['agents-skills-dir']), 'foss-remediator');
-  copyDir(skillSrc, agentsSkillDir);
-}
-
 const result = {
+  target,
   configHome,
   opencodeConfigDir,
-  installedSkillDir,
-  agentsSkillDir,
+  installedSkillDir: null,
+  agentsSkillDir: null,
   pluginInstalled: false,
+  pluginVersion: null,
   pluginDir: null,
-  opencodeJsonPath: path.join(opencodeConfigDir, 'opencode.json')
+  globalEntryPath: null,
+  opencodeJsonPath: path.join(opencodeConfigDir, 'opencode.json'),
+  copilotInstalled: false,
+  copilotHome: null,
+  vscodeMcpJsonPath: null,
+  copilotWorkspaceInstalled: null
 };
 
-// 2. Unless --skill-only, install global OpenCode v2 guardrail plugin, commands, and agents
-if (!opts['skill-only']) {
+const installOpenCode = ['opencode-v2', 'opencode-v1', 'all'].includes(target) || Boolean(opts['skill-only']);
+const installCopilot = ['vscode-copilot', 'all'].includes(target) || Boolean(opts['copilot-workspace']);
+
+// 1. Install Portable Agent Skill (always for OpenCode / --skill-only / --agents-skills-dir)
+if (installOpenCode) {
+  fs.mkdirSync(opencodeConfigDir, { recursive: true });
+  result.installedSkillDir = path.join(opencodeConfigDir, 'skills', 'foss-remediator');
+  copyDir(skillSrc, result.installedSkillDir);
+}
+
+if (opts['agents-skills-dir']) {
+  result.agentsSkillDir = path.join(path.resolve(opts['agents-skills-dir']), 'foss-remediator');
+  copyDir(skillSrc, result.agentsSkillDir);
+}
+
+// 2. OpenCode v2.5+ Global Plugin
+if (!opts['skill-only'] && (target === 'opencode-v2' || target === 'all')) {
   const extDir = path.join(opencodeConfigDir, 'extensions', 'opencode-foss-guardrail');
-  copyDir(pluginSrc, extDir);
+  copyDir(pluginV2Src, extDir);
   const pluginDir = path.join(opencodeConfigDir, 'plugins');
   fs.mkdirSync(pluginDir, { recursive: true });
 
-  // OpenCode v2 auto-discovers global plugins placed under <configHome>/opencode/plugins/*.ts
   const globalEntryPath = path.join(pluginDir, 'foss-guardrail.ts');
   fs.writeFileSync(
     globalEntryPath,
@@ -92,7 +157,6 @@ if (!opts['skill-only']) {
     'utf8'
   );
 
-  // Install global slash commands and agents
   const cmdDst = path.join(opencodeConfigDir, 'commands');
   const agentDst = path.join(opencodeConfigDir, 'agents');
   fs.mkdirSync(cmdDst, { recursive: true });
@@ -104,7 +168,6 @@ if (!opts['skill-only']) {
     fs.copyFileSync(path.join(extDir, 'agents', f), path.join(agentDst, f));
   }
 
-  // Merge safely into <configHome>/opencode/opencode.json (preserving existing models/keys/plugins)
   const cfgPath = result.opencodeJsonPath;
   const cfg = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, 'utf8')) : { $schema: 'https://opencode.ai/config.json' };
   const existingPerms = Array.isArray(cfg.permissions) ? cfg.permissions : [];
@@ -120,11 +183,112 @@ if (!opts['skill-only']) {
     }
   }
   cfg.permissions = existingPerms;
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+
+  result.pluginInstalled = true;
+  result.pluginVersion = 'v2';
+  result.pluginDir = pluginDir;
+  result.globalEntryPath = globalEntryPath;
+}
+
+// 3. OpenCode v1.19.x Global Plugin (@opencode-ai/plugin + MCP server + plugin[] registration)
+if (!opts['skill-only'] && target === 'opencode-v1') {
+  const extDir = path.join(opencodeConfigDir, 'extensions', 'opencode-v1-foss-guardrail');
+  copyDir(pluginV1Src, extDir);
+  const pluginDir = path.join(opencodeConfigDir, 'plugin');
+  fs.mkdirSync(pluginDir, { recursive: true });
+
+  const globalEntryPath = path.join(pluginDir, 'foss-guardrail.ts');
+  fs.writeFileSync(
+    globalEntryPath,
+    `export { FossGuardrailPlugin, default } from "../extensions/opencode-v1-foss-guardrail/plugin/foss-guardrail.ts";\n`,
+    'utf8'
+  );
+
+  const cmdDst = path.join(opencodeConfigDir, 'command');
+  const agentDst = path.join(opencodeConfigDir, 'agent');
+  fs.mkdirSync(cmdDst, { recursive: true });
+  fs.mkdirSync(agentDst, { recursive: true });
+  for (const f of fs.readdirSync(path.join(extDir, 'commands'))) {
+    fs.copyFileSync(path.join(extDir, 'commands', f), path.join(cmdDst, f));
+  }
+  for (const f of fs.readdirSync(path.join(extDir, 'agents'))) {
+    fs.copyFileSync(path.join(extDir, 'agents', f), path.join(agentDst, f));
+  }
+
+  const cfgPath = result.opencodeJsonPath;
+  const cfg = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, 'utf8')) : { $schema: 'https://opencode.ai/config.json' };
+  const pluginUri = pathToFileURL(globalEntryPath).href;
+  const pluginArr = Array.isArray(cfg.plugin) ? cfg.plugin : [];
+  if (!pluginArr.includes(pluginUri)) pluginArr.push(pluginUri);
+  cfg.plugin = pluginArr;
+
+  // Also register zero-dependency stdio MCP server so all 8 foss_* tools work even without @opencode-ai/plugin/tool
+  const mcpServerPath = path.join(extDir, 'vendor', 'harness', 'mcp-server.mjs');
+  cfg.mcp = cfg.mcp || {};
+  cfg.mcp['foss-remediator'] = {
+    type: 'local',
+    command: ['node', mcpServerPath],
+    enabled: true
+  };
 
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
   result.pluginInstalled = true;
+  result.pluginVersion = 'v1.19.x';
   result.pluginDir = pluginDir;
   result.globalEntryPath = globalEntryPath;
+}
+
+// 4. VS Code GitHub Copilot Global Install (Skill + Pre/Post Hooks + Agents + Prompts + User mcp.json)
+if (!opts['skill-only'] && installCopilot) {
+  const runtimeDir = path.join(copilotHome, 'extensions', 'foss-remediator');
+  copyDir(copilotSrc, runtimeDir);
+
+  const copilotSkillDir = path.join(copilotHome, 'skills', 'foss-remediator');
+  copyDir(skillSrc, copilotSkillDir);
+
+  const agentsDst = path.join(copilotHome, 'agents');
+  const promptsDst = path.join(copilotHome, 'prompts');
+  fs.mkdirSync(agentsDst, { recursive: true });
+  fs.mkdirSync(promptsDst, { recursive: true });
+  for (const f of fs.readdirSync(path.join(runtimeDir, '.github', 'agents'))) {
+    fs.copyFileSync(path.join(runtimeDir, '.github', 'agents', f), path.join(agentsDst, f));
+  }
+  for (const f of fs.readdirSync(path.join(runtimeDir, '.github', 'prompts'))) {
+    fs.copyFileSync(path.join(runtimeDir, '.github', 'prompts', f), path.join(promptsDst, f));
+  }
+
+  const hookScriptPath = path.join(runtimeDir, 'vendor', 'harness', 'copilot-hook.mjs');
+  const mcpServerPath = path.join(runtimeDir, 'vendor', 'harness', 'mcp-server.mjs');
+  writeCopilotHooksFile(path.join(copilotHome, 'hooks', 'foss-guardrails.json'), hookScriptPath);
+
+  const vscodeMcpJson = path.join(vscodeUserDir, 'mcp.json');
+  upsertVsCodeMcpJson(vscodeMcpJson, mcpServerPath);
+
+  result.copilotInstalled = true;
+  result.copilotHome = copilotHome;
+  result.vscodeMcpJsonPath = vscodeMcpJson;
+
+  // Optional team-shared workspace install (.vscode/mcp.json + .github/*)
+  if (opts['copilot-workspace']) {
+    const ws = path.resolve(opts['copilot-workspace']);
+    fs.mkdirSync(path.join(ws, '.github', 'agents'), { recursive: true });
+    fs.mkdirSync(path.join(ws, '.github', 'prompts'), { recursive: true });
+    fs.copyFileSync(
+      path.join(runtimeDir, '.github', 'copilot-instructions.md'),
+      path.join(ws, '.github', 'copilot-instructions.md')
+    );
+    for (const f of fs.readdirSync(path.join(runtimeDir, '.github', 'agents'))) {
+      fs.copyFileSync(path.join(runtimeDir, '.github', 'agents', f), path.join(ws, '.github', 'agents', f));
+    }
+    for (const f of fs.readdirSync(path.join(runtimeDir, '.github', 'prompts'))) {
+      fs.copyFileSync(path.join(runtimeDir, '.github', 'prompts', f), path.join(ws, '.github', 'prompts', f));
+    }
+    copyDir(skillSrc, path.join(ws, '.github', 'skills', 'foss-remediator'));
+    writeCopilotHooksFile(path.join(ws, '.github', 'hooks', 'foss-guardrails.json'), hookScriptPath);
+    upsertVsCodeMcpJson(path.join(ws, '.vscode', 'mcp.json'), mcpServerPath);
+    result.copilotWorkspaceInstalled = ws;
+  }
 }
 
 console.log(JSON.stringify(result, null, 2));

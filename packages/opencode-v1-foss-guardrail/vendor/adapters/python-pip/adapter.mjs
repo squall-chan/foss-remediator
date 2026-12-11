@@ -1,0 +1,173 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
+
+function resolvePythonExecutable(repoDir) {
+  const isWin = process.platform === 'win32';
+  const venvPy = path.join(repoDir, '.venv', isWin ? 'Scripts' : 'bin', isWin ? 'python.exe' : 'python');
+  if (fs.existsSync(venvPy)) return venvPy;
+  const altVenvPy = path.join(repoDir, 'venv', isWin ? 'Scripts' : 'bin', isWin ? 'python.exe' : 'python');
+  if (fs.existsSync(altVenvPy)) return altVenvPy;
+  return isWin ? 'python' : 'python3';
+}
+
+function stripPythonComments(source) {
+  // Strip triple-quoted docstrings preserving line counts, then # comments outside strings
+  const noDoc = source.replace(/("""[\s\S]*?"""|'''[\s\S]*?''')/g, (m) => m.replace(/[^\r\n]/g, ' '));
+  return noDoc.replace(/(["'])(?:\\.|(?!\1).)*\1|#[^\r\n]*/g, (m, q) => (q ? m : ''));
+}
+
+function runPytest(repoDir, args, { phase = 'pytest', env = {} } = {}) {
+  const py = resolvePythonExecutable(repoDir);
+  const res = spawnSync(py, ['-m', 'pytest', ...args], {
+    cwd: repoDir,
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+    maxBuffer: 15 * 1024 * 1024
+  });
+  const digest = compactToolOutput({
+    logDir: path.join(getStateDir(repoDir), 'logs'),
+    phase,
+    stdout: res.stdout || '',
+    stderr: res.stderr || '',
+    exitCode: res.status ?? 1
+  });
+  return { exitCode: res.status ?? 1, stdout: res.stdout || '', stderr: res.stderr || '', digest };
+}
+
+export async function detect(repoDir) {
+  const manifests = ['requirements.txt', 'pyproject.toml'].filter((f) => fs.existsSync(path.join(repoDir, f)));
+  if (manifests.length === 0) return { matched: false, confidence: 0, buildTool: null, manifests: [] };
+  return { matched: true, confidence: 0.95, buildTool: manifests.includes('pyproject.toml') ? 'uv/pip' : 'pip', manifests };
+}
+
+export async function inventory(repoDir) {
+  const components = [];
+  const reqPath = path.join(repoDir, 'requirements.txt');
+  if (fs.existsSync(reqPath)) {
+    for (const line of fs.readFileSync(reqPath, 'utf8').split(/\r?\n/)) {
+      const clean = line.split('#')[0].trim();
+      const m = clean.match(/^([a-zA-Z0-9._-]+)\s*==\s*([a-zA-Z0-9._+-]+)/);
+      if (m) {
+        components.push({ group: null, name: m[1], version: m[2], scope: 'runtime', direct: true, purl: `pkg:pypi/${m[1]}@${m[2]}` });
+      }
+    }
+  }
+  const pyprojPath = path.join(repoDir, 'pyproject.toml');
+  if (fs.existsSync(pyprojPath)) {
+    const toml = fs.readFileSync(pyprojPath, 'utf8');
+    for (const m of toml.matchAll(/["']([a-zA-Z0-9._-]+)\s*(?:==|>=|~=)\s*([a-zA-Z0-9._+-]+)["']/g)) {
+      if (!components.some((c) => c.name.toLowerCase() === m[1].toLowerCase())) {
+        components.push({ group: null, name: m[1], version: m[2], scope: 'runtime', direct: true, purl: `pkg:pypi/${m[1]}@${m[2]}` });
+      }
+    }
+  }
+  return { format: 'cyclonedx-1.5', resolutionSource: 'requirements-static', components, coConsumers: {} };
+}
+
+export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
+  const prefixes = finding.importPrefixes?.length ? finding.importPrefixes : [finding.packageKey];
+  const symRes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
+  const refRes = (finding.reflectionSinks || []).map((s) => new RegExp(s));
+  const evidence = [];
+  let packageReferenceCount = 0;
+  let symbolMatchCount = 0;
+  let reflectionHitCount = 0;
+
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      if (['.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.foss-remediator', '.opencode'].includes(e.name)) continue;
+      const full = path.join(d, e.name);
+      if (e.isDirectory()) walk(full);
+      else if (e.name.endsWith('.py')) {
+        const rel = normalizeRelPath(path.relative(repoDir, full));
+        if (/(^|\/)tests?\//i.test(rel) || /(^|\/)test_[^/]+\.py$/i.test(rel)) continue;
+        const raw = fs.readFileSync(full, 'utf8');
+        const rawLines = raw.split(/\r?\n/);
+        const codeLines = stripPythonComments(raw).split(/\r?\n/);
+        let imp = false;
+        codeLines.forEach((line, idx) => {
+          const isImportLine = prefixes.some((p) => new RegExp(`\\b(?:import|from)\\s+${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(line));
+          if (isImportLine) {
+            imp = true;
+            packageReferenceCount++;
+            evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'import-or-ref' });
+          }
+          if (refRes.some((re) => re.test(line))) {
+            reflectionHitCount++;
+            evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'reflection-or-config-sink' });
+          }
+          if (imp && !isImportLine && symRes.some((re) => re.test(line))) {
+            symbolMatchCount++;
+            evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'vulnerable-symbol' });
+          }
+        });
+      }
+    }
+  };
+  walk(repoDir);
+
+  const transitiveParents = coConsumers[finding.packageKey] || [];
+  const status =
+    symbolMatchCount > 0
+      ? 'REACHABLE'
+      : reflectionHitCount > 0 || (packageReferenceCount > 0 && symRes.length === 0)
+        ? 'POTENTIALLY_REACHABLE'
+        : 'UNREACHABLE';
+
+  return {
+    status,
+    confidence: symbolMatchCount > 0 ? 0.92 : 0.85,
+    packageReferenceCount,
+    symbolMatchCount,
+    reflectionHitCount,
+    transitiveDependents: transitiveParents.length,
+    transitiveParents,
+    evidence
+  };
+}
+
+export async function characterize(repoDir) {
+  const testsDir = path.join(repoDir, 'tests');
+  if (!fs.existsSync(testsDir)) {
+    return { passed: true, blueprint: true, message: 'No tests/ directory found; add pytest characterization tests.' };
+  }
+  const run = runPytest(repoDir, ['-q'], { phase: 'characterize' });
+  return { passed: run.exitCode === 0, exitCode: run.exitCode, logPath: run.digest.logPath, digest: run.digest.compact };
+}
+
+export async function remediate(repoDir, plan) {
+  const reqPath = path.join(repoDir, 'requirements.txt');
+  if (!fs.existsSync(reqPath)) return { applied: false, tier: null, changedFiles: [], summary: 'requirements.txt not found' };
+  let text = fs.readFileSync(reqPath, 'utf8');
+  const escaped = plan.packageKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (plan.action === 'REMOVE_DEPENDENCY') {
+    text = text.replace(new RegExp(`^${escaped}\\s*==.*\\r?\\n?`, 'mi'), '');
+    fs.writeFileSync(reqPath, text, 'utf8');
+    return { applied: true, tier: 1, changedFiles: ['requirements.txt'], summary: `Removed ${plan.packageKey}` };
+  }
+  if (plan.action === 'UPDATE_VERSION' && plan.targetVersion) {
+    text = text.replace(new RegExp(`^(${escaped}\\s*==\\s*)([^\\s#]+)`, 'mi'), `$1${plan.targetVersion}`);
+    fs.writeFileSync(reqPath, text, 'utf8');
+    return { applied: true, tier: 2, changedFiles: ['requirements.txt'], summary: `Pinned ${plan.packageKey}==${plan.targetVersion}` };
+  }
+  return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
+}
+
+export async function verify(repoDir, { verifyExploits = true } = {}) {
+  const testsDir = path.join(repoDir, 'tests');
+  if (!fs.existsSync(testsDir)) {
+    return { compiled: true, testsPassed: true, exploitBlocked: true, blueprint: true };
+  }
+  const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
+  const run = runPytest(repoDir, ['-q'], { phase: 'verify', env });
+  return {
+    compiled: run.exitCode === 0,
+    testsPassed: run.exitCode === 0,
+    exploitBlocked: run.exitCode === 0 && verifyExploits,
+    logPath: run.digest.logPath,
+    digest: run.digest.compact
+  };
+}

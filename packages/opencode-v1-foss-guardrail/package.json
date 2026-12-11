@@ -1,0 +1,24 @@
+{
+  "name": "@hkbank/opencode-v1-foss-guardrail",
+  "version": "1.0.0",
+  "description": "OpenCode v1.19.x compatible deterministic guardrail plugin (@opencode-ai/plugin: tool.execute.before / tool.execute.after, GR-001..GR-009, JSONL audit log) and 8 polyglot FOSS tools.",
+  "type": "module",
+  "main": "./plugin/foss-guardrail.ts",
+  "exports": {
+    ".": "./plugin/foss-guardrail.ts"
+  },
+  "files": [
+    "plugin",
+    "vendor",
+    "commands",
+    "agents",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "@opencode-ai/plugin": "^1.0.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "UNLICENSED"
+}

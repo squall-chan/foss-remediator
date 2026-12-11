@@ -1,0 +1,131 @@
+{
+  "schemaVersion": "1.0.0",
+  "symbols": {
+    "CVE-2022-1471": {
+      "packageKey": "org.yaml:snakeyaml",
+      "importPrefixes": ["org.yaml.snakeyaml"],
+      "vulnerableSymbols": [
+        "new\\s+Yaml\\s*\\(",
+        "new\\s+Constructor\\s*\\(",
+        "\\.load\\s*\\(",
+        "\\.loadAll\\s*\\(",
+        "\\.loadAs\\s*\\("
+      ],
+      "reflectionSinks": ["Class\\.forName\\(.*snakeyaml", "YamlPropertiesFactoryBean"]
+    },
+    "CVE-2022-42889": {
+      "packageKey": "org.apache.commons:commons-text",
+      "importPrefixes": ["org.apache.commons.text"],
+      "vulnerableSymbols": [
+        "StringSubstitutor\\.createInterpolator",
+        "StringLookupFactory\\.INSTANCE\\.interpolatorStringLookup",
+        "StringSubstitutor"
+      ],
+      "reflectionSinks": ["org\\.apache\\.commons\\.text\\.lookup"]
+    },
+    "CVE-2021-29425": {
+      "packageKey": "commons-io:commons-io",
+      "importPrefixes": ["org.apache.commons.io"],
+      "vulnerableSymbols": [
+        "FilenameUtils\\.normalize",
+        "FilenameUtils\\.normalizeNoEndSeparator"
+      ],
+      "reflectionSinks": ["FilenameUtils"]
+    },
+    "CVE-2015-7501": {
+      "packageKey": "commons-collections:commons-collections",
+      "importPrefixes": ["org.apache.commons.collections"],
+      "vulnerableSymbols": [
+        "InvokerTransformer",
+        "ChainedTransformer",
+        "TransformedMap",
+        "LazyMap"
+      ],
+      "reflectionSinks": ["ObjectInputStream", "readObject"]
+    },
+    "CVE-2014-3577": {
+      "packageKey": "commons-httpclient:commons-httpclient",
+      "importPrefixes": ["org.apache.commons.httpclient"],
+      "vulnerableSymbols": [
+        "new\\s+HttpClient\\s*\\(",
+        "ProtocolSocketFactory",
+        "SSLProtocolSocketFactory",
+        "GetMethod",
+        "PostMethod"
+      ],
+      "reflectionSinks": ["org\\.apache\\.commons\\.httpclient"]
+    },
+    "CVE-2024-29041": {
+      "packageKey": "express",
+      "importPrefixes": ["express"],
+      "vulnerableSymbols": ["res\\.redirect\\s*\\(", "\\.location\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2021-23337": {
+      "packageKey": "lodash",
+      "importPrefixes": ["lodash"],
+      "vulnerableSymbols": ["\\btemplate\\s*\\(", "_\\.template\\s*\\("],
+      "reflectionSinks": ["lodash/template"]
+    },
+    "CVE-2022-24999": {
+      "packageKey": "qs",
+      "importPrefixes": ["qs"],
+      "vulnerableSymbols": ["qs\\.parse\\s*\\(", "\\bparse\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2023-45857": {
+      "packageKey": "axios",
+      "importPrefixes": ["axios"],
+      "vulnerableSymbols": ["axios\\.create\\s*\\(", "axios\\.(get|post|put|delete|request)\\s*\\(", "\\baxios\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2022-21680": {
+      "packageKey": "marked",
+      "importPrefixes": ["marked"],
+      "vulnerableSymbols": ["\\bmarked\\s*\\(", "marked\\.parse\\s*\\(", "marked\\.parseInline\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2020-7661": {
+      "packageKey": "url-regex",
+      "importPrefixes": ["url-regex"],
+      "vulnerableSymbols": ["urlRegex\\s*\\(", "urlRegexSafe\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2023-32681": {
+      "packageKey": "requests",
+      "importPrefixes": ["requests"],
+      "vulnerableSymbols": ["requests\\.(get|post|put|delete|request|Session)"],
+      "reflectionSinks": ["importlib"]
+    },
+    "CVE-2024-34064": {
+      "packageKey": "Jinja2",
+      "importPrefixes": ["jinja2"],
+      "vulnerableSymbols": ["xmlattr", "\\|\\s*xmlattr"],
+      "reflectionSinks": []
+    },
+    "CVE-2022-29217": {
+      "packageKey": "PyJWT",
+      "importPrefixes": ["jwt"],
+      "vulnerableSymbols": ["jwt\\.decode\\s*\\(", "PyJWS"],
+      "reflectionSinks": []
+    },
+    "CVE-2022-34749": {
+      "packageKey": "mistune",
+      "importPrefixes": ["mistune"],
+      "vulnerableSymbols": ["mistune\\.Markdown\\s*\\(", "mistune\\.Renderer\\s*\\(", "mistune\\.create_markdown\\s*\\(", "mistune\\.markdown\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2024-23342": {
+      "packageKey": "ecdsa",
+      "importPrefixes": ["ecdsa"],
+      "vulnerableSymbols": ["SigningKey", "NIST256p", "\\.sign\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2024-21907": {
+      "packageKey": "Newtonsoft.Json",
+      "importPrefixes": ["Newtonsoft.Json"],
+      "vulnerableSymbols": ["JsonConvert\\.Deserialize", "JToken\\.Parse", "JObject\\.Parse"],
+      "reflectionSinks": ["TypeNameHandling"]
+    }
+  }
+}

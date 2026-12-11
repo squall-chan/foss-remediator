@@ -1,0 +1,529 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { detectAdapter } from './adapter-loader.mjs';
+import { groupByRepo, parseCiCsvFile } from './csv-intake.mjs';
+import { acquireRepo } from './repo-manager.mjs';
+import { buildRepoMap, getCoverageMap, queryDependencySlice } from './repo-map.mjs';
+import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
+import { analyzeMajorUpgradeImpact, generateNoFixProposal } from './impact-analyzer.mjs';
+import { createOpenVexDocument, writeOpenVexFile } from './openvex.mjs';
+import { captureGoldenMaster, diffGoldenMaster } from './golden-master.mjs';
+import { createCheckpoint, measureBlastRadius, rollbackCheckpoint } from './blast-radius.mjs';
+import { writeEvidenceBundle, writeHumanReviewReport, writeSessionSummary } from './evidence-bundler.mjs';
+import { computeArchitecturalImpact } from './architectural-narrative.mjs';
+import { evaluateTestConfidence, generateTestPlan, scaffoldTestCases } from './test-generator.mjs';
+import {
+  PHASES,
+  TRACKS,
+  getStateDir,
+  initSession,
+  loadState,
+  registerCve,
+  saveState,
+  sealBaselineFiles,
+  setActiveCve,
+  transitionPhase
+} from './state-machine.mjs';
+
+export const FOSS_TOOL_SCHEMAS = [
+  {
+    name: 'foss_state',
+    description:
+      'Manage per-CVE FOSS remediation workflow state, phase transitions, baseline sealing, and human-approval markers in .foss-remediator/state.json.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'init', 'set-active', 'transition', 'seal-baseline', 'approve-plan'] },
+        targetDir: { type: 'string', description: 'Target repository directory (relative or absolute)' },
+        cveId: { type: 'string' },
+        phase: { type: 'string' },
+        ecosystem: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+        note: { type: 'string' }
+      },
+      required: ['action', 'targetDir']
+    }
+  },
+  {
+    name: 'foss_repo_map',
+    description:
+      'Build or query the compact structural source map (.foss-remediator/repo-map.json) with centrality ranking and strict <=1,500 token dependency slicing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['build', 'slice', 'coverage-map'] },
+        targetDir: { type: 'string' },
+        cveId: { type: 'string' },
+        importPrefixes: { type: 'array', items: { type: 'string' } },
+        targetFiles: { type: 'array', items: { type: 'string' } },
+        maxTokens: { type: 'number' }
+      },
+      required: ['action', 'targetDir']
+    }
+  },
+  {
+    name: 'foss_sca',
+    description:
+      'Polyglot CI CSV/SCA/SBOM intake, reachability triage, SemVer minor-first + >=3-month EOL track routing, and read-only Oracle 4 rescan.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['batch-csv', 'triage-repo', 'rescan'] },
+        csvPath: { type: 'string' },
+        repoMapPath: { type: 'string' },
+        repoUrl: { type: 'string' },
+        targetDir: { type: 'string' },
+        scaReportPath: { type: 'string' },
+        cveId: { type: 'string' },
+        minEolMonths: { type: 'number' },
+        skipMavenExec: { type: 'boolean' }
+      },
+      required: ['action']
+    }
+  },
+  {
+    name: 'foss_impact',
+    description:
+      'Deep-dive analyzer for Track D (Major upgrades: blast radius, code paths, FMEA, breaking APIs) and Track E (No upstream fix: 5-option remediation plan proposal).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetDir: { type: 'string' },
+        cveId: { type: 'string' },
+        skipMavenExec: { type: 'boolean' },
+        apiDiffReport: { type: 'string' },
+        failureDiagnostics: { type: 'string' }
+      },
+      required: ['targetDir', 'cveId']
+    }
+  },
+  {
+    name: 'foss_vex',
+    description: 'Emit and schema-validate a machine-readable OpenVEX v0.2.0 statement for Track A unreachable CVEs (0 code edits).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        targetDir: { type: 'string' },
+        cveId: { type: 'string' },
+        productPurl: { type: 'string' },
+        status: { type: 'string', enum: ['not_affected', 'fixed', 'affected', 'under_investigation'] },
+        justification: { type: 'string' },
+        impactStatement: { type: 'string' },
+        evidenceRefs: { type: 'array', items: { type: 'string' } }
+      },
+      required: ['targetDir', 'cveId', 'productPurl', 'impactStatement']
+    }
+  },
+  {
+    name: 'foss_golden_master',
+    description: 'Capture deterministic Golden Master behavioral snapshots or diff baseline vs candidate snapshots.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['capture', 'diff'] },
+        targetDir: { type: 'string' },
+        label: { type: 'string' },
+        recordsJson: { type: 'string' },
+        baselinePath: { type: 'string' },
+        candidatePath: { type: 'string' }
+      },
+      required: ['action', 'targetDir']
+    }
+  },
+  {
+    name: 'foss_audit',
+    description:
+      'Manage Phase 3 rollback checkpoints, measure blast radius against budgets, emit HKMA compliance evidence bundles, and generate HUMAN_REVIEW_REPORT.md.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['checkpoint', 'rollback', 'blast-radius', 'bundle-evidence', 'session-summary', 'human-review-report']
+        },
+        targetDir: { type: 'string' },
+        cveId: { type: 'string' },
+        checkpointPath: { type: 'string' },
+        payloadJson: { type: 'string' }
+      },
+      required: ['action', 'targetDir']
+    }
+  },
+  {
+    name: 'foss_test_gen',
+    description:
+      'Polyglot 6-dimension confidence test-case generator & scorer for Track D major upgrades and Track E EOL library removal/replacement.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['plan', 'scaffold', 'confidence'] },
+        targetDir: { type: 'string' },
+        cveId: { type: 'string' },
+        writeToTestDir: { type: 'boolean' },
+        threshold: { type: 'number' },
+        apiDiffReport: { type: 'string' }
+      },
+      required: ['action', 'targetDir', 'cveId']
+    }
+  }
+];
+
+export async function executeFossTool(name, input = {}, workspaceDir = process.cwd()) {
+  const resolveDir = (d) => path.resolve(workspaceDir, d || '.');
+
+  if (name === 'foss_state') {
+    const dir = resolveDir(input.targetDir);
+    if (input.action === 'status') return loadState(dir) || { active: false, targetDir: dir };
+    if (input.action === 'init') return initSession(dir, { ecosystem: input.ecosystem || 'unknown' });
+    if (input.action === 'set-active') {
+      if (!input.cveId) throw new Error('cveId is required for set-active');
+      return setActiveCve(dir, input.cveId);
+    }
+    if (input.action === 'transition') {
+      if (!input.cveId || !input.phase) throw new Error('cveId and phase are required for transition');
+      return transitionPhase(dir, input.cveId, input.phase, { note: input.note });
+    }
+    if (input.action === 'seal-baseline') {
+      if (!input.files?.length) throw new Error('files array is required for seal-baseline');
+      return sealBaselineFiles(dir, input.files);
+    }
+    if (input.action === 'approve-plan') {
+      if (!input.cveId) throw new Error('cveId is required for approve-plan');
+      const state = loadState(dir);
+      if (!state?.cves?.[input.cveId]) throw new Error(`Unknown CVE ${input.cveId}`);
+      state.cves[input.cveId].humanApprovedPlan = true;
+      saveState(dir, state);
+      return state.cves[input.cveId];
+    }
+    throw new Error(`Unsupported action: ${input.action}`);
+  }
+
+  if (name === 'foss_repo_map') {
+    const dir = resolveDir(input.targetDir);
+    const det = await detectAdapter(dir);
+    const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem, profile: det.profile });
+    if (input.action === 'build') {
+      return {
+        ecosystem: det.ecosystem,
+        summary: repoMap.summary,
+        topCentralFiles: [...repoMap.files]
+          .sort((a, b) => b.centralityScore - a.centralityScore)
+          .slice(0, 10)
+          .map((f) => ({ path: f.path, role: f.role, centralityScore: f.centralityScore, endpoints: f.httpEndpoints }))
+      };
+    }
+    if (input.action === 'slice') {
+      let importPrefixes = input.importPrefixes || [];
+      let symbolPatterns = [];
+      if (input.cveId) {
+        const enriched = normalizeScaInput([{ cveId: input.cveId }], { format: 'csv' })[0];
+        if (!importPrefixes.length) importPrefixes = enriched.importPrefixes;
+        symbolPatterns = enriched.vulnerableSymbols;
+      }
+      return queryDependencySlice(repoMap, {
+        repoDir: dir,
+        importPrefixes,
+        symbolPatterns,
+        maxTokens: input.maxTokens || 1500
+      });
+    }
+    if (input.action === 'coverage-map') {
+      return getCoverageMap(repoMap, input.targetFiles || []);
+    }
+    throw new Error(`Unsupported action: ${input.action}`);
+  }
+
+  if (name === 'foss_sca') {
+    if (input.action === 'batch-csv') {
+      if (!input.csvPath) throw new Error('csvPath is required for batch-csv');
+      const { rows, warnings } = parseCiCsvFile(path.resolve(workspaceDir, input.csvPath));
+      const grouped = groupByRepo(rows);
+      const repoMap = input.repoMapPath
+        ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.repoMapPath), 'utf8'))
+        : {};
+      const workRoot = path.resolve(workspaceDir, '.foss-remediator/workspaces');
+      const runId = new Date().toISOString().slice(0, 10);
+      const repos = [];
+      for (const [repoUrl, repoRows] of grouped.entries()) {
+        const acq = acquireRepo(repoUrl, { workRoot, repoMap, runId });
+        if (!loadState(acq.repoDir)) initSession(acq.repoDir, { ecosystem: 'pending', repoUrl, branch: acq.branch });
+        repos.push({ ...acq, cves: repoRows.map((r) => r.cveId) });
+      }
+      return { runId, totalRows: rows.length, warnings, repositories: repos };
+    }
+
+    const dir = resolveDir(input.targetDir);
+    const det = await detectAdapter(dir);
+    if (input.action === 'rescan') {
+      if (!input.cveId) throw new Error('cveId is required for rescan');
+      const cveId = String(input.cveId).toUpperCase();
+      const inv = await det.adapter.inventory(dir, { skipMavenExec: Boolean(input.skipMavenExec) });
+      const persisted = loadState(dir)?.cves?.[cveId] || {};
+      const finding = normalizeScaInput([{ cveId, packageKey: persisted.packageKey }], {
+        format: 'csv',
+        repoInventory: inv,
+        overlayDir: getStateDir(dir)
+      })[0];
+      const minFixed = finding.fixedVersions?.length ? [...finding.fixedVersions].sort(compareVersions)[0] : null;
+      const cleared = !finding.installedVersion || (minFixed ? compareVersions(finding.installedVersion, minFixed) >= 0 : false);
+      return {
+        cveId,
+        packageKey: finding.packageKey,
+        installedVersion: finding.installedVersion || 'REMOVED',
+        minFixedVersion: minFixed,
+        cleared,
+        coConsumers: inv.coConsumers?.[finding.packageKey] || []
+      };
+    }
+
+    buildRepoMap(dir, { ecosystem: det.ecosystem, profile: det.profile });
+    const inv = await det.adapter.inventory(dir, { skipMavenExec: Boolean(input.skipMavenExec) });
+    const existingState = loadState(dir);
+    const filterRepoUrl = input.repoUrl || existingState?.repoUrl || null;
+    let rawInput;
+    let format = 'auto';
+    if (input.csvPath) {
+      const parsed = parseCiCsvFile(path.resolve(workspaceDir, input.csvPath)).rows;
+      rawInput = filterRepoUrl ? parsed.filter((r) => r.repoUrl === filterRepoUrl) : parsed;
+      format = 'csv';
+    } else {
+      const reportFile = path.resolve(dir, input.scaReportPath || 'sca-report.json');
+      rawInput = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
+    }
+
+    const minEolMonths = input.minEolMonths ?? 3;
+    if (!existingState) initSession(dir, { ecosystem: det.ecosystem, repoUrl: filterRepoUrl, policy: { minEolMonths } });
+    const findings = normalizeScaInput(rawInput, { format, repoInventory: inv, overlayDir: getStateDir(dir) });
+    const triaged = [];
+    for (const f of findings) {
+      const reach = await det.adapter.reachability(dir, f, { coConsumers: inv.coConsumers });
+      const route = classifyTrack(f, reach, { minEolMonths });
+      const prevPhase = loadState(dir)?.cves?.[f.cveId]?.phase;
+      registerCve(dir, {
+        cveId: f.cveId,
+        packageKey: f.packageKey,
+        installedVersion: f.installedVersion,
+        targetVersion: route.targetVersion,
+        track: route.track,
+        tier: route.tier,
+        reachability: reach.status,
+        rejectedImminentEol: route.rejectedImminentEol
+      });
+      if (!prevPhase || prevPhase === PHASES.IDLE) transitionPhase(dir, f.cveId, PHASES.TRIAGED);
+      triaged.push({
+        cveId: f.cveId,
+        packageKey: f.packageKey,
+        installedVersion: f.installedVersion,
+        priorityScore: f.priorityScore,
+        reachability: reach.status,
+        ...route
+      });
+    }
+    return { ecosystem: det.ecosystem, repoUrl: filterRepoUrl, resolutionSource: inv.resolutionSource, triaged };
+  }
+
+  if (name === 'foss_impact') {
+    const dir = resolveDir(input.targetDir);
+    const cveId = String(input.cveId).toUpperCase();
+    const det = await detectAdapter(dir);
+    const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem, profile: det.profile });
+    const inv = await det.adapter.inventory(dir, { skipMavenExec: Boolean(input.skipMavenExec) });
+    const state = loadState(dir);
+    const persisted = state?.cves?.[cveId] || {};
+    const finding = normalizeScaInput(
+      [{ cveId, packageKey: persisted.packageKey, installedVersion: persisted.installedVersion }],
+      { format: 'csv', repoInventory: inv, overlayDir: getStateDir(dir) }
+    )[0];
+    const reach = await det.adapter.reachability(dir, finding, { coConsumers: inv.coConsumers });
+    const route = classifyTrack(finding, reach, { minEolMonths: state?.policy?.minEolMonths ?? 3 });
+    finding.targetVersion = persisted.targetVersion || route.targetVersion;
+
+    if (persisted.track === TRACKS.NO_FIX_REMEDIATION_PLAN || route.track === TRACKS.NO_FIX_REMEDIATION_PLAN) {
+      const prop = generateNoFixProposal({
+        repoDir: dir,
+        repoMap,
+        finding,
+        reachability: reach,
+        failureDiagnostics: input.failureDiagnostics || null
+      });
+      if (state?.cves?.[cveId]?.phase === PHASES.TRIAGED) transitionPhase(dir, cveId, PHASES.PROPOSAL_READY);
+      return { mode: 'NO_FIX_PROPOSAL', markdownPath: prop.markdownPath, jsonPath: prop.jsonPath, recommendedOption: prop.recommendedOption };
+    }
+
+    const imp = analyzeMajorUpgradeImpact({
+      repoDir: dir,
+      repoMap,
+      finding,
+      reachability: reach,
+      apiDiffReport: input.apiDiffReport || null
+    });
+    if (state?.cves?.[cveId]?.phase === PHASES.TRIAGED) {
+      transitionPhase(dir, cveId, PHASES.IMPACT_ASSESSED, { impactAssessed: true });
+    }
+    return { mode: 'MAJOR_IMPACT_DEEP_DIVE', ...imp };
+  }
+
+  if (name === 'foss_vex') {
+    const dir = resolveDir(input.targetDir);
+    const cveId = String(input.cveId).toUpperCase();
+    const doc = createOpenVexDocument({
+      productPurl: input.productPurl,
+      cveId,
+      status: input.status || 'not_affected',
+      justification: input.justification || 'vulnerable_code_not_in_execute_path',
+      impactStatement: input.impactStatement,
+      evidenceRefs: input.evidenceRefs || []
+    });
+    const outPath = path.join(getStateDir(dir), 'evidence', cveId, `${cveId}.openvex.json`);
+    writeOpenVexFile(outPath, doc);
+    return { written: outPath, valid: true, document: doc };
+  }
+
+  if (name === 'foss_golden_master') {
+    const dir = resolveDir(input.targetDir);
+    if (input.action === 'capture') {
+      const records = JSON.parse(input.recordsJson || '[]');
+      const outPath = path.join(getStateDir(dir), 'golden-master', `${input.label || 'baseline'}.json`);
+      return captureGoldenMaster(outPath, records);
+    }
+    const basePath = path.resolve(dir, input.baselinePath || '.foss-remediator/golden-master/baseline.json');
+    const candPath = path.resolve(dir, input.candidatePath || '.foss-remediator/golden-master/candidate.json');
+    return diffGoldenMaster(basePath, candPath);
+  }
+
+  if (name === 'foss_audit') {
+    const dir = resolveDir(input.targetDir);
+    const state = loadState(dir);
+    if (input.action === 'checkpoint') {
+      if (!input.cveId) throw new Error('cveId is required');
+      const cp = createCheckpoint(dir, String(input.cveId).toUpperCase());
+      return { cpPath: cp.cpPath, fileCount: Object.keys(cp.checkpoint.files).length };
+    }
+    if (input.action === 'rollback') {
+      if (!input.checkpointPath) throw new Error('checkpointPath is required');
+      const cp = JSON.parse(fs.readFileSync(path.resolve(dir, input.checkpointPath), 'utf8'));
+      const rb = rollbackCheckpoint(dir, cp, state?.sealedBaselineFiles || []);
+      const targetCve = String(input.cveId || state?.activeCveId || '').toUpperCase();
+      if (state && targetCve && state.cves?.[targetCve]) {
+        state.cves[targetCve].modifiedNonTestFiles = [];
+        saveState(dir, state);
+        try {
+          transitionPhase(dir, targetCve, PHASES.PROPOSAL_READY);
+        } catch {
+          // keep phase
+        }
+      }
+      return { ...rb, escalatedCve: targetCve || null };
+    }
+    if (input.action === 'blast-radius') {
+      const cp = input.checkpointPath ? JSON.parse(fs.readFileSync(path.resolve(dir, input.checkpointPath), 'utf8')) : null;
+      return measureBlastRadius(dir, {
+        baselineSnapshot: cp ? cp.files : null,
+        policy: state?.policy || { maxNonTestFiles: 5, maxNetLines: 150 },
+        sealedBaselineFiles: state?.sealedBaselineFiles || []
+      });
+    }
+    if (input.action === 'bundle-evidence') {
+      if (!input.cveId) throw new Error('cveId is required');
+      const cveId = String(input.cveId).toUpperCase();
+      const payload = JSON.parse(input.payloadJson || '{}');
+      if (!payload.architecturalImpact) {
+        try {
+          const det = await detectAdapter(dir);
+          const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem, profile: det.profile });
+          const inv = await det.adapter.inventory(dir, { skipMavenExec: true });
+          const persisted = state?.cves?.[cveId] || {};
+          const finding = normalizeScaInput(
+            [{ cveId, packageKey: payload.packageKey || persisted.packageKey, installedVersion: payload.installedVersion || persisted.installedVersion }],
+            { format: 'csv', repoInventory: inv, overlayDir: getStateDir(dir) }
+          )[0];
+          const slice = queryDependencySlice(repoMap, {
+            repoDir: dir,
+            importPrefixes: finding.importPrefixes || [],
+            symbolPatterns: finding.vulnerableSymbols || [],
+            maxTokens: 1500
+          });
+          payload.architecturalImpact = computeArchitecturalImpact({
+            repoMap,
+            slice,
+            reachability: payload.reachability || { status: persisted.reachability },
+            finding,
+            track: payload.track || persisted.track
+          });
+        } catch {
+          // best-effort enrichment
+        }
+      }
+      return writeEvidenceBundle(dir, cveId, payload);
+    }
+    if (input.action === 'session-summary') {
+      const results = JSON.parse(input.payloadJson || '[]');
+      return { summaryPath: writeSessionSummary(dir, results) };
+    }
+    if (input.action === 'human-review-report') {
+      const payload = JSON.parse(input.payloadJson || '{}');
+      let blastRadius = payload.blastRadius || null;
+      if (!blastRadius) {
+        try {
+          blastRadius = measureBlastRadius(dir, {
+            policy: state?.policy || { maxNonTestFiles: 5, maxNetLines: 150 },
+            sealedBaselineFiles: state?.sealedBaselineFiles || []
+          });
+        } catch {
+          blastRadius = null;
+        }
+      }
+      return writeHumanReviewReport(dir, {
+        blastRadius,
+        testVerificationSummary: payload.testVerificationSummary || null
+      });
+    }
+    throw new Error(`Unsupported action: ${input.action}`);
+  }
+
+  if (name === 'foss_test_gen') {
+    const dir = resolveDir(input.targetDir);
+    const cveId = String(input.cveId).toUpperCase();
+    const det = await detectAdapter(dir);
+    const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem, profile: det.profile });
+    const inv = await det.adapter.inventory(dir, { skipMavenExec: true });
+    const state = loadState(dir);
+    const persisted = state?.cves?.[cveId] || {};
+    const finding = normalizeScaInput(
+      [{ cveId, packageKey: persisted.packageKey, installedVersion: persisted.installedVersion }],
+      { format: 'csv', repoInventory: inv, overlayDir: getStateDir(dir) }
+    )[0];
+    const reach = await det.adapter.reachability(dir, finding, { coConsumers: inv.coConsumers });
+    const route = classifyTrack(finding, reach, { minEolMonths: state?.policy?.minEolMonths ?? 3 });
+    const track = persisted.track || route.track;
+    finding.targetVersion = persisted.targetVersion || route.targetVersion;
+
+    const plan = generateTestPlan({
+      repoDir: dir,
+      repoMap,
+      ecosystem: det.ecosystem,
+      track,
+      finding,
+      apiDiffReport: input.apiDiffReport || null
+    });
+    if (input.action === 'plan') return plan;
+    if (input.action === 'scaffold') {
+      const scaf = scaffoldTestCases({
+        repoDir: dir,
+        repoMap,
+        ecosystem: det.ecosystem,
+        plan,
+        writeToTestDir: Boolean(input.writeToTestDir),
+        sealedBaselineFiles: state?.sealedBaselineFiles || []
+      });
+      return { ...scaf, planMdPath: plan.planMdPath };
+    }
+    if (input.action === 'confidence') {
+      return evaluateTestConfidence({ repoDir: dir, repoMap, plan, threshold: Number(input.threshold || 80) });
+    }
+    throw new Error(`Unsupported action: ${input.action}`);
+  }
+
+  throw new Error(`Unknown FOSS tool: ${name}`);
+}

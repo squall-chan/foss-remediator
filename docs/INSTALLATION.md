@@ -16,7 +16,18 @@ The FOSS Remediator is packaged as a **2-part global distribution** so you insta
 
 ---
 
-## Mode A: Global OpenCode v2 Install (Recommended for Enterprise & Banking Teams)
+## Supported Coding Agents & Platforms (One Shared Core Engine)
+
+| Platform | Guardrails (`GR-001`–`GR-009`) | 8 `foss_*` Tools | Install Command |
+| :--- | :--- | :--- | :--- |
+| **OpenCode v2.5+** | Native `@opencode/plugin` (`execute.before` / `execute.after`) | Pinned native tools (`tool.transform`) | `node scripts/install-global.mjs --target opencode-v2` |
+| **OpenCode v1.19.x** | Native `@opencode-ai/plugin` (`tool.execute.before` / `after`) | Native v1 `tool()` + zero-dep stdio MCP | `node scripts/install-global.mjs --target opencode-v1` |
+| **VS Code GitHub Copilot** | Deterministic Copilot `PreToolUse` / `PostToolUse` hooks (`copilot-hook.mjs`) | Zero-dep stdio MCP (`mcp-server.mjs`) | `node scripts/install-global.mjs --target vscode-copilot` |
+| **Claude Code / Cursor / Codex / CI** | CI Gate Backstop (`scripts/cli.mjs`) | Portable `agentskills.io` Skill CLI + stdio MCP | `node scripts/install-global.mjs --skill-only --agents-skills-dir ~/.agents/skills` |
+
+---
+
+## Mode A: OpenCode v2.5+ Global Install (Recommended)
 
 Installs both the **Portable Skill** and the **Global Deterministic Guardrail Plugin** once into your OpenCode config directory (`~/.config/opencode/` by default, or `$XDG_CONFIG_HOME/opencode/`).
 
@@ -68,7 +79,54 @@ Confirm the startup logs show `loading plugin ... foss-guardrail.ts` with zero e
 
 ---
 
-## Mode B: Portable Skill-Only Install (Non-OpenCode Agents or CI Pipelines)
+## Mode B: OpenCode v1.19.x Global Install
+
+For teams pinned on **OpenCode v1.19.x** (`@opencode-ai/plugin` API):
+
+```bash
+npm run build:packages
+node scripts/install-global.mjs --target opencode-v1
+```
+
+This installs cleanly outside your application repositories:
+- `<configHome>/opencode/skills/foss-remediator/` (portable Skill)
+- `<configHome>/opencode/extensions/opencode-v1-foss-guardrail/` + `<configHome>/opencode/plugin/foss-guardrail.ts` (`@opencode-ai/plugin` `tool.execute.before` / `tool.execute.after` enforcing `GR-001`..`GR-009`)
+- `<configHome>/opencode/command/` & `<configHome>/opencode/agent/`
+- Merges `"plugin": ["file:///.../plugin/foss-guardrail.ts"]` AND a local stdio MCP entry (`mcp["foss-remediator"]`) into `<configHome>/opencode/opencode.json` so all 8 `foss_*` tools work reliably across every v1.19.x build.
+
+---
+
+## Mode C: VS Code GitHub Copilot Install (Agent Mode + Deterministic Guardrails)
+
+Brings the **exact same 8 `foss_*` tools (via zero-dependency stdio MCP)** AND **deterministic `GR-001`..`GR-009` guardrails (via Copilot `PreToolUse` / `PostToolUse` lifecycle hooks)** natively to VS Code GitHub Copilot:
+
+### Global User Install (Zero Files in Target Repos)
+```bash
+npm run build:packages
+node scripts/install-global.mjs --target vscode-copilot
+```
+
+What gets installed automatically:
+- `~/.copilot/skills/foss-remediator/` — Native Copilot Agent Skill
+- `~/.copilot/hooks/foss-guardrails.json` — Deterministic `PreToolUse`/`PostToolUse` hooks running `copilot-hook.mjs` (`GR-001`..`GR-009` + `.foss-remediator/audit-log.jsonl`)
+- `~/.copilot/agents/` — `foss-orchestrator.agent.md` & `foss-review-summarizer.agent.md`
+- `~/.copilot/prompts/` — `/foss-run`, `/foss-gen-tests`, `/foss-review-brief`
+- VS Code User `mcp.json` (`%APPDATA%\Code\User\mcp.json` on Windows, `~/Library/Application Support/Code/User/mcp.json` on macOS, `~/.config/Code/User/mcp.json` on Linux) registering the zero-dependency `foss-remediator` stdio MCP server.
+
+### Optional Team-Shared Workspace Install (Committed in Git)
+```bash
+node scripts/install-global.mjs --target vscode-copilot --copilot-workspace /path/to/app-repo
+```
+Creates `.vscode/mcp.json`, `.github/copilot-instructions.md`, `.github/agents/`, `.github/prompts/`, `.github/hooks/foss-guardrails.json`, and `.github/skills/foss-remediator/`.
+
+### Install Both OpenCode v2 + VS Code Copilot Together
+```bash
+node scripts/install-global.mjs --target all
+```
+
+---
+
+## Mode D: Portable Skill-Only Install (Non-OpenCode Agents or CI Pipelines)
 
 If your team uses Claude Code, Cursor, Codex, Antigravity, or pure CLI/CI automation without OpenCode v2:
 
@@ -86,7 +144,7 @@ node ~/.agents/skills/foss-remediator/scripts/cli.mjs --help
 
 ---
 
-## Mode C: Enterprise Distribution via Internal Nexus / Artifactory
+## Mode E: Enterprise Distribution via Internal Nexus / Artifactory
 
 For bank-wide rollout across hundreds of developer workstations:
 1. Run `npm run build:packages`.

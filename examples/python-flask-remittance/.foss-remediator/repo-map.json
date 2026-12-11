@@ -1,0 +1,234 @@
+{
+  "schemaVersion": "1.0.0",
+  "generatedAt": "2026-12-11T14:41:17.674Z",
+  "repoDir": "D:\\Projects\\foss-remediator\\examples\\python-flask-remittance",
+  "ecosystem": "python-pip",
+  "summary": {
+    "totalFiles": 8,
+    "controllers": 1,
+    "services": 5,
+    "tests": 1,
+    "endpoints": [
+      "GET /health",
+      "POST /api/v1/receipts/render",
+      "GET /api/v1/rates/<currency>",
+      "POST /api/v1/disclosures/render",
+      "POST /api/v1/audit/sign"
+    ]
+  },
+  "files": [
+    {
+      "path": "app.py",
+      "ext": ".py",
+      "role": "controller",
+      "sha256": "6574b7ff2d8abf2c45608fb3a96c1aa86655bab42fcc6400ef54912bd20bdb82",
+      "lineCount": 60,
+      "primaryType": "app",
+      "imports": [
+        "flask",
+        "services.receipt_renderer",
+        "services.fx_rate_client",
+        "services.disclosure_service",
+        "services.audit_signer"
+      ],
+      "symbols": [
+        {
+          "kind": "symbol",
+          "name": "create_app",
+          "line": 8
+        },
+        {
+          "kind": "symbol",
+          "name": "health",
+          "line": 13
+        },
+        {
+          "kind": "symbol",
+          "name": "render_receipt",
+          "line": 17
+        },
+        {
+          "kind": "symbol",
+          "name": "get_rate",
+          "line": 28
+        },
+        {
+          "kind": "symbol",
+          "name": "render_disclosure",
+          "line": 38
+        },
+        {
+          "kind": "symbol",
+          "name": "sign_audit",
+          "line": 47
+        }
+      ],
+      "httpEndpoints": [
+        "GET /health",
+        "POST /api/v1/receipts/render",
+        "GET /api/v1/rates/<currency>",
+        "POST /api/v1/disclosures/render",
+        "POST /api/v1/audit/sign"
+      ],
+      "inboundRefs": [
+        "tests/test_smoke.py"
+      ],
+      "outboundRefs": [
+        "services/audit_signer.py",
+        "services/disclosure_service.py",
+        "services/fx_rate_client.py",
+        "services/receipt_renderer.py"
+      ],
+      "centralityScore": 7
+    },
+    {
+      "path": "requirements.txt",
+      "ext": ".txt",
+      "role": "manifest",
+      "sha256": "44a5507f663ad7cd5018ac62ddb9591ca28f91612426ba66a776a741d8895466",
+      "lineCount": 8,
+      "primaryType": "requirements",
+      "imports": [],
+      "symbols": [],
+      "httpEndpoints": [],
+      "inboundRefs": [],
+      "outboundRefs": [],
+      "centralityScore": 0
+    },
+    {
+      "path": "services/audit_signer.py",
+      "ext": ".py",
+      "role": "service",
+      "sha256": "1f155c353c7fa0cf437bb24353bf7b5b2692155af0dc94e3a652e155842e96c6",
+      "lineCount": 20,
+      "primaryType": "audit_signer",
+      "imports": [
+        "hashlib",
+        "ecdsa"
+      ],
+      "symbols": [
+        {
+          "kind": "symbol",
+          "name": "sign_audit_record",
+          "line": 9
+        }
+      ],
+      "httpEndpoints": [],
+      "inboundRefs": [
+        "app.py"
+      ],
+      "outboundRefs": [],
+      "centralityScore": 4
+    },
+    {
+      "path": "services/disclosure_service.py",
+      "ext": ".py",
+      "role": "service",
+      "sha256": "d1d260990664aab31ea28bc11c58fdb024e17bd2d88bfb907cdbcc36fbe90d0f",
+      "lineCount": 10,
+      "primaryType": "disclosure_service",
+      "imports": [
+        "mistune"
+      ],
+      "symbols": [
+        {
+          "kind": "symbol",
+          "name": "render_fx_disclosure",
+          "line": 4
+        }
+      ],
+      "httpEndpoints": [],
+      "inboundRefs": [
+        "app.py"
+      ],
+      "outboundRefs": [],
+      "centralityScore": 4
+    },
+    {
+      "path": "services/fx_rate_client.py",
+      "ext": ".py",
+      "role": "service",
+      "sha256": "0236db39672ade21bdd78640ba9e7e3e6cb969ea2813e0b0b848a1c689be188c",
+      "lineCount": 13,
+      "primaryType": "fx_rate_client",
+      "imports": [
+        "requests"
+      ],
+      "symbols": [
+        {
+          "kind": "symbol",
+          "name": "fetch_fx_rate",
+          "line": 4
+        }
+      ],
+      "httpEndpoints": [],
+      "inboundRefs": [
+        "app.py"
+      ],
+      "outboundRefs": [],
+      "centralityScore": 4
+    },
+    {
+      "path": "services/receipt_renderer.py",
+      "ext": ".py",
+      "role": "service",
+      "sha256": "b57cc0c67f02c00d495a2939c0c5c9fa796a9587f941b10e486c6cdeb3dd9560",
+      "lineCount": 9,
+      "primaryType": "receipt_renderer",
+      "imports": [
+        "jinja2"
+      ],
+      "symbols": [
+        {
+          "kind": "symbol",
+          "name": "render_receipt_summary",
+          "line": 7
+        }
+      ],
+      "httpEndpoints": [],
+      "inboundRefs": [
+        "app.py"
+      ],
+      "outboundRefs": [],
+      "centralityScore": 4
+    },
+    {
+      "path": "services/__init__.py",
+      "ext": ".py",
+      "role": "service",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "lineCount": 1,
+      "primaryType": "__init__",
+      "imports": [],
+      "symbols": [],
+      "httpEndpoints": [],
+      "inboundRefs": [],
+      "outboundRefs": [],
+      "centralityScore": 0
+    },
+    {
+      "path": "tests/test_smoke.py",
+      "ext": ".py",
+      "role": "test",
+      "sha256": "ae6838705af8f62434dbac8834eceaa7c6b609434e8495857fc2372ed8d7a47f",
+      "lineCount": 10,
+      "primaryType": "test_smoke",
+      "imports": [
+        "app"
+      ],
+      "symbols": [
+        {
+          "kind": "symbol",
+          "name": "test_health_smoke",
+          "line": 4
+        }
+      ],
+      "httpEndpoints": [],
+      "inboundRefs": [],
+      "outboundRefs": [
+        "app.py"
+      ],
+      "centralityScore": 0.5
+    }
+  ]
+}

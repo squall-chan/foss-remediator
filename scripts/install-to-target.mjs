@@ -35,4 +35,4 @@ copyDir(path.join(ROOT, '.opencode'), path.join(targetDir, '.opencode'));
 copyDir(path.join(ROOT, 'harness'), path.join(targetDir, 'harness'));
 copyDir(path.join(ROOT, 'adapters'), path.join(targetDir, 'adapters'));
 
-console.log(`Installed FOSS Remediator (OpenCode v2 plugin, 7 tools, 5 skills, 5 agents, 6 commands, harness & adapters) into:\n  ${targetDir}`);
+console.log(`Installed FOSS Remediator (OpenCode v2 plugin, 8 tools, 5 skills, 5 agents, 7 commands, harness & adapters) into:\n  ${targetDir}`);

@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getCoverageMap, queryDependencySlice } from './repo-map.mjs';
-import { getStateDir } from './state-machine.mjs';
+import { TRACKS, getStateDir } from './state-machine.mjs';
+import {
+  computeArchitecturalImpact,
+  renderArchitecturalImpactMarkdown
+} from './architectural-narrative.mjs';
 
 function evidenceDir(repoDir, cveId) {
   const dir = path.join(getStateDir(repoDir), 'evidence', cveId);
@@ -35,6 +39,13 @@ export function analyzeMajorUpgradeImpact({
   );
 
   const coverageGap = getCoverageMap(repoMap, targetFiles);
+  const architecturalImpact = computeArchitecturalImpact({
+    repoMap,
+    slice,
+    reachability,
+    finding,
+    track: TRACKS.MAJOR_UPGRADE_DEEP_DIVE
+  });
   const transitiveConflicts = (reachability?.transitiveParents || []).map((parent) => ({
     parentArtifact: parent,
     risk: 'MAJOR_BOUNDARY_CO_CONSUMER',
@@ -90,9 +101,11 @@ export function analyzeMajorUpgradeImpact({
     `- **Package:** \`${finding.packageKey}\``,
     `- **Upgrade Path:** \`${finding.installedVersion}\` -> \`${finding.targetVersion}\` *(Major Version Jump)*`,
     `- **Target Call-Site Coverage Ratio:** **${Math.round(coverageGap.coverageRatio * 100)}%** (${coverageGap.coveredFiles.length}/${targetFiles.length} call-site files covered)`,
+    `- **Structural Blast Risk Tier:** **${architecturalImpact.riskTier}** (Score: ${architecturalImpact.structuralBlastScore})`,
     `- **Source Map Slice Size:** ~${slice.estimatedTokens} tokens (truncated: ${slice.truncated})`,
     '',
-    '## 1. Affected Call Sites & Reaching Endpoints',
+    ...renderArchitecturalImpactMarkdown(architecturalImpact),
+    '## 1. Affected Call Sites & Existing Test Coverage',
     ...(targetFiles.length > 0
       ? targetFiles.map((f) => `- \`${f}\` (existing tests: ${(coverageGap.details.find((d) => d.file === f)?.tests || []).join(', ') || 'NONE'})`)
       : ['- None directly in main source']),
@@ -117,7 +130,7 @@ export function analyzeMajorUpgradeImpact({
       (t, idx) => `${idx + 1}. **[${t.category}]** \`${t.target}\` — ${t.description}`
     ),
     '',
-    '> **Gate Policy:** Do not edit the dependency manifest until all supplemented tests pass against the current baseline and are sealed (`BASELINE_LOCKED`).',
+    '> **Gate Policy:** Do not edit the dependency manifest until all supplemented tests pass against the current baseline and are sealed (`BASELINE_LOCKED`). Run `foss_test_gen` (`action: "plan"` / `"scaffold"` / `"confidence"`) to generate the principle-backed confidence suite.',
     ''
   ].join('\n');
 
@@ -126,6 +139,7 @@ export function analyzeMajorUpgradeImpact({
   return {
     cveId: finding.cveId,
     coverageGap,
+    architecturalImpact,
     breakingChanges,
     transitiveConflicts,
     supplementedTestProposal,
@@ -162,6 +176,13 @@ export function generateNoFixProposal({
     ])
   );
   const coverageGap = getCoverageMap(repoMap, targetFiles);
+  const architecturalImpact = computeArchitecturalImpact({
+    repoMap,
+    slice,
+    reachability,
+    finding,
+    track: TRACKS.NO_FIX_REMEDIATION_PLAN
+  });
   const alts = finding.recommendedAlternatives?.length
     ? finding.recommendedAlternatives
     : ['Standard library equivalent or bank-approved actively maintained library'];
@@ -229,6 +250,7 @@ export function generateNoFixProposal({
     humanApprovalRequired: true,
     callSites: targetFiles,
     coverageGap,
+    architecturalImpact,
     failureDiagnostics,
     recommendedOptionId: options[0].id,
     options
@@ -242,13 +264,17 @@ export function generateNoFixProposal({
     `- **Package:** \`${finding.packageKey}@${finding.installedVersion}\` (Latest published: \`${planObj.latestOverallVersion}\`, EOL: \`${Boolean(finding.eol)}\`)`,
     `- **Status:** \`PROPOSAL_READY\` (**Paused — Guardrail GR-008 blocks automated code edits until Architect / AppSec sign-off**)`,
     `- **Affected Files (${targetFiles.length}):** ${targetFiles.map((f) => `\`${f}\``).join(', ') || 'None'}`,
+    `- **Structural Blast Risk Tier:** **${architecturalImpact.riskTier}** (Score: ${architecturalImpact.structuralBlastScore})`,
     `- **Existing Test Coverage on Call Sites:** **${Math.round(coverageGap.coverageRatio * 100)}%**`,
     ...(failureDiagnostics ? [`- **Escalation Trigger:** ${failureDiagnostics}`] : []),
     '',
+    ...renderArchitecturalImpactMarkdown(architecturalImpact),
     '## Recommended Remediation Plan',
     `**Option 1 — ${options[0].title}**`,
     '',
     options[0].description,
+    '',
+    '> **Why Option 1 Beats Big-Bang Refactoring:** Wrapping or replacing the EOL client strictly behind its existing class boundary preserves every upstream MVC caller untouched, while a loopback wire-contract characterization test (`foss_test_gen`) locks exact protocol behavior before removal.',
     '',
     '## Evaluated Enterprise Options (5-Option Matrix)',
     ...options.map(
@@ -258,7 +284,8 @@ export function generateNoFixProposal({
     '## Required Human Sign-Off',
     '- [ ] Principal Engineer / App Architect approves selected Option ID',
     '- [ ] AppSec / InfoSec validates compensating controls or SBOM clearance target',
-    '- [ ] To authorize execution of Option 1/2 in OpenCode, record `humanApprovedPlan: true` via `foss-state`',
+    '- [ ] Generate wire-contract & removal-proof confidence tests via `foss_test_gen` before executing Option 1/2',
+    '- [ ] To authorize execution of Option 1/2 in OpenCode, record `humanApprovedPlan: true` via `foss_state`',
     ''
   ].join('\n');
 
@@ -267,6 +294,7 @@ export function generateNoFixProposal({
   return {
     recommendedOption: options[0],
     options,
+    architecturalImpact,
     jsonPath,
     markdownPath,
     plan: planObj

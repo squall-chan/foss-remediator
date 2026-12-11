@@ -13,6 +13,7 @@ import { createOpenVexDocument, writeOpenVexFile } from "../../harness/lib/openv
 import { captureGoldenMaster, diffGoldenMaster } from "../../harness/lib/golden-master.mjs";
 import { createCheckpoint, measureBlastRadius, rollbackCheckpoint } from "../../harness/lib/blast-radius.mjs";
 import { writeEvidenceBundle, writeSessionSummary } from "../../harness/lib/evidence-bundler.mjs";
+import { computeArchitecturalImpact } from "../../harness/lib/architectural-narrative.mjs";
 import {
   evaluateTestConfidence,
   generateTestPlan,
@@ -522,8 +523,36 @@ export default Plugin.define({
           }
           if (input.action === "bundle-evidence") {
             if (!input.cveId) throw new Error("cveId is required");
+            const cveId = String(input.cveId).toUpperCase();
             const payload = JSON.parse(input.payloadJson || "{}");
-            return { content: JSON.stringify(writeEvidenceBundle(dir, String(input.cveId).toUpperCase(), payload), null, 2) };
+            if (!payload.architecturalImpact) {
+              try {
+                const det = await detectAdapter(dir);
+                const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem });
+                const inv = await det.adapter.inventory(dir, { skipMavenExec: true });
+                const persisted = state?.cves?.[cveId] || {};
+                const finding = normalizeScaInput(
+                  [{ cveId, packageKey: payload.packageKey || persisted.packageKey, installedVersion: payload.installedVersion || persisted.installedVersion }],
+                  { format: "csv", repoInventory: inv }
+                )[0];
+                const slice = queryDependencySlice(repoMap, {
+                  repoDir: dir,
+                  importPrefixes: finding.importPrefixes || [],
+                  symbolPatterns: finding.vulnerableSymbols || [],
+                  maxTokens: 1500
+                });
+                payload.architecturalImpact = computeArchitecturalImpact({
+                  repoMap,
+                  slice,
+                  reachability: payload.reachability || { status: persisted.reachability },
+                  finding,
+                  track: payload.track || persisted.track
+                });
+              } catch {
+                // Keep best-effort payload if adapter detection unavailable
+              }
+            }
+            return { content: JSON.stringify(writeEvidenceBundle(dir, cveId, payload), null, 2) };
           }
           if (input.action === "session-summary") {
             const results = JSON.parse(input.payloadJson || "[]");

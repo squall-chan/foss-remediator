@@ -2,6 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getCoverageMap, queryDependencySlice } from './repo-map.mjs';
 import { TRACKS, getStateDir, normalizeRelPath } from './state-machine.mjs';
+import {
+  buildTestConfidenceNarrative,
+  computeArchitecturalImpact,
+  renderArchitecturalImpactMarkdown,
+  renderTestConfidenceMarkdown
+} from './architectural-narrative.mjs';
 
 export const TEST_DIMENSIONS = Object.freeze({
   BOUNDARY_HAPPY_PATH: 'BOUNDARY_HAPPY_PATH',
@@ -80,6 +86,12 @@ export function generateTestPlan({
 
   const targetFiles = slice.callSites.map((s) => s.file);
   const coverageMap = getCoverageMap(repoMap, targetFiles);
+  const architecturalImpact = computeArchitecturalImpact({
+    repoMap,
+    slice,
+    finding,
+    track
+  });
   const testCases = [];
   let tcSeq = 1;
   const nextId = () => `TC-${sanitizeId(finding.cveId)}-${String(tcSeq++).padStart(2, '0')}`;
@@ -188,7 +200,7 @@ export function generateTestPlan({
   const planMdPath = path.join(outDir, 'TEST_GENERATION_PLAN.md');
 
   const plan = {
-    schemaVersion: '1.0.0',
+    schemaVersion: '1.1.0',
     generatedAt: new Date().toISOString(),
     cveId: finding.cveId,
     ecosystem,
@@ -202,10 +214,15 @@ export function generateTestPlan({
     callSiteFiles: targetFiles,
     reachingEndpoints: slice.reachingEndpoints,
     baselineCoverageRatio: coverageMap.coverageRatio,
+    architecturalImpact,
     testCases,
     planJsonPath,
     planMdPath
   };
+
+  const narrative = buildTestConfidenceNarrative({ plan, architecturalImpact });
+  plan.testingPrinciples = narrative.principles;
+  plan.confidenceNarrative = narrative;
 
   fs.writeFileSync(planJsonPath, JSON.stringify(plan, null, 2) + '\n', 'utf8');
 
@@ -215,9 +232,13 @@ export function generateTestPlan({
     `- **Ecosystem:** \`${ecosystem}\``,
     `- **Package:** \`${finding.packageKey}@${finding.installedVersion}\` → \`${finding.targetVersion || 'REMOVE / REPLACE'}\``,
     `- **Track:** \`${track}\``,
+    `- **Structural Blast Risk Tier:** **${architecturalImpact.riskTier}** (Score: ${architecturalImpact.structuralBlastScore})`,
     `- **Pre-Generation Call-Site Test Coverage:** **${Math.round(coverageMap.coverageRatio * 100)}%** (${coverageMap.coveredFiles.length}/${targetFiles.length} call-site files)`,
     `- **Generated Test Cases:** **${testCases.length}** across ${new Set(testCases.map((t) => t.dimension)).size} confidence dimensions`,
     '',
+    '## Blast Radius & Code Paths Under Test',
+    ...renderArchitecturalImpactMarkdown(architecturalImpact).slice(1),
+    ...renderTestConfidenceMarkdown(narrative),
     '## Confidence Test Matrix',
     '| ID | Priority | Dimension | Target | Objective | Verification Oracle |',
     '| :--- | :---: | :--- | :--- | :--- | :--- |',

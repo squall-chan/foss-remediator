@@ -10,6 +10,7 @@ import { analyzeMajorUpgradeImpact, generateNoFixProposal } from './lib/impact-a
 import { createOpenVexDocument, writeOpenVexFile } from './lib/openvex.mjs';
 import { diffGoldenMaster } from './lib/golden-master.mjs';
 import { writeEvidenceBundle } from './lib/evidence-bundler.mjs';
+import { computeArchitecturalImpact } from './lib/architectural-narrative.mjs';
 import {
   evaluateTestConfidence,
   generateTestPlan,
@@ -310,12 +311,38 @@ Usage:
     const cveId = String(opts.cve || '').toUpperCase();
     if (!cveId) throw new Error('--cve <CVE-ID> is required');
     const cveState = loadState(target)?.cves?.[cveId] || {};
+    let architecturalImpact = null;
+    try {
+      const det = await detectAdapter(target);
+      const repoMap = buildRepoMap(target, { ecosystem: det.ecosystem });
+      const inv = await det.adapter.inventory(target, { skipMavenExec: true });
+      const finding = normalizeScaInput(
+        [{ cveId, packageKey: cveState.packageKey, installedVersion: cveState.installedVersion }],
+        { format: 'csv', repoInventory: inv }
+      )[0];
+      const slice = queryDependencySlice(repoMap, {
+        repoDir: target,
+        importPrefixes: finding.importPrefixes || [],
+        symbolPatterns: finding.vulnerableSymbols || [],
+        maxTokens: 1500
+      });
+      architecturalImpact = computeArchitecturalImpact({
+        repoMap,
+        slice,
+        reachability: { status: cveState.reachability },
+        finding,
+        track: cveState.track
+      });
+    } catch {
+      // Fallback to basic summary if repo cannot be indexed
+    }
     const out = writeEvidenceBundle(target, cveId, {
       packageKey: cveState.packageKey,
       installedVersion: cveState.installedVersion,
       targetVersion: cveState.targetVersion,
       track: cveState.track,
       status: cveState.phase || 'VERIFIED',
+      architecturalImpact,
       summary: opts.summary || 'Verified via polyglot FOSS remediator harness.'
     });
     printJson(out);

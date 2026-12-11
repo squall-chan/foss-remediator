@@ -627,7 +627,7 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
   const confidenceScore = requiredDims.length === 0 ? 100 : Math.round((passedCount / requiredDims.length) * 100);
   const missingDimensions = dimensionResults.filter((d) => !d.satisfied).map((d) => d.dimension);
 
-  return {
+  const result = {
     cveId: plan.cveId,
     mode: plan.mode,
     confidenceScore,
@@ -637,4 +637,21 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
     dimensionResults,
     missingDimensions
   };
+
+  if (plan.planJsonPath && fs.existsSync(plan.planJsonPath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(plan.planJsonPath, 'utf8'));
+      existing.confidence = result;
+      existing.confidenceNarrative = buildTestConfidenceNarrative({
+        plan: existing,
+        architecturalImpact: existing.architecturalImpact,
+        confidence: result
+      });
+      fs.writeFileSync(plan.planJsonPath, JSON.stringify(existing, null, 2) + '\n', 'utf8');
+    } catch {
+      // Ignore write failures on read-only fixtures
+    }
+  }
+
+  return result;
 }

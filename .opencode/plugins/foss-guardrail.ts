@@ -12,7 +12,7 @@ import { analyzeMajorUpgradeImpact, generateNoFixProposal } from "../../harness/
 import { createOpenVexDocument, writeOpenVexFile } from "../../harness/lib/openvex.mjs";
 import { captureGoldenMaster, diffGoldenMaster } from "../../harness/lib/golden-master.mjs";
 import { createCheckpoint, measureBlastRadius, rollbackCheckpoint } from "../../harness/lib/blast-radius.mjs";
-import { writeEvidenceBundle, writeSessionSummary } from "../../harness/lib/evidence-bundler.mjs";
+import { writeEvidenceBundle, writeHumanReviewReport, writeSessionSummary } from "../../harness/lib/evidence-bundler.mjs";
 import { computeArchitecturalImpact } from "../../harness/lib/architectural-narrative.mjs";
 import {
   evaluateTestConfidence,
@@ -22,6 +22,7 @@ import {
 import {
   PHASES,
   TRACKS,
+  appendAuditLog,
   getStateDir,
   initSession,
   loadState,
@@ -54,6 +55,20 @@ export default Plugin.define({
         cwd: workspaceDir
       });
       if (!decision.allow) {
+        try {
+          if (loadState(workspaceDir)) {
+            appendAuditLog(workspaceDir, {
+              sessionID: String((evt as any).sessionID || ""),
+              agent: String((evt as any).agent || "opencode"),
+              tool: evt.tool,
+              decision: "BLOCK",
+              ruleId: decision.ruleId,
+              reason: decision.reason
+            });
+          }
+        } catch {
+          // Never mask the guardrail block error
+        }
         throw new Error(`[FOSS-GUARDRAIL ${decision.ruleId}] BLOCKED: ${decision.reason}`);
       }
     });
@@ -472,7 +487,7 @@ export default Plugin.define({
           properties: {
             action: {
               type: "string",
-              enum: ["checkpoint", "rollback", "blast-radius", "bundle-evidence", "session-summary"]
+              enum: ["checkpoint", "rollback", "blast-radius", "bundle-evidence", "session-summary", "human-review-report"]
             },
             targetDir: { type: "string" },
             cveId: { type: "string" },
@@ -557,6 +572,30 @@ export default Plugin.define({
           if (input.action === "session-summary") {
             const results = JSON.parse(input.payloadJson || "[]");
             return { content: JSON.stringify({ summaryPath: writeSessionSummary(dir, results) }, null, 2) };
+          }
+          if (input.action === "human-review-report") {
+            const payload = JSON.parse(input.payloadJson || "{}");
+            let blastRadius = payload.blastRadius || null;
+            if (!blastRadius) {
+              try {
+                blastRadius = measureBlastRadius(dir, {
+                  policy: state?.policy || { maxNonTestFiles: 5, maxNetLines: 150 },
+                  sealedBaselineFiles: state?.sealedBaselineFiles || []
+                });
+              } catch {
+                blastRadius = null;
+              }
+            }
+            return {
+              content: JSON.stringify(
+                writeHumanReviewReport(dir, {
+                  blastRadius,
+                  testVerificationSummary: payload.testVerificationSummary || null
+                }),
+                null,
+                2
+              )
+            };
           }
           throw new Error(`Unsupported action: ${input.action}`);
         }

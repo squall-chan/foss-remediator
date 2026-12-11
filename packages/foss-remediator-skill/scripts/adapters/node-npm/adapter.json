@@ -1,0 +1,13 @@
+{
+  "ecosystem": "node-npm",
+  "displayName": "Node.js / TypeScript (npm / pnpm)",
+  "manifestPatterns": ["package.json", "package-lock.json", "pnpm-lock.yaml"],
+  "testPathPatterns": ["**/*.test.ts", "**/*.test.js", "**/*.spec.ts", "tests/**", "__tests__/**"],
+  "sourceExtensions": [".ts", ".tsx", ".js", ".mjs", ".cjs"],
+  "reflectionRiskPatterns": ["eval\\(", "new\\s+Function\\(", "require\\([^'\"]"],
+  "defaultCommands": {
+    "compile": "npm run build --if-present",
+    "test": "npm test",
+    "dependencyTree": "npm ls --all --json"
+  }
+}

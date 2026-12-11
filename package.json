@@ -8,6 +8,8 @@
   },
   "scripts": {
     "test": "node --test harness/tests/*.test.mjs",
+    "build:packages": "node scripts/build-packages.mjs",
+    "install:global": "node scripts/install-global.mjs",
     "demo": "node harness/run-java-demo.mjs",
     "cli": "node harness/cli.mjs"
   }

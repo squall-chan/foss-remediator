@@ -85,6 +85,37 @@ function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBas
     }
   }
 
+  // Also include untracked newly generated test files from git status --porcelain
+  try {
+    const statusOut = execFileSync('git', ['status', '--porcelain', '-uall'], {
+      cwd: absRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const seen = new Set(changedFiles.map((c) => c.file));
+    for (const line of statusOut.split(/\r?\n/)) {
+      if (!line.startsWith('?? ')) continue;
+      const rel = normalizeRelPath(line.slice(3).trim().replace(/^"|"$/g, ''));
+      if (
+        !rel ||
+        seen.has(rel) ||
+        rel.startsWith('.foss-remediator/') ||
+        rel.startsWith('target/') ||
+        rel.startsWith('build/') ||
+        rel.startsWith('node_modules/')
+      ) {
+        continue;
+      }
+      if (isTestPath(rel)) {
+        seen.add(rel);
+        testFiles.push(rel);
+        changedFiles.push({ file: rel, deltaLines: 0, isTest: true });
+      }
+    }
+  } catch {
+    // Non-fatal if porcelain check fails
+  }
+
   const violations = [];
   if (sealedViolations.length > 0) violations.push(`GR-002 violation: ${sealedViolations.length} sealed baseline file(s) tampered`);
   if (nonTestFiles.length > policy.maxNonTestFiles) violations.push(`GR-005 violation: modified ${nonTestFiles.length} non-test files (max allowed: ${policy.maxNonTestFiles})`);

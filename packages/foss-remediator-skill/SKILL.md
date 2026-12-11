@@ -1,0 +1,58 @@
+---
+name: foss-remediator
+description: Polyglot minimal-impact FOSS vulnerability remediator for banking & enterprise repos. Ingests CI SAST/SCA CSV (github_url, cve_id) or SCA JSON, builds token-bounded source maps, routes CVEs across 5 tracks (OpenVEX, dead removal, SemVer minor-first >=3m EOL, major upgrade deep-dive, no-fix 5-option plan), generates principle-backed confidence test suites, and emits architect-grade blast radius, code-path, FMEA, and HKMA compliance human-review reports.
+---
+
+# FOSS Vulnerability Remediator (Portable Agent Skill)
+
+This skill packages the **polyglot FOSS remediation workflow and zero-dependency Node ESM engine** following the `agentskills.io` standard. It requires **zero files inside the target application repository**—all state and review reports are isolated under `<targetRepo>/.foss-remediator/`.
+
+> **Enterprise Governance Note:** Text instructions in `SKILL.md` are probabilistic. For **hard deterministic enforcement** of guardrails `GR-001`..`GR-009` (blocking manifest edits before baseline lock, preventing tampering with sealed tests, blocking `-DskipTests` and secret reads, rejecting `< 3`-month EOL versions, and writing a tamper-evident JSONL audit log), pair this skill with the global OpenCode v2 plugin **`@hkbank/opencode-foss-guardrail`** (plus CI PR gates).
+
+## Core Engineering Principles
+
+1. **Minimal Impact Only (No Big-Bang Refactoring):** Never refactor naive MVC into Hexagonal/DDD inside a vulnerability patch. Keep edits strictly localized (`<= 5` non-test files, `<= 150` net lines).
+2. **SemVer Minor-First + Minimum 3+ Month OSS EOL Horizon:** Always pick the latest EOL-safe (`>= 90` days remaining OSS support) minor/patch fix in the current major line first. Reject imminent-EOL branches (e.g., skip Spring Boot `4.0.x` in favor of `4.1.x`).
+3. **Context-Efficient Structural Source Map:** Index once into `.foss-remediator/repo-map.json` and query bounded dependency slices (`<= 1,500` tokens) instead of reading the entire codebase.
+4. **Test-First Confidence Before Risky Changes:** Never edit a dependency manifest before locking observable baseline behavior with characterization / Golden Master / wire-contract tests (`>= 80%` confidence readiness).
+5. **Architect & Principal Engineer Transparency:** Every report must clearly explain **Structural vs. Diff Blast Radius**, **concrete Execution Code Paths (`Entry Point -> Hops -> Sink @ file:line`) & Why**, **FMEA**, **Testing Principles & Traceability**, and **Residual Blind Spots**.
+
+## Standard 6-Phase Remediation Workflow
+
+Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill directory) or via pinned OpenCode v2 tools (`foss_*`) when `@hkbank/opencode-foss-guardrail` is installed:
+
+1. **Phase 0 — Portfolio CSV Intake (Optional for multi-repo batches):**
+   ```bash
+   node <skill-dir>/scripts/cli.mjs batch-intake --csv <ci-scan-report.csv> [--repo-map <map.json>]
+   ```
+2. **Phase 1 — Source Map, Reachability & 5-Track Routing:**
+   ```bash
+   node <skill-dir>/scripts/cli.mjs triage --target <repoDir> --csv <ci-scan-report.csv> --min-eol-months 3
+   ```
+   - **Track A (`OPENVEX_NOT_AFFECTED`):** Unreachable vulnerable symbol → emit OpenVEX v0.2.0 (`vex`), 0 code edits.
+   - **Track B (`DEAD_DEPENDENCY_REMOVAL`):** 0 code refs & 0 transitive dependents → lock baseline & remove.
+   - **Track C (`MINOR_OR_PATCH_UPGRADE`):** Same-major EOL-safe fix (`>= 3m`) → lock baseline, upgrade, verify.
+   - **Track D (`MAJOR_UPGRADE_DEEP_DIVE`):** Major jump required → run Phase 1.5 `impact` + `gen-tests` first.
+   - **Track E (`NO_FIX_REMEDIATION_PLAN`):** No upstream fix / all fixes `< 3m` EOL → run `impact` + `gen-tests`, pause at `PROPOSAL_READY` for Architect/AppSec sign-off.
+3. **Phase 1.5 — Deep Impact Analysis & Confidence Test Generation (Tracks D & E):**
+   ```bash
+   node <skill-dir>/scripts/cli.mjs impact --target <repoDir> --cve <CVE-ID>
+   node <skill-dir>/scripts/cli.mjs gen-tests --target <repoDir> --cve <CVE-ID> --write-scaffold
+   ```
+4. **Phase 2 — Baseline Characterization Lock:**
+   Run generated & existing tests against the unmodified baseline (`characterize`) and seal baseline test files before modifying any manifest or source file.
+5. **Phase 3 & 4 — Minimal-Impact Remediation & 4-Oracle Verification:**
+   Apply the smallest possible version bump / call-site update (`remediate`), run clean build + tests + offline exploit/removal proof (`verify`), and run read-only SCA rescan (`rescan`).
+6. **Phase 5 — Evidence Bundles & Consolidated Human Review Report:**
+   ```bash
+   node <skill-dir>/scripts/cli.mjs evidence --target <repoDir> --cve <CVE-ID> --summary "<concise rationale>"
+   node <skill-dir>/scripts/cli.mjs review-report --target <repoDir> --test-summary "<test oracle summary>"
+   ```
+   Present `.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md` plus per-CVE proposals and PR descriptions for Architect, AppSec, and CAB HITL sign-off.
+
+## Progressive Disclosure References
+
+Load these only when deeper detail is needed:
+- [references/remediation-tracks-and-eol.md](references/remediation-tracks-and-eol.md) — 5-track routing matrix, SemVer minor-first algorithm, and `>= 3`-month EOL horizon math.
+- [references/testing-principles-and-confidence.md](references/testing-principles-and-confidence.md) — Feathers characterization/seams, Pact wire contracts, ISTQB RBT & EP/BVA, OWASP ASVS, and 6-dimension confidence scoring.
+- [references/hkma-governance-and-blast-radius.md](references/hkma-governance-and-blast-radius.md) — HKMA SPM TM-G-1 / C-RAF compliance mapping, structural blast score formula, FMEA, and deterministic guardrails `GR-001`..`GR-009`.

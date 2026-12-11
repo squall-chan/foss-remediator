@@ -1,0 +1,13 @@
+{
+  "ecosystem": "dotnet-nuget",
+  "displayName": ".NET / C# (NuGet)",
+  "manifestPatterns": ["*.csproj", "Directory.Packages.props"],
+  "testPathPatterns": ["**/*.Tests/**", "**/*Tests.cs", "**/*Test.cs"],
+  "sourceExtensions": [".cs", ".csproj"],
+  "reflectionRiskPatterns": ["Assembly\\.Load", "Type\\.GetType", "BinaryFormatter", "TypeNameHandling"],
+  "defaultCommands": {
+    "compile": "dotnet build --no-restore",
+    "test": "dotnet test",
+    "dependencyTree": "dotnet list package --include-transitive --format json"
+  }
+}

@@ -34,13 +34,17 @@ export function computeArchitecturalImpact({
   track = null
 }) {
   const byPath = new Map((repoMap?.files || []).map((f) => [f.path, f]));
-  const callSites = slice?.callSites || [];
-  const sinkFiles = Array.from(
-    new Set([
-      ...callSites.map((s) => s.file),
-      ...(reachability?.evidence || []).map((e) => e.file).filter(Boolean)
-    ])
-  );
+  const isProvenUnreachable =
+    reachability?.status === 'UNREACHABLE' || track === TRACKS.OPENVEX_NOT_AFFECTED;
+  const callSites = isProvenUnreachable ? [] : slice?.callSites || [];
+  const sinkFiles = isProvenUnreachable
+    ? []
+    : Array.from(
+        new Set([
+          ...callSites.map((s) => s.file),
+          ...(reachability?.evidence || []).map((e) => e.file).filter(Boolean)
+        ])
+      );
 
   const sinkSet = new Set(sinkFiles);
   const directCallerSet = new Set();
@@ -150,7 +154,7 @@ export function computeArchitecturalImpact({
 
   const directCallers = Array.from(directCallerSet);
   const transitiveCallers = Array.from(transitiveCallerSet);
-  const reachingEndpoints = slice?.reachingEndpoints || [];
+  const reachingEndpoints = isProvenUnreachable ? [] : slice?.reachingEndpoints || [];
   const transitiveParents = reachability?.transitiveParents || [];
   const reachabilityStatus = reachability?.status || (sinkFiles.length > 0 ? 'REACHABLE' : 'UNREACHABLE');
 

@@ -9,8 +9,9 @@ import { classifyTrack, compareVersions, normalizeScaInput } from './lib/sca-nor
 import { analyzeMajorUpgradeImpact, generateNoFixProposal } from './lib/impact-analyzer.mjs';
 import { createOpenVexDocument, writeOpenVexFile } from './lib/openvex.mjs';
 import { diffGoldenMaster } from './lib/golden-master.mjs';
-import { writeEvidenceBundle } from './lib/evidence-bundler.mjs';
+import { writeEvidenceBundle, writeHumanReviewReport } from './lib/evidence-bundler.mjs';
 import { computeArchitecturalImpact } from './lib/architectural-narrative.mjs';
+import { measureBlastRadius } from './lib/blast-radius.mjs';
 import {
   evaluateTestConfidence,
   generateTestPlan,
@@ -68,6 +69,7 @@ Usage:
   node harness/cli.mjs rescan --target <repoDir> --cve <CVE-ID> [--skip-maven]
   node harness/cli.mjs vex --target <repoDir> --cve <CVE-ID> --purl <purl> --impact "<reason>"
   node harness/cli.mjs evidence --target <repoDir> --cve <CVE-ID> [--summary "<text>"]
+  node harness/cli.mjs review-report --target <repoDir> [--test-summary "<text>"]
   node harness/cli.mjs diff-golden --baseline <base.json> --candidate <cand.json>
   node harness/cli.mjs status --target <repoDir>
 `);
@@ -344,6 +346,26 @@ Usage:
       status: cveState.phase || 'VERIFIED',
       architecturalImpact,
       summary: opts.summary || 'Verified via polyglot FOSS remediator harness.'
+    });
+    printJson(out);
+    return;
+  }
+
+  if (cmd === 'review-report') {
+    const target = path.resolve(opts.target || '.');
+    const state = loadState(target);
+    let blastRadius = null;
+    try {
+      blastRadius = measureBlastRadius(target, {
+        policy: state?.policy || { maxNonTestFiles: 5, maxNetLines: 150 },
+        sealedBaselineFiles: state?.sealedBaselineFiles || []
+      });
+    } catch {
+      blastRadius = null;
+    }
+    const out = writeHumanReviewReport(target, {
+      blastRadius,
+      testVerificationSummary: opts['test-summary'] || null
     });
     printJson(out);
     return;

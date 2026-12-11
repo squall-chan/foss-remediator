@@ -1,0 +1,19 @@
+{
+  "ecosystem": "java-maven",
+  "displayName": "Java / Maven (Spring Boot)",
+  "manifestPatterns": ["pom.xml"],
+  "testPathPatterns": ["src/test/**", "**/*Test.java", "**/*Tests.java"],
+  "sourceExtensions": [".java", ".kt", ".properties", ".yml", ".yaml", ".xml"],
+  "reflectionRiskPatterns": [
+    "Class\\.forName\\(",
+    "Method\\.invoke\\(",
+    "ObjectInputStream",
+    "YamlPropertiesFactoryBean"
+  ],
+  "defaultCommands": {
+    "compile": "mvnw test-compile",
+    "test": "mvnw test",
+    "dependencyTree": "mvnw dependency:tree -DoutputType=text",
+    "rewriteDryRun": "mvnw org.openrewrite.maven:rewrite-maven-plugin:dryRun"
+  }
+}

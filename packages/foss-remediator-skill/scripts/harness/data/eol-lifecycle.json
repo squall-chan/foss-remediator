@@ -1,0 +1,67 @@
+{
+  "schemaVersion": "1.0.0",
+  "defaultMinEolMonths": 3,
+  "defaultMinEolDays": 90,
+  "packages": {
+    "org.springframework.boot:spring-boot-starter-web": {
+      "lines": {
+        "3.2": { "eolDate": "2025-06-30", "status": "eol" },
+        "3.3": { "eolDate": "2025-12-31", "status": "eol" },
+        "3.4": { "eolDate": "2026-06-30", "status": "eol" },
+        "3.5": { "eolDate": "2027-06-30", "status": "active" },
+        "4.0": { "eolDate": "2027-01-15", "status": "imminent-eol" },
+        "4.1": { "eolDate": "2027-12-31", "status": "active" }
+      }
+    },
+    "org.springframework.boot:spring-boot-starter-parent": {
+      "lines": {
+        "3.2": { "eolDate": "2025-06-30", "status": "eol" },
+        "3.5": { "eolDate": "2027-06-30", "status": "active" },
+        "4.0": { "eolDate": "2027-01-15", "status": "imminent-eol" },
+        "4.1": { "eolDate": "2027-12-31", "status": "active" }
+      }
+    },
+    "org.yaml:snakeyaml": {
+      "lines": {
+        "1": { "eolDate": "2023-02-28", "status": "eol" },
+        "2": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "org.apache.commons:commons-text": {
+      "lines": {
+        "1": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "commons-io:commons-io": {
+      "lines": {
+        "2": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "commons-collections:commons-collections": {
+      "lines": {
+        "3": { "eolDate": "2018-12-31", "status": "eol" }
+      }
+    },
+    "commons-httpclient:commons-httpclient": {
+      "lines": {
+        "3": { "eolDate": "2011-01-01", "status": "eol" }
+      }
+    },
+    "express": {
+      "lines": {
+        "4": { "eolDate": "2028-12-31", "status": "active" },
+        "5": { "eolDate": "2030-12-31", "status": "active" }
+      }
+    },
+    "requests": {
+      "lines": {
+        "2": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "Newtonsoft.Json": {
+      "lines": {
+        "13": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    }
+  }
+}

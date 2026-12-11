@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getStateDir } from './state-machine.mjs';
+import { getStateDir, loadState } from './state-machine.mjs';
 import {
   buildTestConfidenceNarrative,
-  renderArchitecturalImpactMarkdown
+  renderArchitecturalImpactMarkdown,
+  renderTestConfidenceMarkdown
 } from './architectural-narrative.mjs';
 
 function readJsonIfExists(filePath) {
@@ -177,4 +178,129 @@ export function writeSessionSummary(repoDir, cveResults) {
 
   fs.writeFileSync(summaryPath, md, 'utf8');
   return summaryPath;
+}
+
+/**
+ * Generates a consolidated Architect & Principal Engineer Human Review Report
+ * (.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md) combining every CVE's
+ * blast radius, execution code paths, FMEA, generated test cases, testing principles,
+ * confidence scores, guardrail audit log summary, and HITL sign-off gates.
+ */
+export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerificationSummary = null } = {}) {
+  const stateDir = getStateDir(repoDir);
+  const evidenceRoot = path.join(stateDir, 'evidence');
+  fs.mkdirSync(evidenceRoot, { recursive: true });
+  const state = loadState(repoDir) || { cves: {}, sealedBaselineFiles: [] };
+  const auditPath = path.join(stateDir, 'audit-log.jsonl');
+  const auditLines = fs.existsSync(auditPath)
+    ? fs
+        .readFileSync(auditPath, 'utf8')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((l) => {
+          try {
+            return JSON.parse(l);
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean)
+    : [];
+  const blockedEvents = auditLines.filter((e) => e.decision === 'BLOCK' || e.blocked === true);
+
+  const cveEntries = Object.values(state.cves || {});
+  const overviewRows = [];
+  const detailSections = [];
+
+  for (const cve of cveEntries) {
+    const cveDir = path.join(evidenceRoot, cve.cveId);
+    const bundle = readJsonIfExists(path.join(cveDir, 'bundle.json'));
+    const testPlan = readJsonIfExists(path.join(cveDir, 'test-plan.json'));
+    const remPlan = readJsonIfExists(path.join(cveDir, 'remediation-plan.json'));
+    const impact = bundle?.architecturalImpact || testPlan?.architecturalImpact || remPlan?.architecturalImpact || null;
+    const confidence = bundle?.testConfidence || testPlan?.confidence || null;
+    const genDir = path.join(cveDir, 'generated-tests');
+    const generatedTests = fs.existsSync(genDir) ? fs.readdirSync(genDir) : [];
+
+    const riskCell = impact ? `**${impact.riskTier}** (${impact.structuralBlastScore})` : 'N/A';
+    const confCell = confidence
+      ? `**${confidence.confidenceScore}%** (${confidence.ready ? 'READY' : 'GAPS'})`
+      : testPlan
+        ? `${testPlan.testCases?.length || 0} planned`
+        : 'Baseline / VEX';
+    const humanAction =
+      cve.phase === 'PROPOSAL_READY'
+        ? '**Architect/AppSec Decision Required** (Track E Options 1–5)'
+        : cve.track === 'OPENVEX_NOT_AFFECTED'
+          ? 'Verify OpenVEX `not_affected` attestation'
+          : 'Review minimal diff & approve PR';
+
+    overviewRows.push(
+      `| \`${cve.cveId}\` | \`${cve.packageKey || '-'}\` | \`${cve.installedVersion || '-'} -> ${cve.targetVersion || 'N/A'}\` | \`${cve.track || '-'}\` | ${riskCell} | **${cve.phase || '-'}** | ${confCell} | ${humanAction} |`
+    );
+
+    const narrative =
+      testPlan?.confidenceNarrative ||
+      (testPlan ? buildTestConfidenceNarrative({ plan: testPlan, architecturalImpact: impact, confidence }) : null);
+
+    detailSections.push(
+      [
+        `---`,
+        `## ${cve.cveId} — \`${cve.packageKey || 'unknown'}\` (\`${cve.installedVersion || '?'} -> ${cve.targetVersion || 'NO_UPSTREAM_FIX'}\`)`,
+        '',
+        `- **Remediation Track:** \`${cve.track}\` | **Current Phase:** **${cve.phase}** | **Reachability:** \`${cve.reachability || impact?.reachabilityStatus || 'N/A'}\``,
+        ...(generatedTests.length > 0
+          ? [`- **Generated Confidence Test Artifacts:** ${generatedTests.map((f) => `\`${f}\``).join(', ')}`]
+          : []),
+        ...(bundle?.summary ? [`- **Disposition Summary:** ${bundle.summary}`] : []),
+        '',
+        ...(impact ? renderArchitecturalImpactMarkdown(impact) : []),
+        ...(narrative ? renderTestConfidenceMarkdown(narrative) : []),
+        ...(remPlan
+          ? [
+              '### Track E Recommended Option (Awaiting Human Sign-Off — GR-008)',
+              `- **Recommended:** **${remPlan.options?.[0]?.title || remPlan.recommendedOptionId}**`,
+              `- **Action:** ${remPlan.options?.[0]?.description || ''}`,
+              `- **Full 5-Option Proposal:** \`.foss-remediator/evidence/${cve.cveId}/REMEDIATION_PLAN_PROPOSAL.md\``,
+              ''
+            ]
+          : [])
+      ].join('\n')
+    );
+  }
+
+  const reportMd = [
+    '# FOSS Vulnerability Remediation — Architect & Principal Engineer Human Review Report',
+    '',
+    `- **Generated At:** ${new Date().toISOString()}`,
+    `- **Repository:** \`${state.repoUrl || path.resolve(repoDir)}\``,
+    `- **Ecosystem:** \`${state.ecosystem || 'unknown'}\` | **Branch:** \`${state.branch || 'working-tree'}\``,
+    `- **Policy:** SemVer Minor-First | Minimum **${state.policy?.minEolMonths ?? 3}+ months** OSS EOL Horizon | Minimal-Impact Diff Budget (\`<=${state.policy?.maxNonTestFiles ?? 5}\` non-test files, \`<=${state.policy?.maxNetLines ?? 150}\` net lines)`,
+    `- **Deterministic Guardrail Audit:** **${auditLines.length}** recorded tool events, **${blockedEvents.length}** guardrail intervention(s) enforced, **${(state.sealedBaselineFiles || []).length}** sealed baseline test file(s)`,
+    ...(testVerificationSummary ? [`- **Final Build & Test Oracle:** ${testVerificationSummary}`] : []),
+    '',
+    '## 1. Executive Remediation Matrix',
+    '| CVE | Package | Version Transition | Track | Structural Blast | Status | Test Confidence | Human Review Action |',
+    '| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :--- |',
+    ...overviewRows,
+    '',
+    '## 2. Change-Set Diff Blast Radius (Minimal-Impact Verification)',
+    blastRadius
+      ? `- **Non-Test Files Modified (${blastRadius.nonTestFiles.length}/${state.policy?.maxNonTestFiles ?? 5}):** ${blastRadius.nonTestFiles.map((f) => `\`${f}\``).join(', ') || 'None'}\n- **Net Non-Test Lines Changed:** **${blastRadius.netChangedLines}** (budget \`<= ${state.policy?.maxNetLines ?? 150}\`)\n- **Sealed Baseline Violations (GR-002):** **${blastRadius.sealedViolations.length}**\n- **Test Files Added/Updated:** ${blastRadius.testFiles.map((f) => `\`${f}\``).join(', ') || 'None'}`
+      : '- Run `foss_audit` (`blast-radius`) to attach live diff metrics.',
+    '',
+    '## 3. Per-CVE Architectural Deep-Dive, Code Paths, FMEA & Test Confidence Rationale',
+    ...detailSections,
+    '---',
+    '## 4. Mandatory HKMA SPM TM-G-1 & C-RAF Human-in-the-Loop (HITL) Sign-Off',
+    '- [ ] **Principal Engineer / Application Architect:** Verified structural blast radius, concrete code paths, FMEA safeguards, and minimal-impact diff (zero unsolicited MVC refactoring).',
+    '- [ ] **QA / Engineering Lead:** Reviewed generated confidence test cases, testing principles (Characterization/Golden Master, Wire-Contract Seams, EP/BVA, Negative Security/Classpath Absence), and residual staging blind spots.',
+    '- [ ] **AppSec / InfoSec:** Approved OpenVEX `not_affected` attestations (Track A), verified CVE closure (Tracks B–D), and recorded Track E decision (`Option 1–5`).',
+    '- [ ] **CAB / Release Manager:** Confirmed staging TLS/timeout smoke tests & canary rollout plan prior to production merge.',
+    ''
+  ].join('\n');
+
+  const reportPath = path.join(evidenceRoot, 'HUMAN_REVIEW_REPORT.md');
+  fs.writeFileSync(reportPath, reportMd, 'utf8');
+  return { reportPath, cveCount: cveEntries.length, auditEvents: auditLines.length, guardrailBlocks: blockedEvents.length };
 }

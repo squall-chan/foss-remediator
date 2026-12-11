@@ -1,24 +1,21 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
-    "./.opencode/plugins/foss-guardrail.ts"
-  ],
+  "default_agent": "foss-orchestrator",
   "instructions": [
     ".opencode/skills/foss-remediation-workflow/SKILL.md"
   ],
-  "default_agent": "foss-orchestrator",
-  "permission": {
-    "bash": {
-      "*": "ask",
-      "node harness/*": "allow",
-      "npm test": "allow",
-      "git status*": "allow",
-      "git diff*": "allow",
-      "git log*": "allow",
-      "* -DskipTests*": "deny",
-      "* -Dmaven.test.skip*": "deny",
-      "* --no-verify*": "deny",
-      "*git push --force*": "deny"
-    }
-  }
+  "permissions": [
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "node harness/*", "effect": "allow" },
+    { "action": "shell", "resource": "npm test", "effect": "allow" },
+    { "action": "shell", "resource": "mvnw*", "effect": "allow" },
+    { "action": "shell", "resource": "*mvnw*", "effect": "allow" },
+    { "action": "shell", "resource": "git status*", "effect": "allow" },
+    { "action": "shell", "resource": "git diff*", "effect": "allow" },
+    { "action": "shell", "resource": "git log*", "effect": "allow" },
+    { "action": "shell", "resource": "* -DskipTests*", "effect": "deny" },
+    { "action": "shell", "resource": "* -Dmaven.test.skip*", "effect": "deny" },
+    { "action": "shell", "resource": "* --no-verify*", "effect": "deny" },
+    { "action": "shell", "resource": "*git push --force*", "effect": "deny" }
+  ]
 }

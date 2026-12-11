@@ -5,6 +5,7 @@ import { getStateDir, normalizeRelPath } from './state-machine.mjs';
 
 const IGNORE_DIRS = new Set([
   '.git',
+  '.opencode',
   'node_modules',
   'target',
   'build',
@@ -22,12 +23,12 @@ const IGNORE_DIRS = new Set([
 const CODE_EXTS = new Set(['.java', '.kt', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.py', '.cs', '.go']);
 const CONFIG_EXTS = new Set(['.xml', '.yml', '.yaml', '.properties', '.json', '.toml', '.csproj']);
 
-function walkFiles(rootDir, currentDir = rootDir, acc = []) {
+function walkFiles(rootDir, currentDir = rootDir, acc = [], extraIgnore = new Set()) {
   for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
-    if (IGNORE_DIRS.has(entry.name)) continue;
+    if (IGNORE_DIRS.has(entry.name) || extraIgnore.has(entry.name)) continue;
     const full = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
-      walkFiles(rootDir, full, acc);
+      walkFiles(rootDir, full, acc, extraIgnore);
     } else if (entry.isFile()) {
       const ext = path.extname(entry.name).toLowerCase();
       if (CODE_EXTS.has(ext) || CONFIG_EXTS.has(ext) || entry.name === 'requirements.txt') {
@@ -154,7 +155,15 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown' } = {}) {
   const prevCache = fs.existsSync(mapPath) ? JSON.parse(fs.readFileSync(mapPath, 'utf8')) : null;
   const prevByPath = new Map((prevCache?.files || []).map((f) => [f.path, f]));
 
-  const walked = walkFiles(absRoot);
+  const extraIgnore = new Set();
+  if (fs.existsSync(path.join(absRoot, '.opencode', 'plugins', 'foss-guardrail.ts')) && !fs.existsSync(path.join(absRoot, 'harness', 'run-java-demo.mjs'))) {
+    extraIgnore.add('harness');
+    extraIgnore.add('adapters');
+  } else if (ecosystem !== 'node-npm' && fs.existsSync(path.join(absRoot, '.opencode', 'plugins', 'foss-guardrail.ts'))) {
+    extraIgnore.add('harness');
+    extraIgnore.add('adapters');
+  }
+  const walked = walkFiles(absRoot, absRoot, [], extraIgnore);
   const files = [];
 
   for (const item of walked) {

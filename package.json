@@ -1,0 +1,14 @@
+{
+  "name": "foss-remediator",
+  "version": "1.0.0",
+  "description": "Polyglot, minimal-impact, OpenCode-native FOSS vulnerability remediation framework for regulated banking environments",
+  "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test harness/tests/*.test.mjs",
+    "demo": "node harness/run-java-demo.mjs",
+    "cli": "node harness/cli.mjs"
+  }
+}

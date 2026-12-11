@@ -1,0 +1,201 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const STATE_DIR_NAME = '.foss-remediator';
+export const STATE_FILE_NAME = 'state.json';
+export const AUDIT_FILE_NAME = 'audit-log.jsonl';
+
+export const PHASES = Object.freeze({
+  IDLE: 'IDLE',
+  TRIAGED: 'TRIAGED',
+  IMPACT_ASSESSED: 'IMPACT_ASSESSED',
+  BASELINE_LOCKED: 'BASELINE_LOCKED',
+  REMEDIATED: 'REMEDIATED',
+  VERIFIED: 'VERIFIED',
+  EVIDENCE_READY: 'EVIDENCE_READY',
+  PROPOSAL_READY: 'PROPOSAL_READY'
+});
+
+export const TRACKS = Object.freeze({
+  OPENVEX_NOT_AFFECTED: 'OPENVEX_NOT_AFFECTED',
+  DEAD_DEPENDENCY_REMOVAL: 'DEAD_DEPENDENCY_REMOVAL',
+  MINOR_OR_PATCH_UPGRADE: 'MINOR_OR_PATCH_UPGRADE',
+  MAJOR_UPGRADE_DEEP_DIVE: 'MAJOR_UPGRADE_DEEP_DIVE',
+  NO_FIX_REMEDIATION_PLAN: 'NO_FIX_REMEDIATION_PLAN'
+});
+
+export const DEFAULT_POLICY = Object.freeze({
+  maxNonTestFiles: 5,
+  maxNetLines: 150,
+  minEolMonths: 3,
+  minEolDays: 90,
+  maxRepairAttempts: 3,
+  maxSliceTokens: 1500
+});
+
+const ALLOWED_TRANSITIONS = Object.freeze({
+  [PHASES.IDLE]: [PHASES.TRIAGED],
+  [PHASES.TRIAGED]: [
+    PHASES.VERIFIED,
+    PHASES.IMPACT_ASSESSED,
+    PHASES.BASELINE_LOCKED,
+    PHASES.PROPOSAL_READY
+  ],
+  [PHASES.IMPACT_ASSESSED]: [PHASES.BASELINE_LOCKED, PHASES.PROPOSAL_READY],
+  [PHASES.BASELINE_LOCKED]: [PHASES.REMEDIATED, PHASES.PROPOSAL_READY],
+  [PHASES.REMEDIATED]: [PHASES.REMEDIATED, PHASES.VERIFIED, PHASES.PROPOSAL_READY],
+  [PHASES.VERIFIED]: [PHASES.EVIDENCE_READY],
+  [PHASES.EVIDENCE_READY]: [],
+  [PHASES.PROPOSAL_READY]: [PHASES.BASELINE_LOCKED, PHASES.EVIDENCE_READY]
+});
+
+export function normalizeRelPath(filePath) {
+  return String(filePath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+export function getStateDir(targetDir) {
+  return path.join(path.resolve(targetDir), STATE_DIR_NAME);
+}
+
+export function getStatePath(targetDir) {
+  return path.join(getStateDir(targetDir), STATE_FILE_NAME);
+}
+
+export function sha256File(absPath) {
+  const buf = fs.readFileSync(absPath);
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+export function loadState(targetDir) {
+  const p = getStatePath(targetDir);
+  if (!fs.existsSync(p)) return null;
+  return JSON.parse(fs.readFileSync(p, 'utf8'));
+}
+
+export function saveState(targetDir, state) {
+  const dir = getStateDir(targetDir);
+  fs.mkdirSync(dir, { recursive: true });
+  state.updatedAt = new Date().toISOString();
+  const p = getStatePath(targetDir);
+  const tmp = `${p}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, p);
+  return state;
+}
+
+export function initSession(targetDir, { ecosystem = 'unknown', policy = {}, repoUrl = null, branch = null } = {}) {
+  const state = {
+    schemaVersion: '1.0.0',
+    targetDir: path.resolve(targetDir),
+    repoUrl,
+    branch,
+    ecosystem,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    policy: { ...DEFAULT_POLICY, ...policy },
+    activeCveId: null,
+    sealedBaselineFiles: [],
+    sealedBaselineHashes: {},
+    cves: {}
+  };
+  return saveState(targetDir, state);
+}
+
+export function registerCve(targetDir, cveRecord) {
+  const state = loadState(targetDir);
+  if (!state) throw new Error(`No active remediation session in ${targetDir}`);
+  const { cveId } = cveRecord;
+  if (!cveId) throw new Error('cveId is required');
+
+  const existing = state.cves[cveId];
+  state.cves[cveId] = {
+    cveId,
+    phase: existing?.phase || PHASES.IDLE,
+    track: cveRecord.track || existing?.track || null,
+    tier: cveRecord.tier ?? existing?.tier ?? null,
+    packageKey: cveRecord.packageKey || existing?.packageKey || null,
+    installedVersion: cveRecord.installedVersion || existing?.installedVersion || null,
+    targetVersion: cveRecord.targetVersion ?? existing?.targetVersion ?? null,
+    reachability: cveRecord.reachability || existing?.reachability || null,
+    impactAssessed: cveRecord.impactAssessed ?? existing?.impactAssessed ?? false,
+    humanApprovedPlan: cveRecord.humanApprovedPlan ?? existing?.humanApprovedPlan ?? false,
+    repairAttempts: existing?.repairAttempts || 0,
+    modifiedNonTestFiles: existing?.modifiedNonTestFiles || [],
+    rejectedImminentEol: cveRecord.rejectedImminentEol || existing?.rejectedImminentEol || [],
+    history: existing?.history || [],
+    ...cveRecord
+  };
+
+  if (!state.activeCveId) {
+    state.activeCveId = cveId;
+  }
+  return saveState(targetDir, state);
+}
+
+export function setActiveCve(targetDir, cveId) {
+  const state = loadState(targetDir);
+  if (!state) throw new Error(`No active remediation session in ${targetDir}`);
+  if (cveId !== null && !state.cves[cveId]) {
+    throw new Error(`Unknown CVE ${cveId} in session`);
+  }
+  state.activeCveId = cveId;
+  return saveState(targetDir, state);
+}
+
+export function transitionPhase(targetDir, cveId, nextPhase, patch = {}) {
+  const state = loadState(targetDir);
+  if (!state) throw new Error(`No active remediation session in ${targetDir}`);
+  const cve = state.cves[cveId];
+  if (!cve) throw new Error(`CVE ${cveId} is not registered in ${targetDir}`);
+  const allowed = ALLOWED_TRANSITIONS[cve.phase] || [];
+  if (!allowed.includes(nextPhase)) {
+    throw new Error(
+      `Invalid phase transition for ${cveId}: ${cve.phase} -> ${nextPhase} (allowed: ${allowed.join(', ') || 'none'})`
+    );
+  }
+  const prevPhase = cve.phase;
+  Object.assign(cve, patch, { phase: nextPhase });
+  cve.history = cve.history || [];
+  cve.history.push({
+    at: new Date().toISOString(),
+    from: prevPhase,
+    to: nextPhase
+  });
+  state.activeCveId = cveId;
+  return saveState(targetDir, state);
+}
+
+export function sealBaselineFiles(targetDir, cveId, relPaths) {
+  const state = loadState(targetDir);
+  if (!state) throw new Error(`No active remediation session in ${targetDir}`);
+  const absRoot = path.resolve(targetDir);
+  const sealedSet = new Set(state.sealedBaselineFiles.map(normalizeRelPath));
+
+  for (const rel of relPaths) {
+    const norm = normalizeRelPath(rel);
+    const abs = path.resolve(absRoot, norm);
+    if (!fs.existsSync(abs)) {
+      throw new Error(`Cannot seal missing baseline file: ${norm}`);
+    }
+    sealedSet.add(norm);
+    state.sealedBaselineHashes[norm] = sha256File(abs);
+  }
+
+  state.sealedBaselineFiles = Array.from(sealedSet).sort();
+  if (cveId && state.cves[cveId]) {
+    state.cves[cveId].sealedBaselineFiles = relPaths.map(normalizeRelPath);
+  }
+  return saveState(targetDir, state);
+}
+
+export function appendAuditLog(targetDir, entry) {
+  const dir = getStateDir(targetDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const record = {
+    timestamp: new Date().toISOString(),
+    ...entry
+  };
+  fs.appendFileSync(path.join(dir, AUDIT_FILE_NAME), JSON.stringify(record) + '\n', 'utf8');
+  return record;
+}

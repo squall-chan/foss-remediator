@@ -15,7 +15,7 @@ This skill packages the **polyglot FOSS remediation workflow and zero-dependency
 2. **SemVer Minor-First + Minimum 3+ Month OSS EOL Horizon:** Always pick the latest EOL-safe (`>= 90` days remaining OSS support) minor/patch fix in the current major line first. Reject imminent-EOL branches (e.g., skip Spring Boot `4.0.x` in favor of `4.1.x`).
 3. **Context-Efficient Structural Source Map:** Index once into `.foss-remediator/repo-map.json` and query bounded dependency slices (`<= 1,500` tokens) instead of reading the entire codebase.
 4. **Test-First Confidence Before Risky Changes:** Never edit a dependency manifest before locking observable baseline behavior with characterization / Golden Master / wire-contract tests (`>= 80%` confidence readiness).
-5. **Architect & Principal Engineer Transparency:** Every report must clearly explain **Structural vs. Diff Blast Radius**, **concrete Execution Code Paths (`Entry Point -> Hops -> Sink @ file:line`) & Why**, **FMEA**, **Testing Principles & Traceability**, and **Residual Blind Spots**.
+5. **Architecture & Engineering Transparency:** Every report must clearly explain **Structural vs. Diff Blast Radius**, **concrete Execution Code Paths (`Entry Point -> Hops -> Sink @ file:line`) & Why**, **FMEA**, **Confidence Dimensions & Score Formula**, **Testing Principles & Traceability**, and **Residual Blind Spots**.
 
 ## Standard 6-Phase Remediation Workflow
 

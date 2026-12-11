@@ -282,7 +282,7 @@ export function generateNoFixProposal({
         `### Option ${o.rank}: ${o.title}\n- **Effort:** ${o.effort} | **Regression Risk:** ${o.regressionRisk}\n- **Action:** ${o.description}\n- **HKMA Governance:** ${o.hkmaCompliance}\n`
     ),
     '## Required Human Sign-Off',
-    '- [ ] Principal Engineer / App Architect approves selected Option ID',
+    '- [ ] Application Architect / Tech Lead approves selected Option ID',
     '- [ ] AppSec / InfoSec validates compensating controls or SBOM clearance target',
     '- [ ] Generate wire-contract & removal-proof confidence tests via `foss_test_gen` before executing Option 1/2',
     '- [ ] To authorize execution of Option 1/2 in OpenCode, record `humanApprovedPlan: true` via `foss_state`',

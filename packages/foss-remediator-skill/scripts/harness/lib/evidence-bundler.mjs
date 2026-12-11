@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getStateDir, loadState } from './state-machine.mjs';
 import {
+  CONFIDENCE_DIMENSION_GUIDE,
   buildTestConfidenceNarrative,
   renderArchitecturalImpactMarkdown,
   renderTestConfidenceMarkdown
@@ -108,7 +109,7 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
       ? Object.entries(payload.oracles).map(([k, v]) => `- **${k}:** ${typeof v === 'object' ? JSON.stringify(v) : v}`)
       : ['- N/A (Track A OpenVEX or Track E Proposal)']),
     '',
-    '## Architect & Principal Engineer Summary',
+    '## Engineering & Architecture Summary',
     payload.summary || 'Completed under minimal-impact policy with zero architectural refactoring.',
     ''
   ].join('\n');
@@ -181,7 +182,7 @@ export function writeSessionSummary(repoDir, cveResults) {
 }
 
 /**
- * Generates a consolidated Architect & Principal Engineer Human Review Report
+ * Generates a consolidated Architecture & Engineering Human Review Report
  * (.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md) combining every CVE's
  * blast radius, execution code paths, FMEA, generated test cases, testing principles,
  * confidence scores, guardrail audit log summary, and HITL sign-off gates.
@@ -239,9 +240,9 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
       `| \`${cve.cveId}\` | \`${cve.packageKey || '-'}\` | \`${cve.installedVersion || '-'} -> ${cve.targetVersion || 'N/A'}\` | \`${cve.track || '-'}\` | ${riskCell} | **${cve.phase || '-'}** | ${confCell} | ${humanAction} |`
     );
 
-    const narrative =
-      testPlan?.confidenceNarrative ||
-      (testPlan ? buildTestConfidenceNarrative({ plan: testPlan, architecturalImpact: impact, confidence }) : null);
+    const narrative = testPlan
+      ? buildTestConfidenceNarrative({ plan: testPlan, architecturalImpact: impact, confidence })
+      : null;
 
     detailSections.push(
       [
@@ -270,7 +271,7 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
   }
 
   const reportMd = [
-    '# FOSS Vulnerability Remediation — Architect & Principal Engineer Human Review Report',
+    '# FOSS Vulnerability Remediation — Human Review Report',
     '',
     `- **Generated At:** ${new Date().toISOString()}`,
     `- **Repository:** \`${state.repoUrl || path.resolve(repoDir)}\``,
@@ -284,6 +285,13 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
     '| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :--- |',
     ...overviewRows,
     '',
+    '### How Test Confidence Is Calculated',
+    '- **Formula:** `Confidence Score (%) = round((Satisfied Required Dimensions / Total Required Dimensions) * 100)` — readiness gate passes at **`>= 80%`**.',
+    '- **Dimensions Evaluated (Track-Specific Subset):**',
+    ...Object.entries(CONFIDENCE_DIMENSION_GUIDE).map(
+      ([dim, meta]) => `  - \`${dim}\` (*${meta.label}*): ${meta.proves}`
+    ),
+    '',
     '## 2. Change-Set Diff Blast Radius (Minimal-Impact Verification)',
     blastRadius
       ? `- **Non-Test Files Modified (${blastRadius.nonTestFiles.length}/${state.policy?.maxNonTestFiles ?? 5}):** ${blastRadius.nonTestFiles.map((f) => `\`${f}\``).join(', ') || 'None'}\n- **Net Non-Test Lines Changed:** **${blastRadius.netChangedLines}** (budget \`<= ${state.policy?.maxNetLines ?? 150}\`)\n- **Sealed Baseline Violations (GR-002):** **${blastRadius.sealedViolations.length}**\n- **Test Files Added/Updated:** ${blastRadius.testFiles.map((f) => `\`${f}\``).join(', ') || 'None'}`
@@ -293,8 +301,8 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
     ...detailSections,
     '---',
     '## 4. Mandatory HKMA SPM TM-G-1 & C-RAF Human-in-the-Loop (HITL) Sign-Off',
-    '- [ ] **Principal Engineer / Application Architect:** Verified structural blast radius, concrete code paths, FMEA safeguards, and minimal-impact diff (zero unsolicited MVC refactoring).',
-    '- [ ] **QA / Engineering Lead:** Reviewed generated confidence test cases, testing principles (Characterization/Golden Master, Wire-Contract Seams, EP/BVA, Negative Security/Classpath Absence), and residual staging blind spots.',
+    '- [ ] **Application Architect / Tech Lead:** Verified structural blast radius, concrete code paths, FMEA safeguards, and minimal-impact diff (zero unsolicited MVC refactoring).',
+    '- [ ] **QA / Engineering Lead:** Reviewed generated confidence test cases, confidence dimension breakdown, testing principles, and residual staging blind spots.',
     '- [ ] **AppSec / InfoSec:** Approved OpenVEX `not_affected` attestations (Track A), verified CVE closure (Tracks B–D), and recorded Track E decision (`Option 1–5`).',
     '- [ ] **CAB / Release Manager:** Confirmed staging TLS/timeout smoke tests & canary rollout plan prior to production merge.',
     ''

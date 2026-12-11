@@ -366,6 +366,39 @@ function buildFmea({ track, finding, sinkFiles, reachingEndpoints, transitivePar
   return rows;
 }
 
+export const CONFIDENCE_DIMENSION_GUIDE = Object.freeze({
+  BOUNDARY_HAPPY_PATH: {
+    label: 'Boundary Happy-Path Parity',
+    proves: 'Affected call sites and/or UI/HTTP entry points produce identical nominal outputs before and after the dependency change.',
+    howSatisfied: 'At least one test directly exercises an affected call-site file (callSiteCoverageRatio > 0) or reaching endpoint.'
+  },
+  EDGE_AND_ERROR_CONTRACT: {
+    label: 'Edge & Error Contract',
+    proves: 'Null, blank, malformed, or upstream non-2xx error inputs preserve identical HTTP status codes and exception semantics.',
+    howSatisfied: 'Test suite asserts explicit error/boundary handling (e.g., 4xx/503, assertThrows/toThrow/rejects, blank/invalid input checks).'
+  },
+  BREAKING_API_DELTA: {
+    label: 'Breaking API Delta (Track D)',
+    proves: 'Known breaking constructor, import/export, or signature changes in the target major version are explicitly covered by regression tests.',
+    howSatisfied: 'Test suite explicitly anchors assertions to the tracked CVE ID and breaking major-version behavior.'
+  },
+  WIRE_CONTRACT_SEAM: {
+    label: 'Wire / Protocol Seam (Track E)',
+    proves: 'Outbound wire or boundary contract (method, path, payload, error status) is locked behind an offline stub/seam so swapping an EOL library requires 0 MVC refactoring.',
+    howSatisfied: 'Test suite exercises an isolated local stub/seam boundary (e.g., loopback HttpServer, mock/spy seam).'
+  },
+  EXPLOIT_OR_REMOVAL_PROOF: {
+    label: 'Exploit / Clean-Removal Proof',
+    proves: 'The CVE attack vector is blocked offline (Track C/D) or the removed EOL library is provably absent from the runtime classpath/module graph (Track B/E).',
+    howSatisfied: 'Test suite includes gated exploit regression (`FOSS_VERIFY_EXPLOITS` / `-Dfoss.verify.exploits=true`) or removal proof (`ClassNotFoundException` / `FOSS_VERIFY_REMOVED`).'
+  },
+  FRAMEWORK_BOOTSTRAP: {
+    label: 'Framework Bootstrap & Wiring',
+    proves: 'Full application context or root UI tree boots cleanly with zero transitive linkage (`NoSuchMethodError`) or module resolution failures.',
+    howSatisfied: 'Test suite boots the application framework (`@SpringBootTest`, `render(<App />)`, etc.).'
+  }
+});
+
 /**
  * Industry-grounded Testing Principles & Confidence Justification for Major Upgrades & EOL Removals.
  */
@@ -442,21 +475,53 @@ export function buildTestConfidenceNarrative({ plan, architecturalImpact, confid
     '**Dynamic Reflection / Unmapped Batch Jobs:** If the app loads classes dynamically via external DB/config strings outside the repository, validate via staging smoke tests and canary rollout before 100% traffic cutover.'
   ];
 
+  const requiredDims = Array.from(new Set((plan.testCases || []).map((tc) => tc.dimension)));
+  const dimensionBreakdown = requiredDims.map((dim) => {
+    const meta = CONFIDENCE_DIMENSION_GUIDE[dim] || {
+      label: dim,
+      proves: 'Verifies target behavioral invariant.',
+      howSatisfied: 'Covered by generated test assertions.'
+    };
+    const evalRow = confidence?.dimensionResults?.find((d) => d.dimension === dim);
+    return {
+      dimension: dim,
+      label: meta.label,
+      proves: meta.proves,
+      howSatisfied: meta.howSatisfied,
+      status: evalRow ? (evalRow.satisfied ? 'PASS' : 'GAP') : 'PLANNED'
+    };
+  });
+
+  const satisfiedCount = confidence?.dimensionResults
+    ? confidence.dimensionResults.filter((d) => d.satisfied).length
+    : null;
+
   return {
     principles,
     traceability,
+    dimensionBreakdown,
+    confidenceFormula: {
+      equation: 'Confidence Score (%) = round((Satisfied Required Dimensions / Total Required Dimensions) * 100)',
+      threshold: confidence?.threshold ?? 80,
+      requiredDimensionCount: requiredDims.length,
+      satisfiedDimensionCount: satisfiedCount,
+      score: confidence?.confidenceScore ?? null,
+      ready: confidence?.ready ?? null,
+      callSiteCoverageRatio: confidence?.callSiteCoverageRatio ?? plan.baselineCoverageRatio ?? null,
+      missingDimensions: confidence?.missingDimensions || []
+    },
     confidenceArguments,
     residualBlindSpots,
     confidenceSummary: confidence
-      ? `Confidence Score: **${confidence.confidenceScore}%** (threshold: ${confidence.threshold}%, ready: \`${confidence.ready}\`, call-site coverage: ${Math.round((confidence.callSiteCoverageRatio || 0) * 100)}%)`
-      : 'Run `foss_test_gen` (`action: "confidence"`) after writing tests to verify readiness >= 80% before sealing baseline.'
+      ? `Confidence Score: **${confidence.confidenceScore}%** (${satisfiedCount}/${requiredDims.length} required dimensions satisfied; threshold: ${confidence.threshold}%; ready: \`${confidence.ready}\`; call-site coverage: ${Math.round((confidence.callSiteCoverageRatio || 0) * 100)}%)`
+      : `Threshold: **>= 80%** across **${requiredDims.length}** required dimensions. Run \`foss_test_gen\` (\`action: "confidence"\`) after writing tests to compute the live score before sealing baseline.`
   };
 }
 
 export function renderArchitecturalImpactMarkdown(impact) {
   if (!impact) return [];
   return [
-    '## Architectural Blast Radius & Why (Principal Engineer Assessment)',
+    '## Architectural Blast Radius & Why',
     `- **Reachability Status:** \`${impact.reachabilityStatus}\``,
     `- **Structural Blast Score:** **${impact.structuralBlastScore}** → Risk Tier: **${impact.riskTier}** *(Formula: \`4×DirectCallers + 1×TransitiveCallers + 2×Endpoints + 2×CoConsumers + SinkBase\`)*`,
     `- **Direct Sink Files:** ${impact.sinkFiles.length} (${impact.sinkFiles.map((f) => `\`${shortName(f)}\``).join(', ') || 'None'})`,
@@ -495,14 +560,29 @@ export function renderArchitecturalImpactMarkdown(impact) {
 
 export function renderTestConfidenceMarkdown(narrative) {
   if (!narrative) return [];
+  const f = narrative.confidenceFormula;
   return [
     '## Engineering & Testing Principles (Industry Grounding)',
     ...narrative.principles.map(
       (p, i) => `${i + 1}. **${p.name}** *(${p.reference})*\n   - **Why Applied Here:** ${p.whyApplied}`
     ),
     '',
+    '## Confidence Dimensions & Score Calculation',
+    `- **Formula:** \`${f?.equation || 'Confidence Score (%) = round((Satisfied Required Dimensions / Total Required Dimensions) * 100)'}\``,
+    `- **Readiness Gate:** \`READY\` when **Confidence Score >= ${f?.threshold ?? 80}%** (each required dimension carries equal weight; missing dimensions are flagged explicitly as \`GAP\`).`,
+    `- **Call-Site Coverage Ratio:** \`Covered Affected Call-Site Files / Total Affected Call-Site Files\` (measured statically via \`.foss-remediator/repo-map.json\`).`,
+    `- **Current Evaluation:** ${narrative.confidenceSummary}`,
+    ...(f?.missingDimensions?.length
+      ? [`- **Open Dimension Gaps:** ${f.missingDimensions.map((d) => `\`${d}\``).join(', ')} — review whether an additional test assertion should be added before merge.`]
+      : []),
+    '',
+    '| Dimension | Status | What It Proves | How It Is Satisfied |',
+    '| :--- | :---: | :--- | :--- |',
+    ...(narrative.dimensionBreakdown || []).map(
+      (d) => `| \`${d.dimension}\` (${d.label}) | **${d.status}** | ${d.proves} | ${d.howSatisfied} |`
+    ),
+    '',
     '## Why These Test Cases Provide Sufficient Confidence',
-    `- **Readiness Status:** ${narrative.confidenceSummary}`,
     ...narrative.confidenceArguments.map((arg) => `- ${arg}`),
     '',
     '### Traceability Matrix (Code Path → Principle → Test Case → Oracle)',

@@ -76,7 +76,10 @@ test('build-packages produces standalone agentskills.io Skill and global OpenCod
   );
   assert.ok(fs.existsSync(reviewOut.reportPath), 'HUMAN_REVIEW_REPORT.md must be written');
   const reviewMd = fs.readFileSync(reviewOut.reportPath, 'utf8');
-  assert.match(reviewMd, /Architect & Principal Engineer Human Review Report/);
+  assert.match(reviewMd, /FOSS Vulnerability Remediation — Human Review Report/);
+  assert.ok(!/Principal Engineer/i.test(reviewMd), 'generated reports must not contain Principal Engineer wording');
+  assert.match(reviewMd, /How Test Confidence Is Calculated/);
+  assert.match(reviewMd, /Confidence Dimensions & Score Calculation/);
   assert.match(reviewMd, /CVE-2014-3577/);
   assert.match(reviewMd, /Michael Feathers/);
 

@@ -74,6 +74,10 @@ test('Track D impact report & test generation plan explain blast radius, concret
   assert.ok(plan.testingPrinciples?.length >= 5, 'test plan JSON must include industry testing principles');
   assert.match(planMd, /Blast Radius & Code Paths Under Test/i);
   assert.match(planMd, /Engineering & Testing Principles/i);
+  assert.match(planMd, /Confidence Dimensions & Score Calculation/i);
+  assert.match(planMd, /Satisfied Required Dimensions \/ Total Required Dimensions/i);
+  assert.ok(!/Principal Engineer/i.test(impactMd), 'impact report must not contain Principal Engineer wording');
+  assert.ok(!/Principal Engineer/i.test(planMd), 'test plan must not contain Principal Engineer wording');
   assert.match(planMd, /Michael Feathers/i);
   assert.match(planMd, /Equivalence Partitioning/i);
   assert.match(planMd, /Risk-Based Testing/i);

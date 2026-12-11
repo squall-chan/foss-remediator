@@ -1,0 +1,206 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { detectAdapter } from './lib/adapter-loader.mjs';
+import { parseCiCsvFile, groupByRepo } from './lib/csv-intake.mjs';
+import { acquireRepo } from './lib/repo-manager.mjs';
+import { buildRepoMap, queryDependencySlice } from './lib/repo-map.mjs';
+import { classifyTrack, normalizeScaInput } from './lib/sca-normalizer.mjs';
+import { analyzeMajorUpgradeImpact, generateNoFixProposal } from './lib/impact-analyzer.mjs';
+import { createOpenVexDocument, writeOpenVexFile } from './lib/openvex.mjs';
+import { diffGoldenMaster } from './lib/golden-master.mjs';
+import {
+  PHASES,
+  TRACKS,
+  getStateDir,
+  initSession,
+  loadState,
+  registerCve,
+  transitionPhase
+} from './lib/state-machine.mjs';
+
+function parseArgs(argv) {
+  const [cmd, ...rest] = argv;
+  const opts = {};
+  const positional = [];
+  for (let i = 0; i < rest.length; i++) {
+    const tok = rest[i];
+    if (tok.startsWith('--')) {
+      const k = tok.slice(2);
+      const next = rest[i + 1];
+      if (!next || next.startsWith('--')) opts[k] = true;
+      else {
+        opts[k] = next;
+        i++;
+      }
+    } else {
+      positional.push(tok);
+    }
+  }
+  return { cmd, opts, positional };
+}
+
+function printJson(obj) {
+  process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
+}
+
+async function main() {
+  const { cmd, opts, positional } = parseArgs(process.argv.slice(2));
+  if (!cmd || cmd === '--help' || cmd === 'help') {
+    console.log(`FOSS Remediator Polyglot CLI
+
+Usage:
+  node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
+  node harness/cli.mjs repo-map --target <repoDir> [--cve <CVE-ID>] [--max-tokens 1500]
+  node harness/cli.mjs triage --target <repoDir> [--sca <sca-report.json>] [--csv <report.csv>] [--min-eol-months 3]
+  node harness/cli.mjs impact --target <repoDir> --cve <CVE-ID>
+  node harness/cli.mjs vex --target <repoDir> --cve <CVE-ID> --purl <purl> --impact "<reason>"
+  node harness/cli.mjs diff-golden --baseline <base.json> --candidate <cand.json>
+  node harness/cli.mjs status --target <repoDir>
+`);
+    return;
+  }
+
+  if (cmd === 'batch-intake') {
+    const csvPath = opts.csv || positional[0];
+    if (!csvPath) throw new Error('--csv <path> is required');
+    const repoMap = opts['repo-map'] ? JSON.parse(fs.readFileSync(opts['repo-map'], 'utf8')) : {};
+    const workRoot = opts['work-root'] || path.resolve('.foss-remediator/workspaces');
+    const runId = opts['run-id'] || new Date().toISOString().slice(0, 10);
+    const { rows, warnings } = parseCiCsvFile(csvPath);
+    const grouped = groupByRepo(rows);
+    const acquired = [];
+    for (const [repoUrl, repoRows] of grouped.entries()) {
+      const res = acquireRepo(repoUrl, { workRoot, repoMap, runId });
+      acquired.push({ ...res, cves: repoRows.map((r) => r.cveId) });
+    }
+    printJson({ runId, totalRows: rows.length, warnings, repositories: acquired });
+    return;
+  }
+
+  if (cmd === 'repo-map') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    const det = await detectAdapter(target);
+    const map = buildRepoMap(target, { ecosystem: det.ecosystem });
+    if (opts.cve) {
+      const enriched = normalizeScaInput([{ cveId: opts.cve }], { format: 'csv' })[0];
+      const slice = queryDependencySlice(map, {
+        repoDir: target,
+        importPrefixes: enriched.importPrefixes,
+        symbolPatterns: enriched.vulnerableSymbols,
+        maxTokens: Number(opts['max-tokens'] || 1500)
+      });
+      printJson({ ecosystem: det.ecosystem, summary: map.summary, slice });
+    } else {
+      printJson({ ecosystem: det.ecosystem, summary: map.summary, cachedAt: path.join(getStateDir(target), 'repo-map.json') });
+    }
+    return;
+  }
+
+  if (cmd === 'triage') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    const det = await detectAdapter(target);
+    const repoMap = buildRepoMap(target, { ecosystem: det.ecosystem });
+    const inv = await det.adapter.inventory(target, { skipMavenExec: Boolean(opts['skip-maven']) });
+    const minEolMonths = Number(opts['min-eol-months'] || 3);
+    const referenceDate = opts['ref-date'] || new Date().toISOString().slice(0, 10);
+
+    let rawInput;
+    let format = 'auto';
+    if (opts.csv) {
+      rawInput = parseCiCsvFile(opts.csv).rows;
+      format = 'csv';
+    } else {
+      const scaPath = opts.sca || path.join(target, 'sca-report.json');
+      rawInput = JSON.parse(fs.readFileSync(scaPath, 'utf8'));
+    }
+
+    initSession(target, { ecosystem: det.ecosystem, policy: { minEolMonths } });
+    const findings = normalizeScaInput(rawInput, { format, repoInventory: inv });
+    const triaged = [];
+
+    for (const f of findings) {
+      const reach = await det.adapter.reachability(target, f, { coConsumers: inv.coConsumers });
+      const route = classifyTrack(f, reach, { referenceDate, minEolMonths });
+      registerCve(target, {
+        cveId: f.cveId,
+        packageKey: f.packageKey,
+        installedVersion: f.installedVersion,
+        targetVersion: route.targetVersion,
+        track: route.track,
+        tier: route.tier,
+        reachability: reach.status,
+        rejectedImminentEol: route.rejectedImminentEol
+      });
+      transitionPhase(target, f.cveId, PHASES.TRIAGED);
+      triaged.push({
+        cveId: f.cveId,
+        packageKey: f.packageKey,
+        installedVersion: f.installedVersion,
+        priorityScore: f.priorityScore,
+        reachability: reach.status,
+        ...route
+      });
+    }
+
+    printJson({ ecosystem: det.ecosystem, repoSummary: repoMap.summary, triaged });
+    return;
+  }
+
+  if (cmd === 'impact') {
+    const target = path.resolve(opts.target || '.');
+    const cveId = String(opts.cve || '').toUpperCase();
+    if (!cveId) throw new Error('--cve <CVE-ID> is required');
+    const det = await detectAdapter(target);
+    const repoMap = buildRepoMap(target, { ecosystem: det.ecosystem });
+    const inv = await det.adapter.inventory(target, { skipMavenExec: true });
+    const finding = normalizeScaInput([{ cveId }], { format: 'csv', repoInventory: inv })[0];
+    const reach = await det.adapter.reachability(target, finding, { coConsumers: inv.coConsumers });
+    const route = classifyTrack(finding, reach, { minEolMonths: 3 });
+    finding.targetVersion = route.targetVersion;
+
+    if (route.track === TRACKS.NO_FIX_REMEDIATION_PLAN) {
+      const prop = generateNoFixProposal({ repoDir: target, repoMap, finding, reachability: reach });
+      printJson({ mode: 'NO_FIX_PROPOSAL', markdownPath: prop.markdownPath, jsonPath: prop.jsonPath, recommendedOption: prop.recommendedOption });
+    } else {
+      const imp = analyzeMajorUpgradeImpact({ repoDir: target, repoMap, finding, reachability: reach });
+      printJson({ mode: 'MAJOR_IMPACT_DEEP_DIVE', ...imp });
+    }
+    return;
+  }
+
+  if (cmd === 'vex') {
+    const target = path.resolve(opts.target || '.');
+    const doc = createOpenVexDocument({
+      productPurl: opts.purl,
+      cveId: opts.cve,
+      status: opts.status || 'not_affected',
+      justification: opts.justification || 'vulnerable_code_not_in_execute_path',
+      impactStatement: opts.impact || 'Vulnerable symbol is unreachable from application entry points.'
+    });
+    const outPath = path.join(getStateDir(target), 'evidence', String(opts.cve).toUpperCase(), `${opts.cve}.openvex.json`);
+    writeOpenVexFile(outPath, doc);
+    printJson({ written: outPath, valid: true });
+    return;
+  }
+
+  if (cmd === 'diff-golden') {
+    const diff = diffGoldenMaster(opts.baseline, opts.candidate);
+    printJson(diff);
+    if (!diff.matched) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'status') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    printJson(loadState(target) || { active: false, target });
+    return;
+  }
+
+  throw new Error(`Unknown command: ${cmd}`);
+}
+
+main().catch((err) => {
+  console.error(`[foss-remediator] ERROR: ${err.message}`);
+  process.exit(1);
+});

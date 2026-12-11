@@ -1,0 +1,24 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugin": [
+    "./.opencode/plugins/foss-guardrail.ts"
+  ],
+  "instructions": [
+    ".opencode/skills/foss-remediation-workflow/SKILL.md"
+  ],
+  "default_agent": "foss-orchestrator",
+  "permission": {
+    "bash": {
+      "*": "ask",
+      "node harness/*": "allow",
+      "npm test": "allow",
+      "git status*": "allow",
+      "git diff*": "allow",
+      "git log*": "allow",
+      "* -DskipTests*": "deny",
+      "* -Dmaven.test.skip*": "deny",
+      "* --no-verify*": "deny",
+      "*git push --force*": "deny"
+    }
+  }
+}

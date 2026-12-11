@@ -1,0 +1,10 @@
+{
+  "name": "foss-remediator-opencode-extensions",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@opencode-ai/plugin": "^1.0.0",
+    "zod": "^3.23.8"
+  }
+}

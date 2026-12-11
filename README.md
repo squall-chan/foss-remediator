@@ -1,5 +1,7 @@
 # Polyglot Minimal-Impact FOSS Vulnerability Remediator
 
+**Author:** Squall Chen
+
 A banking-grade, **zero-code polyglot** FOSS vulnerability remediation framework, **portable Agent Skill (`agentskills.io`)**, and **global OpenCode v2 Guardrail Plugin (`@hkbank/opencode-foss-guardrail`)**. Built for regulated enterprise teams (HKMA SPM **TM-G-1** / **C-RAF**, OWASP A03, NIST SSDF) who need to remediate CVEs in low-test, naive-MVC applications **with minimal impact, high test confidence, zero big-bang refactoring, and zero files copied into target application repos**.
 
 ---

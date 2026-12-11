@@ -1,0 +1,35 @@
+{
+  "schemaVersion": "1.0.0",
+  "scenarios": [
+    {
+      "name": "quote-hkd-to-usd-default",
+      "method": "POST",
+      "path": "/api/v1/remittances/quote",
+      "body": { "customerName": "Alice Chan", "targetCurrency": "USD", "amountHkd": 10000 }
+    },
+    {
+      "name": "quote-hkd-to-cny-min-fee",
+      "method": "POST",
+      "path": "/api/v1/remittances/quote",
+      "body": { "customerName": "Bob Wong", "targetCurrency": "CNY", "amountHkd": 5000 }
+    },
+    {
+      "name": "parse-custom-fx-rule-yaml",
+      "method": "POST",
+      "path": "/api/v1/fx-rules/parse",
+      "body": { "yaml": "corridor: HKD-SGD\nfxRate: 0.1725\nfeePercent: 0.0040\nminFeeHkd: 40.00\n" }
+    },
+    {
+      "name": "parse-invalid-blank-yaml-returns-400",
+      "method": "POST",
+      "path": "/api/v1/fx-rules/parse",
+      "body": { "yaml": "   " }
+    },
+    {
+      "name": "create-and-fetch-remittance-order",
+      "method": "POST",
+      "path": "/api/v1/remittances",
+      "body": { "customerName": "Carol Lam", "targetCurrency": "GBP", "amountHkd": 20000, "attachmentBytes": 4096 }
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+set -eu
+MVN_VER="3.9.9"
+MVN_BASE="${HOME}/.m2/wrapper/dists/apache-maven-${MVN_VER}-bin"
+MVN_HOME="${MVN_BASE}/apache-maven-${MVN_VER}"
+MVN_ZIP="${HOME}/.m2/wrapper/dists/apache-maven-${MVN_VER}-bin.zip"
+MVN_URL="https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${MVN_VER}/apache-maven-${MVN_VER}-bin.zip"
+
+if [ ! -x "${MVN_HOME}/bin/mvn" ]; then
+  echo "[mvnw] Bootstrapping Apache Maven ${MVN_VER} into ${MVN_HOME} ..."
+  mkdir -p "${MVN_BASE}"
+  curl -fsSL "${MVN_URL}" -o "${MVN_ZIP}"
+  unzip -q -o "${MVN_ZIP}" -d "${MVN_BASE}"
+fi
+
+exec "${MVN_HOME}/bin/mvn" "$@"

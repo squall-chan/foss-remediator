@@ -1,0 +1,6 @@
+github_url,cve_id,app_name,severity,scanner,sla_due_date
+https://github.hkbank.internal/payments/hk-remittance-service,CVE-2022-42889,hk-remittance-service,CRITICAL,CI-SAST-SCA,2026-12-14
+https://github.hkbank.internal/payments/hk-remittance-service,CVE-2022-1471,hk-remittance-service,CRITICAL,CI-SAST-SCA,2026-12-14
+https://github.hkbank.internal/payments/hk-remittance-service,CVE-2015-7501,hk-remittance-service,CRITICAL,CI-SAST-SCA,2026-12-14
+https://github.hkbank.internal/payments/hk-remittance-service,CVE-2021-29425,hk-remittance-service,MEDIUM,CI-SAST-SCA,2027-01-10
+https://github.hkbank.internal/payments/hk-remittance-service,CVE-2014-3577,hk-remittance-service,MEDIUM,CI-SAST-SCA,2027-01-10

@@ -1,0 +1,53 @@
+{
+  "schemaVersion": "1.0.0",
+  "scanner": "HKBank-CI-SCA",
+  "application": "hk-remittance-service",
+  "vulnerabilities": [
+    {
+      "id": "CVE-2022-42889",
+      "packageKey": "org.apache.commons:commons-text",
+      "installedVersion": "1.9",
+      "fixedVersions": ["1.10.0", "1.11.0", "1.12.0"],
+      "severity": "CRITICAL",
+      "cvss": 9.8,
+      "epss": 0.94
+    },
+    {
+      "id": "CVE-2022-1471",
+      "packageKey": "org.yaml:snakeyaml",
+      "installedVersion": "1.33",
+      "fixedVersions": ["2.0", "2.1", "2.2"],
+      "severity": "CRITICAL",
+      "cvss": 9.8,
+      "epss": 0.89
+    },
+    {
+      "id": "CVE-2015-7501",
+      "packageKey": "commons-collections:commons-collections",
+      "installedVersion": "3.2.1",
+      "fixedVersions": ["3.2.2"],
+      "severity": "CRITICAL",
+      "cvss": 9.8,
+      "kev": true,
+      "epss": 0.97
+    },
+    {
+      "id": "CVE-2021-29425",
+      "packageKey": "commons-io:commons-io",
+      "installedVersion": "2.6",
+      "fixedVersions": ["2.7", "2.16.1"],
+      "severity": "MEDIUM",
+      "cvss": 5.3,
+      "epss": 0.08
+    },
+    {
+      "id": "CVE-2014-3577",
+      "packageKey": "commons-httpclient:commons-httpclient",
+      "installedVersion": "3.1",
+      "fixedVersions": [],
+      "severity": "MEDIUM",
+      "cvss": 5.8,
+      "epss": 0.34
+    }
+  ]
+}

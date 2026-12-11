@@ -1,0 +1,13 @@
+{
+  "ecosystem": "python-pip",
+  "displayName": "Python (pip / poetry / uv)",
+  "manifestPatterns": ["requirements.txt", "pyproject.toml", "poetry.lock"],
+  "testPathPatterns": ["tests/**", "**/test_*.py", "**/*_test.py"],
+  "sourceExtensions": [".py"],
+  "reflectionRiskPatterns": ["importlib\\.import_module", "eval\\(", "exec\\(", "pickle\\.loads"],
+  "defaultCommands": {
+    "compile": "python -m compileall -q .",
+    "test": "pytest -q",
+    "dependencyTree": "pip list --format=json"
+  }
+}

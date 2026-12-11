@@ -1,0 +1,321 @@
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
+
+function resolveMavenExecutable(repoDir) {
+  const isWin = process.platform === 'win32';
+  const wrapper = path.join(repoDir, isWin ? 'mvnw.cmd' : 'mvnw');
+  if (fs.existsSync(wrapper)) return wrapper;
+  return isWin ? 'mvn.cmd' : 'mvn';
+}
+
+function runMaven(repoDir, args, phase = 'maven') {
+  const exe = resolveMavenExecutable(repoDir);
+  const res = spawnSync(exe, args, {
+    cwd: repoDir,
+    encoding: 'utf8',
+    shell: process.platform === 'win32' && exe.endsWith('.cmd'),
+    maxBuffer: 15 * 1024 * 1024
+  });
+  const digest = compactToolOutput({
+    logDir: path.join(getStateDir(repoDir), 'logs'),
+    phase,
+    rawStdout: res.stdout || '',
+    rawStderr: res.stderr || '',
+    exitCode: res.status ?? 1,
+    maxLines: 80
+  });
+  return {
+    ok: (res.status ?? 1) === 0,
+    exitCode: res.status ?? 1,
+    stdout: res.stdout || '',
+    stderr: res.stderr || '',
+    digest
+  };
+}
+
+function parsePomProperties(pomText) {
+  const props = {};
+  const propBlock = pomText.match(/<properties>([\s\S]*?)<\/properties>/);
+  if (propBlock) {
+    for (const m of propBlock[1].matchAll(/<([a-zA-Z0-9._-]+)>([^<]+)<\/\1>/g)) {
+      props[m[1]] = m[2].trim();
+    }
+  }
+  return props;
+}
+
+function resolveProp(val, props) {
+  if (!val) return val;
+  return val.replace(/\$\{([^}]+)\}/g, (_, k) => props[k] || `\${${k}}`);
+}
+
+function parsePomDependencies(pomText) {
+  const props = parsePomProperties(pomText);
+  const deps = [];
+  const depsSection = pomText.replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/g, '');
+  for (const m of depsSection.matchAll(/<dependency>([\s\S]*?)<\/dependency>/g)) {
+    const block = m[1];
+    const groupId = block.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
+    const artifactId = block.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
+    const rawVersion = block.match(/<version>([^<]+)<\/version>/)?.[1]?.trim() || 'managed';
+    const scope = block.match(/<scope>([^<]+)<\/scope>/)?.[1]?.trim() || 'compile';
+    if (!groupId || !artifactId) continue;
+    const version = resolveProp(rawVersion, props);
+    deps.push({
+      group: groupId,
+      name: artifactId,
+      version,
+      rawVersion,
+      scope,
+      direct: true,
+      purl: `pkg:maven/${groupId}/${artifactId}@${version}`
+    });
+  }
+  return { props, deps };
+}
+
+function collectJavaFiles(dir, acc = []) {
+  if (!fs.existsSync(dir)) return acc;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectJavaFiles(full, acc);
+    } else if (entry.isFile() && /\.(java|kt|properties|yml|yaml|xml)$/i.test(entry.name)) {
+      acc.push(full);
+    }
+  }
+  return acc;
+}
+
+export async function detect(repoDir) {
+  const pomPath = path.join(repoDir, 'pom.xml');
+  if (fs.existsSync(pomPath)) {
+    return {
+      matched: true,
+      confidence: 1.0,
+      buildTool: fs.existsSync(path.join(repoDir, 'mvnw')) || fs.existsSync(path.join(repoDir, 'mvnw.cmd')) ? 'mvnw' : 'maven',
+      manifests: ['pom.xml']
+    };
+  }
+  return { matched: false, confidence: 0, buildTool: null, manifests: [] };
+}
+
+export async function inventory(repoDir, { skipMavenExec = false } = {}) {
+  const pomPath = path.join(repoDir, 'pom.xml');
+  const pomText = fs.readFileSync(pomPath, 'utf8');
+  const { deps } = parsePomDependencies(pomText);
+  const byKey = new Map(deps.map((d) => [`${d.group}:${d.name}`, d]));
+  const coConsumers = {};
+  let resolutionSource = 'pom-static';
+
+  if (!skipMavenExec) {
+    const tree = runMaven(repoDir, ['-B', 'dependency:tree', '-DoutputType=text'], 'inventory-tree');
+    if (tree.ok) {
+      resolutionSource = 'maven-dependency-tree';
+      const stack = [];
+      for (const line of tree.stdout.split(/\r?\n/)) {
+        const clean = line.replace(/^\[INFO\]\s*/, '');
+        const match = clean.match(/^([|+\\\s-]*?)([a-zA-Z0-9._-]+):([a-zA-Z0-9._-]+):[a-zA-Z0-9._-]+:([^:\s]+)(?::([a-z]+))?/);
+        if (!match) continue;
+        const depth = Math.floor(match[1].length / 3);
+        const [, , group, name, version, scope = 'compile'] = match;
+        const key = `${group}:${name}`;
+        stack[depth] = key;
+        stack.length = depth + 1;
+        if (depth > 1 && stack[depth - 1]) {
+          if (!coConsumers[key]) coConsumers[key] = new Set();
+          coConsumers[key].add(stack[depth - 1]);
+        }
+        if (!byKey.has(key)) {
+          byKey.set(key, {
+            group,
+            name,
+            version,
+            scope,
+            direct: depth <= 1,
+            purl: `pkg:maven/${group}/${name}@${version}`
+          });
+        } else if (byKey.get(key).version === 'managed') {
+          byKey.get(key).version = version;
+          byKey.get(key).purl = `pkg:maven/${group}/${name}@${version}`;
+        }
+      }
+    }
+  }
+
+  const coConsumerLists = Object.fromEntries(
+    Object.entries(coConsumers).map(([k, set]) => [k, Array.from(set)])
+  );
+
+  return {
+    format: 'cyclonedx-1.5',
+    resolutionSource,
+    components: Array.from(byKey.values()),
+    coConsumers: coConsumerLists
+  };
+}
+
+export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
+  const mainRoot = path.join(repoDir, 'src', 'main');
+  const files = collectJavaFiles(mainRoot);
+  const importPrefixes = finding.importPrefixes || [];
+  const symbolRegexes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
+  const reflectionRegexes = (finding.reflectionSinks || []).map((s) => new RegExp(s));
+
+  const evidence = [];
+  let packageReferenceCount = 0;
+  let symbolMatchCount = 0;
+  let reflectionHitCount = 0;
+
+  for (const absFile of files) {
+    const rel = normalizeRelPath(path.relative(repoDir, absFile));
+    const lines = fs.readFileSync(absFile, 'utf8').split(/\r?\n/);
+    let fileImportsPackage = false;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (importPrefixes.some((p) => line.includes(p))) {
+        fileImportsPackage = true;
+        packageReferenceCount++;
+        evidence.push({ file: rel, line: i + 1, snippet: line.trim(), kind: 'import-or-ref' });
+      }
+      if (reflectionRegexes.some((re) => re.test(line))) {
+        reflectionHitCount++;
+        evidence.push({ file: rel, line: i + 1, snippet: line.trim(), kind: 'reflection-or-config-sink' });
+      }
+    }
+
+    if (fileImportsPackage && symbolRegexes.length > 0) {
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (symbolRegexes.some((re) => re.test(line))) {
+          symbolMatchCount++;
+          evidence.push({ file: rel, line: i + 1, snippet: line.trim(), kind: 'vulnerable-symbol' });
+        }
+      }
+    }
+  }
+
+  const transitiveParents = coConsumers[finding.packageKey] || [];
+  const transitiveDependents = transitiveParents.length;
+
+  let status;
+  let confidence;
+  if (symbolMatchCount > 0) {
+    status = 'REACHABLE';
+    confidence = 0.95;
+  } else if (reflectionHitCount > 0) {
+    status = 'POTENTIALLY_REACHABLE';
+    confidence = 0.7;
+  } else if (packageReferenceCount > 0 && symbolRegexes.length === 0) {
+    // Fail-safe conservatism: referenced package with unknown vulnerable symbol cannot be called UNREACHABLE
+    status = 'POTENTIALLY_REACHABLE';
+    confidence = 0.6;
+  } else if (packageReferenceCount === 0 && transitiveDependents > 0 && symbolRegexes.length === 0) {
+    status = 'POTENTIALLY_REACHABLE';
+    confidence = 0.55;
+  } else {
+    status = 'UNREACHABLE';
+    confidence = packageReferenceCount === 0 ? 0.92 : 0.88;
+  }
+
+  return {
+    status,
+    confidence,
+    packageReferenceCount,
+    symbolMatchCount,
+    reflectionHitCount,
+    transitiveDependents,
+    transitiveParents,
+    evidence
+  };
+}
+
+export async function characterize(repoDir, { testClass = null } = {}) {
+  const args = ['-B', 'test'];
+  if (testClass) args.push(`-Dtest=${testClass}`);
+  const run = runMaven(repoDir, args, 'characterize');
+  return {
+    passed: run.ok,
+    exitCode: run.exitCode,
+    digest: run.digest
+  };
+}
+
+/**
+ * Deterministic manifest-only remediation for Maven pom.xml (Tier 1 removal & Tier 2 version/property bump).
+ * Tier 3/4 source-code patches are executed by @foss-remediator under guardrail plugin control.
+ */
+export async function remediate(repoDir, plan) {
+  const pomPath = path.join(repoDir, 'pom.xml');
+  let pom = fs.readFileSync(pomPath, 'utf8');
+  const [groupId, artifactId] = String(plan.packageKey || '').split(':');
+  if (!groupId || !artifactId) {
+    throw new Error(`Invalid Maven packageKey: ${plan.packageKey}`);
+  }
+
+  if (plan.action === 'REMOVE_DEPENDENCY') {
+    const depRe = new RegExp(
+      `\\s*<dependency>\\s*<groupId>${groupId.replace(/\./g, '\\.')}</groupId>\\s*<artifactId>${artifactId.replace(/\./g, '\\.')}</artifactId>[\\s\\S]*?</dependency>`,
+      'm'
+    );
+    if (!depRe.test(pom)) {
+      return { applied: false, tier: 1, changedFiles: [], summary: `Dependency ${plan.packageKey} not found in pom.xml` };
+    }
+    pom = pom.replace(depRe, '');
+    fs.writeFileSync(pomPath, pom, 'utf8');
+    return {
+      applied: true,
+      tier: 1,
+      changedFiles: ['pom.xml'],
+      summary: `Removed unused dependency ${plan.packageKey} from pom.xml`
+    };
+  }
+
+  if (plan.action === 'UPDATE_VERSION' && plan.targetVersion) {
+    const depRe = new RegExp(
+      `(<dependency>\\s*<groupId>${groupId.replace(/\./g, '\\.')}</groupId>\\s*<artifactId>${artifactId.replace(/\./g, '\\.')}</artifactId>\\s*<version>)([^<]+)(</version>[\\s\\S]*?</dependency>)`,
+      'm'
+    );
+    const match = pom.match(depRe);
+    if (!match) {
+      return { applied: false, tier: 2, changedFiles: [], summary: `Versioned dependency ${plan.packageKey} not found in pom.xml` };
+    }
+    const currentExpr = match[2].trim();
+    const propMatch = currentExpr.match(/^\$\{([^}]+)\}$/);
+    if (propMatch) {
+      const propName = propMatch[1];
+      const propRe = new RegExp(`(<${propName.replace(/\./g, '\\.')}>)([^<]+)(</${propName.replace(/\./g, '\\.')}>)`);
+      pom = pom.replace(propRe, `$1${plan.targetVersion}$3`);
+    } else {
+      pom = pom.replace(depRe, `$1${plan.targetVersion}$3`);
+    }
+    fs.writeFileSync(pomPath, pom, 'utf8');
+    return {
+      applied: true,
+      tier: 2,
+      changedFiles: ['pom.xml'],
+      summary: `Updated ${plan.packageKey} to ${plan.targetVersion} in pom.xml`
+    };
+  }
+
+  return { applied: false, tier: null, changedFiles: [], summary: `Unsupported manifest action: ${plan.action}` };
+}
+
+export async function verify(repoDir, { verifyExploits = true } = {}) {
+  const args = ['-B', 'test'];
+  if (verifyExploits) {
+    args.push('-Dfoss.verify.exploits=true');
+  }
+  const run = runMaven(repoDir, args, 'verify');
+  return {
+    compiled: run.ok,
+    testsPassed: run.ok,
+    exploitBlocked: run.ok && verifyExploits,
+    exitCode: run.exitCode,
+    digest: run.digest
+  };
+}

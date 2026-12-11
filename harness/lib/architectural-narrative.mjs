@@ -232,8 +232,12 @@ export function computeArchitecturalImpact({
   // Architect & Engineer "Why" narrative
   const blastRadiusWhy = [];
   if (reachabilityStatus === 'UNREACHABLE' && sinkFiles.length === 0) {
+    const dispositionNote =
+      track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+        ? `Because zero production files or transitive consumers reference \`${finding.packageKey}\`, removing the dead dependency from the manifest has minimal operational blast radius.`
+        : `Because no execution path reaches the vulnerable code, the operational blast radius is **contained (0 production edits)** and an OpenVEX \`not_affected\` attestation avoids unnecessary dependency churn.`;
     blastRadiusWhy.push(
-      `Zero production source files invoke the vulnerable symbol(s) of \`${finding.packageKey}\`. Because no execution path reaches the vulnerable code, the operational blast radius is **contained (0 production edits)** and an OpenVEX \`not_affected\` attestation avoids unnecessary dependency churn.`
+      `Zero production source files invoke the vulnerable symbol(s) of \`${finding.packageKey}\`. ${dispositionNote}`
     );
   } else {
     blastRadiusWhy.push(
@@ -312,37 +316,37 @@ function buildFmea({ track, finding, sinkFiles, reachingEndpoints, transitivePar
       failureMode: 'Incomplete Security Fix (Unsafe Default Retained)',
       affectedPath: epLabel,
       severity: 'Critical (Residual Vulnerability)',
-      whyItHappens: `Upgrading version alone without tightening explicit options (e.g., \`LoaderOptions\` / deny-all \`TagInspector\`) can leave gadget execution open.`,
-      safeguard: `Offline EXPLOIT_OR_REMOVAL_PROOF PoC test asserting ${finding.cveId} payload is rejected.`
+      whyItHappens: `Upgrading version alone without verifying safe parser/runtime configuration options can leave the underlying vulnerability vector exposed.`,
+      safeguard: `Offline EXPLOIT_OR_REMOVAL_PROOF PoC test asserting ${finding.cveId} payload is neutralized.`
     });
   } else if (track === TRACKS.NO_FIX_REMEDIATION_PLAN) {
     rows.push({
-      failureMode: 'Outbound Wire / Protocol Contract Drift',
+      failureMode: 'Boundary / Wire Contract Drift After Replacement',
       affectedPath: sinkLabel,
-      severity: 'High (Integration Breakage)',
-      whyItHappens: `Replacing EOL \`${pkg}\` with \`${(finding.recommendedAlternatives || ['standard library'])[0]}\` can subtly alter HTTP method, URL encoding, headers, redirects, or body decoding.`,
-      safeguard: 'WIRE_CONTRACT_SEAM test using local loopback `HttpServer` locking exact request path, method, and response parsing before & after swap.'
+      severity: 'High (Integration / Behavior Breakage)',
+      whyItHappens: `Replacing EOL \`${pkg}\` with \`${(finding.recommendedAlternatives || ['standard library'])[0]}\` can subtly alter input parsing, URL/protocol handling, edge-case return values, or headers.`,
+      safeguard: 'WIRE_CONTRACT_SEAM / boundary characterization tests locking exact input/output and protocol behavior before & after swap.'
     });
     rows.push({
-      failureMode: 'Upstream Error / Exception Mapping Regression',
+      failureMode: 'Error / Exception Mapping Regression',
       affectedPath: sinkLabel,
       severity: 'Medium-High (Caller Error Handling)',
-      whyItHappens: `Different HTTP/protocol clients handle non-2xx statuses (4xx/5xx) differently (returning response vs throwing exception), breaking upstream catch blocks.`,
-      safeguard: 'EDGE_AND_ERROR_CONTRACT test asserting identical exception type & status propagation on HTTP 503 / invalid input.'
+      whyItHappens: `Replacement libraries or native APIs may handle invalid inputs or non-2xx error states differently (returning fallback vs throwing), breaking upstream callers.`,
+      safeguard: 'EDGE_AND_ERROR_CONTRACT test asserting identical error/exception/status behavior on invalid or failure inputs.'
     });
     rows.push({
-      failureMode: 'Residual EOL JAR / Module Left on Classpath',
+      failureMode: 'Residual EOL Package Left in Dependency Graph',
       affectedPath: 'Build Manifest / Transitive Graph',
       severity: 'High (Audit / SBOM Non-Compliance)',
-      whyItHappens: `Removing a direct dependency may still leave the vulnerable artifact pulled in transitively by another starter.`,
-      safeguard: 'EXPLOIT_OR_REMOVAL_PROOF (`ClassNotFoundException` / `MODULE_NOT_FOUND` under `-Dfoss.verify.removed=true`) + Oracle 4 SCA rescan.'
+      whyItHappens: `Removing a direct dependency may still leave the vulnerable artifact pulled in transitively by another package.`,
+      safeguard: 'EXPLOIT_OR_REMOVAL_PROOF (runtime absence check under removal-verify flag) + Oracle 4 SCA rescan.'
     });
   } else if (track === TRACKS.DEAD_DEPENDENCY_REMOVAL) {
     rows.push({
-      failureMode: 'Hidden Reflection / SPI / Config Instantiation',
-      affectedPath: 'ApplicationContext / Classpath',
-      severity: 'Medium (Runtime ClassNotFound)',
-      whyItHappens: 'Static analysis shows 0 imports, but XML configs, Spring SPI, or reflection could load the library dynamically at startup.',
+      failureMode: 'Hidden Dynamic Import / Reflection / Config Loading',
+      affectedPath: 'Application Bootstrap / Module Graph',
+      severity: 'Medium (Runtime Load Failure)',
+      whyItHappens: 'Static analysis shows 0 imports, but dynamic imports, reflection, or framework configs could load the package dynamically at startup.',
       safeguard: 'Full FRAMEWORK_BOOTSTRAP startup test + existing regression suite after removal.'
     });
   } else if (track === TRACKS.OPENVEX_NOT_AFFECTED) {

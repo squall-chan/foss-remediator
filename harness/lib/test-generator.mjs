@@ -641,24 +641,24 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
   for (const dim of requiredDims) {
     let satisfied = false;
     if (dim === TEST_DIMENSIONS.FRAMEWORK_BOOTSTRAP) {
-      satisfied = /@SpringBootTest|contextLoads|WebApplicationFactory|TestClient|supertest|render\s*\(|createRoot|BOOTSTRAP/i.test(combinedTestSource);
+      satisfied = /@SpringBootTest|contextLoads|WebApplicationFactory|TestClient|test_client|create_app|supertest|render\s*\(|createRoot|BOOTSTRAP/i.test(combinedTestSource);
     } else if (dim === TEST_DIMENSIONS.BOUNDARY_HAPPY_PATH) {
       satisfied =
         cov.coverageRatio > 0 ||
         (plan.reachingEndpoints || []).some((e) => {
-          const p = e.endpoint.split(/\s+/)[1]?.replace(/\{[^}]+\}/g, '');
+          const p = e.endpoint.split(/\s+/)[1]?.replace(/\{[^}]+\}|<[^>]+>/g, '');
           return p && combinedTestSource.includes(p);
         });
     } else if (dim === TEST_DIMENSIONS.EDGE_AND_ERROR_CONTRACT) {
-      satisfied = /is4xxClientError|400|503|assertThrows|toThrow|rejects|IllegalArgumentException|IOException|empty|blank|invalid|null/i.test(
+      satisfied = /is4xxClientError|400|503|assertThrows|pytest\.raises|toThrow|rejects|ValueError|IllegalArgumentException|IOException|empty|blank|invalid|null|None/i.test(
         combinedTestSource
       );
     } else if (dim === TEST_DIMENSIONS.BREAKING_API_DELTA) {
       satisfied = combinedTestSource.includes(plan.cveId);
     } else if (dim === TEST_DIMENSIONS.WIRE_CONTRACT_SEAM) {
-      satisfied = /HttpServer\.create|http\.createServer|WireMock|MockWebServer|nock|msw|responses|vi\.fn|vi\.spyOn|wire|seam|contract/i.test(combinedTestSource);
+      satisfied = /HttpServer\.create|http\.createServer|HTTPServer|WireMock|MockWebServer|nock|msw|responses|monkeypatch|unittest\.mock|vi\.fn|vi\.spyOn|wire|seam|contract/i.test(combinedTestSource);
     } else if (dim === TEST_DIMENSIONS.EXPLOIT_OR_REMOVAL_PROOF) {
-      satisfied = /foss\.verify\.exploits|foss\.verify\.removed|FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED|ClassNotFoundException|MODULE_NOT_FOUND|rejects\.toThrow/i.test(
+      satisfied = /foss\.verify\.exploits|foss\.verify\.removed|FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED|ClassNotFoundException|MODULE_NOT_FOUND|ModuleNotFoundError|rejects\.toThrow/i.test(
         combinedTestSource
       );
     }

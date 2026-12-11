@@ -97,6 +97,30 @@
       "vulnerableSymbols": ["requests\\.(get|post|put|delete|request|Session)"],
       "reflectionSinks": ["importlib"]
     },
+    "CVE-2024-34064": {
+      "packageKey": "Jinja2",
+      "importPrefixes": ["jinja2"],
+      "vulnerableSymbols": ["xmlattr", "\\|\\s*xmlattr"],
+      "reflectionSinks": []
+    },
+    "CVE-2022-29217": {
+      "packageKey": "PyJWT",
+      "importPrefixes": ["jwt"],
+      "vulnerableSymbols": ["jwt\\.decode\\s*\\(", "PyJWS"],
+      "reflectionSinks": []
+    },
+    "CVE-2022-34749": {
+      "packageKey": "mistune",
+      "importPrefixes": ["mistune"],
+      "vulnerableSymbols": ["mistune\\.Markdown\\s*\\(", "mistune\\.Renderer\\s*\\(", "mistune\\.create_markdown\\s*\\(", "mistune\\.markdown\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2024-23342": {
+      "packageKey": "ecdsa",
+      "importPrefixes": ["ecdsa"],
+      "vulnerableSymbols": ["SigningKey", "NIST256p", "\\.sign\\s*\\("],
+      "reflectionSinks": []
+    },
     "CVE-2024-21907": {
       "packageKey": "Newtonsoft.Json",
       "importPrefixes": ["Newtonsoft.Json"],

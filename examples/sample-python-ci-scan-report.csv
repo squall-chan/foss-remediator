@@ -1,0 +1,6 @@
+github_url,cve_id,severity,component
+https://github.hkbank.internal/treasury/hk-remittance-flask-api,CVE-2024-34064,MEDIUM,Jinja2
+https://github.hkbank.internal/treasury/hk-remittance-flask-api,CVE-2022-29217,HIGH,PyJWT
+https://github.hkbank.internal/treasury/hk-remittance-flask-api,CVE-2023-32681,MEDIUM,requests
+https://github.hkbank.internal/treasury/hk-remittance-flask-api,CVE-2022-34749,HIGH,mistune
+https://github.hkbank.internal/treasury/hk-remittance-flask-api,CVE-2024-23342,HIGH,ecdsa

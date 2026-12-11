@@ -139,8 +139,11 @@ function extractEndpoints(content, ext) {
       endpoints.push('UI / (App Root)');
     }
   } else if (ext === '.py') {
-    for (const m of content.matchAll(/@(?:app|router)\.(get|post|put|delete|patch|route)\s*\(\s*['"]([^'"]+)['"]/gi)) {
-      endpoints.push(`${m[1].toUpperCase()} ${m[2]}`);
+    for (const m of content.matchAll(/@(?:app|bp|blueprint|router)\.(get|post|put|delete|patch|route)\s*\(\s*['"]([^'"]+)['"]([^)]*)\)/gi)) {
+      const verb = m[1].toLowerCase() === 'route'
+        ? (m[3]?.match(/methods\s*=\s*\[\s*['"]([A-Z]+)['"]/i)?.[1]?.toUpperCase() || 'GET')
+        : m[1].toUpperCase();
+      endpoints.push(`${verb} ${m[2]}`);
     }
   } else if (ext === '.cs') {
     for (const m of content.matchAll(/\[Http(Get|Post|Put|Delete)\s*(?:\(\s*"([^"]*)"\s*\))?\]/g)) {
@@ -266,6 +269,10 @@ function stripCommentsPreservingLines(source, ext) {
   if (['.java', '.kt', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.cs', '.go'].includes(ext)) {
     const noBlocks = source.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '));
     return noBlocks.replace(/(["'])(?:\\.|(?!\1).)*\1|\/\/[^\r\n]*/g, (m, q) => (q ? m : ''));
+  }
+  if (ext === '.py') {
+    const noDoc = source.replace(/("""[\s\S]*?"""|'''[\s\S]*?''')/g, (m) => m.replace(/[^\r\n]/g, ' '));
+    return noDoc.replace(/(["'])(?:\\.|(?!\1).)*\1|#[^\r\n]*/g, (m, q) => (q ? m : ''));
   }
   return source;
 }

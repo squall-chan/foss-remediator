@@ -85,6 +85,28 @@
         "2": { "eolDate": "2029-12-31", "status": "active" }
       }
     },
+    "Jinja2": {
+      "lines": {
+        "3": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "PyJWT": {
+      "lines": {
+        "2": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "mistune": {
+      "lines": {
+        "0": { "eolDate": "2022-06-30", "status": "eol" },
+        "2": { "eolDate": "2025-12-31", "status": "eol" },
+        "3": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "ecdsa": {
+      "lines": {
+        "0": { "eolDate": "2024-01-01", "status": "eol" }
+      }
+    },
     "Newtonsoft.Json": {
       "lines": {
         "13": { "eolDate": "2029-12-31", "status": "active" }

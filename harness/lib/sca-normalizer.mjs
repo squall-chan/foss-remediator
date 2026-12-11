@@ -1,0 +1,320 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { TRACKS } from './state-machine.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_DIR = path.resolve(__dirname, '../data');
+
+export function loadCatalogData() {
+  const cveCatalog = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'cve-catalog.json'), 'utf8'));
+  const eolLifecycle = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'eol-lifecycle.json'), 'utf8'));
+  const vulnerableSymbols = JSON.parse(
+    fs.readFileSync(path.join(DATA_DIR, 'vulnerable-symbols.json'), 'utf8')
+  );
+  return { cveCatalog, eolLifecycle, vulnerableSymbols };
+}
+
+export function parseVersion(v) {
+  const clean = String(v || '0').trim().replace(/^v/i, '').split(/[-+]/)[0];
+  const parts = clean.split('.').map((p) => {
+    const n = Number.parseInt(p, 10);
+    return Number.isNaN(n) ? 0 : n;
+  });
+  return {
+    major: parts[0] ?? 0,
+    minor: parts[1] ?? 0,
+    patch: parts[2] ?? 0,
+    parts
+  };
+}
+
+export function compareVersions(a, b) {
+  const pa = parseVersion(a).parts;
+  const pb = parseVersion(b).parts;
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va < vb) return -1;
+    if (va > vb) return 1;
+  }
+  return 0;
+}
+
+export function lookupEolInfo(packageKey, version, eolCatalog) {
+  const catalog = eolCatalog || loadCatalogData().eolLifecycle;
+  const pkgEntry = catalog.packages?.[packageKey];
+  if (!pkgEntry?.lines) return null;
+  const parsed = parseVersion(version);
+  const majorMinor = `${parsed.major}.${parsed.minor}`;
+  const majorOnly = `${parsed.major}`;
+  return pkgEntry.lines[majorMinor] || pkgEntry.lines[majorOnly] || null;
+}
+
+export function evaluateEolHorizon(packageKey, version, { referenceDate, minEolMonths = 3, eolCatalog } = {}) {
+  const info = lookupEolInfo(packageKey, version, eolCatalog);
+  if (!info?.eolDate) {
+    return { known: false, safe: true, eolDate: null, remainingDays: null };
+  }
+  const ref = referenceDate ? new Date(`${referenceDate}T00:00:00Z`) : new Date();
+  const eol = new Date(`${info.eolDate}T00:00:00Z`);
+  const remainingDays = Math.floor((eol.getTime() - ref.getTime()) / (1000 * 60 * 60 * 24));
+  const minDays = minEolMonths * 30;
+  return {
+    known: true,
+    safe: remainingDays >= minDays,
+    eolDate: info.eolDate,
+    status: info.status,
+    remainingDays
+  };
+}
+
+/**
+ * SemVer-aware & EOL-safe target version selector:
+ * 1. Filters all candidate fixedVersions against >= minEolMonths remaining OSS support.
+ * 2. Always tries the latest safe version within the SAME major line first (minor/patch).
+ * 3. Only escalates to a higher MAJOR version if no safe same-major fix exists.
+ * 4. Returns upgradeKind: 'NONE' when no EOL-safe fix exists (routes to Track E).
+ */
+export function selectTargetVersion({
+  packageKey,
+  installedVersion,
+  fixedVersions = [],
+  referenceDate,
+  minEolMonths = 3,
+  eolCatalog
+}) {
+  const installed = parseVersion(installedVersion);
+  const sorted = [...fixedVersions].filter(Boolean).sort(compareVersions);
+  const safeCandidates = [];
+  const rejectedImminentEol = [];
+
+  for (const ver of sorted) {
+    if (compareVersions(ver, installedVersion) <= 0) continue;
+    const eolCheck = evaluateEolHorizon(packageKey, ver, { referenceDate, minEolMonths, eolCatalog });
+    if (!eolCheck.safe) {
+      rejectedImminentEol.push({
+        version: ver,
+        eolDate: eolCheck.eolDate,
+        remainingDays: eolCheck.remainingDays,
+        reason: `Remaining OSS support (${eolCheck.remainingDays}d) is below minimum policy (${minEolMonths * 30}d)`
+      });
+    } else {
+      safeCandidates.push({ version: ver, eolDate: eolCheck.eolDate, remainingDays: eolCheck.remainingDays });
+    }
+  }
+
+  const sameMajor = safeCandidates.filter((c) => parseVersion(c.version).major === installed.major);
+  if (sameMajor.length > 0) {
+    const chosen = sameMajor[sameMajor.length - 1];
+    return {
+      selectedVersion: chosen.version,
+      upgradeKind: 'SAME_MAJOR',
+      selectedEolDate: chosen.eolDate,
+      rejectedImminentEol
+    };
+  }
+
+  const higherMajor = safeCandidates.filter((c) => parseVersion(c.version).major > installed.major);
+  if (higherMajor.length > 0) {
+    // Pick the lowest safe major line, latest minor within that major line (minimal jump)
+    const minNextMajor = parseVersion(higherMajor[0].version).major;
+    const sameNextMajor = higherMajor.filter((c) => parseVersion(c.version).major === minNextMajor);
+    const chosen = sameNextMajor[sameNextMajor.length - 1];
+    return {
+      selectedVersion: chosen.version,
+      upgradeKind: 'MAJOR',
+      selectedEolDate: chosen.eolDate,
+      rejectedImminentEol
+    };
+  }
+
+  return {
+    selectedVersion: null,
+    upgradeKind: 'NONE',
+    selectedEolDate: null,
+    rejectedImminentEol
+  };
+}
+
+export function classifyTrack(finding, reachability, { referenceDate, minEolMonths = 3, eolCatalog } = {}) {
+  const pkgRefs = reachability?.packageReferenceCount ?? 0;
+  const transitiveDeps = reachability?.transitiveDependents ?? 0;
+
+  // Track B: Dead dependency (0 references across repo and not required transitively)
+  if (reachability?.status === 'UNREACHABLE' && pkgRefs === 0 && transitiveDeps === 0) {
+    return {
+      track: TRACKS.DEAD_DEPENDENCY_REMOVAL,
+      tier: 1,
+      targetVersion: null,
+      rejectedImminentEol: [],
+      reason: 'Zero source/config references and zero transitive dependents — eligible for safe removal after baseline lock.'
+    };
+  }
+
+  // Track A: Installed/used package, but specific vulnerable symbol is provably unreachable -> OpenVEX
+  if (reachability?.status === 'UNREACHABLE' && pkgRefs > 0) {
+    return {
+      track: TRACKS.OPENVEX_NOT_AFFECTED,
+      tier: 0,
+      targetVersion: null,
+      rejectedImminentEol: [],
+      reason: 'Library is used, but vulnerable symbol has 0 reachable call sites and no reflection sink — emit OpenVEX not_affected.'
+    };
+  }
+
+  // Reachable or Potentially Reachable: apply SemVer minor-first + >= 3-month EOL filter
+  const sel = selectTargetVersion({
+    packageKey: finding.packageKey,
+    installedVersion: finding.installedVersion || '0.0.0',
+    fixedVersions: finding.fixedVersions || [],
+    referenceDate,
+    minEolMonths,
+    eolCatalog
+  });
+
+  if (sel.upgradeKind === 'SAME_MAJOR' && sel.selectedVersion) {
+    return {
+      track: TRACKS.MINOR_OR_PATCH_UPGRADE,
+      tier: 2,
+      targetVersion: sel.selectedVersion,
+      selectedEolDate: sel.selectedEolDate,
+      rejectedImminentEol: sel.rejectedImminentEol,
+      reason: `Same-major non-breaking minor/patch fix available (${finding.installedVersion} -> ${sel.selectedVersion}) with >= ${minEolMonths}m remaining EOL.`
+    };
+  }
+
+  if (sel.upgradeKind === 'MAJOR' && sel.selectedVersion) {
+    return {
+      track: TRACKS.MAJOR_UPGRADE_DEEP_DIVE,
+      tier: 3,
+      targetVersion: sel.selectedVersion,
+      selectedEolDate: sel.selectedEolDate,
+      rejectedImminentEol: sel.rejectedImminentEol,
+      reason: `Fix requires major version upgrade (${finding.installedVersion} -> ${sel.selectedVersion}); mandatory coverage/impact deep-dive and supplemented tests required.`
+    };
+  }
+
+  return {
+    track: TRACKS.NO_FIX_REMEDIATION_PLAN,
+    tier: 4,
+    targetVersion: null,
+    selectedEolDate: null,
+    rejectedImminentEol: sel.rejectedImminentEol,
+    reason:
+      sel.rejectedImminentEol.length > 0
+        ? `No fixed version satisfies >= ${minEolMonths}m remaining EOL horizon; architect remediation plan required.`
+        : 'No upstream fix exists even on the latest published version (EOL/unpatched); deep remediation plan proposal required.'
+  };
+}
+
+export function computePriorityScore({ kev = false, epss = 0, cvss = 0 }) {
+  const kevBoost = kev ? 40 : 0;
+  const epssScore = Math.round((Number(epss) || 0) * 35);
+  const cvssScore = Math.round(((Number(cvss) || 0) / 10) * 25);
+  return Math.min(100, kevBoost + epssScore + cvssScore);
+}
+
+function matchInventoryComponent(packageKey, purlPrefix, repoInventory) {
+  if (!repoInventory?.components?.length) return null;
+  for (const c of repoInventory.components) {
+    const key = c.group ? `${c.group}:${c.name}` : c.name;
+    if (packageKey && key.toLowerCase() === packageKey.toLowerCase()) return c;
+    if (purlPrefix && c.purl && c.purl.startsWith(purlPrefix)) return c;
+  }
+  return null;
+}
+
+/**
+ * Normalizes CSV rows, CycloneDX, OSV, Trivy, SARIF, or custom JSON into canonical EnrichedFindings.
+ */
+export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = null } = {}) {
+  const { cveCatalog, vulnerableSymbols } = loadCatalogData();
+  let items = [];
+
+  if (format === 'csv' || (Array.isArray(rawInput) && rawInput[0]?.cveId)) {
+    items = rawInput;
+  } else if (rawInput?.vulnerabilities && Array.isArray(rawInput.vulnerabilities)) {
+    // CycloneDX or custom sca-report.json
+    items = rawInput.vulnerabilities.map((v) => ({
+      cveId: v.id || v.cveId,
+      packageKey: v.packageKey || v.affects?.[0]?.ref || null,
+      installedVersion: v.installedVersion || null,
+      fixedVersions: v.fixedVersions || (v.fixedVersion ? [v.fixedVersion] : []),
+      cvss: v.cvss ?? v.ratings?.[0]?.score ?? null,
+      severity: v.severity || v.ratings?.[0]?.severity || null,
+      kev: v.kev ?? false,
+      epss: v.epss ?? null
+    }));
+  } else if (rawInput?.Results && Array.isArray(rawInput.Results)) {
+    // Trivy JSON
+    for (const r of rawInput.Results) {
+      for (const v of r.Vulnerabilities || []) {
+        items.push({
+          cveId: v.VulnerabilityID,
+          packageKey: v.PkgName,
+          installedVersion: v.InstalledVersion,
+          fixedVersions: v.FixedVersion ? v.FixedVersion.split(',').map((s) => s.trim()) : [],
+          severity: v.Severity,
+          cvss: v.CVSS?.nvd?.V3Score ?? null
+        });
+      }
+    }
+  } else if (rawInput?.runs && Array.isArray(rawInput.runs)) {
+    // SARIF
+    for (const run of rawInput.runs) {
+      for (const res of run.results || []) {
+        const match = String(res.ruleId || '').match(/CVE-\d{4}-\d+/i);
+        if (match) {
+          items.push({ cveId: match[0].toUpperCase(), notes: res.message?.text || '' });
+        }
+      }
+    }
+  }
+
+  const enriched = items.map((item) => {
+    const cveId = String(item.cveId || '').toUpperCase();
+    const cat = cveCatalog.cves?.[cveId] || {};
+    const sym = vulnerableSymbols.symbols?.[cveId] || {};
+    const packageKey = item.packageKey || cat.packageKey || null;
+    const inv = matchInventoryComponent(packageKey, cat.purlPrefix, repoInventory);
+
+    const fixedVersions =
+      item.fixedVersions?.length > 0
+        ? item.fixedVersions
+        : item.fixedVersion
+          ? [item.fixedVersion]
+          : cat.fixedVersions || [];
+
+    const cvss = item.cvss ?? cat.cvss ?? 0;
+    const kev = item.kev ?? cat.kev ?? false;
+    const epss = item.epss ?? cat.epss ?? 0;
+
+    return {
+      cveId,
+      title: cat.title || item.title || cveId,
+      ecosystem: cat.ecosystem || null,
+      packageKey,
+      purl: inv?.purl || (cat.purlPrefix && (item.installedVersion || inv?.version) ? `${cat.purlPrefix}@${item.installedVersion || inv?.version}` : cat.purlPrefix || null),
+      installedVersion: item.installedVersion || inv?.version || null,
+      fixedVersions,
+      latestOverallVersion: cat.latestOverallVersion || null,
+      eol: cat.eol ?? false,
+      severity: (item.severity || cat.severity || 'UNKNOWN').toUpperCase(),
+      cvss,
+      kev,
+      epss,
+      priorityScore: computePriorityScore({ kev, epss, cvss }),
+      breakingChanges: cat.breakingChanges || [],
+      recommendedAlternatives: cat.recommendedAlternatives || [],
+      remediationNotes: cat.remediationNotes || '',
+      importPrefixes: sym.importPrefixes || [],
+      vulnerableSymbols: item.vulnerableSymbols || sym.vulnerableSymbols || [],
+      reflectionSinks: sym.reflectionSinks || [],
+      repoUrl: item.repoUrl || null
+    };
+  });
+
+  return enriched.sort((a, b) => b.priorityScore - a.priorityScore);
+}

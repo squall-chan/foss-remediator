@@ -82,7 +82,21 @@ test('java-maven adapter detects Maven, resolves pom properties, and evaluates r
     });
     assert.equal(rSnake.status, 'REACHABLE');
 
-    // Unreachable symbol in used package: commons-io FilenameUtils.normalize
+    // Unreachable symbol in used package: commons-io FilenameUtils.normalize (even if mentioned in Javadoc comments!)
+    fs.writeFileSync(
+      path.join(dir, 'src/main/java/com/hkbank/CommentedService.java'),
+      `package com.hkbank;
+import org.apache.commons.io.FileUtils;
+/**
+ * Uses FileUtils only; FilenameUtils.normalize() is never called.
+ */
+public class CommentedService {
+  // Do not call FilenameUtils.normalize here
+  String fmt(long n) { return FileUtils.byteCountToDisplaySize(n); }
+}
+`,
+      'utf8'
+    );
     const rIo = await detected.adapter.reachability(dir, {
       cveId: 'CVE-2021-29425',
       packageKey: 'commons-io:commons-io',

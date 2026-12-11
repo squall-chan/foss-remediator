@@ -13,12 +13,18 @@ function resolveMavenExecutable(repoDir) {
 
 function runMaven(repoDir, args, phase = 'maven') {
   const exe = resolveMavenExecutable(repoDir);
-  const res = spawnSync(exe, args, {
-    cwd: repoDir,
-    encoding: 'utf8',
-    shell: process.platform === 'win32' && exe.endsWith('.cmd'),
-    maxBuffer: 15 * 1024 * 1024
-  });
+  const isWinCmd = process.platform === 'win32' && exe.toLowerCase().endsWith('.cmd');
+  const res = isWinCmd
+    ? spawnSync('cmd.exe', ['/d', '/c', exe, ...args], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        maxBuffer: 15 * 1024 * 1024
+      })
+    : spawnSync(exe, args, {
+        cwd: repoDir,
+        encoding: 'utf8',
+        maxBuffer: 15 * 1024 * 1024
+      });
   const digest = compactToolOutput({
     logDir: path.join(getStateDir(repoDir), 'logs'),
     phase,
@@ -158,6 +164,14 @@ export async function inventory(repoDir, { skipMavenExec = false } = {}) {
   };
 }
 
+function stripJavaCommentsPreservingLines(source) {
+  // Replace block comments with equivalent newlines, and strip // line comments outside string literals
+  const withoutBlocks = source.replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\r\n]/g, ' '));
+  return withoutBlocks.replace(/(["'])(?:\\.|(?!\1).)*\1|\/\/[^\r\n]*/g, (match, quote) =>
+    quote ? match : ''
+  );
+}
+
 export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
   const mainRoot = path.join(repoDir, 'src', 'main');
   const files = collectJavaFiles(mainRoot);
@@ -172,7 +186,9 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
 
   for (const absFile of files) {
     const rel = normalizeRelPath(path.relative(repoDir, absFile));
-    const lines = fs.readFileSync(absFile, 'utf8').split(/\r?\n/);
+    const raw = fs.readFileSync(absFile, 'utf8');
+    const codeOnly = /\.(java|kt)$/i.test(absFile) ? stripJavaCommentsPreservingLines(raw) : raw;
+    const lines = codeOnly.split(/\r?\n/);
     let fileImportsPackage = false;
 
     for (let i = 0; i < lines.length; i++) {
@@ -306,7 +322,7 @@ export async function remediate(repoDir, plan) {
 }
 
 export async function verify(repoDir, { verifyExploits = true } = {}) {
-  const args = ['-B', 'test'];
+  const args = ['-B', 'clean', 'test'];
   if (verifyExploits) {
     args.push('-Dfoss.verify.exploits=true');
   }

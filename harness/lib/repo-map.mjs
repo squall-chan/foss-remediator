@@ -244,6 +244,14 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown' } = {}) {
 /**
  * Queries a compact, centrality-ranked dependency slice strictly bounded by maxTokens.
  */
+function stripCommentsPreservingLines(source, ext) {
+  if (['.java', '.kt', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.cs', '.go'].includes(ext)) {
+    const noBlocks = source.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '));
+    return noBlocks.replace(/(["'])(?:\\.|(?!\1).)*\1|\/\/[^\r\n]*/g, (m, q) => (q ? m : ''));
+  }
+  return source;
+}
+
 export function queryDependencySlice(
   repoMap,
   { repoDir, importPrefixes = [], symbolPatterns = [], maxTokens = 1500, snippetRadius = 4 }
@@ -264,13 +272,14 @@ export function queryDependencySlice(
 
     const absPath = path.join(absRoot, f.path);
     if (!fs.existsSync(absPath)) continue;
-    const lines = fs.readFileSync(absPath, 'utf8').split(/\r?\n/);
+    const rawContent = fs.readFileSync(absPath, 'utf8');
+    const lines = rawContent.split(/\r?\n/);
+    const codeLines = stripCommentsPreservingLines(rawContent, f.ext).split(/\r?\n/);
 
     const matchedLines = [];
-    for (let i = 0; i < lines.length; i++) {
-      const lineText = lines[i];
-      if (compiledSymbols.some((re) => re.test(lineText))) {
-        matchedLines.push({ line: i + 1, text: lineText.trim() });
+    for (let i = 0; i < codeLines.length; i++) {
+      if (compiledSymbols.some((re) => re.test(codeLines[i]))) {
+        matchedLines.push({ line: i + 1, text: lines[i].trim() });
       }
     }
 

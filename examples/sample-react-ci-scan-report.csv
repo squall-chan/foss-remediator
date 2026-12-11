@@ -1,0 +1,6 @@
+github_url,cve_id,severity,component
+https://github.hkbank.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,HIGH,lodash
+https://github.hkbank.internal/digital-channels/hk-remittance-portal,CVE-2022-24999,HIGH,qs
+https://github.hkbank.internal/digital-channels/hk-remittance-portal,CVE-2023-45857,MEDIUM,axios
+https://github.hkbank.internal/digital-channels/hk-remittance-portal,CVE-2022-21680,HIGH,marked
+https://github.hkbank.internal/digital-channels/hk-remittance-portal,CVE-2020-7661,HIGH,url-regex

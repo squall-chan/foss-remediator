@@ -61,6 +61,36 @@
       "vulnerableSymbols": ["res\\.redirect\\s*\\(", "\\.location\\s*\\("],
       "reflectionSinks": []
     },
+    "CVE-2021-23337": {
+      "packageKey": "lodash",
+      "importPrefixes": ["lodash"],
+      "vulnerableSymbols": ["\\btemplate\\s*\\(", "_\\.template\\s*\\("],
+      "reflectionSinks": ["lodash/template"]
+    },
+    "CVE-2022-24999": {
+      "packageKey": "qs",
+      "importPrefixes": ["qs"],
+      "vulnerableSymbols": ["qs\\.parse\\s*\\(", "\\bparse\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2023-45857": {
+      "packageKey": "axios",
+      "importPrefixes": ["axios"],
+      "vulnerableSymbols": ["axios\\.create\\s*\\(", "axios\\.(get|post|put|delete|request)\\s*\\(", "\\baxios\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2022-21680": {
+      "packageKey": "marked",
+      "importPrefixes": ["marked"],
+      "vulnerableSymbols": ["\\bmarked\\s*\\(", "marked\\.parse\\s*\\(", "marked\\.parseInline\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2020-7661": {
+      "packageKey": "url-regex",
+      "importPrefixes": ["url-regex"],
+      "vulnerableSymbols": ["urlRegex\\s*\\(", "urlRegexSafe\\s*\\("],
+      "reflectionSinks": []
+    },
     "CVE-2023-32681": {
       "packageKey": "requests",
       "importPrefixes": ["requests"],

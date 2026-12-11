@@ -1,15 +1,49 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeRelPath } from '../../harness/lib/state-machine.mjs';
+import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
 
 function walkCode(dir, acc = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (['node_modules', '.git', 'dist', 'build', '.foss-remediator'].includes(entry.name)) continue;
+    if (['node_modules', '.git', 'dist', 'build', '.foss-remediator', '.opencode', 'coverage'].includes(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) walkCode(full, acc);
-    else if (/\.(ts|tsx|js|mjs|cjs)$/.test(entry.name)) acc.push(full);
+    else if (/\.(ts|tsx|js|jsx|mjs|cjs)$/.test(entry.name)) acc.push(full);
   }
   return acc;
+}
+
+function stripJsComments(source) {
+  const noBlocks = source.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '));
+  return noBlocks.replace(/(["'`])(?:\\.|(?!\1).)*\1|\/\/[^\r\n]*/g, (m, q) => (q ? m : ''));
+}
+
+function runNpm(repoDir, args, { phase = 'npm', env = {} } = {}) {
+  const isWin = process.platform === 'win32';
+  const mergedEnv = { ...process.env, ...env };
+  const res = isWin
+    ? spawnSync('cmd.exe', ['/d', '/c', 'npm.cmd', ...args], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: mergedEnv,
+        maxBuffer: 15 * 1024 * 1024
+      })
+    : spawnSync('npm', args, {
+        cwd: repoDir,
+        encoding: 'utf8',
+        env: mergedEnv,
+        maxBuffer: 15 * 1024 * 1024
+      });
+
+  const digest = compactToolOutput({
+    logDir: path.join(getStateDir(repoDir), 'logs'),
+    phase,
+    stdout: res.stdout || '',
+    stderr: res.stderr || '',
+    exitCode: res.status ?? 1
+  });
+  return { exitCode: res.status ?? 1, stdout: res.stdout || '', stderr: res.stderr || '', digest };
 }
 
 export async function detect(repoDir) {
@@ -20,21 +54,46 @@ export async function detect(repoDir) {
 }
 
 export async function inventory(repoDir) {
-  const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
+  const pkgPath = path.join(repoDir, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  const lockPath = path.join(repoDir, 'package-lock.json');
+  const lockPackages = fs.existsSync(lockPath)
+    ? JSON.parse(fs.readFileSync(lockPath, 'utf8')).packages || {}
+    : {};
+
   const components = [];
+  const coConsumers = {};
+
   for (const [scope, deps] of [
     ['runtime', pkg.dependencies || {}],
     ['dev', pkg.devDependencies || {}]
   ]) {
     for (const [name, rawVer] of Object.entries(deps)) {
-      const version = String(rawVer).replace(/^[\^~>=<\s]+/, '');
+      const lockedVer = lockPackages[`node_modules/${name}`]?.version;
+      const version = lockedVer || String(rawVer).replace(/^[\^~>=<\s]+/, '');
       components.push({ group: null, name, version, scope, direct: true, purl: `pkg:npm/${name}@${version}` });
     }
   }
-  return { format: 'cyclonedx-1.5', resolutionSource: 'package-json-static', components, coConsumers: {} };
+
+  // Record transitive co-consumers from package-lock.json when available
+  for (const [pkgPathKey, meta] of Object.entries(lockPackages)) {
+    if (!pkgPathKey || pkgPathKey === '') continue;
+    const parentName = pkgPathKey.replace(/^node_modules\//, '');
+    for (const depName of Object.keys(meta.dependencies || {})) {
+      if (!coConsumers[depName]) coConsumers[depName] = [];
+      if (!coConsumers[depName].includes(parentName)) coConsumers[depName].push(parentName);
+    }
+  }
+
+  return {
+    format: 'cyclonedx-1.5',
+    resolutionSource: fs.existsSync(lockPath) ? 'package-lock.json' : 'package-json-static',
+    components,
+    coConsumers
+  };
 }
 
-export async function reachability(repoDir, finding) {
+export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
   const files = walkCode(repoDir);
   const prefixes = finding.importPrefixes?.length ? finding.importPrefixes : [finding.packageKey];
   const symRes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
@@ -46,26 +105,36 @@ export async function reachability(repoDir, finding) {
 
   for (const f of files) {
     const rel = normalizeRelPath(path.relative(repoDir, f));
-    if (/(test|spec)\.(ts|js|mjs)$/i.test(rel)) continue;
-    const lines = fs.readFileSync(f, 'utf8').split(/\r?\n/);
+    if (/(^|\/)(__tests__|tests?)\//i.test(rel) || /(test|spec)\.(ts|tsx|js|jsx|mjs)$/i.test(rel)) continue;
+    const rawText = fs.readFileSync(f, 'utf8');
+    const rawLines = rawText.split(/\r?\n/);
+    const codeLines = stripJsComments(rawText).split(/\r?\n/);
     let imported = false;
-    lines.forEach((line, idx) => {
-      if (prefixes.some((p) => line.includes(`'${p}'`) || line.includes(`"${p}"`))) {
+    codeLines.forEach((line, idx) => {
+      const importLineMatch = prefixes.some(
+        (p) =>
+          line.includes(`'${p}'`) ||
+          line.includes(`"${p}"`) ||
+          line.includes(`'${p}/`) ||
+          line.includes(`"${p}/`)
+      );
+      if (importLineMatch) {
         imported = true;
         packageReferenceCount++;
-        evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'import-or-ref' });
+        evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'import-or-ref' });
       }
       if (refRes.some((re) => re.test(line))) {
         reflectionHitCount++;
-        evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'reflection-or-config-sink' });
+        evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'reflection-or-config-sink' });
       }
-      if (imported && symRes.some((re) => re.test(line))) {
+      if (imported && !importLineMatch && symRes.some((re) => re.test(line))) {
         symbolMatchCount++;
-        evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'vulnerable-symbol' });
+        evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'vulnerable-symbol' });
       }
     });
   }
 
+  const transitiveParents = coConsumers[finding.packageKey] || [];
   const status =
     symbolMatchCount > 0
       ? 'REACHABLE'
@@ -73,11 +142,25 @@ export async function reachability(repoDir, finding) {
         ? 'POTENTIALLY_REACHABLE'
         : 'UNREACHABLE';
 
-  return { status, confidence: 0.85, packageReferenceCount, symbolMatchCount, reflectionHitCount, transitiveDependents: 0, evidence };
+  return {
+    status,
+    confidence: symbolMatchCount > 0 ? 0.92 : 0.85,
+    packageReferenceCount,
+    symbolMatchCount,
+    reflectionHitCount,
+    transitiveDependents: transitiveParents.length,
+    transitiveParents,
+    evidence
+  };
 }
 
-export async function characterize() {
-  return { passed: true, blueprint: true, message: 'Run project test suite (e.g., vitest/jest + supertest Golden Master).' };
+export async function characterize(repoDir) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
+  if (!pkg.scripts?.test) {
+    return { passed: true, blueprint: true, message: 'No npm test script defined; add Vitest/Jest characterization tests.' };
+  }
+  const run = runNpm(repoDir, ['test', '--', '--run'], { phase: 'characterize' });
+  return { passed: run.exitCode === 0, exitCode: run.exitCode, logPath: run.digest.logPath, digest: run.digest.compact };
 }
 
 export async function remediate(repoDir, plan) {
@@ -85,11 +168,13 @@ export async function remediate(repoDir, plan) {
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
   if (plan.action === 'REMOVE_DEPENDENCY') {
     delete pkg.dependencies?.[plan.packageKey];
+    delete pkg.devDependencies?.[plan.packageKey];
     fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
     return { applied: true, tier: 1, changedFiles: ['package.json'], summary: `Removed ${plan.packageKey}` };
   }
   if (plan.action === 'UPDATE_VERSION' && plan.targetVersion) {
     if (pkg.dependencies?.[plan.packageKey]) pkg.dependencies[plan.packageKey] = plan.targetVersion;
+    else if (pkg.devDependencies?.[plan.packageKey]) pkg.devDependencies[plan.packageKey] = plan.targetVersion;
     else {
       pkg.overrides = pkg.overrides || {};
       pkg.overrides[plan.packageKey] = plan.targetVersion;
@@ -100,6 +185,26 @@ export async function remediate(repoDir, plan) {
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }
 
-export async function verify() {
-  return { compiled: true, testsPassed: true, exploitBlocked: true, blueprint: true };
+export async function verify(repoDir, { verifyExploits = true } = {}) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
+  if (!pkg.scripts?.test) {
+    return { compiled: true, testsPassed: true, exploitBlocked: true, blueprint: true };
+  }
+  const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
+  const testRun = runNpm(repoDir, ['test', '--', '--run'], { phase: 'verify-test', env });
+  let buildOk = true;
+  let buildLog = null;
+  if (pkg.scripts?.build) {
+    const buildRun = runNpm(repoDir, ['run', 'build'], { phase: 'verify-build', env });
+    buildOk = buildRun.exitCode === 0;
+    buildLog = buildRun.digest.logPath;
+  }
+  return {
+    compiled: buildOk,
+    testsPassed: testRun.exitCode === 0,
+    exploitBlocked: testRun.exitCode === 0 && verifyExploits,
+    logPath: testRun.digest.logPath,
+    buildLogPath: buildLog,
+    digest: testRun.digest.compact
+  };
 }

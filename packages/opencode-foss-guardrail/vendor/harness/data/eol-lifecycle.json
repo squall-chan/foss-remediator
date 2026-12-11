@@ -53,6 +53,33 @@
         "5": { "eolDate": "2030-12-31", "status": "active" }
       }
     },
+    "lodash": {
+      "lines": {
+        "4": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "qs": {
+      "lines": {
+        "6": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "axios": {
+      "lines": {
+        "1": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "marked": {
+      "lines": {
+        "3": { "eolDate": "2022-12-31", "status": "eol" },
+        "4": { "eolDate": "2025-12-31", "status": "eol" },
+        "12": { "eolDate": "2029-12-31", "status": "active" }
+      }
+    },
+    "url-regex": {
+      "lines": {
+        "5": { "eolDate": "2021-01-01", "status": "eol" }
+      }
+    },
     "requests": {
       "lines": {
         "2": { "eolDate": "2029-12-31", "status": "active" }

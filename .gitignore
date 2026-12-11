@@ -1,0 +1,10 @@
+node_modules/
+.superpowers/
+.foss-remediator/workspaces/
+.foss-remediator/logs/
+.foss-remediator/portfolio/
+examples/java-springboot-remittance/target/
+examples/java-springboot-remittance/.foss-remediator/
+*.log
+.DS_Store
+Thumbs.db

@@ -14,6 +14,11 @@ import { captureGoldenMaster, diffGoldenMaster } from "../../harness/lib/golden-
 import { createCheckpoint, measureBlastRadius, rollbackCheckpoint } from "../../harness/lib/blast-radius.mjs";
 import { writeEvidenceBundle, writeSessionSummary } from "../../harness/lib/evidence-bundler.mjs";
 import {
+  evaluateTestConfidence,
+  generateTestPlan,
+  scaffoldTestCases
+} from "../../harness/lib/test-generator.mjs";
+import {
   PHASES,
   TRACKS,
   getStateDir,
@@ -523,6 +528,79 @@ export default Plugin.define({
           if (input.action === "session-summary") {
             const results = JSON.parse(input.payloadJson || "[]");
             return { content: JSON.stringify({ summaryPath: writeSessionSummary(dir, results) }, null, 2) };
+          }
+          throw new Error(`Unsupported action: ${input.action}`);
+        }
+      });
+
+      tools.add({
+        name: "foss_test_gen",
+        options: pinnedOpts,
+        description:
+          "Polyglot test-case generator & confidence scorer for Track D major version upgrades and Track E no-fix/EOL library removal or replacement. Actions: plan (6-dimension test matrix), scaffold (runnable ecosystem-native test code), confidence (0-100% upgrade/removal readiness score).",
+        input: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["plan", "scaffold", "confidence"] },
+            targetDir: { type: "string", description: "Target repository directory" },
+            cveId: { type: "string", description: "CVE identifier" },
+            writeToTestDir: {
+              type: "boolean",
+              description: "When true on scaffold, writes the test directly into the repo's test directory (never overwrites sealed baseline files)"
+            },
+            threshold: { type: "number", description: "Confidence readiness threshold percentage (default 80)" },
+            apiDiffReport: { type: "string", description: "Optional upstream API diff snippet for Track D breaking changes" }
+          },
+          required: ["action", "targetDir", "cveId"]
+        },
+        async execute(input: any) {
+          const dir = path.resolve(workspaceDir, input.targetDir);
+          const cveId = String(input.cveId).toUpperCase();
+          const det = await detectAdapter(dir);
+          const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem });
+          const inv = await det.adapter.inventory(dir, { skipMavenExec: true });
+          const state = loadState(dir);
+          const persisted = state?.cves?.[cveId] || {};
+          const finding = normalizeScaInput(
+            [{ cveId, packageKey: persisted.packageKey, installedVersion: persisted.installedVersion }],
+            { format: "csv", repoInventory: inv }
+          )[0];
+          const reach = await det.adapter.reachability(dir, finding, { coConsumers: inv.coConsumers });
+          const route = classifyTrack(finding, reach, { minEolMonths: state?.policy?.minEolMonths ?? 3 });
+          const track = persisted.track || route.track;
+          finding.targetVersion = persisted.targetVersion || route.targetVersion;
+
+          const plan = generateTestPlan({
+            repoDir: dir,
+            repoMap,
+            ecosystem: det.ecosystem,
+            track,
+            finding,
+            apiDiffReport: input.apiDiffReport || null
+          });
+
+          if (input.action === "plan") {
+            return { content: JSON.stringify(plan, null, 2) };
+          }
+          if (input.action === "scaffold") {
+            const scaf = scaffoldTestCases({
+              repoDir: dir,
+              repoMap,
+              ecosystem: det.ecosystem,
+              plan,
+              writeToTestDir: Boolean(input.writeToTestDir),
+              sealedBaselineFiles: state?.sealedBaselineFiles || []
+            });
+            return { content: JSON.stringify({ ...scaf, planMdPath: plan.planMdPath }, null, 2) };
+          }
+          if (input.action === "confidence") {
+            const conf = evaluateTestConfidence({
+              repoDir: dir,
+              repoMap,
+              plan,
+              threshold: Number(input.threshold || 80)
+            });
+            return { content: JSON.stringify(conf, null, 2) };
           }
           throw new Error(`Unsupported action: ${input.action}`);
         }

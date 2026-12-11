@@ -13,7 +13,8 @@ A banking-grade, polyglot agentic remediation framework, OpenCode guardrail plug
   - Automatically skips imminent-EOL release lines (`< 90` days remaining OSS support, e.g., Spring Boot `4.0.x` near EOL) via `GR-009`.
   - Requires a deep coverage/impact audit + supplemented test proposal before **major version** upgrades (**Track D**, `GR-007`).
   - Produces a 5-option banking remediation plan and pauses for Architect/AppSec sign-off when **no upstream fix exists** (**Track E**, `GR-008`).
-- **Code-Enforced OpenCode Guardrails (`GR-001`–`GR-009`):** Enforced via `.opencode/plugins/foss-guardrail.ts` (`tool.execute.before` / `tool.execute.after`) — blocking premature manifest edits, test-assertion weakening, test-skipping flags, secret/keystore access, blast-radius overrun, and imminent-EOL targets while writing an immutable JSONL audit log.
+- **Assisted Confidence Test Generation (`foss_test_gen` & `/foss-gen-tests`):** Automatically builds a 6-dimension test-case matrix (`TEST_GENERATION_PLAN.md`), emits runnable ecosystem-native test scaffolds (Spring `MockMvc` + offline loopback `HttpServer` wire-contract stubs + post-removal classpath/module absence checks across Java, Node, Python, and .NET), and computes a deterministic **0–100% Upgrade/Removal Confidence Score** before any Track D major upgrade or Track E EOL library removal.
+- **Code-Enforced OpenCode Guardrails (`GR-001`–`GR-009`):** Enforced via `.opencode/plugins/foss-guardrail.ts` (native OpenCode v2 `Plugin.define`) — blocking premature manifest edits, test-assertion weakening, test-skipping flags, secret/keystore access, blast-radius overrun, and imminent-EOL targets while writing an immutable JSONL audit log.
 - **Polyglot Ecosystem Adapter Architecture:** Ships a full runnable **`java-maven`** adapter plus blueprint adapters for **`node-npm`**, **`python-pip`**, and **`dotnet-nuget`**, all adhering to [`adapters/schema/adapter.schema.json`](adapters/schema/adapter.schema.json).
 
 ---
@@ -70,6 +71,7 @@ Open this repository (or copy `.opencode/` + `opencode.json` + `harness/` + `ada
 - `/foss-batch examples/sample-ci-scan-report.csv` — Portfolio CSV intake & multi-repo orchestration
 - `/foss-run examples/java-springboot-remittance` — Full 6-phase workflow on one repo
 - `/foss-triage <target-dir>` — Phase 1 source map, reachability, SemVer/EOL routing, and OpenVEX
+- `/foss-gen-tests <target-dir> <cve-id>` — Generate 6-dimension test matrix, runnable scaffold & confidence score for major upgrades or EOL library removal
 - `/foss-characterize <target-dir> <cve-id>` — Phase 2 black-box Golden Master locking
 - `/foss-remediate <target-dir> <cve-id>` — Phase 3 checkpointed minimal-impact patch
 - `/foss-verify <target-dir> <cve-id>` — Phase 4/5 5-oracle verification & HKMA evidence bundle

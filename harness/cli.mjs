@@ -11,6 +11,11 @@ import { createOpenVexDocument, writeOpenVexFile } from './lib/openvex.mjs';
 import { diffGoldenMaster } from './lib/golden-master.mjs';
 import { writeEvidenceBundle } from './lib/evidence-bundler.mjs';
 import {
+  evaluateTestConfidence,
+  generateTestPlan,
+  scaffoldTestCases
+} from './lib/test-generator.mjs';
+import {
   PHASES,
   TRACKS,
   getStateDir,
@@ -55,6 +60,7 @@ Usage:
   node harness/cli.mjs repo-map --target <repoDir> [--cve <CVE-ID>] [--max-tokens 1500]
   node harness/cli.mjs triage --target <repoDir> [--sca <sca-report.json>] [--csv <report.csv>] [--repo-url <url>] [--min-eol-months 3]
   node harness/cli.mjs impact --target <repoDir> --cve <CVE-ID> [--skip-maven]
+  node harness/cli.mjs gen-tests --target <repoDir> --cve <CVE-ID> [--write-scaffold] [--confidence]
   node harness/cli.mjs characterize --target <repoDir> [--test-class <name>]
   node harness/cli.mjs remediate --target <repoDir> --action <UPDATE_VERSION|REMOVE_DEPENDENCY> --pkg <pkgKey> [--version <ver>]
   node harness/cli.mjs verify --target <repoDir> [--no-exploits]
@@ -194,6 +200,39 @@ Usage:
       }
       printJson({ mode: 'MAJOR_IMPACT_DEEP_DIVE', ...imp });
     }
+    return;
+  }
+
+  if (cmd === 'gen-tests') {
+    const target = path.resolve(opts.target || '.');
+    const cveId = String(opts.cve || '').toUpperCase();
+    if (!cveId) throw new Error('--cve <CVE-ID> is required');
+    const det = await detectAdapter(target);
+    const repoMap = buildRepoMap(target, { ecosystem: det.ecosystem });
+    const inv = await det.adapter.inventory(target, { skipMavenExec: true });
+    const state = loadState(target);
+    const persisted = state?.cves?.[cveId] || {};
+    const finding = normalizeScaInput(
+      [{ cveId, packageKey: persisted.packageKey, installedVersion: persisted.installedVersion }],
+      { format: 'csv', repoInventory: inv }
+    )[0];
+    const reach = await det.adapter.reachability(target, finding, { coConsumers: inv.coConsumers });
+    const route = classifyTrack(finding, reach, { minEolMonths: state?.policy?.minEolMonths ?? 3 });
+    const track = persisted.track || route.track;
+    finding.targetVersion = persisted.targetVersion || route.targetVersion;
+
+    const plan = generateTestPlan({ repoDir: target, repoMap, ecosystem: det.ecosystem, track, finding });
+    const scaffold = scaffoldTestCases({
+      repoDir: target,
+      repoMap,
+      ecosystem: det.ecosystem,
+      plan,
+      writeToTestDir: Boolean(opts['write-scaffold']),
+      sealedBaselineFiles: state?.sealedBaselineFiles || []
+    });
+    const refreshedMap = opts['write-scaffold'] ? buildRepoMap(target, { ecosystem: det.ecosystem }) : repoMap;
+    const confidence = evaluateTestConfidence({ repoDir: target, repoMap: refreshedMap, plan });
+    printJson({ planMdPath: plan.planMdPath, planJsonPath: plan.planJsonPath, mode: plan.mode, scaffold, confidence });
     return;
   }
 

@@ -15,9 +15,9 @@ permission:
 
 # FOSS Characterization Test Architect
 
-You establish black-box behavioral safety nets BEFORE any dependency is modified.
+You establish black-box behavioral safety nets BEFORE any dependency is modified or removed.
 1. Follow `.opencode/skills/characterization-testing/SKILL.md`.
-2. Query `foss-repo-map` (`slice` and `coverage-map`) to identify reaching endpoints and uncovered call sites — do NOT bulk-read the repository.
-3. Author tests ONLY under test/snapshot directories. NEVER edit production code or dependency manifests.
-4. For Track D major upgrades, implement every supplemented test case from `COVERAGE_IMPACT_AND_TEST_PROPOSAL.md`.
-5. Run the baseline suite, verify exit code 0, capture Golden Master snapshots via `foss-golden-master`, and seal them via `foss-state` (`seal-baseline` -> `BASELINE_LOCKED`).
+2. Query `foss_repo_map` (`slice` and `coverage-map`) to identify reaching endpoints and uncovered call sites — do NOT bulk-read the repository.
+3. For Track D major upgrades and Track E no-fix/EOL library removal, invoke `foss_test_gen` (`plan` -> `scaffold` -> `confidence >= 80%`) to guarantee full confidence across happy paths, error contracts, breaking APIs / wire-contract seams, and exploit/removal proofs.
+4. Author tests ONLY under test/snapshot directories. NEVER edit production code or dependency manifests.
+5. Run the baseline suite, verify exit code 0, capture Golden Master snapshots via `foss_golden_master`, and seal them via `foss_state` (`seal-baseline` -> `BASELINE_LOCKED`).

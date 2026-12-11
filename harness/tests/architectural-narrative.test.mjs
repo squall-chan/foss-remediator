@@ -140,6 +140,6 @@ test('Track E no-fix proposal & test plan explain wire-seam principles, code pat
   });
   const planMd = fs.readFileSync(plan.planMdPath, 'utf8');
   assert.match(planMd, /Wire-Contract Seam/i);
-  assert.match(planMd, /ClassNotFoundException|MODULE_NOT_FOUND/i);
+  assert.match(planMd, /runtime.*absence|FOSS_VERIFY_REMOVED/i);
   assert.match(planMd, /LegacyRateFeedClient\.java/);
 });

@@ -6,12 +6,33 @@ import { TRACKS } from './state-machine.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.resolve(__dirname, '../data');
 
-export function loadCatalogData() {
+export function loadCatalogData(overlayDir = null) {
   const cveCatalog = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'cve-catalog.json'), 'utf8'));
   const eolLifecycle = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'eol-lifecycle.json'), 'utf8'));
   const vulnerableSymbols = JSON.parse(
     fs.readFileSync(path.join(DATA_DIR, 'vulnerable-symbols.json'), 'utf8')
   );
+
+  // Merge optional enterprise/repo catalog overlays (FOSS_CATALOG_DIR or <repo>/.foss-remediator/)
+  // so new CVEs, internal packages, or EOL feeds require ZERO code edits.
+  const dirs = [process.env.FOSS_CATALOG_DIR, overlayDir].filter(Boolean);
+  for (const d of dirs) {
+    const cveOverlay = path.join(d, 'cve-catalog.json');
+    if (fs.existsSync(cveOverlay)) {
+      const ov = JSON.parse(fs.readFileSync(cveOverlay, 'utf8'));
+      Object.assign(cveCatalog.cves, ov.cves || ov);
+    }
+    const eolOverlay = path.join(d, 'eol-lifecycle.json');
+    if (fs.existsSync(eolOverlay)) {
+      const ov = JSON.parse(fs.readFileSync(eolOverlay, 'utf8'));
+      Object.assign(eolLifecycle.packages, ov.packages || ov);
+    }
+    const symOverlay = path.join(d, 'vulnerable-symbols.json');
+    if (fs.existsSync(symOverlay)) {
+      const ov = JSON.parse(fs.readFileSync(symOverlay, 'utf8'));
+      Object.assign(vulnerableSymbols.symbols, ov.symbols || ov);
+    }
+  }
   return { cveCatalog, eolLifecycle, vulnerableSymbols };
 }
 
@@ -229,8 +250,8 @@ function matchInventoryComponent(packageKey, purlPrefix, repoInventory) {
 /**
  * Normalizes CSV rows, CycloneDX, OSV, Trivy, SARIF, or custom JSON into canonical EnrichedFindings.
  */
-export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = null } = {}) {
-  const { cveCatalog, vulnerableSymbols } = loadCatalogData();
+export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = null, overlayDir = null } = {}) {
+  const { cveCatalog, vulnerableSymbols } = loadCatalogData(overlayDir);
   let items = [];
 
   if (format === 'csv' || (Array.isArray(rawInput) && rawInput[0]?.cveId)) {
@@ -269,10 +290,19 @@ export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = n
         const installedVersion = pkgEntry.package?.version || null;
         for (const v of pkgEntry.vulnerabilities || []) {
           const cveAlias = (v.aliases || []).find((a) => /^CVE-\d{4}-\d+/i.test(a));
+          const osvFixed = [];
+          for (const aff of v.affected || []) {
+            for (const rng of aff.ranges || []) {
+              for (const ev of rng.events || []) {
+                if (ev.fixed) osvFixed.push(ev.fixed);
+              }
+            }
+          }
           items.push({
             cveId: cveAlias || v.id,
             packageKey: pkgName,
-            installedVersion
+            installedVersion,
+            fixedVersions: Array.from(new Set(osvFixed))
           });
         }
       }

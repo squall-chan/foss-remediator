@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getStateDir, normalizeRelPath } from './state-machine.mjs';
+import { getEcosystemProfile } from './adapter-loader.mjs';
+import { stripCommentsByStyle } from './generic-adapter.mjs';
 
 const IGNORE_DIRS = new Set([
   '.git',
@@ -20,18 +22,30 @@ const IGNORE_DIRS = new Set([
   'remediation-reference'
 ]);
 
-const CODE_EXTS = new Set(['.java', '.kt', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.py', '.cs', '.go']);
-const CONFIG_EXTS = new Set(['.xml', '.yml', '.yaml', '.properties', '.json', '.toml', '.csproj']);
+const CODE_EXTS = new Set([
+  '.java', '.kt', '.scala', '.groovy',
+  '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx',
+  '.py', '.cs', '.fs', '.go', '.rs', '.rb', '.php', '.swift', '.ex', '.exs'
+]);
+const CONFIG_EXTS = new Set(['.xml', '.yml', '.yaml', '.properties', '.json', '.toml', '.csproj', '.gradle', '.kts', '.mod']);
 
-function walkFiles(rootDir, currentDir = rootDir, acc = [], extraIgnore = new Set()) {
+function walkFiles(rootDir, currentDir = rootDir, acc = [], extraIgnore = new Set(), extraExts = new Set(), manifestNames = new Set()) {
   for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
     if (IGNORE_DIRS.has(entry.name) || extraIgnore.has(entry.name)) continue;
     const full = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
-      walkFiles(rootDir, full, acc, extraIgnore);
+      walkFiles(rootDir, full, acc, extraIgnore, extraExts, manifestNames);
     } else if (entry.isFile()) {
       const ext = path.extname(entry.name).toLowerCase();
-      if (CODE_EXTS.has(ext) || CONFIG_EXTS.has(ext) || entry.name === 'requirements.txt') {
+      if (
+        CODE_EXTS.has(ext) ||
+        CONFIG_EXTS.has(ext) ||
+        extraExts.has(ext) ||
+        entry.name === 'requirements.txt' ||
+        entry.name === 'Gemfile' ||
+        entry.name === 'go.mod' ||
+        manifestNames.has(entry.name)
+      ) {
         acc.push({ full, rel: normalizeRelPath(path.relative(rootDir, full)), ext });
       }
     }
@@ -39,20 +53,29 @@ function walkFiles(rootDir, currentDir = rootDir, acc = [], extraIgnore = new Se
   return acc;
 }
 
-function classifyRole(relPath, content) {
+function classifyRole(relPath, content, profile = null) {
   const lower = relPath.toLowerCase();
+  if (profile?.testPatterns?.some((p) => new RegExp(p, 'i').test(relPath))) {
+    return 'test';
+  }
   if (
     /(^|\/)(test|tests|__tests__|spec|specs)\//i.test(lower) ||
-    /(test|spec)\.(java|ts|tsx|js|jsx|mjs|py|cs|go)$/i.test(lower)
+    /(_test|_spec|test|spec)\.(java|kt|ts|tsx|js|jsx|mjs|py|cs|go|rs|rb|php)$/i.test(lower)
   ) {
     return 'test';
   }
-  if (/^(pom\.xml|build\.gradle(\.kts)?|package\.json|requirements.*\.txt|pyproject\.toml|go\.mod|.*\.csproj)$/i.test(path.basename(lower))) {
+  if (
+    /^(pom\.xml|build\.gradle(\.kts)?|package\.json|requirements.*\.txt|pyproject\.toml|go\.mod|cargo\.toml|gemfile|composer\.json|.*\.csproj)$/i.test(
+      path.basename(lower)
+    ) ||
+    profile?.manifests?.includes(path.basename(relPath))
+  ) {
     return 'manifest';
   }
   if (
-    /(controller|resource|route|routes|handler|endpoint|pages\/|app\.(jsx|tsx)$)/i.test(lower) ||
-    /@RestController|@Controller|@app\.(get|post|route)|\[ApiController\]|<Route\s+path=/i.test(content)
+    profile?.controllerPatterns?.some((p) => new RegExp(p, 'i').test(relPath) || new RegExp(p, 'i').test(content)) ||
+    /(controller|resource|route|routes|handler|endpoint|pages\/|app\.(jsx|tsx|py|rb)$)/i.test(lower) ||
+    /@RestController|@Controller|@app\.(get|post|route)|\[ApiController\]|<Route\s+path=|http\.HandleFunc|Route::(get|post)/i.test(content)
   ) {
     return 'controller';
   }
@@ -71,10 +94,10 @@ function classifyRole(relPath, content) {
   return 'other';
 }
 
-function extractImports(content, ext) {
+function extractImports(content, ext, profile = null) {
   const imports = new Set();
   if (ext === '.java' || ext === '.kt') {
-    for (const m of content.matchAll(/^\s*import\s+(?:static\s+)?([a-zA-Z0-9_.*]+)\s*;/gm)) {
+    for (const m of content.matchAll(/^\s*import\s+(?:static\s+)?([a-zA-Z0-9_.*]+)\s*;?/gm)) {
       imports.add(m[1]);
     }
   } else if (ext === '.js' || ext === '.jsx' || ext === '.mjs' || ext === '.cjs' || ext === '.ts' || ext === '.tsx') {
@@ -89,16 +112,24 @@ function extractImports(content, ext) {
     for (const m of content.matchAll(/^\s*using\s+([a-zA-Z0-9_.]+)\s*;/gm)) {
       imports.add(m[1]);
     }
+  } else if (profile?.importRegexes?.length) {
+    for (const pat of profile.importRegexes) {
+      for (const m of content.matchAll(new RegExp(pat, 'gm'))) {
+        const val = m[1] || m[2];
+        if (val) imports.add(val);
+      }
+    }
   }
   return Array.from(imports);
 }
 
-function extractSymbols(lines, ext) {
+function extractSymbols(lines, ext, profile = null) {
   const symbols = [];
+  const profileRes = (profile?.symbolRegexes || []).map((p) => new RegExp(p));
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (ext === '.java' || ext === '.cs') {
-      const cls = line.match(/\b(?:class|interface|record|enum)\s+([A-Za-z0-9_]+)/);
+    if (ext === '.java' || ext === '.cs' || ext === '.kt') {
+      const cls = line.match(/\b(?:class|interface|record|enum|object)\s+([A-Za-z0-9_]+)/);
       if (cls) symbols.push({ kind: 'type', name: cls[1], line: i + 1 });
       const meth = line.match(/\b(?:public|protected|private)\s+(?:static\s+)?[A-Za-z0-9_<>,\[\]\s]+\s+([a-z][A-Za-z0-9_]*)\s*\(/);
       if (meth && !['if', 'for', 'while', 'switch', 'catch', 'return'].includes(meth[1])) {
@@ -110,12 +141,20 @@ function extractSymbols(lines, ext) {
     } else if (ext === '.py') {
       const py = line.match(/^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z0-9_]+)/);
       if (py) symbols.push({ kind: 'symbol', name: py[1], line: i + 1 });
+    } else if (profileRes.length > 0) {
+      for (const re of profileRes) {
+        const m = line.match(re);
+        if (m?.[1]) {
+          symbols.push({ kind: 'symbol', name: m[1], line: i + 1 });
+          break;
+        }
+      }
     }
   }
   return symbols;
 }
 
-function extractEndpoints(content, ext) {
+function extractEndpoints(content, ext, profile = null) {
   const endpoints = [];
   if (ext === '.java' || ext === '.kt') {
     const classPrefixMatch = content.match(/@RequestMapping\s*\(\s*(?:value\s*=\s*)?["']([^"']+)["']/);
@@ -149,6 +188,13 @@ function extractEndpoints(content, ext) {
     for (const m of content.matchAll(/\[Http(Get|Post|Put|Delete)\s*(?:\(\s*"([^"]*)"\s*\))?\]/g)) {
       endpoints.push(`${m[1].toUpperCase()} ${m[2] || '/'}`);
     }
+  } else if (profile?.endpointRegexes?.length) {
+    for (const pat of profile.endpointRegexes) {
+      for (const m of content.matchAll(new RegExp(pat, 'gm'))) {
+        if (m[2]) endpoints.push(`${String(m[1]).toUpperCase()} ${m[2]}`);
+        else if (m[1]) endpoints.push(`ROUTE ${m[1]}`);
+      }
+    }
   }
   return Array.from(new Set(endpoints));
 }
@@ -161,13 +207,16 @@ export function estimateTokens(text) {
  * Builds and caches a compact structural source map (.foss-remediator/repo-map.json)
  * outside the LLM so agents query bounded dependency slices instead of whole repositories.
  */
-export function buildRepoMap(repoDir, { ecosystem = 'unknown' } = {}) {
+export function buildRepoMap(repoDir, { ecosystem = 'unknown', profile = null } = {}) {
   const absRoot = path.resolve(repoDir);
+  const activeProfile = profile || getEcosystemProfile(ecosystem, absRoot);
   const mapPath = path.join(getStateDir(absRoot), 'repo-map.json');
   const prevCache = fs.existsSync(mapPath) ? JSON.parse(fs.readFileSync(mapPath, 'utf8')) : null;
   const prevByPath = new Map((prevCache?.files || []).map((f) => [f.path, f]));
 
-  const extraIgnore = new Set();
+  const extraIgnore = new Set(activeProfile?.ignoreDirs || []);
+  const extraExts = new Set((activeProfile?.extensions || []).map((e) => e.toLowerCase()));
+  const manifestNames = new Set((activeProfile?.manifests || []).filter((m) => !m.includes('*')));
   if (fs.existsSync(path.join(absRoot, '.opencode', 'plugins', 'foss-guardrail.ts')) && !fs.existsSync(path.join(absRoot, 'harness', 'run-java-demo.mjs'))) {
     extraIgnore.add('harness');
     extraIgnore.add('adapters');
@@ -175,7 +224,7 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown' } = {}) {
     extraIgnore.add('harness');
     extraIgnore.add('adapters');
   }
-  const walked = walkFiles(absRoot, absRoot, [], extraIgnore);
+  const walked = walkFiles(absRoot, absRoot, [], extraIgnore, extraExts, manifestNames);
   const files = [];
 
   for (const item of walked) {
@@ -188,10 +237,10 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown' } = {}) {
     }
 
     const lines = raw.split(/\r?\n/);
-    const role = classifyRole(item.rel, raw);
-    const imports = extractImports(raw, item.ext);
-    const symbols = extractSymbols(lines, item.ext);
-    const httpEndpoints = extractEndpoints(raw, item.ext);
+    const role = classifyRole(item.rel, raw, activeProfile);
+    const imports = extractImports(raw, item.ext, activeProfile);
+    const symbols = extractSymbols(lines, item.ext, activeProfile);
+    const httpEndpoints = extractEndpoints(raw, item.ext, activeProfile);
     const primaryType = symbols.find((s) => s.kind === 'type')?.name || path.basename(item.rel, item.ext);
 
     files.push({
@@ -266,15 +315,9 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown' } = {}) {
  * Queries a compact, centrality-ranked dependency slice strictly bounded by maxTokens.
  */
 function stripCommentsPreservingLines(source, ext) {
-  if (['.java', '.kt', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.cs', '.go'].includes(ext)) {
-    const noBlocks = source.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\r\n]/g, ' '));
-    return noBlocks.replace(/(["'])(?:\\.|(?!\1).)*\1|\/\/[^\r\n]*/g, (m, q) => (q ? m : ''));
-  }
-  if (ext === '.py') {
-    const noDoc = source.replace(/("""[\s\S]*?"""|'''[\s\S]*?''')/g, (m) => m.replace(/[^\r\n]/g, ' '));
-    return noDoc.replace(/(["'])(?:\\.|(?!\1).)*\1|#[^\r\n]*/g, (m, q) => (q ? m : ''));
-  }
-  return source;
+  if (['.py', '.rb', '.ex', '.exs'].includes(ext)) return stripCommentsByStyle(source, 'hash');
+  if (['.xml', '.csproj'].includes(ext)) return stripCommentsByStyle(source, 'xml');
+  return stripCommentsByStyle(source, 'c-style');
 }
 
 export function queryDependencySlice(

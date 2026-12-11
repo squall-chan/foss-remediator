@@ -379,7 +379,7 @@ export const CONFIDENCE_DIMENSION_GUIDE = Object.freeze({
   EDGE_AND_ERROR_CONTRACT: {
     label: 'Edge & Error Contract',
     proves: 'Null, blank, malformed, or upstream non-2xx error inputs preserve identical HTTP status codes and exception semantics.',
-    howSatisfied: 'Test suite asserts explicit error/boundary handling (e.g., 4xx/503, assertThrows/toThrow/rejects, blank/invalid input checks).'
+    howSatisfied: 'Test suite asserts explicit error/boundary handling (e.g., 4xx/5xx status assertions, exception/error assertions, blank/invalid input cases).'
   },
   BREAKING_API_DELTA: {
     label: 'Breaking API Delta (Track D)',
@@ -388,18 +388,18 @@ export const CONFIDENCE_DIMENSION_GUIDE = Object.freeze({
   },
   WIRE_CONTRACT_SEAM: {
     label: 'Wire / Protocol Seam (Track E)',
-    proves: 'Outbound wire or boundary contract (method, path, payload, error status) is locked behind an offline stub/seam so swapping an EOL library requires 0 MVC refactoring.',
-    howSatisfied: 'Test suite exercises an isolated local stub/seam boundary (e.g., loopback HttpServer, mock/spy seam).'
+    proves: 'Outbound wire or boundary contract (method, path, payload, error status) is locked behind an offline stub/seam so swapping an EOL library requires 0 architecture refactoring.',
+    howSatisfied: 'Test suite exercises an isolated local stub/seam boundary (e.g., loopback HTTP stub, mock/spy seam).'
   },
   EXPLOIT_OR_REMOVAL_PROOF: {
     label: 'Exploit / Clean-Removal Proof',
-    proves: 'The CVE attack vector is blocked offline (Track C/D) or the removed EOL library is provably absent from the runtime classpath/module graph (Track B/E).',
-    howSatisfied: 'Test suite includes gated exploit regression (`FOSS_VERIFY_EXPLOITS` / `-Dfoss.verify.exploits=true`) or removal proof (`ClassNotFoundException` / `FOSS_VERIFY_REMOVED`).'
+    proves: 'The CVE attack vector is blocked offline (Track C/D) or the removed EOL library is provably absent from the runtime dependency/module graph (Track B/E).',
+    howSatisfied: 'Test suite includes gated exploit regression (`FOSS_VERIFY_EXPLOITS`) or runtime removal-absence assertion (`FOSS_VERIFY_REMOVED`).'
   },
   FRAMEWORK_BOOTSTRAP: {
     label: 'Framework Bootstrap & Wiring',
-    proves: 'Full application context or root UI tree boots cleanly with zero transitive linkage (`NoSuchMethodError`) or module resolution failures.',
-    howSatisfied: 'Test suite boots the application framework (`@SpringBootTest`, `render(<App />)`, etc.).'
+    proves: 'Full application context or root UI/service entrypoint boots cleanly with zero transitive linkage or module resolution failures.',
+    howSatisfied: 'Test suite boots the application entrypoint/framework cleanly in the native test runner.'
   }
 });
 
@@ -420,8 +420,8 @@ export function buildTestConfidenceNarrative({ plan, architecturalImpact, confid
       name: 'Boundary & Wire-Contract Seams',
       reference: 'Michael Feathers (Object/Protocol Seams) & Consumer-Driven Contract Testing (Pact)',
       whyApplied: isRemoval
-        ? `An offline loopback HTTP stub isolates the outbound wire boundary (method, path, payload, HTTP 503 error contract). Because tests assert at the wire seam rather than mocking \`${plan.packageKey}\` internals, the exact same test suite validates both the legacy library and its replacement without refactoring MVC.`
-        : `Tests assert at the stable HTTP/service boundary (MockMvc / public service entry) rather than mocking internal library classes, ensuring the suite survives the major API signature change (${plan.installedVersion} -> ${plan.targetVersion}).`
+        ? `An offline stub/seam isolates the boundary contract (inputs, outputs, protocol/error behavior). Because tests assert at the boundary seam rather than mocking \`${plan.packageKey}\` internals, the exact same test suite validates both the legacy library and its replacement without refactoring surrounding architecture.`
+        : `Tests assert at the stable API/UI/service boundary rather than mocking internal library classes, ensuring the suite survives the major API change (${plan.installedVersion} -> ${plan.targetVersion}).`
     },
     {
       name: 'Risk-Based Testing (RBT) Driven by Call-Graph Centrality',
@@ -435,11 +435,11 @@ export function buildTestConfidenceNarrative({ plan, architecturalImpact, confid
         'Each affected code path is exercised across distinct behavioral partitions—nominal happy path, blank/null/malformed input boundary, and upstream error/exception partition—maximizing defect detection per test with minimal maintenance overhead.'
     },
     {
-      name: 'Negative Security & Clean-Classpath Verification',
+      name: 'Negative Security & Clean-Removal Verification',
       reference: 'OWASP ASVS & NIST SSDF PW.4',
       whyApplied: isRemoval
-        ? `Post-removal tests explicitly assert \`ClassNotFoundException\` / \`MODULE_NOT_FOUND\` (under \`-Dfoss.verify.removed=true\`) so the EOL artifact cannot silently linger via transitive dependencies.`
-        : `An offline exploit PoC regression test (under \`-Dfoss.verify.exploits=true\`) proves \`${plan.cveId}\` is structurally blocked—not merely bumped in the manifest.`
+        ? `Post-removal tests explicitly assert runtime module/package absence (under the removal-verification flag) so the EOL artifact cannot silently linger via transitive dependencies.`
+        : `An offline exploit PoC regression test (under the exploit-verification flag) proves \`${plan.cveId}\` is structurally blocked—not merely bumped in the manifest.`
     },
     {
       name: 'Anti-Tautology & Test-Integrity Locking (GR-002)',

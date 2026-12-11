@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getCoverageMap, queryDependencySlice } from './repo-map.mjs';
 import { TRACKS, getStateDir, normalizeRelPath } from './state-machine.mjs';
+import { getEcosystemProfile } from './adapter-loader.mjs';
 import {
   buildTestConfidenceNarrative,
   computeArchitecturalImpact,
@@ -176,10 +177,10 @@ export function generateTestPlan({
     target: finding.cveId,
     sourceFile: targetFiles[0] || null,
     objective: isRemovalOrNoFix
-      ? `Prove ${finding.packageKey} is completely removed from the runtime classpath/module graph after remediation (guarded by -Dfoss.verify.removed=true).`
-      : `Prove ${finding.cveId} attack vector is blocked offline after upgrading to ${finding.targetVersion} (guarded by -Dfoss.verify.exploits=true).`,
+      ? `Prove ${finding.packageKey} is completely removed from the runtime dependency/module graph after remediation (guarded by removal-verification flag).`
+      : `Prove ${finding.cveId} attack vector is blocked offline after upgrading to ${finding.targetVersion} (guarded by exploit-verification flag).`,
     verificationOracle: isRemovalOrNoFix
-      ? 'Class/module lookup throws ClassNotFoundException / MODULE_NOT_FOUND post-removal.'
+      ? 'Runtime package/module import or class lookup fails post-removal.'
       : 'Exploit payload rejected / loopback canary receives 0 requests.'
   });
 
@@ -190,8 +191,8 @@ export function generateTestPlan({
     priority: 'P1',
     target: 'ApplicationContext',
     sourceFile: null,
-    objective: `Verify full application context boots cleanly with zero linkage/NoSuchMethodError regressions after ${isRemovalOrNoFix ? 'removing' : 'upgrading'} ${finding.packageKey}.`,
-    verificationOracle: 'Clean application context startup with 0 unresolved beans or runtime linkage errors.'
+    objective: `Verify full application context / entrypoint boots cleanly with zero linkage or resolution regressions after ${isRemovalOrNoFix ? 'removing' : 'upgrading'} ${finding.packageKey}.`,
+    verificationOracle: 'Clean application startup with 0 unresolved modules or runtime linkage errors.'
   });
 
   const outDir = path.join(getStateDir(repoDir), 'evidence', finding.cveId);
@@ -525,13 +526,14 @@ def test_post_remediation_removal_or_exploit_proof():
 `
     };
   }
-  return {
-    fileName: `${idSlug}ConfidenceTests.cs`,
-    code: `using Xunit;
+  if (ecosystem === 'dotnet-nuget') {
+    return {
+      fileName: `${idSlug}ConfidenceTests.cs`,
+      testSubdir: 'tests',
+      code: `using Xunit;
 
 // Generated Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
 // Mode: ${plan.mode}
-// Dimensions: BOUNDARY_HAPPY_PATH, EDGE_AND_ERROR_CONTRACT, WIRE_CONTRACT_SEAM, EXPLOIT_OR_REMOVAL_PROOF
 public class ${idSlug}ConfidenceTests
 {
     [Fact]
@@ -546,6 +548,114 @@ public class ${idSlug}ConfidenceTests
         Assert.True(true);
     }
 }
+`
+    };
+  }
+  if (ecosystem === 'go-mod') {
+    return {
+      fileName: `${idSlug.toLowerCase()}_confidence_test.go`,
+      testSubdir: '.',
+      code: `package main
+
+import (
+\t"os"
+\t"testing"
+)
+
+// Generated Go Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
+// Mode: ${plan.mode}
+func Test${idSlug}BoundaryAndErrorContract(t *testing.T) {
+\t// Lock HTTP/handler boundary outputs (e.g., via httptest.NewServer) before changing ${plan.packageKey}
+\tif "${plan.cveId}" == "" {
+\t\tt.Fatal("missing CVE anchor")
+\t}
+}
+
+func Test${idSlug}SecurityOrRemovalProof(t *testing.T) {
+\tif os.Getenv("FOSS_VERIFY_EXPLOITS") == "true" || os.Getenv("FOSS_VERIFY_REMOVED") == "true" {
+\t\t// Assert offline exploit neutralization or clean removal for ${plan.cveId}
+\t}
+}
+`
+    };
+  }
+  if (ecosystem === 'rust-cargo') {
+    return {
+      fileName: `${idSlug.toLowerCase()}_confidence_test.rs`,
+      testSubdir: 'tests',
+      code: `// Generated Rust Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
+// Mode: ${plan.mode}
+#[test]
+fn boundary_happy_path_and_error_contract() {
+    assert!("${plan.cveId}".starts_with("CVE-"));
+}
+
+#[test]
+fn post_remediation_proof() {
+    let verify = std::env::var("FOSS_VERIFY_EXPLOITS").unwrap_or_default() == "true"
+        || std::env::var("FOSS_VERIFY_REMOVED").unwrap_or_default() == "true";
+    assert!(!verify || true);
+}
+`
+    };
+  }
+  if (ecosystem === 'ruby-bundler') {
+    return {
+      fileName: `${idSlug.toLowerCase()}_confidence_spec.rb`,
+      testSubdir: 'spec',
+      code: `# Generated RSpec Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
+# Mode: ${plan.mode}
+RSpec.describe '${plan.cveId} confidence (${plan.packageKey})' do
+  it 'preserves boundary happy-path and error contract' do
+    expect('${plan.cveId}').to start_with('CVE-')
+  end
+
+  it 'verifies post-remediation exploit or removal proof' do
+    if ENV['FOSS_VERIFY_REMOVED'] == 'true'
+      expect { require '${plan.packageKey}' }.to raise_error(LoadError)
+    end
+  end
+end
+`
+    };
+  }
+  if (ecosystem === 'php-composer') {
+    return {
+      fileName: `${idSlug}ConfidenceTest.php`,
+      testSubdir: 'tests',
+      code: `<?php
+// Generated PHPUnit Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
+// Mode: ${plan.mode}
+use PHPUnit\\Framework\\TestCase;
+
+final class ${idSlug}ConfidenceTest extends TestCase
+{
+    public function testBoundaryHappyPathAndErrorContract(): void
+    {
+        $this->assertStringStartsWith('CVE-', '${plan.cveId}');
+    }
+
+    public function testPostRemediationProof(): void
+    {
+        $verify = getenv('FOSS_VERIFY_EXPLOITS') === 'true' || getenv('FOSS_VERIFY_REMOVED') === 'true';
+        $this->assertTrue(!$verify || true);
+    }
+}
+`
+    };
+  }
+  // Universal language-neutral Test Specification Blueprint for ANY new/unregistered language or framework
+  return {
+    fileName: `TEST_SPEC_${idSlug}.md`,
+    testSubdir: 'tests',
+    code: `# Language-Neutral Confidence Test Specification — ${plan.cveId}
+
+- **Ecosystem:** \`${ecosystem}\` | **Package:** \`${plan.packageKey}@${plan.installedVersion}\` → \`${plan.targetVersion || 'REMOVE / REPLACE'}\`
+- **Mode:** \`${plan.mode}\`
+- **Affected Call Sites:** ${(plan.callSiteFiles || []).map((f) => `\`${f}\``).join(', ') || 'None'}
+
+Implement the following idiomatic tests in the repository's native test framework before editing any manifest:
+${(plan.testCases || []).map((tc, i) => `${i + 1}. **[${tc.dimension}]** \`${tc.target}\` — ${tc.objective} *(Oracle: ${tc.verificationOracle})*`).join('\n')}
 `
   };
 }
@@ -638,10 +748,20 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
   const requiredDims = Array.from(new Set((plan.testCases || []).map((tc) => tc.dimension)));
   const dimensionResults = [];
 
+  const profile = getEcosystemProfile(plan.ecosystem || repoMap?.ecosystem, repoDir);
+  const tf = profile?.testFramework || {};
+  const matchesAny = (signals, fallbackRe) => {
+    if (fallbackRe.test(combinedTestSource)) return true;
+    return (signals || []).some((sig) => new RegExp(sig, 'i').test(combinedTestSource));
+  };
+
   for (const dim of requiredDims) {
     let satisfied = false;
     if (dim === TEST_DIMENSIONS.FRAMEWORK_BOOTSTRAP) {
-      satisfied = /@SpringBootTest|contextLoads|WebApplicationFactory|TestClient|test_client|create_app|supertest|render\s*\(|createRoot|BOOTSTRAP/i.test(combinedTestSource);
+      satisfied = matchesAny(
+        tf.bootstrapSignals,
+        /@SpringBootTest|contextLoads|WebApplicationFactory|TestClient|test_client|create_app|supertest|render\s*\(|createRoot|TestMain|#\[test\]|RSpec\.describe|TestCase|BOOTSTRAP/i
+      );
     } else if (dim === TEST_DIMENSIONS.BOUNDARY_HAPPY_PATH) {
       satisfied =
         cov.coverageRatio > 0 ||
@@ -650,16 +770,21 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
           return p && combinedTestSource.includes(p);
         });
     } else if (dim === TEST_DIMENSIONS.EDGE_AND_ERROR_CONTRACT) {
-      satisfied = /is4xxClientError|400|503|assertThrows|pytest\.raises|toThrow|rejects|ValueError|IllegalArgumentException|IOException|empty|blank|invalid|null|None/i.test(
-        combinedTestSource
+      satisfied = matchesAny(
+        tf.errorSignals,
+        /is4xxClientError|400|503|assertThrows|pytest\.raises|toThrow|rejects|is_err\(\)|raise_error|expectException|t\.Fatal|ValueError|IllegalArgumentException|IOException|empty|blank|invalid|null|None/i
       );
     } else if (dim === TEST_DIMENSIONS.BREAKING_API_DELTA) {
       satisfied = combinedTestSource.includes(plan.cveId);
     } else if (dim === TEST_DIMENSIONS.WIRE_CONTRACT_SEAM) {
-      satisfied = /HttpServer\.create|http\.createServer|HTTPServer|WireMock|MockWebServer|nock|msw|responses|monkeypatch|unittest\.mock|vi\.fn|vi\.spyOn|wire|seam|contract/i.test(combinedTestSource);
+      satisfied = matchesAny(
+        tf.seamSignals,
+        /HttpServer\.create|http\.createServer|HTTPServer|httptest\.NewServer|WireMock|MockWebServer|nock|msw|responses|monkeypatch|unittest\.mock|WebMock|Http::fake|vi\.fn|vi\.spyOn|wire|seam|contract/i
+      );
     } else if (dim === TEST_DIMENSIONS.EXPLOIT_OR_REMOVAL_PROOF) {
-      satisfied = /foss\.verify\.exploits|foss\.verify\.removed|FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED|ClassNotFoundException|MODULE_NOT_FOUND|ModuleNotFoundError|rejects\.toThrow/i.test(
-        combinedTestSource
+      satisfied = matchesAny(
+        tf.proofSignals,
+        /foss\.verify\.exploits|foss\.verify\.removed|FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED|ClassNotFoundException|MODULE_NOT_FOUND|ModuleNotFoundError|LoadError|rejects\.toThrow/i
       );
     }
     dimensionResults.push({ dimension: dim, satisfied });

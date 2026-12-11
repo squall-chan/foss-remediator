@@ -13,6 +13,11 @@ const ROOT = path.resolve(__dirname, '../..');
 
 test('zero-dependency stdio MCP server serves initialize, tools/list (8 tools), and tools/call for VS Code Copilot & OpenCode v1', () => {
   const mcpPath = path.join(ROOT, 'harness', 'mcp-server.mjs');
+  const tmpPy = fs.mkdtempSync(path.join(os.tmpdir(), 'foss-mcp-py-'));
+  fs.cpSync(path.join(ROOT, 'examples', 'python-flask-remittance'), tmpPy, {
+    recursive: true,
+    filter: (src) => !src.includes(`${path.sep}.foss-remediator`) && !src.includes(`${path.sep}.venv`)
+  });
   const requests = [
     JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }),
     JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
@@ -21,7 +26,7 @@ test('zero-dependency stdio MCP server serves initialize, tools/list (8 tools), 
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
-      params: { name: 'foss_repo_map', arguments: { action: 'build', targetDir: path.join(ROOT, 'examples', 'python-flask-remittance') } }
+      params: { name: 'foss_repo_map', arguments: { action: 'build', targetDir: tmpPy } }
     })
   ].join('\n') + '\n';
 

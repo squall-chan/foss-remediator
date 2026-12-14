@@ -12,20 +12,18 @@ Built for regulated enterprise teams (HKMA SPM **TM-G-1** / **C-RAF**, OWASP A03
 
 ```mermaid
 flowchart LR
-    CSV["Enterprise CI CSV<br/>(github_url, cve_id,<br/>sonatype_iq_report)"] --> SPLIT["Divide & Conquer<br/>Parallel App Workers<br/>(portfolio-run)"]
-    SPLIT --> APP1["App 1 (Java Spring Boot)<br/>Agent.md + Confluence SDLC<br/>Quick Wins -> Scrutiny"]
-    SPLIT --> APP2["App 2 (React.js)<br/>Source Map + Reachability<br/>Quick Wins -> Scrutiny"]
-    SPLIT --> APP3["App N (Python / Go / .NET)<br/>Nexus Quarantine Recovery<br/>Quick Wins -> Scrutiny"]
-    APP1 --> MAN["Per-App Reports &<br/>app-results/*.json"]
-    APP2 --> MAN
-    APP3 --> MAN
+    CSV["Enterprise CI CSV<br/>(github_url, cve_id,<br/>sonatype_iq_report)"] --> PLAN["Adaptive DAG Wave Planner<br/>(portfolio-plan / portfolio-run)<br/>Pre-scan Parent BOMs & AIMD Governor"]
+    PLAN --> W0["Wave 0 (Full Parallelism)<br/>Upstream Parent BOMs +<br/>Independent React / Python / Java Apps"]
+    W0 -->|"Propagate UPGRADED (2.4.2)<br/>or BLOCKED_MAJOR / NO_FIX"| W1["Wave 1+ (Downstream Consumers)<br/>Parent Bump + Child Subsumption OR<br/>Compatibility-Guarded Family Overrides"]
+    W0 --> MAN["Per-App Reports &<br/>app-results/*.json"]
+    W1 --> MAN
     MAN -->|"Retry failed apps only<br/>(portfolio-retry)"| AGG["Standalone Aggregation<br/>(portfolio-aggregate)"]
-    AGG --> EXEC["EXECUTIVE_PORTFOLIO_SUMMARY.md<br/>Criticality · Trend · Shared CVEs"]
+    AGG --> EXEC["EXECUTIVE_PORTFOLIO_SUMMARY.md<br/>Criticality · Trend · DAG · Tickets"]
 ```
 
 1. **Reliable Source First -> Nexus Reconciliation -> Never Stop Midway:** For every CVE, the harness first checks reliable external fix sources (**OSV.dev**, **NVD**, **Sonatype IQ**, and local catalog overlays), then performs a best-effort check of available (non-quarantined) versions in **internal Nexus** to pick the best safe version. Even if a library is quarantined or a build fails, execution **never stops midway** — it completes best-effort minor/patch quick wins first, then major upgrades with complementary test cases & deep-dive analysis, then no-fix proposals with complementary seam tests.
 2. **Quick Wins First, Scrutiny Second — Reports Always Generated:** Regardless of whether the build succeeds, fails, or hits a Nexus quarantine, every application **always** generates a concise `HUMAN_REVIEW_REPORT.md` (documenting the exact **`Build Status`**, with Quick Wins upfront and Scrutiny later) plus per-CVE `DEEP_DIVE.md` reports showing the external-advisory vs. Nexus comparison.
-3. **Divide & Conquer at Portfolio Scale + Enterprise Integrations:** Feed a full-inventory CSV across dozens of applications. The harness runs apps **in parallel**, auto-queries **`sonatype_iq_report`** columns, discovers **`Agent.md` / Confluence** SDLC processes, isolates partial failures in `<outDir>/app-results/`, retries only failed apps (`portfolio-retry`), and aggregates separately (`portfolio-aggregate`) into `EXECUTIVE_PORTFOLIO_SUMMARY.md` with criticality counts, multi-run burn-down trends, shared cross-app CVEs, and per-app build status.
+3. **Adaptive DAG Wave Parallelism & Parent BOM Cascade:** Never blindly fan out parallel workers when corporate Parent POMs or shared BOMs exist in the same CSV. The harness pre-scans manifests (`portfolio-plan`) into topological waves (running upstream Parent BOMs **and** unrelated React/Python/Java apps concurrently in Wave 0, then propagating Wave `k` outcomes into Wave `k+1` consumers with AIMD dynamic concurrency throttling), auto-queries **`sonatype_iq_report`**, discovers **`Agent.md` / Confluence** SDLC processes, isolates partial failures in `<outDir>/app-results/`, retries only failed apps (`portfolio-retry`), and aggregates separately (`portfolio-aggregate`) into `EXECUTIVE_PORTFOLIO_SUMMARY.md`.
 
 ---
 
@@ -52,7 +50,9 @@ flowchart LR
   - **Track D (Scrutiny):** Major version jump -> mandatory coverage/impact deep-dive (`GR-007`) + 6-dimension confidence test suite (`>= 80%`) before editing.
   - **Track E (Scrutiny):** No upstream fix / all fixes `< 90` days EOL -> 5-option architectural proposal pausing cleanly at `PROPOSAL_READY` (`GR-008`).
 - **Concise Reports + Linked Deep Dives (Strict GFM Validated):** Every app emits an ~80-line, junior-friendly `HUMAN_REVIEW_REPORT.md` (Quick Wins upfront, Scrutiny later) with clickable links to per-CVE `DEEP_DIVE.md` files (blast radius score, concrete execution code paths, Mermaid diagrams, FMEA tables, 6 testing principles, and `PASS/GAP` confidence breakdown).
-- **Parallel Portfolio Orchestration, Targeted Retry & Executive Trends:** Runs applications concurrently (`portfolio-run`), isolates failures via `<outDir>/app-results/*.json`, retries only failed apps (`portfolio-retry`), runs aggregation separately anytime (`portfolio-aggregate`), and outputs `EXECUTIVE_PORTFOLIO_SUMMARY.md` with criticality counts, multi-run burn-down trends (`portfolio-history.jsonl` + Mermaid chart), and shared cross-app CVEs.
+- **Adaptive & Dynamic DAG Wave Parallelism (`portfolio-scheduler.mjs`):** Automatically detects intra-portfolio Producer -> Consumer edges (Maven `<parent>`, `<scope>import</scope>` BOMs, shared npm/Python libraries), breaks cycles deterministically, runs upstream Parent BOMs alongside unrelated independent apps in Wave 0, propagates Wave `k` outcomes (`UPGRADED` planned version vs. `BLOCKED_MAJOR`/`BLOCKED_NO_FIX`/`FAILED`) to Wave `k+1` consumers, and throttles/ramps concurrency via an **AIMD governor** (plus Maven `~/.m2` contention caps under `--verify-build`).
+- **Java Parent POM & BOM Cascade Architecture (`maven-bom-resolver.mjs`):** Parses `<parent>`, `<scope>import</scope>` BOMs, `<properties>`, and `<java.version>`; fail-closed blocks Track A/B on Parent/BOMs; runs **Two-Pass Parent-First remediation** with automatic **`SUBSUMED_BY_PARENT_UPGRADE`** child closure and stale override cleanup; enforces **Cohesive BOM Family Overrides** (`<jackson-bom.version>`, `<netty.version>`, `<tomcat.version>`, etc.) + **Spring Boot/JDK Compatibility-Boundary Gates** (blocking Spring 6 / Tomcat 10 / Logback 1.4 pins on Boot 2.7 / Java 11); and rolls up shared corporate parent escalations (`do NOT detach`) into a single deduplicated **`PLATFORM_PARENT_BOM_ESCALATION`** ticket.
+- **Parallel Portfolio Orchestration, Targeted Retry & Executive Trends:** Runs applications in adaptive waves (`portfolio-run`), isolates failures via `<outDir>/app-results/*.json`, retries only failed apps (`portfolio-retry`), runs aggregation separately anytime (`portfolio-aggregate`), and outputs `EXECUTIVE_PORTFOLIO_SUMMARY.md` with criticality counts, multi-run burn-down trends (`portfolio-history.jsonl` + Mermaid chart), Adaptive DAG flowchart, Corporate Parent rollups, and shared cross-app CVEs.
 - **Enterprise Integrations (Sonatype IQ, Confluence SDLC, Nexus/Artifactory, KEV/EPSS, Quarantine & Pre-Flight — All Fault-Tolerant Offline):**
   - Auto-queries external reliable sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) and `sonatype_iq_report` CSV columns once per report, reconciling against **Sonatype Nexus, JFrog Artifactory, Maven XML, npm JSON, or PyPI Simple** mirrors with an optional **72h supply-chain release-age cooldown** — gracefully falling back offline whenever corporate firewalls restrict outbound access.
   - **5-Layer Fail-Closed Reachability Engine (`native-reachability.mjs`):** Eliminates false `UNREACHABLE` verdicts via non-code asset scanning (Spring XML/YAML/properties/`META-INF/services`, Jinja2/HTML templates), cross-file `repo-map` wrapper/re-export propagation, universal dynamic-loading/deserialization & framework auto-configuration guards, optional `jdeps`/`govulncheck`/external-tool union, and **Layer 5 runtime telemetry verification** (`--runtime-trace` for JVM `-Xlog:class+load`, JVM agent, eBPF, `sys.modules`) + `--prefer-minor-over-vex` & KEV fail-closed gating.
@@ -70,7 +70,7 @@ flowchart LR
 # 1. Build all 4 distribution packages from the single source of truth
 npm run build:packages
 
-# 2. Run all 76 automated unit, polyglot, guardrail, fail-closed reachability, advisory/Nexus, KEV/EPSS, transitive, Sonatype IQ, Confluence, quarantine & E2E tests
+# 2. Run all 88 automated unit, polyglot, guardrail, fail-closed reachability, Parent BOM, adaptive DAG wave, advisory/Nexus, KEV/EPSS, transitive, Sonatype IQ, Confluence, quarantine & E2E tests
 npm test
 
 # 3. Install globally once (choose your platform — ZERO files added to app repos)
@@ -87,7 +87,8 @@ node scripts/install-global.mjs --target all             # OpenCode v2 + VS Code
 | Pre-flight restricted environment check | `/foss-preflight` | `cli.mjs preflight --target <repo>` |
 | Load `Agent.md` & Confluence SDLC context | `foss_audit` (`action: "sdlc-context"`) | `cli.mjs sdlc-context --target <repo>` |
 | Single-app full remediation (Phases 1–5) | `/foss-run .` | `cli.mjs triage` -> `impact` -> `gen-tests` -> `remediate` -> `verify` -> `review-report` |
-| Parallel multi-app portfolio run | `/foss-portfolio <inventory.csv>` | `cli.mjs portfolio-run --csv <inventory.csv> --out-dir <dir> --concurrency 4` |
+| Plan adaptive DAG waves before parallel dispatch | `cli.mjs portfolio-plan --csv <inventory.csv>` | `cli.mjs portfolio-plan --csv <inventory.csv> --repo-map <map.json> --concurrency 4` |
+| Adaptive multi-app portfolio run (DAG waves) | `/foss-portfolio <inventory.csv>` | `cli.mjs portfolio-run --csv <inventory.csv> --out-dir <dir> --concurrency 4` |
 | Retry only failed app(s) after a partial run | `foss_sca` (`action: "portfolio-retry"`) | `cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir>` |
 | Run executive aggregation separately later | `foss_sca` (`action: "portfolio-aggregate"`) | `cli.mjs portfolio-aggregate --out-dir <dir>` |
 | Query reliable external CVE fix sources | `foss_sca` (`action: "advisory-lookup"`) | `cli.mjs advisory-lookup --cve <CVE> [--live]` |
@@ -103,7 +104,7 @@ node scripts/install-global.mjs --target all             # OpenCode v2 + VS Code
 | Audience / Scope | File Location | What It Contains |
 | :--- | :--- | :--- |
 | **Senior Leadership / CISO** | `<outDir>/EXECUTIVE_PORTFOLIO_SUMMARY.md` | Remaining open items by criticality (`CRITICAL`/`HIGH`/`MEDIUM`/`LOW`), multi-run burn-down trend + Mermaid chart, Shared Cross-App CVEs, Nexus quarantine blockers, and clickable links to every app report. |
-| **BI / InfoSec / Ticketing Exports** | `<outDir>/portfolio-report.csv`, `portfolio-metrics.json`, `portfolio-history.jsonl`, `tickets-export.json`/`.csv`, `runs/<runId>/` | Machine-readable CVE ledger, dashboard JSON, append-only trend snapshots, Jira/ServiceNow tickets, and immutable per-run executive archives. |
+| **BI / InfoSec / Ticketing Exports** | `<outDir>/portfolio-report.csv`, `portfolio-metrics.json`, `portfolio-history.jsonl`, `execution-plan.json`, `tickets-export.json`/`.csv`, `runs/<runId>/` | Machine-readable CVE ledger, dashboard JSON, append-only trend snapshots, Adaptive DAG wave plan, Jira/ServiceNow tickets (including deduplicated `PLATFORM_PARENT_BOM_ESCALATION`), and immutable per-run executive archives. |
 | **App Developers (Quick Wins + Scrutiny)** | `<repo>/.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md` | 60-second review report: **Section 1 Quick Wins** upfront, **Section 2 Scrutiny** later, SDLC/Confluence alignment, confidence guide, and links to every deep dive. |
 | **Architects / QA / AppSec Deep Dive** | `<repo>/.foss-remediator/evidence/<CVE-ID>/DEEP_DIVE.md` | Full blast radius, concrete code paths, Mermaid call graph, FMEA, Sonatype IQ intelligence, Nexus quarantine recovery plan, 6 testing principles, and `PASS/GAP` confidence dimensions. |
 | **Track-Specific Artifacts** | `<repo>/.foss-remediator/evidence/<CVE-ID>/` | `COVERAGE_IMPACT_AND_TEST_PROPOSAL.md` (Track D), `REMEDIATION_PLAN_PROPOSAL.md` (Track E), `TEST_GENERATION_PLAN.md`, `<CVE>.openvex.json` (Track A), `PR_DESCRIPTION.md`, `SUMMARY.md`, `bundle.json`. |
@@ -147,8 +148,8 @@ foss-remediator/
 │   ├── cli.mjs                           # Language-agnostic deterministic CLI
 │   ├── mcp-server.mjs & copilot-hook.mjs # Zero-dep stdio MCP server & VS Code Copilot Pre/Post hooks
 │   ├── data/                             # Air-gapped CVE, EOL, and vulnerable-symbol catalogs (+ FOSS_CATALOG_DIR overlays)
-│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, advisory-lookup, nexus-registry, native-reachability, sonatype-iq, sdlc-context, nexus-quarantine, markdown-lint, env-preflight)
-│   └── tests/                            # 76 automated Node unit, polyglot, fail-closed reachability, guardrail & enterprise E2E tests
+│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, portfolio-scheduler, maven-bom-resolver, advisory-lookup, nexus-registry, native-reachability, sonatype-iq, sdlc-context, nexus-quarantine, markdown-lint, env-preflight)
+│   └── tests/                            # 88 automated Node unit, polyglot, fail-closed reachability, Parent BOM, adaptive DAG wave, guardrail & enterprise E2E tests
 ├── .opencode/                            # Source definitions for OpenCode v2 plugin, 6 agents, 10 commands, and skills
 ├── scripts/
 │   ├── build-packages.mjs                # Syncs single source of truth into packages/

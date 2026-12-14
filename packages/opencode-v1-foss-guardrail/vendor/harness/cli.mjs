@@ -21,6 +21,7 @@ import {
   runParallelPortfolio,
   writeExecutivePortfolioSummary
 } from './lib/portfolio-orchestrator.mjs';
+import { buildPortfolioExecutionPlan } from './lib/portfolio-scheduler.mjs';
 import {
   buildQuarantineRecoveryPlan,
   detectNexusQuarantine
@@ -220,6 +221,26 @@ Usage:
     return;
   }
 
+  if (cmd === 'portfolio-plan') {
+    const csvPath = opts.csv || positional[0];
+    if (!csvPath) throw new Error('--csv <path> is required');
+    const repoMap = opts['repo-map'] ? JSON.parse(fs.readFileSync(opts['repo-map'], 'utf8')) : {};
+    const { rows, warnings } = parseCiCsvFile(path.resolve(csvPath));
+    const grouped = groupByRepo(rows);
+    const entries = Array.from(grouped.entries()).map(([repoUrl, repoRows]) => ({
+      repoUrl,
+      appName: repoRows.find((r) => r.appName)?.appName || repoUrl.replace(/\.git$/i, '').split(/[\\/]/).filter(Boolean).pop(),
+      rows: repoRows
+    }));
+    const plan = buildPortfolioExecutionPlan(entries, {
+      repoMap,
+      maxConcurrency: Number(opts.concurrency || 4),
+      verifyBuild: Boolean(opts['verify-build'])
+    });
+    printJson({ warnings, ...plan });
+    return;
+  }
+
   if (cmd === 'portfolio-run') {
     const csvPath = opts.csv || positional[0];
     if (!csvPath) throw new Error('--csv <path> is required');
@@ -282,6 +303,8 @@ Usage:
         succeededApps: res.metrics.succeededApps,
         failedApps: res.metrics.failedApps,
         concurrency: res.metrics.concurrency,
+        schedulingStrategy: res.executionPlan?.strategy || 'PARALLEL_SINGLE_WAVE',
+        totalWaves: res.executionPlan?.totalWaves || 1,
         durationMs: res.metrics.durationMs,
         totalCves: res.metrics.totalCves,
         sharedCvesCount: (res.metrics.sharedCves || []).length,

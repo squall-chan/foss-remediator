@@ -356,7 +356,10 @@ export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = n
       item.fixedVersions?.length > 0
         ? item.fixedVersions
         : item.fixedVersion
-          ? [item.fixedVersion]
+          ? String(item.fixedVersion)
+              .split(/[;|]/)
+              .map((s) => s.trim())
+              .filter(Boolean)
           : cat.fixedVersions || [];
     const fixedVersions = Array.from(
       new Set([...baseFixed, ...(iq?.recommendedVersions?.allCandidates || [])].filter(Boolean))

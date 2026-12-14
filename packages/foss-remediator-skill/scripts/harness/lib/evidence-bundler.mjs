@@ -192,10 +192,27 @@ export function writeSessionSummary(repoDir, cveResults) {
 
 function plainWhySafe(cve, bundle, impact, remPlan) {
   const qPrefix = cve.baselineQuarantined ? '[Nexus Quarantined Baseline] ' : '';
+  const bomCtx = cve.bomContext || bundle?.bomContext || null;
+  if (bomCtx?.subsumedByParent) {
+    const p = bomCtx.subsumedByParent;
+    return `${qPrefix}Automatically resolved (subsumed) by Parent/BOM upgrade \`${p.packageKey}\` (\`${p.fromVersion} -> ${p.targetVersion}\`) — 0 extra child pins needed.`;
+  }
+  if (bomCtx?.compatibilityBlocked) {
+    return `${qPrefix}Blocked unsafe tactical pin: ${bomCtx.compatibilityReason}`;
+  }
+  if (bomCtx?.corporateParentEscalation) {
+    return `${qPrefix}Internal corporate parent BOM — do NOT detach; escalated to Platform Engineering while safe child overrides mitigate immediate risk.`;
+  }
   if (cve.track === 'DEAD_DEPENDENCY_REMOVAL') {
     return `${qPrefix}Unused library (0 source imports & 0 transitive dependents) — safe quick-win removal.`;
   }
   if (cve.track === 'MINOR_OR_PATCH_UPGRADE') {
+    if (bomCtx?.isBomOrParent) {
+      return `${qPrefix}Same-major Parent/BOM upgrade (\`${cve.installedVersion} -> ${cve.targetVersion}\`) applied first to resolve inherited CVEs cleanly without child version skew.`;
+    }
+    if (bundle?.remediationMode === 'BOM_FAMILY_PROPERTY_OVERRIDE' && bomCtx?.recommendedProperty) {
+      return `${qPrefix}Cohesive BOM family property override (\`<${bomCtx.recommendedProperty}>${cve.targetVersion}\`) prevents version skew across sibling JARs.`;
+    }
     return `${qPrefix}Same-major non-breaking bump (\`${cve.installedVersion} -> ${cve.targetVersion}\`) with >= 3m OSS support & passing regression tests.`;
   }
   if (cve.track === 'OPENVEX_NOT_AFFECTED') {
@@ -227,7 +244,8 @@ export function writeHumanReviewReport(
     blastRadius = null,
     testVerificationSummary = null,
     buildStatus = null,
-    buildDetail = null
+    buildDetail = null,
+    bomSummary = null
   } = {}
 ) {
   const stateDir = getStateDir(repoDir);
@@ -444,6 +462,47 @@ export function writeHumanReviewReport(
         ]
       : [];
 
+    const bomCtx = cve.bomContext || bundle?.bomContext || null;
+    const bomSection = bomCtx
+      ? [
+          '## Parent POM & BOM Cascade Analysis',
+          ...(bomCtx.isBomOrParent
+            ? [`- **Maven Hierarchy Role:** \`${bomCtx.role}\` (Ownership: **${bomCtx.ownership || 'OSS'}**)`]
+            : []),
+          ...(bomCtx.subsumedByParent
+            ? [
+                `- **Subsumed by Parent/BOM Upgrade:** Automatically resolved when \`${bomCtx.subsumedByParent.packageKey}\` upgraded (\`${bomCtx.subsumedByParent.fromVersion} -> ${bomCtx.subsumedByParent.targetVersion}\`), bringing this dependency to \`${bomCtx.subsumedByParent.resolvedChildVersion}\` (verified via \`${bomCtx.subsumedByParent.source}\`). Zero redundant child pins added.`
+              ]
+            : []),
+          ...(bomCtx.cleanedStaleOverrides?.length > 0
+            ? [
+                `- **Stale Overrides Cleaned:** Removed ${bomCtx.cleanedStaleOverrides.length} obsolete pin(s) that would have downgraded the upgraded parent (${bomCtx.cleanedStaleOverrides.map((o) => `\`${o.propertyName || o.packageKey}\``).join(', ')}).`
+              ]
+            : []),
+          ...(bomCtx.cohesiveFamily
+            ? [
+                `- **Cohesive BOM Family:** **${bomCtx.cohesiveFamily}**${bomCtx.recommendedProperty ? ` (overridden atomically via \`<${bomCtx.recommendedProperty}>\` to prevent sibling JAR version skew)` : ''}`
+              ]
+            : []),
+          ...(bomCtx.compatibilityBlocked
+            ? [
+                `- **Compatibility-Boundary Gate:** **BLOCKED UNSAFE TACTICAL PIN** — ${bomCtx.compatibilityReason}${bomCtx.linkedParentCve ? ` (Linked to Parent CVE \`${bomCtx.linkedParentCve}\`)` : ''}`
+              ]
+            : []),
+          ...(bomCtx.corporateParentEscalation
+            ? [
+                `- **Corporate Parent Governance:** ${bomCtx.doNotDetachWarning || 'Escalate to Platform Engineering; do NOT detach from internal corporate parent POM.'}`
+              ]
+            : []),
+          ...(bomCtx.upstreamWaveOutcome
+            ? [
+                `- **Upstream Wave Coordination:** Upstream repo \`${bomCtx.upstreamWaveOutcome.upstreamAppName}\` finished with status **\`${bomCtx.upstreamWaveOutcome.status}\`**${bomCtx.upstreamWaveOutcome.plannedReleaseVersion ? ` (planned release \`${bomCtx.upstreamWaveOutcome.plannedReleaseVersion}\` — publish upstream PR to internal Nexus before merging this app PR)` : ''}.`
+              ]
+            : []),
+          ''
+        ]
+      : [];
+
     const deepDiveMd = [
       `# Deep-Dive Technical Report — ${cve.cveId}`,
       '',
@@ -456,6 +515,7 @@ export function writeHumanReviewReport(
       ...(relatedLinks.length > 0 ? [`- **Related Artifacts:** ${relatedLinks.join(' · ')}`] : []),
       ...(bundle?.summary ? [`- **Summary:** ${bundle.summary}`] : []),
       '',
+      ...bomSection,
       ...reachProofSection,
       ...advisoryNexusSection,
       ...quarantineSection,
@@ -555,6 +615,27 @@ export function writeHumanReviewReport(
     ...((state.quarantineEvents || []).length > 0
       ? [
           `- **Nexus Firewall Quarantine Notice:** **${state.quarantineEvents.length}** baseline quarantine event(s) detected (${state.quarantineEvents.map((q) => `\`${q.cveId}\``).join(', ')}). Quick Wins were unblocked under \`GR-002\` sealed-test protection; Scrutiny items carry explicit quarantine recovery instructions in their \`DEEP_DIVE.md\`.`
+        ]
+      : []),
+    ...(bomSummary &&
+    ((bomSummary.upgradedBoms?.length || 0) > 0 ||
+      (bomSummary.lockedParents?.length || 0) > 0 ||
+      (bomSummary.subsumedCves?.length || 0) > 0 ||
+      (bomSummary.compatibilityBlockedCves?.length || 0) > 0 ||
+      (bomSummary.upstreamDependencies?.length || 0) > 0)
+      ? [
+          `- **Parent POM / BOM Cascade (Wave ${bomSummary.waveIndex ?? 0}):** Parent \`${bomSummary.parent?.packageKey || 'N/A'}@${bomSummary.parent?.version || '-'}\`${bomSummary.javaVersion ? ` (Java ${bomSummary.javaVersion})` : ''} · **${bomSummary.upgradedBoms?.length || 0}** Parent/BOM upgraded · **${bomSummary.subsumedCves?.length || 0}** child CVE(s) auto-subsumed · **${bomSummary.compatibilityBlockedCves?.length || 0}** unsafe cross-major pin(s) blocked · **${bomSummary.corporateParentEscalations?.length || 0}** corporate parent escalation(s).`,
+          ...((bomSummary.upstreamDependencies || []).length > 0
+            ? [
+                `- **Upstream PR / Release Merge Order:** ${bomSummary.upstreamDependencies
+                  .map((d) =>
+                    d.status === 'UPGRADED_PR_DEPENDENCY'
+                      ? `Merge & publish \`${d.upstreamAppName}\` (\`${d.artifactKey}@${d.plannedReleaseVersion}\`) to Nexus FIRST before merging this PR`
+                      : `Upstream \`${d.upstreamAppName}\` (\`${d.artifactKey}\`) is **\`${d.status}\`** — temporary tactical overrides applied`
+                  )
+                  .join('; ')}.`
+              ]
+            : [])
         ]
       : []),
     '',

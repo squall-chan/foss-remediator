@@ -19,7 +19,7 @@ const PLUGIN_V1_DIR = path.join(ROOT, 'packages', 'opencode-v1-foss-guardrail');
 const COPILOT_DIR = path.join(ROOT, 'packages', 'vscode-copilot-foss-remediator');
 
 function copyCleanDir(src, dst, { exclude = new Set() } = {}) {
-  fs.rmSync(dst, { recursive: true, force: true });
+  fs.rmSync(dst, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   fs.mkdirSync(dst, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     if (exclude.has(entry.name)) continue;

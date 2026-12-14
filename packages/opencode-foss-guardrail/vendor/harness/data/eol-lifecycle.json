@@ -15,6 +15,16 @@
     },
     "org.springframework.boot:spring-boot-starter-parent": {
       "lines": {
+        "2.7": { "eolDate": "2023-11-24", "status": "eol" },
+        "3.2": { "eolDate": "2025-06-30", "status": "eol" },
+        "3.5": { "eolDate": "2027-06-30", "status": "active" },
+        "4.0": { "eolDate": "2027-01-15", "status": "imminent-eol" },
+        "4.1": { "eolDate": "2027-12-31", "status": "active" }
+      }
+    },
+    "org.springframework.boot:spring-boot-dependencies": {
+      "lines": {
+        "2.7": { "eolDate": "2023-11-24", "status": "eol" },
         "3.2": { "eolDate": "2025-06-30", "status": "eol" },
         "3.5": { "eolDate": "2027-06-30", "status": "active" },
         "4.0": { "eolDate": "2027-01-15", "status": "imminent-eol" },

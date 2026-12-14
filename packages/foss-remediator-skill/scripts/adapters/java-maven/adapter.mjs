@@ -2,6 +2,11 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import {
+  findStaleOverridesAfterParentUpgrade,
+  matchFindingToBomRole,
+  parsePomHierarchy
+} from '../../harness/lib/maven-bom-resolver.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
 
 function resolveMavenExecutable(repoDir) {
@@ -118,7 +123,26 @@ export async function inventory(repoDir, { skipMavenExec = false } = {}) {
   const pomPath = path.join(repoDir, 'pom.xml');
   const pomText = fs.readFileSync(pomPath, 'utf8');
   const { deps } = parsePomDependencies(pomText);
+  const bomGraph = parsePomHierarchy(pomText, { repoDir, pomPath: 'pom.xml' });
   const byKey = new Map(deps.map((d) => [`${d.group}:${d.name}`, d]));
+
+  // Include <parent> POM and <dependencyManagement> <scope>import</scope> BOMs in inventory
+  // so CVEs targeting a Parent POM or imported BOM resolve installedVersion cleanly.
+  for (const bomArt of bomGraph.bomArtifacts || []) {
+    if (!byKey.has(bomArt.packageKey)) {
+      byKey.set(bomArt.packageKey, {
+        group: bomArt.group,
+        name: bomArt.name,
+        version: bomArt.version,
+        scope: bomArt.role === 'PARENT_POM' ? 'parent' : 'import',
+        direct: true,
+        role: bomArt.role,
+        ownership: bomArt.ownership,
+        purl: bomArt.purl
+      });
+    }
+  }
+
   const coConsumers = {};
   let resolutionSource = 'pom-static';
 
@@ -165,7 +189,8 @@ export async function inventory(repoDir, { skipMavenExec = false } = {}) {
     format: 'cyclonedx-1.5',
     resolutionSource,
     components: Array.from(byKey.values()),
-    coConsumers: coConsumerLists
+    coConsumers: coConsumerLists,
+    bomGraph
   };
 }
 
@@ -206,7 +231,44 @@ function collectResourceFiles(resourcesRoot, acc = []) {
   return acc;
 }
 
-export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
+export async function reachability(repoDir, finding, { coConsumers = {}, bomGraph = null } = {}) {
+  // Fail-closed Parent POM / Imported BOM guard:
+  // A <packaging>pom</packaging> parent or BOM has zero .java classes of its own, so static import scanning
+  // would find 0 hits. NEVER misclassify a Parent POM or imported BOM as UNREACHABLE (Track A/B)!
+  let effectiveBomGraph = bomGraph;
+  if (!effectiveBomGraph) {
+    const pomPath = path.join(repoDir, 'pom.xml');
+    if (fs.existsSync(pomPath)) {
+      effectiveBomGraph = parsePomHierarchy(fs.readFileSync(pomPath, 'utf8'), { repoDir, pomPath: 'pom.xml' });
+    }
+  }
+  const bomRole = matchFindingToBomRole(finding, effectiveBomGraph);
+  if (bomRole.isBomOrParent) {
+    return {
+      status: 'REACHABLE',
+      confidence: 0.95,
+      packageReferenceCount: 1,
+      symbolMatchCount: 0,
+      reflectionHitCount: 0,
+      configRefCount: 1,
+      transitiveDependents: Math.max(1, (coConsumers[finding.packageKey] || []).length),
+      transitiveParents: coConsumers[finding.packageKey] || [],
+      bomRole: bomRole.role,
+      parentOwnership: bomRole.ownership,
+      vexEligible: false,
+      deadRemovalEligible: false,
+      failClosedReason: `Artifact ${finding.packageKey} is a Maven ${bomRole.role} (${bomRole.ownership}) governing inherited dependencies/plugins — never eligible for Track B removal or Track A OpenVEX suppression.`,
+      evidence: [
+        {
+          file: 'pom.xml',
+          line: 1,
+          snippet: `${bomRole.role}: ${bomRole.artifact.packageKey}@${bomRole.artifact.version} (${bomRole.ownership})`,
+          kind: 'maven-parent-or-bom'
+        }
+      ]
+    };
+  }
+
   const mainRoot = path.join(repoDir, 'src', 'main');
   const files = collectJavaFiles(mainRoot);
   const resourceFiles = collectResourceFiles(path.join(mainRoot, 'resources'));
@@ -337,8 +399,69 @@ export async function characterize(repoDir, { testClass = null } = {}) {
   };
 }
 
+function removeStaleOverridesFromPom(pomText, staleOverrides = []) {
+  let updated = pomText;
+  const cleaned = [];
+  for (const ov of staleOverrides) {
+    if (ov.kind === 'PROPERTY' && ov.propertyName) {
+      const escProp = ov.propertyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const propLineRe = new RegExp(`^[ \\t]*<${escProp}>[^<]+</${escProp}>[ \\t]*\\r?\\n?`, 'm');
+      if (propLineRe.test(updated)) {
+        updated = updated.replace(propLineRe, '');
+        cleaned.push(ov);
+      }
+    } else if (ov.kind === 'DEPENDENCY_MANAGEMENT' && ov.packageKey) {
+      const [g, a] = ov.packageKey.split(':');
+      if (!g || !a) continue;
+      const dmMatch = updated.match(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/);
+      if (dmMatch) {
+        const dmBlock = dmMatch[0];
+        const depRe = new RegExp(
+          `\\s*<dependency>\\s*<groupId>${g.replace(/\./g, '\\.')}</groupId>\\s*<artifactId>${a.replace(/\./g, '\\.')}</artifactId>[\\s\\S]*?</dependency>`,
+          'm'
+        );
+        if (depRe.test(dmBlock)) {
+          const newDm = dmBlock.replace(depRe, '');
+          updated = updated.replace(dmBlock, newDm);
+          cleaned.push(ov);
+        }
+      }
+    }
+  }
+  return { pomText: updated, cleaned };
+}
+
+function upsertPomProperty(pomText, propName, value, comment = null) {
+  const escProp = propName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const propRe = new RegExp(`(<${escProp}>)([^<]+)(</${escProp}>)`);
+  const commentLine = comment ? `    <!-- ${comment} -->\n` : '';
+  if (propRe.test(pomText)) {
+    return pomText.replace(propRe, `$1${value}$3`);
+  }
+  if (/<properties>/.test(pomText)) {
+    return pomText.replace(/([^\r\n])?([ \t]*)<\/properties>/, (_, prev, indent) =>
+      `${prev ? `${prev}\n` : ''}${commentLine}    <${propName}>${value}</${propName}>\n${indent || '  '}</properties>`
+    );
+  }
+  if (/<dependencies>/.test(pomText)) {
+    return pomText.replace(
+      /<dependencies>/,
+      `<properties>\n${commentLine}    <${propName}>${value}</${propName}>\n  </properties>\n\n  <dependencies>`
+    );
+  }
+  return pomText.replace(
+    /<\/project>/,
+    `  <properties>\n${commentLine}    <${propName}>${value}</${propName}>\n  </properties>\n</project>`
+  );
+}
+
 /**
- * Deterministic manifest-only remediation for Maven pom.xml (Tier 1 removal & Tier 2 version/property bump).
+ * Deterministic manifest-only remediation for Maven pom.xml:
+ * - Tier 1 removal (`REMOVE_DEPENDENCY` — guarded against removing `<parent>` or imported BOMs)
+ * - Tier 2 `<parent>` POM upgrade (`UPDATE_PARENT_VERSION`) + automatic stale override cleanup
+ * - Tier 2 `<scope>import</scope>` BOM upgrade (`UPDATE_BOM_VERSION`) + stale override cleanup
+ * - Tier 2 Cohesive BOM family property override (`BOM_FAMILY_PROPERTY_OVERRIDE`) or family BOM import (`BOM_FAMILY_IMPORT_OVERRIDE`)
+ * - Tier 2 direct version / property bump & transitive `<dependencyManagement>` pin
  * Tier 3/4 source-code patches are executed by @foss-remediator under guardrail plugin control.
  */
 export async function remediate(repoDir, plan) {
@@ -349,7 +472,19 @@ export async function remediate(repoDir, plan) {
     throw new Error(`Invalid Maven packageKey: ${plan.packageKey}`);
   }
 
+  const bomGraph = parsePomHierarchy(pom, { repoDir, pomPath: 'pom.xml' });
+  const bomRole = matchFindingToBomRole({ packageKey: plan.packageKey }, bomGraph);
+
   if (plan.action === 'REMOVE_DEPENDENCY') {
+    if (bomRole.isBomOrParent) {
+      return {
+        applied: false,
+        tier: null,
+        remediationMode: 'BLOCKED_PARENT_REMOVAL',
+        changedFiles: [],
+        summary: `Refused to remove Maven ${bomRole.role} (${plan.packageKey}) — parent POMs and imported BOMs cannot be removed as dead dependencies.`
+      };
+    }
     const depRe = new RegExp(
       `\\s*<dependency>\\s*<groupId>${groupId.replace(/\./g, '\\.')}</groupId>\\s*<artifactId>${artifactId.replace(/\./g, '\\.')}</artifactId>[\\s\\S]*?</dependency>`,
       'm'
@@ -367,6 +502,165 @@ export async function remediate(repoDir, plan) {
     };
   }
 
+  // Parent POM version upgrade (explicit action or auto-detected when packageKey matches <parent>)
+  if (
+    (plan.action === 'UPDATE_PARENT_VERSION' || (plan.action === 'UPDATE_VERSION' && bomRole.role === 'PARENT_POM')) &&
+    plan.targetVersion
+  ) {
+    if (bomRole.ownership === 'IN_REPO' && !plan.allowInRepoParentEdit) {
+      return {
+        applied: false,
+        tier: 2,
+        remediationMode: 'IN_REPO_PARENT_REDIRECT',
+        changedFiles: [],
+        summary: `Parent ${plan.packageKey} is an in-repo multi-module parent (${bomGraph.parent?.relativePath}); patch the aggregator root pom.xml instead of child modules.`
+      };
+    }
+    const withoutComments = pom.replace(/<!--[\s\S]*?-->/g, (m) => ' '.repeat(m.length));
+    const parentMatch = withoutComments.match(/<parent>[\s\S]*?<\/parent>/);
+    if (!parentMatch) {
+      return { applied: false, tier: 2, changedFiles: [], summary: `<parent> block not found in pom.xml` };
+    }
+    const parentStart = parentMatch.index;
+    const parentEnd = parentStart + parentMatch[0].length;
+    const parentBlock = pom.slice(parentStart, parentEnd);
+    const updatedParent = parentBlock.replace(/(<version>)([^<]+)(<\/version>)/, `$1${plan.targetVersion}$3`);
+    if (updatedParent === parentBlock) {
+      return { applied: false, tier: 2, changedFiles: [], summary: `Could not update <parent> version for ${plan.packageKey}` };
+    }
+    pom = pom.slice(0, parentStart) + updatedParent + pom.slice(parentEnd);
+
+    // Strip stale child overrides that are now <= upgraded parent managed versions
+    const staleList =
+      plan.staleOverrides ||
+      findStaleOverridesAfterParentUpgrade({
+        bomGraph,
+        upgradedBom: { packageKey: plan.packageKey, targetVersion: plan.targetVersion },
+        bomMatrix: plan.bomMatrix || null,
+        overlayDir: getStateDir(repoDir)
+      });
+    const cleanup = removeStaleOverridesFromPom(pom, staleList);
+    pom = cleanup.pomText;
+
+    fs.writeFileSync(pomPath, pom, 'utf8');
+    const cleanNote =
+      cleanup.cleaned.length > 0
+        ? ` and removed ${cleanup.cleaned.length} stale override(s) (${cleanup.cleaned.map((c) => c.propertyName || c.packageKey).join(', ')})`
+        : '';
+    return {
+      applied: true,
+      tier: 2,
+      remediationMode: 'PARENT_POM_VERSION_UPDATE',
+      changedFiles: ['pom.xml'],
+      cleanedStaleOverrides: cleanup.cleaned,
+      summary: `Upgraded <parent> ${plan.packageKey} to ${plan.targetVersion} in pom.xml${cleanNote}`
+    };
+  }
+
+  // Imported BOM version upgrade (<dependencyManagement> <type>pom</type><scope>import</scope>)
+  if (
+    (plan.action === 'UPDATE_BOM_VERSION' || (plan.action === 'UPDATE_VERSION' && bomRole.role === 'IMPORTED_BOM')) &&
+    plan.targetVersion
+  ) {
+    const bomEntry = bomRole.artifact;
+    if (bomEntry?.propName) {
+      pom = upsertPomProperty(pom, bomEntry.propName, plan.targetVersion);
+    } else {
+      const withoutComments = pom.replace(/<!--[\s\S]*?-->/g, (m) => ' '.repeat(m.length));
+      let updated = false;
+      for (const m of withoutComments.matchAll(/<dependency>[\s\S]*?<\/dependency>/g)) {
+        const candidate = pom.slice(m.index, m.index + m[0].length);
+        const g = candidate.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
+        const a = candidate.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
+        if (g === groupId && a === artifactId && /<scope>\s*import\s*<\/scope>/.test(candidate)) {
+          const rep = candidate.replace(/(<version>)([^<]+)(<\/version>)/, `$1${plan.targetVersion}$3`);
+          pom = pom.slice(0, m.index) + rep + pom.slice(m.index + m[0].length);
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        return { applied: false, tier: 2, changedFiles: [], summary: `Imported BOM ${plan.packageKey} not found in pom.xml` };
+      }
+    }
+    const staleList =
+      plan.staleOverrides ||
+      findStaleOverridesAfterParentUpgrade({
+        bomGraph,
+        upgradedBom: { packageKey: plan.packageKey, targetVersion: plan.targetVersion },
+        bomMatrix: plan.bomMatrix || null,
+        overlayDir: getStateDir(repoDir)
+      });
+    const cleanup = removeStaleOverridesFromPom(pom, staleList);
+    pom = cleanup.pomText;
+    fs.writeFileSync(pomPath, pom, 'utf8');
+    return {
+      applied: true,
+      tier: 2,
+      remediationMode: 'IMPORTED_BOM_VERSION_UPDATE',
+      changedFiles: ['pom.xml'],
+      cleanedStaleOverrides: cleanup.cleaned,
+      summary: `Upgraded imported BOM ${plan.packageKey} to ${plan.targetVersion} in pom.xml`
+    };
+  }
+
+  // Cohesive BOM family property override (e.g. <tomcat.version>, <jackson-bom.version>, <netty.version>)
+  if (
+    (plan.action === 'UPDATE_BOM_FAMILY_PROPERTY' ||
+      (plan.action === 'UPDATE_VERSION' && plan.overrideMode === 'BOM_FAMILY_PROPERTY_OVERRIDE' && plan.bomPropertyName)) &&
+    plan.targetVersion &&
+    plan.bomPropertyName
+  ) {
+    const comment =
+      plan.temporaryComment ||
+      `FOSS-REMEDIATOR BOM FAMILY OVERRIDE (${plan.cveId || plan.packageKey}): cohesive override for ${plan.packageKey}`;
+    pom = upsertPomProperty(pom, plan.bomPropertyName, plan.targetVersion, comment);
+    fs.writeFileSync(pomPath, pom, 'utf8');
+    return {
+      applied: true,
+      tier: 2,
+      remediationMode: 'BOM_FAMILY_PROPERTY_OVERRIDE',
+      propertyName: plan.bomPropertyName,
+      changedFiles: ['pom.xml'],
+      summary: `Set cohesive BOM family property <${plan.bomPropertyName}>${plan.targetVersion}</${plan.bomPropertyName}> in pom.xml`
+    };
+  }
+
+  // Cohesive BOM family import override placed at the TOP of <dependencyManagement><dependencies>
+  if (
+    plan.action === 'UPDATE_VERSION' &&
+    plan.overrideMode === 'BOM_FAMILY_IMPORT_OVERRIDE' &&
+    plan.familyBom?.group &&
+    plan.familyBom?.artifact &&
+    plan.targetVersion
+  ) {
+    const commentLine = plan.temporaryComment
+      ? `      <!-- ${plan.temporaryComment} -->\n`
+      : `      <!-- FOSS-REMEDIATOR BOM FAMILY IMPORT (${plan.cveId || plan.packageKey}) -->\n`;
+    const bomDep = `${commentLine}      <dependency>\n        <groupId>${plan.familyBom.group}</groupId>\n        <artifactId>${plan.familyBom.artifact}</artifactId>\n        <version>${plan.targetVersion}</version>\n        <type>pom</type>\n        <scope>import</scope>\n      </dependency>`;
+    if (/<dependencyManagement>[\s\S]*?<dependencies>/.test(pom)) {
+      pom = pom.replace(/(<dependencyManagement>[\s\S]*?<dependencies>)/, `$1\n${bomDep}`);
+    } else if (/<dependencies>/.test(pom)) {
+      pom = pom.replace(
+        /<dependencies>/,
+        `<dependencyManagement>\n    <dependencies>\n${bomDep}\n    </dependencies>\n  </dependencyManagement>\n  <dependencies>`
+      );
+    } else {
+      pom = pom.replace(
+        /<\/project>/,
+        `  <dependencyManagement>\n    <dependencies>\n${bomDep}\n    </dependencies>\n  </dependencyManagement>\n</project>`
+      );
+    }
+    fs.writeFileSync(pomPath, pom, 'utf8');
+    return {
+      applied: true,
+      tier: 2,
+      remediationMode: 'BOM_FAMILY_IMPORT_OVERRIDE',
+      changedFiles: ['pom.xml'],
+      summary: `Imported cohesive family BOM ${plan.familyBom.group}:${plan.familyBom.artifact}@${plan.targetVersion} at top of <dependencyManagement> in pom.xml`
+    };
+  }
+
   if (plan.action === 'UPDATE_VERSION' && plan.targetVersion) {
     // Find the exact non-commented <dependency>...</dependency> block matching groupId + artifactId
     const withoutComments = pom.replace(/<!--[\s\S]*?-->/g, (m) => ' '.repeat(m.length));
@@ -381,8 +675,9 @@ export async function remediate(repoDir, plan) {
       }
     }
     if (!matchedBlock) {
-      // Transitive dependency: pin minimally inside <dependencyManagement> (Google OSV-Scanner in-place style)
-      const depEntry = `      <dependency>\n        <groupId>${groupId}</groupId>\n        <artifactId>${artifactId}</artifactId>\n        <version>${plan.targetVersion}</version>\n      </dependency>`;
+      // Transitive dependency: pin minimally at TOP of <dependencyManagement><dependencies> (before any imported BOMs!)
+      const commentLine = plan.temporaryComment ? `      <!-- ${plan.temporaryComment} -->\n` : '';
+      const depEntry = `${commentLine}      <dependency>\n        <groupId>${groupId}</groupId>\n        <artifactId>${artifactId}</artifactId>\n        <version>${plan.targetVersion}</version>\n      </dependency>`;
       if (/<dependencyManagement>[\s\S]*?<dependencies>/.test(pom)) {
         pom = pom.replace(
           /(<dependencyManagement>[\s\S]*?<dependencies>)/,

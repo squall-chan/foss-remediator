@@ -9,8 +9,8 @@ This guide walks developers, architects, QA leads, AppSec reviewers, and enginee
 ```mermaid
 flowchart TD
     PREP["Phase 0A: Restricted Env Pre-Flight & SDLC Alignment<br/>/foss-preflight + sdlc-context (Agent.md & Confluence)<br/>Verify runtime, proxy/CA, caches & bank SDLC rules"] --> P0
-    P0["Phase 0B: Enterprise CSV Intake (Optional sonatype_iq_report)<br/>/foss-portfolio inventory.csv (Divide & Conquer Parallel Runs)<br/>Group by app, enrich via Sonatype IQ, isolate branches"] --> P1
-    P1["Phase 1: Source Map, Reachability & 5-Track Triage<br/>/foss-triage (repo-map <=1,500 tokens)<br/>SemVer Minor-First + >=3m EOL (GR-009)"]
+    P0["Phase 0B: Enterprise CSV Intake & Adaptive DAG Wave Plan<br/>portfolio-plan -> /foss-portfolio (Wave 0 Parents/Independent -> Wave 1+ Consumers)<br/>AIMD Concurrency + Cross-Wave Propagation + Sonatype IQ"] --> P1
+    P1["Phase 1: Source Map, 5-Layer Fail-Closed Reachability & 2-Pass BOM Triage<br/>/foss-triage (Parent/BOM Pass 1 -> Child Pass 2, OSV/NVD/KEV/EPSS + Nexus)<br/>SemVer Minor-First + >=3m EOL (GR-009)"]
 
     P1 -->|"Quick Win — Track A: Unreachable"| TA["OpenVEX v0.2.0 not_affected<br/>(0 code edits)"]
     P1 -->|"Scrutiny — Track E: No Fix / EOL"| TE["Phase 1.5: 5-Option Proposal + Seam Tests<br/>Pause cleanly at PROPOSAL_READY (GR-008)"]
@@ -41,8 +41,13 @@ Whether you run a single repository or a 50-application enterprise portfolio, re
 
 ```text
 <OUT_DIR>/                                  # Default: .foss-remediator/portfolio
-├── EXECUTIVE_PORTFOLIO_SUMMARY.md          # Start here for leadership: criticality counts, trend chart, shared CVEs, links to every app
+├── EXECUTIVE_PORTFOLIO_SUMMARY.md          # Start here for leadership: criticality counts, trend chart, Adaptive DAG waves, Corporate Parent rollup, shared CVEs
 ├── PORTFOLIO_SUMMARY.md                    # Flat table of all CVEs across all apps
+├── execution-plan.json                     # Adaptive DAG wave schedule, intra-portfolio edges, and AIMD concurrency telemetry
+├── tickets-export.json & tickets-export.csv # Ready-to-import Jira/ServiceNow tickets (including deduplicated PLATFORM_PARENT_BOM_ESCALATION)
+├── runs/<runId>/                           # Immutable point-in-time executive archive for CAB / HKMA auditability
+│   ├── EXECUTIVE_PORTFOLIO_SUMMARY.md
+│   └── portfolio-metrics.json
 ├── portfolio-report.csv                    # Round-trip CSV export (preserves sonatype_iq_report)
 ├── portfolio-metrics.json                  # Structured JSON metrics for dashboards / BI
 ├── portfolio-history.jsonl                 # Append-only snapshot ledger across runs (burn-down trend source)
@@ -92,25 +97,37 @@ Before remediating in a restricted corporate workstation or sandbox, verify the 
 
 ---
 
-### Phase 0B — Enterprise CSV Intake & Divide-and-Conquer Parallel Execution
+### Phase 0B — Enterprise CSV Intake & Adaptive DAG Wave Execution
 
-Prepare your CI SAST/SCA CSV export with at least `github_url, cve_id` (plus optional `app_name`, `severity`, `component`, `sla_due_date`, and `sonatype_iq_report` — see [`examples/enterprise-portfolio-e2e/enterprise-intake.csv`](../../examples/enterprise-portfolio-e2e/enterprise-intake.csv)):
+Prepare your CI SAST/SCA CSV export with at least `github_url, cve_id` (plus optional `app_name`, `severity`, `package_key`/`component`, `installed_version`, `fixed_version`, `sla_due_date`, and `sonatype_iq_report` — see [`examples/enterprise-portfolio-e2e/enterprise-intake.csv`](../../examples/enterprise-portfolio-e2e/enterprise-intake.csv)):
 
 ```csv
 github_url,cve_id,app_name,severity,component,sla_due_date,sonatype_iq_report
+https://github.internal/platform/hkbank-base-parent,CVE-2022-42889,hkbank-base-parent,CRITICAL,org.apache.commons:commons-text,2026-12-20,
 https://github.internal/payments/hk-remittance-service,CVE-2022-1471,hk-remittance-service,CRITICAL,org.yaml:snakeyaml,2026-12-20,https://iq.internal/ui/links/application/hk-remittance-service/report/abc123
 https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-remittance-portal,HIGH,lodash,2026-12-28,https://iq.internal/ui/links/application/hk-remittance-portal/report/def456
 ```
 
-- **Option 1 — Full Parallel Portfolio Run (Recommended):**
+- **Step 0B.1 — Inspect Adaptive DAG Waves Before Dispatching Subagents (`portfolio-plan`):**
+  When running parallel subagents across a multi-repo portfolio, **never fan out blindly** if corporate Parent POMs, imported BOMs, or shared libraries may exist in the CSV. Run `portfolio-plan` first:
+  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-plan \
+    --csv path/to/enterprise-inventory.csv \
+    --repo-map path/to/repo-map.json \
+    --concurrency 4
+  ```
+  - **Wave 0** schedules upstream Parent BOM / shared library repos **and** completely independent apps (React, Python, standalone Java) concurrently at full parallelism.
+  - **Wave 1 / Wave 2+** hold only downstream consumers until their upstream wave completes, propagating Wave `k` outcomes (`UPGRADED->X.Y.Z` vs. `BLOCKED_MAJOR`/`BLOCKED_NO_FIX`/`FAILED`) dynamically.
+- **Option 1 — Full Adaptive Wave Portfolio Run (Recommended):**
   - **In OpenCode / VS Code Copilot:** `/foss-portfolio path/to/enterprise-inventory.csv`
   - **Standalone Skill CLI:**
     ```bash
-    # Run all applications in parallel (persists <outDir>/app-results/<app>.json as each finishes)
+    # Runs adaptive DAG waves with AIMD concurrency control and persists <outDir>/app-results/<app>.json + execution-plan.json
     node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-run \
       --csv path/to/enterprise-inventory.csv \
       --out-dir .foss-remediator/portfolio \
-      --concurrency 4
+      --concurrency 4 \
+      [--nexus-map nexus-map.json] [--runtime-trace jvm-classload.log] [--verify-build] [--use-worktree]
     ```
 - **Option 2 — Decoupled Execution, Failure Retry & Separate Aggregation:**
   ```bash
@@ -251,6 +268,27 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
   ```
   - **Quick Wins (Track B unused / Track C minor):** Seals existing tests (`GR-002` stays active!), records `BASELINE_QUARANTINED` in `audit-log.jsonl`, unblocks via the minimal non-breaking bump/removal, runs full post-unblock verification, and discloses `[Nexus Quarantined Baseline]` in reports.
   - **Scrutiny Items (Track D major / Track E no-fix):** `GR-007` and `GR-008` remain strictly enforced. Static impact analysis & 6-dimension confidence test plans still complete, and the item is flagged as an **Urgent Build Blocker** in `EXECUTIVE_PORTFOLIO_SUMMARY.md` and `DEEP_DIVE.md` with 3 concrete unblock paths (offline cache characterization, time-boxed Nexus staging waiver, or sealed post-upgrade verification with Senior + QA sign-off).
+
+### Scenario E — Java Repository Has a Parent POM / Imported BOM That Is Also in the CVE List
+- **Fail-Closed Parent Guard:** `<parent>` POMs and `<scope>import</scope>` BOMs are automatically inventoried and can **never** be misrouted to Track A (`OPENVEX`) or Track B (`DEAD_DEPENDENCY_REMOVAL`).
+- **Two-Pass Execution (Pass 1 Parents/BOMs → Pass 2 Child CVEs):**
+  1. **Same-Major OSS Parent/BOM (`spring-boot-starter-parent`, `spring-boot-dependencies`):** Upgraded first in Pass 1 (`UPDATE_PARENT_VERSION` / `UPDATE_BOM_VERSION`). Any stale manual pins (`<snakeyaml.version>` etc. `<=` the upgraded parent's managed version) are automatically stripped, and resolved child CVEs are closed as **`SUBSUMED_BY_PARENT_UPGRADE`** with **0 redundant `<dependencyManagement>` overrides**.
+  2. **Major Parent Jump (e.g., Spring Boot `2.7.18 -> 3.5.6`, rejecting imminent-EOL `4.0.0`):** Parent routes to **Track D** without editing `<parent>`. In Pass 2, the **Compatibility-Boundary Gate** blocks unsafe cross-major child pins (Spring 6+, Tomcat 10+, Logback 1.4+, Hibernate 6+ on Boot 2.7 / Java 11) and bundles them under the Parent Track D plan, while safe same-major child fixes use **Cohesive BOM Family Property Overrides** (`<jackson-bom.version>`, `<netty.version>`, `<tomcat.version>`) tagged with `<!-- FOSS-REMEDIATOR TEMPORARY OVERRIDE ... -->`.
+  3. **Internal Corporate Parent (`com.hkbank:*`):** **Never detached** from `pom.xml`. Routes to Track E Platform Engineering escalation and rolls up across all affected apps into a single deduplicated **`PLATFORM_PARENT_BOM_ESCALATION`** ticket in `tickets-export.json`/`.csv` and `EXECUTIVE_PORTFOLIO_SUMMARY.md`.
+  4. **In-Repo Multi-Module Parent (`<relativePath>../pom.xml</relativePath>`):** Redirected via `IN_REPO_PARENT_REDIRECT` so the aggregator root `pom.xml` is patched once.
+
+### Scenario F — Multi-Tier Parent BOM DAGs & Adaptive Subagent Parallelism
+- **How It Works:** `portfolio-run` (and `portfolio-plan` for manual subagent dispatch) pre-scans manifests across all repos in the CSV to detect `MAVEN_PARENT_POM`, `MAVEN_IMPORTED_BOM`, and internal npm/Python dependency edges, breaks cycles deterministically, and schedules topological waves:
+  - **Wave 0:** Upstream Parent BOMs + unrelated independent apps run concurrently.
+  - **Wave 1+:** Downstream consumers execute only after their upstream wave completes, receiving live upstream outcomes:
+    - If Wave `k` **UPGRADED** the parent repo (e.g., `2.4.1 -> 2.4.2`), Wave `k+1` consumers bump `<parent>` to `2.4.2`, transitively subsume downstream CVEs across 2–3 tiers with `0` extra child pins, and print an explicit **Upstream PR / Release Merge Order** notice in `HUMAN_REVIEW_REPORT.md` (*merge & publish upstream parent PR to Nexus first*).
+    - If Wave `k` was **BLOCKED_MAJOR / BLOCKED_NO_FIX / FAILED**, Wave `k+1` consumers dynamically lock `<parent>` and apply only compatibility-guarded cohesive family overrides.
+- **AIMD Concurrency Governor:** Dynamically halves concurrency on Nexus `429`/5xx throttles or worker failures, ramps back up on healthy completions, and caps concurrent Maven builds (`<= 2`) under `--verify-build`.
+
+### Scenario G — 5-Layer Fail-Closed Reachability & Runtime Telemetry (`--runtime-trace`)
+- To eliminate false `UNREACHABLE` verdicts, reachability always scans non-code configs/templates (Spring XML/YAML/SPI, Jinja2 HTML), propagates across files via `repo-map.json`, checks dynamic loaders/deserialization/framework auto-config, optionally invokes `jdeps`/`govulncheck` (`--native-reachability`), and ingests empirical runtime traces (`--runtime-trace jvm-classload.log`).
+- Any KEV or deserialization CVE on an imported library fails closed unless runtime telemetry proves 0 loads; pass `--prefer-minor-over-vex` to favor safe Track C minor upgrades over static OpenVEX attestations.
+- Before closing a session, run `cli.mjs check-completion --target <repoDir>` (deterministic Stop-Hook) to verify all CVEs have reached a valid terminal phase and all Markdown reports pass strict GFM lint.
 
 ---
 

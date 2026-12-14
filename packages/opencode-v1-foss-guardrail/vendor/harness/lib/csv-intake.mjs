@@ -7,7 +7,7 @@ const HEADER_ALIASES = {
   cveId: ['cve_id', 'cve', 'cve_number', 'vulnerability_id', 'vuln_id', 'advisory_id'],
   branch: ['branch', 'git_branch', 'target_branch'],
   appName: ['app_name', 'application', 'service', 'service_name', 'app'],
-  packageKey: ['package_name', 'package', 'dependency', 'component', 'purl'],
+  packageKey: ['package_key', 'package_name', 'package', 'dependency', 'component', 'purl'],
   installedVersion: ['installed_version', 'current_version', 'version'],
   fixedVersion: ['fixed_version', 'fix_version', 'patched_version'],
   severity: ['severity', 'risk', 'risk_level'],

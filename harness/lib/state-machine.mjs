@@ -110,6 +110,7 @@ export function registerCve(targetDir, cveRecord) {
 
   const existing = state.cves[cveId];
   state.cves[cveId] = {
+    ...(existing || {}),
     cveId,
     phase: existing?.phase || PHASES.IDLE,
     track: cveRecord.track || existing?.track || null,

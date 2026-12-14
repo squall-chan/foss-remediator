@@ -65,6 +65,18 @@ Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill dir
    ```
    Present `.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md` plus per-CVE proposals and PR descriptions for Architect, AppSec, and CAB HITL sign-off.
 
+## Multi-Application Portfolio & Adaptive Wave Parallelism (Subagent Coordination)
+
+**NEVER fan out subagents blindly in parallel across a multi-repo CSV** when shared Parent POMs, imported BOMs, or internal libraries may exist in the same portfolio:
+1. Run **`portfolio-plan`** first to build the intra-portfolio Producer -> Consumer DAG and topological waves:
+   ```bash
+   node <skill-dir>/scripts/cli.mjs portfolio-plan --csv <intake.csv> --repo-map <repo-map.json> --concurrency 4
+   ```
+2. Dispatch subagents **wave-by-wave** (or use `portfolio-run`, which enforces adaptive DAG waves + AIMD dynamic concurrency throttling automatically):
+   - **Wave 0** runs upstream Parent POM / BOM repos **and** unrelated independent apps (React/Python/standalone Java) concurrently at full parallelism.
+   - **Wave 1+** runs downstream consumer apps **after** Wave 0 finishes, passing Wave 0 outcomes (`UPGRADED` planned version vs `BLOCKED_MAJOR` / `BLOCKED_NO_FIX` / `FAILED`) so consumers either bump `<parent>` & auto-subsume child CVEs (noting the upstream PR merge order) or switch dynamically to compatibility-guarded cohesive family overrides.
+   - Reduce concurrency dynamically if workers hit Nexus throttling (429/5xx), quarantine storms, or shared Maven `~/.m2` build contention.
+
 ## Progressive Disclosure References
 
 Load these only when deeper detail is needed:

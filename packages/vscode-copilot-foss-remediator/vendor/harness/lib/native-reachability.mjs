@@ -685,13 +685,15 @@ export function enhanceReachability({
   }
 
   const proofSummary =
-    verdictLevel === 'PROVEN_REACHABLE'
-      ? `Proven reachable (${runtimeConfirmed ? 'runtime-confirmed' : `${symbolMatchCount} vulnerable symbol hit(s)`}; confidence ${Math.round(confidence * 100)}%).`
-      : verdictLevel === 'VERIFIED_UNREACHABLE'
-        ? `Verified unreachable across source, non-code configs/templates, cross-file call graph, and dynamic/framework guards${runtimeVerifiedZeroLoads ? ' + runtime telemetry (0 loads)' : ''} (confidence ${Math.round(confidence * 100)}%).`
-        : verdictLevel === 'STATICALLY_UNREACHABLE_REQUIRES_VERIFICATION'
-          ? `Statically unreachable, but gated fail-closed: ${failClosedReasons[0]}`
-          : `Fail-closed POTENTIALLY_REACHABLE: ${failClosedReasons[0] || 'conservative fallback — upgrade preferred over OpenVEX'}.`;
+    baseReachability?.bomRole
+      ? `Maven ${baseReachability.bomRole} (${baseReachability.parentOwnership || 'OSS'}) governs inherited dependencies/plugins — fail-closed reachable (confidence ${Math.round(confidence * 100)}%).`
+      : verdictLevel === 'PROVEN_REACHABLE'
+        ? `Proven reachable (${runtimeConfirmed ? 'runtime-confirmed' : `${symbolMatchCount} vulnerable symbol hit(s)`}; confidence ${Math.round(confidence * 100)}%).`
+        : verdictLevel === 'VERIFIED_UNREACHABLE'
+          ? `Verified unreachable across source, non-code configs/templates, cross-file call graph, and dynamic/framework guards${runtimeVerifiedZeroLoads ? ' + runtime telemetry (0 loads)' : ''} (confidence ${Math.round(confidence * 100)}%).`
+          : verdictLevel === 'STATICALLY_UNREACHABLE_REQUIRES_VERIFICATION'
+            ? `Statically unreachable, but gated fail-closed: ${failClosedReasons[0]}`
+            : `Fail-closed POTENTIALLY_REACHABLE: ${failClosedReasons[0] || 'conservative fallback — upgrade preferred over OpenVEX'}.`;
 
   return {
     ...baseReachability,

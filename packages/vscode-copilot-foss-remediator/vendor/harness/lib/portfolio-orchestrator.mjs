@@ -18,6 +18,17 @@ import { lookupReliableCveFix } from './advisory-lookup.mjs';
 import { queryNexusAvailableVersions, reconcileFixWithNexus } from './nexus-registry.mjs';
 import { enhanceReachability } from './native-reachability.mjs';
 import {
+  evaluateChildSubsumption,
+  evaluateParentCompatibilityBoundary,
+  matchFindingToBomRole
+} from './maven-bom-resolver.mjs';
+import {
+  AdaptiveConcurrencyController,
+  buildPortfolioExecutionPlan,
+  executeWaveWithAdaptiveConcurrency,
+  synthesizeUpstreamOutcome
+} from './portfolio-scheduler.mjs';
+import {
   PHASES,
   TRACKS,
   getStateDir,
@@ -112,7 +123,9 @@ export async function defaultAppWorker({
   externalReachabilityByCve = {},
   verifyBuild = false,
   baselineProbe = null,
-  postBuildProbe = null
+  postBuildProbe = null,
+  upstreamOutcomes = {},
+  waveIndex = 0
 }) {
   const startedAt = Date.now();
   const det = await detectAdapter(repoDir);
@@ -230,7 +243,10 @@ export async function defaultAppWorker({
       new Set([...(finding.fixedVersions || []), ...(advisoryInfo.fixedVersions || [])].filter(Boolean))
     );
 
-    const baseReach = await det.adapter.reachability(repoDir, finding, { coConsumers: inv.coConsumers });
+    const baseReach = await det.adapter.reachability(repoDir, finding, {
+      coConsumers: inv.coConsumers,
+      bomGraph: inv.bomGraph || null
+    });
     const reach = enhanceReachability({
       repoDir,
       repoMap,
@@ -242,6 +258,7 @@ export async function defaultAppWorker({
       runtimeTrace,
       externalReachability: externalReachabilityByCve?.[finding.cveId] || null
     });
+    const bomRole = inv.bomGraph ? matchFindingToBomRole(finding, inv.bomGraph) : { isBomOrParent: false, role: null, ownership: null, artifact: null };
 
     // Best-effort internal Nexus lookup & comparison against external reliable fixes
     const nexusInfo = await queryNexusAvailableVersions({
@@ -266,7 +283,18 @@ export async function defaultAppWorker({
 
     // Reconcile candidate versions with Nexus availability when Nexus was queried
     let effectiveFinding = finding;
-    if (nexusInfo.queried) {
+    let upstreamOutcome = null;
+    if (bomRole?.isBomOrParent && finding.packageKey) {
+      upstreamOutcome = upstreamOutcomes[String(finding.packageKey).toLowerCase()] || null;
+    }
+
+    if (upstreamOutcome?.status === 'UPGRADED' && upstreamOutcome.plannedReleaseVersion) {
+      // Dynamic cross-wave propagation: Wave k upstream parent/BOM repo cleared its CVEs and planned a new release!
+      effectiveFinding = {
+        ...finding,
+        fixedVersions: Array.from(new Set([...(finding.fixedVersions || []), upstreamOutcome.plannedReleaseVersion]))
+      };
+    } else if (nexusInfo.queried) {
       if (nexusReconciliation.selectedVersion) {
         effectiveFinding = {
           ...finding,
@@ -280,11 +308,19 @@ export async function defaultAppWorker({
       }
     }
 
-    const route = classifyTrack(effectiveFinding, reach, {
+    let route = classifyTrack(effectiveFinding, reach, {
       referenceDate,
       minEolMonths,
       preferMinorOverVex
     });
+    // If upstream parent repo was blocked in Wave k (Major / No-Fix / Failed), reflect that dynamically
+    if (upstreamOutcome && (upstreamOutcome.status === 'BLOCKED_MAJOR' || upstreamOutcome.status === 'BLOCKED_NO_FIX' || upstreamOutcome.status === 'FAILED')) {
+      if (upstreamOutcome.status === 'BLOCKED_MAJOR' && route.track !== TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
+        route = { ...route, track: TRACKS.MAJOR_UPGRADE_DEEP_DIVE, tier: 3 };
+      } else if (upstreamOutcome.status !== 'BLOCKED_MAJOR') {
+        route = { ...route, track: TRACKS.NO_FIX_REMEDIATION_PLAN, tier: 4, targetVersion: null };
+      }
+    }
     const csvRow = rowByCve.get(finding.cveId) || {};
     const severity = normalizeSeverity(csvRow.severity || advisoryInfo.severity || finding.severity);
     effectiveFinding.severity = severity;
@@ -308,6 +344,9 @@ export async function defaultAppWorker({
       advisoryInfo,
       nexusReconciliation,
       reachability: reach.status,
+      bomContext: bomRole.isBomOrParent
+        ? { isBomOrParent: true, role: bomRole.role, ownership: bomRole.ownership }
+        : null,
       reachabilityProof: {
         verdictLevel: reach.verdictLevel,
         confidence: reach.confidence,
@@ -327,9 +366,13 @@ export async function defaultAppWorker({
       transitionPhase(repoDir, effectiveFinding.cveId, PHASES.TRIAGED);
     }
 
-    triagedItems.push({ finding: effectiveFinding, reach, route, severity, csvRow, advisoryInfo, nexusReconciliation });
+    triagedItems.push({ finding: effectiveFinding, reach, route, severity, csvRow, advisoryInfo, nexusReconciliation, bomRole, upstreamOutcome });
   }
 
+  // Two-pass topological ordering:
+  // Pass 1 ALWAYS processes Maven <parent> POMs & <scope>import</scope> BOMs BEFORE child dependencies
+  // so same-major parent bumps subsume child CVEs without adding redundant overrides, and blocked
+  // major/corporate parents inform compatibility-boundary guards for Pass 2 child CVEs.
   const trackPriority = {
     [TRACKS.DEAD_DEPENDENCY_REMOVAL]: 1,
     [TRACKS.MINOR_OR_PATCH_UPGRADE]: 2,
@@ -337,9 +380,81 @@ export async function defaultAppWorker({
     [TRACKS.MAJOR_UPGRADE_DEEP_DIVE]: 4,
     [TRACKS.NO_FIX_REMEDIATION_PLAN]: 5
   };
-  triagedItems.sort((a, b) => (trackPriority[a.route.track] || 9) - (trackPriority[b.route.track] || 9));
+  triagedItems.sort((a, b) => {
+    const aIsBom = a.bomRole?.isBomOrParent ? 0 : 1;
+    const bIsBom = b.bomRole?.isBomOrParent ? 0 : 1;
+    if (aIsBom !== bIsBom) return aIsBom - bIsBom;
+    return (trackPriority[a.route.track] || 9) - (trackPriority[b.route.track] || 9);
+  });
 
-  for (const { finding, reach, route, severity, csvRow, advisoryInfo, nexusReconciliation } of triagedItems) {
+  const upgradedBoms = [];
+  const lockedParents = [];
+  const subsumedCves = [];
+  const compatibilityBlockedCves = [];
+  const corporateParentEscalations = [];
+  const upstreamDependencies = [];
+  const dynamicBomMatrix = {};
+  let refreshedInvAfterBom = null;
+
+  // Proactive Wave-k Propagation: if this repo's <parent> was UPGRADED in an earlier wave AND its
+  // fixedChildPackages fix child CVE(s) in this repo even though the parent itself wasn't in this repo's CSV,
+  // bump <parent> first so all downstream child CVEs subsume cleanly!
+  if (det.ecosystem === 'java-maven' && inv.bomGraph?.parent && applyQuickWins) {
+    const parentKey = inv.bomGraph.parent.packageKey;
+    const parentInCsv = triagedItems.some((t) => t.bomRole?.role === 'PARENT_POM');
+    const parentUp = upstreamOutcomes[parentKey.toLowerCase()];
+    if (!parentInCsv && parentUp?.status === 'UPGRADED' && parentUp.plannedReleaseVersion) {
+      const fixesAnyChild = triagedItems.some((t) => Boolean(parentUp.fixedChildPackages?.[t.finding.packageKey]));
+      if (fixesAnyChild) {
+        const proRes = await det.adapter.remediate(repoDir, {
+          action: 'UPDATE_PARENT_VERSION',
+          packageKey: parentKey,
+          targetVersion: parentUp.plannedReleaseVersion
+        });
+        if (proRes?.applied) {
+          upgradedBoms.push({
+            cveId: parentUp.clearedCveIds?.[0] || 'UPSTREAM_WAVE_BUMP',
+            packageKey: parentKey,
+            fromVersion: inv.bomGraph.parent.version,
+            targetVersion: parentUp.plannedReleaseVersion,
+            role: 'PARENT_POM',
+            ownership: inv.bomGraph.parent.ownership,
+            cleanedStaleOverrides: proRes.cleanedStaleOverrides || []
+          });
+          dynamicBomMatrix[parentKey] = {
+            [parentUp.plannedReleaseVersion]: parentUp.fixedChildPackages
+          };
+          upstreamDependencies.push({
+            upstreamAppName: parentUp.upstreamAppName,
+            upstreamRepoUrl: parentUp.upstreamRepoUrl,
+            artifactKey: parentKey,
+            plannedReleaseVersion: parentUp.plannedReleaseVersion,
+            status: 'UPGRADED_PR_DEPENDENCY',
+            upstreamReportPath: parentUp.upstreamReportPath || null
+          });
+        }
+      }
+    } else if (!parentInCsv && parentUp && parentUp.status !== 'UPGRADED' && parentUp.status !== 'CLEAN_OR_UPGRADED') {
+      lockedParents.push({
+        cveId: parentUp.openCveIds?.[0] || 'UPSTREAM_BLOCKED',
+        packageKey: parentKey,
+        version: inv.bomGraph.parent.version,
+        role: 'PARENT_POM',
+        ownership: inv.bomGraph.parent.ownership,
+        track: parentUp.status === 'BLOCKED_MAJOR' ? TRACKS.MAJOR_UPGRADE_DEEP_DIVE : TRACKS.NO_FIX_REMEDIATION_PLAN
+      });
+      upstreamDependencies.push({
+        upstreamAppName: parentUp.upstreamAppName,
+        upstreamRepoUrl: parentUp.upstreamRepoUrl,
+        artifactKey: parentKey,
+        plannedReleaseVersion: null,
+        status: parentUp.status,
+        upstreamReportPath: parentUp.upstreamReportPath || null
+      });
+    }
+  }
+
+  for (const { finding, reach, route, severity, csvRow, advisoryInfo, nexusReconciliation, bomRole, upstreamOutcome } of triagedItems) {
     const slice = queryDependencySlice(repoMap, {
       repoDir,
       importPrefixes: finding.importPrefixes || [],
@@ -402,7 +517,160 @@ export async function defaultAppWorker({
         });
       }
 
-      if (route.track === TRACKS.OPENVEX_NOT_AFFECTED) {
+      let effectiveRoute = route;
+      let bomContext = bomRole?.isBomOrParent
+        ? {
+            isBomOrParent: true,
+            role: bomRole.role,
+            ownership: bomRole.ownership,
+            cleanedStaleOverrides: [],
+            ...(upstreamOutcome
+              ? {
+                  upstreamWaveOutcome: {
+                    upstreamAppName: upstreamOutcome.upstreamAppName,
+                    status: upstreamOutcome.status,
+                    plannedReleaseVersion: upstreamOutcome.plannedReleaseVersion,
+                    upstreamReportPath: upstreamOutcome.upstreamReportPath || null
+                  }
+                }
+              : {})
+          }
+        : null;
+
+      // Pass 2 Check A: Subsumption — if an earlier Pass 1 Parent/BOM upgrade already resolved this child CVE,
+      // auto-close without adding redundant child overrides to pom.xml!
+      let subsumption = { subsumed: false };
+      if (!bomRole?.isBomOrParent && upgradedBoms.length > 0 && det.ecosystem === 'java-maven') {
+        if (!refreshedInvAfterBom) {
+          refreshedInvAfterBom = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
+        }
+        const minFixed = finding.fixedVersions?.length
+          ? [...finding.fixedVersions].sort(compareVersions)[0]
+          : effectiveRoute.targetVersion;
+        subsumption = evaluateChildSubsumption({
+          upgradedBoms,
+          childPackageKey: finding.packageKey,
+          minFixedVersion: minFixed,
+          refreshedInventory: refreshedInvAfterBom,
+          bomMatrix: Object.keys(dynamicBomMatrix).length > 0 ? dynamicBomMatrix : null,
+          overlayDir: getStateDir(repoDir)
+        });
+      }
+
+      // Pass 2 Check B: Compatibility-Boundary Guard (prevent e.g. Spring 6 / Tomcat 10 pin on Boot 2.7 / Java 11)
+      let compatCheck = null;
+      if (
+        !bomRole?.isBomOrParent &&
+        !subsumption.subsumed &&
+        det.ecosystem === 'java-maven' &&
+        inv.bomGraph &&
+        (effectiveRoute.track === TRACKS.MINOR_OR_PATCH_UPGRADE ||
+          effectiveRoute.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE)
+      ) {
+        compatCheck = evaluateParentCompatibilityBoundary({
+          bomGraph: inv.bomGraph,
+          components: inv.components,
+          childPackageKey: finding.packageKey,
+          targetVersion: effectiveRoute.targetVersion,
+          lockedParent: lockedParents[0] || inv.bomGraph.parent || null
+        });
+        if (!compatCheck.compatible) {
+          compatibilityBlockedCves.push({
+            cveId: finding.cveId,
+            packageKey: finding.packageKey,
+            targetVersion: effectiveRoute.targetVersion,
+            reason: compatCheck.reason,
+            linkedParentCve: lockedParents[0]?.cveId || null
+          });
+          bomContext = {
+            ...(bomContext || {}),
+            compatibilityBlocked: true,
+            compatibilityReason: compatCheck.reason,
+            linkedParentCve: lockedParents[0]?.cveId || null,
+            cohesiveFamily: compatCheck.family?.label || null
+          };
+          // Escalate unsafe tactical override into Major Scrutiny bundled with Parent BOM upgrade!
+          effectiveRoute = {
+            ...effectiveRoute,
+            track: TRACKS.MAJOR_UPGRADE_DEEP_DIVE,
+            tier: 3,
+            reason: compatCheck.reason
+          };
+          registerCve(repoDir, {
+            cveId: finding.cveId,
+            track: effectiveRoute.track,
+            tier: effectiveRoute.tier,
+            bomContext
+          });
+        } else if (compatCheck.family) {
+          bomContext = {
+            ...(bomContext || {}),
+            cohesiveFamily: compatCheck.family.label,
+            recommendedOverrideMode: compatCheck.recommendedOverrideMode,
+            recommendedProperty: compatCheck.recommendedProperty || null
+          };
+        }
+      }
+
+      if (subsumption.subsumed) {
+        subsumedCves.push({
+          cveId: finding.cveId,
+          packageKey: finding.packageKey,
+          resolvedVersion: subsumption.resolvedVersion,
+          byParent: subsumption.byParent
+        });
+        bomContext = {
+          ...(bomContext || {}),
+          subsumedByParent: {
+            cveId: subsumption.byParent.cveId,
+            packageKey: subsumption.byParent.packageKey,
+            fromVersion: subsumption.byParent.fromVersion,
+            targetVersion: subsumption.byParent.targetVersion,
+            resolvedChildVersion: subsumption.resolvedVersion,
+            source: subsumption.source
+          }
+        };
+        registerCve(repoDir, {
+          cveId: finding.cveId,
+          targetVersion: subsumption.resolvedVersion,
+          track: TRACKS.MINOR_OR_PATCH_UPGRADE,
+          bomContext
+        });
+        const curPhaseBeforeSub = loadState(repoDir)?.cves?.[finding.cveId]?.phase;
+        if (curPhaseBeforeSub === PHASES.BASELINE_LOCKED) {
+          transitionPhase(repoDir, finding.cveId, PHASES.REMEDIATED);
+        }
+        transitionPhase(repoDir, finding.cveId, PHASES.VERIFIED);
+        transitionPhase(repoDir, finding.cveId, PHASES.EVIDENCE_READY);
+        status = PHASES.EVIDENCE_READY;
+        effectiveRoute = {
+          ...effectiveRoute,
+          track: TRACKS.MINOR_OR_PATCH_UPGRADE,
+          targetVersion: subsumption.resolvedVersion
+        };
+        const ev = writeEvidenceBundle(repoDir, finding.cveId, {
+          packageKey: finding.packageKey,
+          installedVersion: finding.installedVersion,
+          targetVersion: subsumption.resolvedVersion,
+          track: TRACKS.MINOR_OR_PATCH_UPGRADE,
+          status,
+          severity,
+          reachability: reach,
+          advisoryInfo,
+          nexusReconciliation,
+          remediationMode: 'SUBSUMED_BY_PARENT_UPGRADE',
+          bomContext,
+          architecturalImpact,
+          oracles: {
+            subsumedByParentBom: `${subsumption.byParent.packageKey} (${subsumption.byParent.fromVersion} -> ${subsumption.byParent.targetVersion})`,
+            resolvedChildVersion: subsumption.resolvedVersion,
+            subsumptionSource: subsumption.source
+          },
+          summary: `Automatically resolved (subsumed) by Parent/BOM upgrade ${subsumption.byParent.packageKey} (${subsumption.byParent.fromVersion} -> ${subsumption.byParent.targetVersion}) which brings ${finding.packageKey} to ${subsumption.resolvedVersion} — 0 redundant child overrides added.`
+        });
+        evidencePath = ev.summaryMdPath;
+        recommendedAction = `Subsumed by Parent BOM upgrade (${subsumption.byParent.packageKey} -> ${subsumption.byParent.targetVersion}); 0 extra pins needed`;
+      } else if (effectiveRoute.track === TRACKS.OPENVEX_NOT_AFFECTED) {
         const purl = buildPurl(det.ecosystem, finding.packageKey, finding.installedVersion);
         const doc = createOpenVexDocument({
           productPurl: purl,
@@ -422,29 +690,77 @@ export async function defaultAppWorker({
           packageKey: finding.packageKey,
           installedVersion: finding.installedVersion,
           targetVersion: finding.installedVersion,
-          track: route.track,
+          track: effectiveRoute.track,
           status,
           severity,
           reachability: reach,
           advisoryInfo,
           nexusReconciliation,
+          bomContext,
           architecturalImpact,
           summary: 'Vulnerable function unreachable from application code; OpenVEX v0.2.0 attestation generated with 0 code edits.'
         });
         evidencePath = ev.summaryMdPath;
         recommendedAction = 'Attest OpenVEX v0.2.0 (0 code edits)';
       } else if (
-        (route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL || route.track === TRACKS.MINOR_OR_PATCH_UPGRADE) &&
+        (effectiveRoute.track === TRACKS.DEAD_DEPENDENCY_REMOVAL || effectiveRoute.track === TRACKS.MINOR_OR_PATCH_UPGRADE) &&
         applyQuickWins
       ) {
         const action =
-          route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL ? 'REMOVE_DEPENDENCY' : 'UPDATE_VERSION';
+          effectiveRoute.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+            ? 'REMOVE_DEPENDENCY'
+            : bomRole?.role === 'PARENT_POM'
+              ? 'UPDATE_PARENT_VERSION'
+              : bomRole?.role === 'IMPORTED_BOM'
+                ? 'UPDATE_BOM_VERSION'
+                : 'UPDATE_VERSION';
+        const tempComment =
+          !bomRole?.isBomOrParent && lockedParents.length > 0
+            ? `FOSS-REMEDIATOR TEMPORARY OVERRIDE (${finding.cveId}): remove once ${lockedParents[0].packageKey} is upgraded`
+            : null;
         const remRes = await det.adapter.remediate(repoDir, {
           action,
+          cveId: finding.cveId,
           packageKey: finding.packageKey,
-          targetVersion: route.targetVersion
+          targetVersion: effectiveRoute.targetVersion,
+          overrideMode: compatCheck?.recommendedOverrideMode || null,
+          bomPropertyName: compatCheck?.recommendedProperty || null,
+          familyBom: compatCheck?.family?.familyBom || null,
+          temporaryComment: tempComment
         });
         if (remRes?.applied) {
+          if (bomRole?.isBomOrParent) {
+            upgradedBoms.push({
+              cveId: finding.cveId,
+              packageKey: finding.packageKey,
+              fromVersion: finding.installedVersion,
+              targetVersion: effectiveRoute.targetVersion,
+              role: bomRole.role,
+              ownership: bomRole.ownership,
+              cleanedStaleOverrides: remRes.cleanedStaleOverrides || []
+            });
+            if (upstreamOutcome?.fixedChildPackages && Object.keys(upstreamOutcome.fixedChildPackages).length > 0) {
+              dynamicBomMatrix[finding.packageKey] = {
+                ...(dynamicBomMatrix[finding.packageKey] || {}),
+                [effectiveRoute.targetVersion]: upstreamOutcome.fixedChildPackages
+              };
+            }
+            if (upstreamOutcome?.status === 'UPGRADED') {
+              upstreamDependencies.push({
+                upstreamAppName: upstreamOutcome.upstreamAppName,
+                upstreamRepoUrl: upstreamOutcome.upstreamRepoUrl,
+                artifactKey: finding.packageKey,
+                plannedReleaseVersion: effectiveRoute.targetVersion,
+                status: 'UPGRADED_PR_DEPENDENCY',
+                upstreamReportPath: upstreamOutcome.upstreamReportPath || null
+              });
+            }
+            bomContext = {
+              ...(bomContext || {}),
+              cleanedStaleOverrides: remRes.cleanedStaleOverrides || []
+            };
+            refreshedInvAfterBom = null;
+          }
           const curPhaseAfterQ = loadState(repoDir)?.cves?.[finding.cveId]?.phase;
           if (curPhaseAfterQ !== PHASES.BASELINE_LOCKED) {
             transitionPhase(repoDir, finding.cveId, PHASES.BASELINE_LOCKED);
@@ -459,9 +775,12 @@ export async function defaultAppWorker({
           })[0];
           const minFixed = rescanFinding.fixedVersions?.length
             ? [...rescanFinding.fixedVersions].sort(compareVersions)[0]
-            : route.targetVersion;
+            : effectiveRoute.targetVersion;
           const cleared =
+            remRes.remediationMode === 'BOM_FAMILY_PROPERTY_OVERRIDE' ||
+            remRes.remediationMode === 'BOM_FAMILY_IMPORT_OVERRIDE' ||
             !rescanFinding.installedVersion ||
+            rescanFinding.installedVersion === 'managed' ||
             (minFixed ? compareVersions(rescanFinding.installedVersion, minFixed) >= 0 : true);
 
           if (cleared) {
@@ -471,45 +790,97 @@ export async function defaultAppWorker({
           } else {
             status = PHASES.REMEDIATED;
           }
+          registerCve(repoDir, { cveId: finding.cveId, bomContext });
           const ev = writeEvidenceBundle(repoDir, finding.cveId, {
             packageKey: finding.packageKey,
             installedVersion: finding.installedVersion,
-            targetVersion: route.targetVersion,
-            track: route.track,
+            targetVersion: effectiveRoute.targetVersion,
+            track: effectiveRoute.track,
             status,
             severity,
             reachability: reach,
             advisoryInfo,
             nexusReconciliation,
             remediationMode: remRes.remediationMode || 'DIRECT_VERSION_UPDATE',
-            rejectedImminentEol: route.rejectedImminentEol,
+            bomContext,
+            rejectedImminentEol: effectiveRoute.rejectedImminentEol,
             architecturalImpact,
             oracles: {
-              manifestPatch: remRes.detail || 'Applied',
+              manifestPatch: remRes.summary || remRes.detail || 'Applied',
               scaRescanCleared: cleared,
+              ...(remRes.cleanedStaleOverrides?.length > 0
+                ? { cleanedStaleOverrides: remRes.cleanedStaleOverrides.map((o) => o.propertyName || o.packageKey) }
+                : {}),
               ...(cveQuarantined
                 ? { baselineQuarantineUnblocked: true, quarantineVendor: detectedQuarantine?.vendor || 'sonatype-nexus-firewall' }
                 : {})
             },
             ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
             summary:
-              route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+              effectiveRoute.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
                 ? `${cveQuarantined ? 'Unblocked Nexus Firewall quarantine: removed' : 'Removed'} unused dependency ${finding.packageKey} (${finding.installedVersion}) with 0 source references.`
-                : `${cveQuarantined ? 'Unblocked Nexus Firewall quarantine: upgraded' : 'Upgraded'} ${finding.packageKey} from ${finding.installedVersion} to non-breaking minor/patch ${route.targetVersion} (${nexusReconciliation?.status === 'MATCHED_OLDER_NEXUS_VERSION' ? 'best non-quarantined Nexus version' : '>= 3m OSS support'}).`
+                : bomRole?.isBomOrParent
+                  ? `Upgraded Maven ${bomRole.role} ${finding.packageKey} (${finding.installedVersion} -> ${effectiveRoute.targetVersion})${remRes.cleanedStaleOverrides?.length ? ` and removed ${remRes.cleanedStaleOverrides.length} stale child override(s)` : ''}.`
+                  : remRes.remediationMode === 'BOM_FAMILY_PROPERTY_OVERRIDE'
+                    ? `Applied cohesive BOM family property <${remRes.propertyName}>${effectiveRoute.targetVersion}</${remRes.propertyName}> for ${finding.packageKey}${lockedParents.length ? ` (temporary tactical override while parent ${lockedParents[0].packageKey} awaits upgrade)` : ''}.`
+                    : `${cveQuarantined ? 'Unblocked Nexus Firewall quarantine: upgraded' : 'Upgraded'} ${finding.packageKey} from ${finding.installedVersion} to non-breaking minor/patch ${effectiveRoute.targetVersion} (${nexusReconciliation?.status === 'MATCHED_OLDER_NEXUS_VERSION' ? 'best non-quarantined Nexus version' : '>= 3m OSS support'}).`
           });
           evidencePath = ev.summaryMdPath;
           recommendedAction =
-            route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+            effectiveRoute.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
               ? `${cveQuarantined ? '[Unblocked Nexus Quarantine] ' : ''}Merge quick-win unused dependency removal`
-              : `${cveQuarantined ? '[Unblocked Nexus Quarantine] ' : ''}Merge quick-win minor upgrade (${finding.installedVersion} -> ${route.targetVersion})`;
+              : bomRole?.isBomOrParent
+                ? `Merge Parent/BOM upgrade (${finding.installedVersion} -> ${effectiveRoute.targetVersion}) first to subsume child CVEs`
+                : remRes.remediationMode === 'BOM_FAMILY_PROPERTY_OVERRIDE'
+                  ? `Merge cohesive family property override (<${remRes.propertyName}>${effectiveRoute.targetVersion})`
+                  : `${cveQuarantined ? '[Unblocked Nexus Quarantine] ' : ''}Merge quick-win minor upgrade (${finding.installedVersion} -> ${effectiveRoute.targetVersion})`;
         } else {
+          if (bomRole?.isBomOrParent) {
+            lockedParents.push({
+              cveId: finding.cveId,
+              packageKey: finding.packageKey,
+              version: finding.installedVersion,
+              role: bomRole.role,
+              ownership: bomRole.ownership,
+              track: effectiveRoute.track
+            });
+          }
           transitionPhase(repoDir, finding.cveId, PHASES.PROPOSAL_READY);
           status = PHASES.PROPOSAL_READY;
-          recommendedAction = `Manual manifest update needed (${remRes?.detail || 'adapter could not auto-patch'})`;
+          recommendedAction =
+            remRes?.remediationMode === 'IN_REPO_PARENT_REDIRECT'
+              ? `Patch in-repo multi-module aggregator root pom.xml (${remRes.summary})`
+              : `Manual manifest update needed (${remRes?.summary || remRes?.detail || 'adapter could not auto-patch'})`;
+          const ev = writeEvidenceBundle(repoDir, finding.cveId, {
+            packageKey: finding.packageKey,
+            installedVersion: finding.installedVersion,
+            targetVersion: effectiveRoute.targetVersion,
+            track: effectiveRoute.track,
+            status,
+            severity,
+            reachability: reach,
+            advisoryInfo,
+            nexusReconciliation,
+            remediationMode: remRes?.remediationMode || 'MANUAL_REQUIRED',
+            bomContext,
+            architecturalImpact,
+            summary: remRes?.summary || 'Manual manifest update required.'
+          });
+          evidencePath = ev.summaryMdPath;
         }
-      } else if (route.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
+      } else if (effectiveRoute.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
+        if (bomRole?.isBomOrParent) {
+          lockedParents.push({
+            cveId: finding.cveId,
+            packageKey: finding.packageKey,
+            version: finding.installedVersion,
+            role: bomRole.role,
+            ownership: bomRole.ownership,
+            track: effectiveRoute.track
+          });
+        }
         const imp = analyzeMajorUpgradeImpact({ repoDir, repoMap, finding, reachability: reach });
-        const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: route.track, finding });
+        const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: effectiveRoute.track, finding });
         scaffoldTestCases({
           repoDir,
           repoMap,
@@ -525,25 +896,60 @@ export async function defaultAppWorker({
         const ev = writeEvidenceBundle(repoDir, finding.cveId, {
           packageKey: finding.packageKey,
           installedVersion: finding.installedVersion,
-          targetVersion: route.targetVersion,
-          track: route.track,
+          targetVersion: effectiveRoute.targetVersion,
+          track: effectiveRoute.track,
           status,
           severity,
           reachability: reach,
           advisoryInfo,
           nexusReconciliation,
-          rejectedImminentEol: route.rejectedImminentEol,
+          bomContext,
+          rejectedImminentEol: effectiveRoute.rejectedImminentEol,
           architecturalImpact: imp.architecturalImpact || architecturalImpact,
           testPlan: plan,
           testConfidence: confidence,
           ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
-          summary: `${cveQuarantined ? '[Nexus Quarantined Baseline] ' : ''}Major upgrade (${finding.installedVersion} -> ${route.targetVersion}) requires breaking-API review & complementary confidence tests before merge.`
+          summary: bomContext?.compatibilityBlocked
+            ? `[Blocked Unsafe Tactical Pin] ${bomContext.compatibilityReason}`
+            : bomRole?.isBomOrParent
+              ? `[Parent/BOM Major Upgrade] Upgrading ${bomRole.role} ${finding.packageKey} (${finding.installedVersion} -> ${effectiveRoute.targetVersion}) crosses major framework/JVM boundary; complete migration plan & confidence tests before merge.`
+              : `${cveQuarantined ? '[Nexus Quarantined Baseline] ' : ''}Major upgrade (${finding.installedVersion} -> ${effectiveRoute.targetVersion}) requires breaking-API review & complementary confidence tests before merge.`
         });
         evidencePath = ev.summaryMdPath;
-        recommendedAction = `${cveQuarantined ? '[URGENT: Nexus Quarantined] ' : ''}Review major upgrade (${finding.installedVersion} -> ${route.targetVersion}) & add confidence tests`;
+        recommendedAction = bomContext?.compatibilityBlocked
+          ? `Blocked unsafe child pin (${bomContext.linkedParentCve ? `bundled under Parent ${bomContext.linkedParentCve}` : 'requires Parent BOM major upgrade'})`
+          : bomRole?.isBomOrParent
+            ? `Review Parent BOM major upgrade (${finding.installedVersion} -> ${effectiveRoute.targetVersion}) & migration tests`
+            : `${cveQuarantined ? '[URGENT: Nexus Quarantined] ' : ''}Review major upgrade (${finding.installedVersion} -> ${effectiveRoute.targetVersion}) & add confidence tests`;
       } else {
+        if (bomRole?.isBomOrParent) {
+          lockedParents.push({
+            cveId: finding.cveId,
+            packageKey: finding.packageKey,
+            version: finding.installedVersion,
+            role: bomRole.role,
+            ownership: bomRole.ownership,
+            track: effectiveRoute.track
+          });
+          if (bomRole.ownership === 'CORPORATE') {
+            corporateParentEscalations.push({
+              cveId: finding.cveId,
+              packageKey: finding.packageKey,
+              installedVersion: finding.installedVersion,
+              role: bomRole.role,
+              severity
+            });
+            bomContext = {
+              ...(bomContext || {}),
+              corporateParentEscalation: true,
+              doNotDetachWarning:
+                'Do NOT detach from internal corporate parent POM (preserves Nexus repos, Sonar/Checkstyle plugins, and HKMA audit compliance). Escalate to Platform Team while applying binary-compatible tactical child overrides.'
+            };
+            registerCve(repoDir, { cveId: finding.cveId, bomContext });
+          }
+        }
         const prop = generateNoFixProposal({ repoDir, repoMap, finding, reachability: reach });
-        const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: route.track, finding });
+        const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: effectiveRoute.track, finding });
         scaffoldTestCases({
           repoDir,
           repoMap,
@@ -564,22 +970,29 @@ export async function defaultAppWorker({
           packageKey: finding.packageKey,
           installedVersion: finding.installedVersion,
           targetVersion: null,
-          track: route.track,
+          track: effectiveRoute.track,
           status,
           severity,
           reachability: reach,
           advisoryInfo,
           nexusReconciliation,
-          rejectedImminentEol: route.rejectedImminentEol,
+          bomContext,
+          rejectedImminentEol: effectiveRoute.rejectedImminentEol,
           architecturalImpact: prop.architecturalImpact || architecturalImpact,
           testPlan: plan,
           testConfidence: confidence,
           ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
-          summary: `${cveQuarantined ? '[URGENT: Nexus Quarantined EOL Library] ' : ''}No available fix in Nexus/upstream (paused by GR-008). Recommended: ${prop.options?.[0]?.title || prop.recommendedOption}.${nexusGapNote}`
+          summary: bomContext?.corporateParentEscalation
+            ? `[Corporate Parent BOM Escalation — Do Not Detach] No patched version of ${finding.packageKey} (${finding.installedVersion}) available in internal Nexus yet. Escalate to Bank Platform Engineering while safe child overrides mitigate immediate risk.`
+            : `${cveQuarantined ? '[URGENT: Nexus Quarantined EOL Library] ' : ''}No available fix in Nexus/upstream (paused by GR-008). Recommended: ${prop.options?.[0]?.title || prop.recommendedOption}.${nexusGapNote}`
         });
         evidencePath = ev.summaryMdPath;
-        recommendedAction = `${cveQuarantined ? '[URGENT: Nexus Quarantined] ' : ''}${nexusReconciliation?.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' ? 'Request Nexus mirror/unblock of external fix OR ' : ''}Architect/AppSec decision on ${prop.options?.[0]?.title || prop.recommendedOption} (GR-008)`;
+        recommendedAction = bomContext?.corporateParentEscalation
+          ? `Escalate internal parent ${finding.packageKey}@${finding.installedVersion} to Platform Team (do NOT detach corporate parent)`
+          : `${cveQuarantined ? '[URGENT: Nexus Quarantined] ' : ''}${nexusReconciliation?.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' ? 'Request Nexus mirror/unblock of external fix OR ' : ''}Architect/AppSec decision on ${prop.options?.[0]?.title || prop.recommendedOption} (GR-008)`;
       }
+      route.track = effectiveRoute.track;
+      route.targetVersion = effectiveRoute.targetVersion;
     } catch (err) {
       // Never stop midway: record CVE-level error and continue processing remaining CVEs & writing reports!
       cveError = err.message;
@@ -606,6 +1019,10 @@ export async function defaultAppWorker({
       iqDetail: finding.iqDetail || csvRow.iqDetail || null,
       advisoryStatus: advisoryInfo?.status || null,
       nexusComparisonStatus: nexusReconciliation?.status || null,
+      bomRole: bomRole?.role || null,
+      parentOwnership: bomRole?.ownership || null,
+      subsumedByParent: subsumedCves.find((s) => s.cveId === finding.cveId)?.byParent?.packageKey || null,
+      compatibilityBlocked: compatibilityBlockedCves.some((b) => b.cveId === finding.cveId),
       reachability: reach.status,
       track: route.track,
       status,
@@ -664,10 +1081,28 @@ export async function defaultAppWorker({
     buildDetail = baselineBuildDetail || 'Baseline build failed; best-effort fixes, impact analysis, and test proposals still generated.';
   }
 
+  const bomSummary = inv.bomGraph
+    ? {
+        projectKey: inv.bomGraph.project?.group && inv.bomGraph.project?.name ? `${inv.bomGraph.project.group}:${inv.bomGraph.project.name}` : null,
+        projectVersion: inv.bomGraph.project?.version || null,
+        parent: inv.bomGraph.parent || null,
+        importedBoms: inv.bomGraph.importedBoms || [],
+        javaVersion: inv.bomGraph.javaVersion || null,
+        waveIndex,
+        upgradedBoms,
+        lockedParents,
+        subsumedCves,
+        compatibilityBlockedCves,
+        corporateParentEscalations,
+        upstreamDependencies
+      }
+    : null;
+
   // GUARANTEED MARKDOWN REPORT GENERATION: always write HUMAN_REVIEW_REPORT.md + DEEP_DIVE.md regardless of build outcome!
   const review = writeHumanReviewReport(repoDir, {
     buildStatus,
     buildDetail,
+    bomSummary,
     testVerificationSummary: applyQuickWins
       ? `Best-effort non-stop mode (${buildStatus}): Quick Wins applied using reliable source + Nexus comparison; Track D major & Track E no-fix deep-dived with complementary test scaffolds.`
       : `Portfolio triage mode (${buildStatus}).`
@@ -679,6 +1114,7 @@ export async function defaultAppWorker({
     ecosystem: det.ecosystem,
     repoDir,
     branch,
+    waveIndex,
     status: 'COMPLETED',
     buildStatus,
     buildDetail,
@@ -695,6 +1131,7 @@ export async function defaultAppWorker({
     },
     quarantineDetected: Boolean(detectedQuarantine?.quarantined),
     quarantineInfo: detectedQuarantine,
+    bomSummary,
     cves: cveRecords
   };
 }
@@ -757,7 +1194,7 @@ export function loadPortfolioHistory(outDir) {
  * Aggregates application-level worker results into portfolio metrics segmented by criticality,
  * track, disposition (Cleared vs Remaining Open), and application health.
  */
-export function aggregatePortfolioResults(appResults, { runId = null, durationMs = 0, concurrency = 1 } = {}) {
+export function aggregatePortfolioResults(appResults, { runId = null, durationMs = 0, concurrency = 1, executionPlan = null } = {}) {
   const allCves = [];
   for (const app of appResults) {
     for (const c of app.cves || []) {
@@ -869,6 +1306,37 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
   const quarantinedItems = allCves.filter((c) => c.baselineQuarantined);
   const failedAppsList = appResults.filter((a) => a.status !== 'COMPLETED');
 
+  // Corporate / Shared Parent BOM Escalation Rollup across portfolio apps
+  const corpParentMap = new Map();
+  for (const app of appResults) {
+    for (const esc of app.bomSummary?.corporateParentEscalations || []) {
+      const key = `${esc.packageKey}@${esc.installedVersion || 'unknown'}`;
+      if (!corpParentMap.has(key)) {
+        corpParentMap.set(key, {
+          packageKey: esc.packageKey,
+          installedVersion: esc.installedVersion || 'unknown',
+          role: esc.role,
+          severity: normalizeSeverity(esc.severity),
+          cves: new Set(),
+          apps: new Set(),
+          downstreamOpenCveCount: 0
+        });
+      }
+      const entry = corpParentMap.get(key);
+      entry.cves.add(esc.cveId);
+      entry.apps.add(app.appName || app.repoUrl);
+      entry.downstreamOpenCveCount += (app.cves || []).filter((c) => !c.cleared && c.cveId !== esc.cveId).length;
+    }
+  }
+  const corporateParentRollup = Array.from(corpParentMap.values())
+    .map((e) => ({
+      ...e,
+      cves: Array.from(e.cves).sort(),
+      apps: Array.from(e.apps).sort(),
+      appCount: e.apps.size
+    }))
+    .sort((a, b) => b.appCount - a.appCount);
+
   return {
     runId: runId || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
     timestamp: new Date().toISOString(),
@@ -886,6 +1354,7 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
     totalCves,
     uniqueDistinctCves: cveMap.size,
     sharedCves,
+    corporateParentRollup,
     uniqueOnlyCveCount: uniqueCveIds.length,
     quarantinedTotal: quarantinedItems.length,
     quarantinedUnblocked: quarantinedItems.filter((c) => c.cleared || CLEARED_PHASES.has(c.status)).length,
@@ -903,6 +1372,7 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
     remainingBreakdownByCrit,
     byTrack,
     priorityRemaining,
+    executionPlan,
     apps: appResults,
     allCves
   };
@@ -1257,6 +1727,72 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
           )
         ]
       : []),
+    ...((metrics.corporateParentRollup || []).length > 0
+      ? [
+          '',
+          '### Corporate / Shared Parent BOM Escalation Rollup (Platform Engineering Leverage)',
+          '',
+          '| Corporate Parent BOM | Installed Version | CVE(s) | Impacted Applications | Downstream Open CVEs | Platform Engineering Action |',
+          '| :--- | :--- | :--- | :--- | :---: | :--- |',
+          ...metrics.corporateParentRollup.map((p) =>
+            mdTableRow([
+              `\`${p.packageKey}\``,
+              `\`${p.installedVersion}\``,
+              p.cves.map((c) => `\`${c}\``).join(', '),
+              `${p.appCount} app(s): ${p.apps.join(', ')}`,
+              String(p.downstreamOpenCveCount),
+              'Release patched corporate parent BOM in internal Nexus (do NOT detach app repos from corporate parent)'
+            ])
+          )
+        ]
+      : []),
+    ...(metrics.executionPlan &&
+    (metrics.executionPlan.totalWaves > 1 ||
+      (metrics.executionPlan.edges?.length || 0) > 0 ||
+      (metrics.executionPlan.concurrencyControl?.throttleDownCount || 0) > 0)
+      ? [
+          '',
+          '### Adaptive DAG Wave Execution Plan (Dynamic Parallelism)',
+          '',
+          `- **Scheduling Strategy:** \`${metrics.executionPlan.strategy}\` (**${metrics.executionPlan.totalWaves}** wave(s), **${metrics.executionPlan.totalDependencyEdges}** intra-portfolio parent/BOM dependency edge(s))`,
+          ...(metrics.executionPlan.concurrencyControl
+            ? [
+                `- **AIMD Concurrency Governor:** Max \`${metrics.executionPlan.concurrencyControl.maxConcurrency}\` | Final \`${metrics.executionPlan.concurrencyControl.finalConcurrency}\` | Throttle-Down Events: **${metrics.executionPlan.concurrencyControl.throttleDownCount}** | Ramp-Up Events: **${metrics.executionPlan.concurrencyControl.rampUpCount}**`
+              ]
+            : []),
+          ...((metrics.executionPlan.cycleWarnings || []).length > 0
+            ? metrics.executionPlan.cycleWarnings.map((w) => `- **Cycle Guard Warning:** ${w}`)
+            : []),
+          '',
+          '| Wave | Stage | Applications | Concurrency Cap | Completed / Total | Upstream Artifacts Propagated |',
+          '| :---: | :--- | :--- | :---: | :---: | :--- |',
+          ...(metrics.executionPlan.waveTelemetry || metrics.executionPlan.waves || []).map((w) =>
+            mdTableRow([
+              `Wave ${w.waveIndex}`,
+              w.label || '-',
+              (w.apps || (w.repos || []).map((r) => r.appName)).join(', '),
+              String(w.effectiveConcurrency ?? w.recommendedConcurrency ?? '-'),
+              w.succeeded != null ? `${w.succeeded}/${w.repoCount}` : `${(w.repos || []).length}/${(w.repos || []).length}`,
+              (w.propagatedArtifacts || []).length > 0
+                ? w.propagatedArtifacts.map((p) => `\`${p}\``).join(', ')
+                : '-'
+            ])
+          ),
+          ...((metrics.executionPlan.edges || []).length > 0
+            ? [
+                '',
+                '```mermaid',
+                'flowchart LR',
+                ...metrics.executionPlan.edges.map((e, i) => {
+                  const uId = `U${i}_${String(e.upstreamAppName).replace(/[^a-zA-Z0-9]/g, '')}`;
+                  const dId = `D${i}_${String(e.downstreamAppName).replace(/[^a-zA-Z0-9]/g, '')}`;
+                  return `  ${uId}["${e.upstreamAppName}"] -->|"${e.edgeType}"| ${dId}["${e.downstreamAppName}"]`;
+                }),
+                '```'
+              ]
+            : [])
+        ]
+      : []),
     '',
     '## 5. Priority Executive Action Queue (Remaining Open Items)',
     ...(actionQueue.length > 0
@@ -1335,6 +1871,25 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
 
 function buildChangeTickets(metrics, outDir) {
   const tickets = [];
+  // Deduplicated Platform Engineering tickets for shared Corporate Parent BOM escalations
+  const escalatedParentCveAppPairs = new Set();
+  for (const parentEsc of metrics.corporateParentRollup || []) {
+    tickets.push({
+      ticketType: 'PLATFORM_PARENT_BOM_ESCALATION',
+      priority: parentEsc.severity === 'CRITICAL' ? 'URGENT' : 'HIGH',
+      application: `PLATFORM-BOM (${parentEsc.appCount} apps: ${parentEsc.apps.join(', ')})`,
+      ecosystem: 'java-maven',
+      cves: parentEsc.cves,
+      summary: `[Platform Parent BOM] Release patched ${parentEsc.packageKey} (currently ${parentEsc.installedVersion}) to unblock ${parentEsc.appCount} application(s) and ${parentEsc.downstreamOpenCveCount} downstream CVE(s)`,
+      slaDueDate: null,
+      reportPath: 'EXECUTIVE_PORTFOLIO_SUMMARY.md'
+    });
+    for (const appName of parentEsc.apps) {
+      for (const cveId of parentEsc.cves) {
+        escalatedParentCveAppPairs.add(`${appName}::${cveId}`);
+      }
+    }
+  }
   for (const app of metrics.apps || []) {
     const quickWins = (app.cves || []).filter((c) => c.cleared || CLEARED_PHASES.has(c.status));
     if (quickWins.length > 0) {
@@ -1351,6 +1906,10 @@ function buildChangeTickets(metrics, outDir) {
     }
     const openItems = (app.cves || []).filter((c) => !(c.cleared || CLEARED_PHASES.has(c.status)));
     for (const item of openItems) {
+      if (escalatedParentCveAppPairs.has(`${app.appName}::${item.cveId}`)) {
+        // Rolled up into the deduplicated PLATFORM_PARENT_BOM_ESCALATION ticket above
+        continue;
+      }
       const urgent = Boolean(item.kev || item.baselineQuarantined || item.severity === 'CRITICAL');
       tickets.push({
         ticketType: item.baselineQuarantined
@@ -1435,88 +1994,154 @@ export async function runParallelPortfolio({
   }
 
   const workerFn = executeAppWorker || defaultAppWorker;
-  const appResults = new Array(queue.length);
-  let cursor = 0;
 
-  async function runSlot() {
-    while (cursor < queue.length) {
-      const idx = cursor++;
-      const job = queue[idx];
-      const jobStart = Date.now();
-      try {
-        const acquired = acquireRepo(job.repoUrl, {
-          workRoot: resolvedWorkRoot,
-          repoMap,
-          runId: resolvedRunId,
-          useWorktree
-        });
-        const result = await workerFn({
-          repoUrl: job.repoUrl,
-          appName: job.appName,
-          repoDir: acquired.repoDir,
-          branch: acquired.branch,
-          rows: job.rows,
-          minEolMonths,
-          referenceDate,
-          applyQuickWins,
-          skipBuildExec,
-          iqReportMap,
-          iqBaseDir: path.dirname(resolvedCsvPath),
-          iqFetchImpl,
-          confluenceMap,
-          confluenceFetchImpl,
-          advisoryMap,
-          allowLiveAdvisory,
-          advisoryFetchImpl,
-          nexusUrl,
-          nexusVersionMap,
-          nexusFetchImpl,
-          enforceCooldown,
-          enableNativeReachability,
-          preferMinorOverVex,
-          runtimeTrace,
-          externalReachabilityByCve,
-          verifyBuild,
-          baselineProbe,
-          postBuildProbe
-        });
-        appResults[idx] = result;
-      } catch (err) {
-        appResults[idx] = {
-          repoUrl: job.repoUrl,
-          appName: job.appName,
-          ecosystem: 'unknown',
-          repoDir: null,
-          branch: null,
-          status: 'FAILED',
-          error: err.message,
-          durationMs: Date.now() - jobStart,
-          reviewReportPath: null,
-          cves: job.rows.map((r) => ({
+  // Phase 0.5: Pre-scan manifests to build an intra-portfolio Producer -> Consumer DAG
+  // and partition into adaptive execution waves so upstream Parent POM / BOM repos complete
+  // before their downstream consumers, while unrelated independent apps run at full parallelism!
+  const executionPlan = buildPortfolioExecutionPlan(queue, {
+    repoMap,
+    maxConcurrency: maxWorkers,
+    verifyBuild
+  });
+  const jobByRepoUrl = new Map(queue.map((j) => [j.repoUrl, j]));
+  const controller = new AdaptiveConcurrencyController({ maxConcurrency: maxWorkers });
+  const upstreamOutcomes = {};
+  const waveTelemetry = [];
+  const appResults = [];
+
+  for (const wave of executionPlan.waves) {
+    const waveStart = Date.now();
+    // Respect both AIMD governor and wave-level resource contention cap (e.g., concurrent Maven builds)
+    const effectiveCap = Math.max(1, Math.min(controller.currentLimit, wave.recommendedConcurrency));
+    controller.currentLimit = effectiveCap;
+
+    const waveItems = wave.repos
+      .map((planNode) => ({ planNode, job: jobByRepoUrl.get(planNode.repoUrl) }))
+      .filter((x) => Boolean(x.job));
+
+    const waveResults = await executeWaveWithAdaptiveConcurrency(
+      waveItems,
+      async ({ job }) => {
+        const jobStart = Date.now();
+        let res;
+        try {
+          const acquired = acquireRepo(job.repoUrl, {
+            workRoot: resolvedWorkRoot,
+            repoMap,
+            runId: resolvedRunId,
+            useWorktree
+          });
+          res = await workerFn({
+            repoUrl: job.repoUrl,
+            appName: job.appName,
+            repoDir: acquired.repoDir,
+            branch: acquired.branch,
+            rows: job.rows,
+            minEolMonths,
+            referenceDate,
+            applyQuickWins,
+            skipBuildExec,
+            iqReportMap,
+            iqBaseDir: path.dirname(resolvedCsvPath),
+            iqFetchImpl,
+            confluenceMap,
+            confluenceFetchImpl,
+            advisoryMap,
+            allowLiveAdvisory,
+            advisoryFetchImpl,
+            nexusUrl,
+            nexusVersionMap,
+            nexusFetchImpl,
+            enforceCooldown,
+            enableNativeReachability,
+            preferMinorOverVex,
+            runtimeTrace,
+            externalReachabilityByCve,
+            verifyBuild,
+            baselineProbe,
+            postBuildProbe,
+            upstreamOutcomes: { ...upstreamOutcomes },
+            waveIndex: wave.waveIndex
+          });
+        } catch (err) {
+          res = {
             repoUrl: job.repoUrl,
             appName: job.appName,
             ecosystem: 'unknown',
-            cveId: r.cveId,
-            packageKey: r.packageKey || 'unknown',
-            installedVersion: r.installedVersion || null,
-            targetVersion: null,
-            severity: normalizeSeverity(r.severity),
-            slaDueDate: r.slaDueDate || null,
-            track: 'OTHER',
+            repoDir: null,
+            branch: null,
+            waveIndex: wave.waveIndex,
             status: 'FAILED',
-            cleared: false,
-            prReady: false,
-            recommendedAction: `Resolve repo acquisition/worker error: ${err.message}`
-          }))
-        };
+            error: err.message,
+            durationMs: Date.now() - jobStart,
+            reviewReportPath: null,
+            cves: job.rows.map((r) => ({
+              repoUrl: job.repoUrl,
+              appName: job.appName,
+              ecosystem: 'unknown',
+              cveId: r.cveId,
+              packageKey: r.packageKey || 'unknown',
+              installedVersion: r.installedVersion || null,
+              targetVersion: null,
+              severity: normalizeSeverity(r.severity),
+              slaDueDate: r.slaDueDate || null,
+              track: 'OTHER',
+              status: 'FAILED',
+              cleared: false,
+              prReady: false,
+              recommendedAction: `Resolve repo acquisition/worker error: ${err.message}`
+            }))
+          };
+        }
+        res.waveIndex = wave.waveIndex;
+        // Persist each application's result immediately so partial failures never lose completed apps
+        saveAppResultManifest(resolvedOutDir, res);
+        return res;
+      },
+      controller
+    );
+
+    // Synthesize Wave k outcomes for downstream consumers in Wave k+1
+    const propagatedArtifacts = [];
+    for (let i = 0; i < waveItems.length; i++) {
+      const appRes = waveResults[i];
+      const planNode = waveItems[i].planNode;
+      appResults.push(appRes);
+      if (planNode.downstreamCount > 0) {
+        const synthesized = synthesizeUpstreamOutcome(appRes, planNode);
+        for (const out of synthesized) {
+          upstreamOutcomes[out.artifactKey.toLowerCase()] = out;
+          propagatedArtifacts.push(
+            `${out.artifactKey}:${out.status}${out.plannedReleaseVersion ? `->${out.plannedReleaseVersion}` : ''}`
+          );
+        }
       }
-      // Persist each application's result immediately so partial failures never lose completed apps
-      saveAppResultManifest(resolvedOutDir, appResults[idx]);
     }
+
+    waveTelemetry.push({
+      waveIndex: wave.waveIndex,
+      label: wave.label,
+      repoCount: waveItems.length,
+      apps: waveItems.map((x) => x.job.appName),
+      effectiveConcurrency: effectiveCap,
+      durationMs: Date.now() - waveStart,
+      succeeded: waveResults.filter((r) => r?.status === 'COMPLETED').length,
+      failed: waveResults.filter((r) => r?.status !== 'COMPLETED').length,
+      propagatedArtifacts
+    });
   }
 
-  const slotCount = Math.min(maxWorkers, Math.max(1, queue.length));
-  await Promise.all(Array.from({ length: slotCount }, () => runSlot()));
+  const enrichedExecutionPlan = {
+    ...executionPlan,
+    waveTelemetry,
+    concurrencyControl: controller.getSummary()
+  };
+  fs.mkdirSync(resolvedOutDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(resolvedOutDir, 'execution-plan.json'),
+    JSON.stringify(enrichedExecutionPlan, null, 2) + '\n',
+    'utf8'
+  );
 
   if (skipAggregate) {
     return {
@@ -1524,6 +2149,7 @@ export async function runParallelPortfolio({
       warnings,
       aggregated: false,
       appResultsDir: getAppResultsDir(resolvedOutDir),
+      executionPlan: enrichedExecutionPlan,
       apps: appResults
     };
   }
@@ -1535,7 +2161,8 @@ export async function runParallelPortfolio({
   const metrics = aggregatePortfolioResults(mergedResults, {
     runId: resolvedRunId,
     durationMs: Date.now() - startedAt,
-    concurrency: slotCount
+    concurrency: controller.getSummary().finalConcurrency,
+    executionPlan: enrichedExecutionPlan
   });
 
   const outputs = writeExecutivePortfolioSummary(resolvedOutDir, metrics, { recordHistory });
@@ -1545,6 +2172,7 @@ export async function runParallelPortfolio({
     warnings,
     aggregated: true,
     appResultsDir: getAppResultsDir(resolvedOutDir),
+    executionPlan: enrichedExecutionPlan,
     metrics,
     outputs
   };
@@ -1574,9 +2202,12 @@ export function aggregateSavedPortfolio({
   }
 
   const merged = Array.from(byKey.values());
+  const planPath = path.join(resolvedOutDir, 'execution-plan.json');
+  const savedPlan = fs.existsSync(planPath) ? JSON.parse(fs.readFileSync(planPath, 'utf8')) : null;
   const metrics = aggregatePortfolioResults(merged, {
     runId: runId || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
-    concurrency: merged.length
+    concurrency: savedPlan?.concurrencyControl?.finalConcurrency || merged.length,
+    executionPlan: savedPlan
   });
   const outputs = writeExecutivePortfolioSummary(resolvedOutDir, metrics, { recordHistory });
   return {

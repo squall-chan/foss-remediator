@@ -28,10 +28,11 @@ Global banks and regulated enterprises operate hundreds to thousands of internal
 
 1. **Minimal-Impact Containment (`GR-005`):** Strictly forbid unsolicited architectural refactoring inside a vulnerability patch. Constrain changes to the dependency manifest and affected local call sites (`<= 5` non-test files, `<= 150` net lines per CVE).
 2. **SemVer Minor-First + Minimum 3+ Month OSS EOL Horizon (`GR-009`):** Always attempt the latest EOL-safe (`>= 90` days remaining OSS support) minor/patch fix within the current major version line first. Reject imminent-EOL branches (e.g., skip Spring Boot `4.0.x` in favor of `4.1.x`, or `marked 4.x` in favor of `12.x`).
-3. **Reachability Before Patching (OpenVEX v0.2.0):** If static call-graph and symbol tracing proves the vulnerable function is never executed from any application entry point, emit a machine-readable OpenVEX `not_affected` attestation with **0 code edits**.
-4. **Context-Efficient Structural Source Mapping:** Index the repository once into `.foss-remediator/repo-map.json` outside the LLM and query centrality-ranked dependency slices strictly bounded to `<= 1,500` tokens. Compact build/test logs to `<= 80` lines (SWE-agent ACI discipline).
-5. **Test-First Confidence & Test-Integrity Locking (`GR-001`, `GR-002`):** Generate and execute characterization / Golden Master / wire-seam tests against the *unmodified baseline* first, seal them, and deterministically block any subsequent modification to sealed tests.
-6. **Zero-Code Polyglot Extensibility:** Drive language detection, manifest parsing, comment-stripped reachability, route extraction, and confidence scoring from a declarative JSON registry (`adapters/registry.json` + repo-local `.foss-remediator/ecosystem.json`), plus standard SCA formats (CSV, Trivy, OSV-Scanner, CycloneDX, SARIF).
+3. **Fail-Closed Reachability Before Patching (5-Layer Engine + OpenVEX v0.2.0):** Static analysis alone can miss Spring XML/YAML/SPI wiring, Jinja2 templates, cross-file wrappers, or reflection sinks. The 5-layer fail-closed engine only permits Track A (`OPENVEX_NOT_AFFECTED`) or Track B (`DEAD_DEPENDENCY_REMOVAL`) when all layers clear; any ambiguity or KEV/deserialization risk without runtime telemetry proof fails closed to `POTENTIALLY_REACHABLE` so production is never exposed by a false `UNREACHABLE` verdict.
+4. **Parent BOM First & Adaptive Wave Parallelism:** Within a Maven repo, Parent POMs and `<scope>import</scope>` BOMs are always evaluated before child dependencies so same-major parent bumps subsume child CVEs and strip stale pins cleanly. Across a multi-repo portfolio, a pre-scan DAG wave scheduler runs upstream Parent BOMs and unrelated independent apps in Wave 0, propagating outcomes into Wave `k+1` consumers under AIMD dynamic concurrency control.
+5. **Context-Efficient Structural Source Mapping:** Index the repository once into `.foss-remediator/repo-map.json` outside the LLM and query centrality-ranked dependency slices strictly bounded to `<= 1,500` tokens. Compact build/test logs to `<= 80` lines (SWE-agent ACI discipline).
+6. **Test-First Confidence & Test-Integrity Locking (`GR-001`, `GR-002`):** Generate and execute characterization / Golden Master / wire-seam tests against the *unmodified baseline* first, seal them, and deterministically block any subsequent modification to sealed tests.
+7. **Zero-Code Polyglot Extensibility:** Drive language detection, manifest parsing, comment-stripped reachability, route extraction, and confidence scoring from a declarative JSON registry (`adapters/registry.json` + repo-local `.foss-remediator/ecosystem.json`), plus standard SCA formats (CSV, Trivy, OSV-Scanner, CycloneDX, SARIF).
 
 ---
 
@@ -54,11 +55,13 @@ flowchart TB
     end
 
     subgraph Core["Zero-Code Polyglot Engine (Node ESM, Zero Runtime Deps)"]
-        LOADER["Adapter Loader<br/>adapters/registry.json + generic-adapter.mjs<br/>+ optional .foss-remediator/ecosystem.json"]
+        SCHED["Adaptive DAG Wave Scheduler<br/>portfolio-scheduler.mjs (AIMD Concurrency +<br/>Cross-Wave Outcome Propagation)"]
+        LOADER["Adapter Loader & Maven BOM Resolver<br/>adapters/registry.json + maven-bom-resolver.mjs<br/>+ optional .foss-remediator/ecosystem.json"]
         MAP["Structural Source Map<br/>repo-map.json (<=1,500 token slices)"]
-        TRIAGE["SCA Normalizer & 5-Track Router<br/>SemVer Minor-First + >=3m EOL"]
+        REACH["5-Layer Fail-Closed Reachability<br/>native-reachability.mjs (Assets, Call Graph,<br/>Dynamic/Framework, jdeps/govulncheck, Runtime Trace)"]
+        TRIAGE["Advisory-First + Nexus Reconciliation<br/>OSV/NVD/KEV/EPSS + SemVer Minor-First + >=3m EOL"]
         TESTGEN["6-Dimension Confidence Test Generator<br/>& Readiness Scorer (>=80% gate)"]
-        ORACLES["Verification Oracles & Evidence Bundler<br/>Golden Master, Blast Radius, OpenVEX, Reports"]
+        ORACLES["Verification Oracles, Evidence & Stop-Hook<br/>Golden Master, Blast Radius, OpenVEX, Tickets, Archives"]
     end
 
     subgraph TargetRepo["Target Application Repository (Any Language / Framework)"]
@@ -150,6 +153,47 @@ $$\text{Confidence Score (\%)} = \text{round}\left(\frac{\text{Satisfied Require
 ### 4.6 Independent Read-Only Adversarial Review Agent (`foss-review-summarizer`)
 
 Full compliance reports (`HUMAN_REVIEW_REPORT.md`) are thorough (300–400 lines) for regulatory audits, which can cause reviewer fatigue. The optional **`foss-review-summarizer`** agent runs in a **fresh, read-only context window** (zero confirmation bias from the patching agent) and audits `HUMAN_REVIEW_REPORT.md` directly against `git diff` and the actual generated test files across 3 skeptical lenses (*Architecture/Diff*, *QA/Test Quality*, *AppSec/Governance*), outputting a concise **60-second Executive Review Brief** highlighting real source changes, subtle test/wire-format gaps, decisions needed now, and mandatory UAT checks.
+
+### 4.7 Five-Layer Fail-Closed Reachability Engine (`harness/lib/native-reachability.mjs`)
+
+False `UNREACHABLE` verdicts cause direct production exposure by suppressing real CVEs via OpenVEX or deleting live transitive libraries. The engine eliminates 7 common static-analysis traps through 5 additive layers with a **fail-closed conservative union** (any uncertainty upgrades `UNREACHABLE` -> `POTENTIALLY_REACHABLE`):
+
+1. **Layer 1 — Non-Code Runtime Asset Scanner:** Scans Spring XML/YAML/properties, `META-INF/services/` SPI loaders, Jinja2/Thymeleaf/Freemarker HTML templates, and bundler configs (`vite.config.*`, `webpack.config.*`).
+2. **Layer 2 — Cross-File Call-Graph & Re-Export Propagation:** Traverses `repo-map.json` edges to catch helper wrappers and re-exports where the vulnerable symbol is invoked outside the file that directly imports the package.
+3. **Layer 3 — Universal Dynamic Loader, Deserialization & Framework Auto-Configuration Guard:** Flags `Class.forName`, `ObjectInputStream`, `importlib`, `eval`/`require(var)`, and Spring Boot / Jackson / Tomcat / Flask auto-configured libraries; also blocks Track B dead removal when the dependency graph is unresolved (`pom-static` / `requirements-static`).
+4. **Layer 4 — Native Bytecode / AST Tools & External Union:** Fault-tolerantly invokes `jdeps` (Java bytecode) or `govulncheck` (Go call stacks) when available and merges external SCA reachability feeds conservatively (`REACHABLE` always wins).
+5. **Layer 5 — Runtime Telemetry Empirical Verification (`--runtime-trace`):** Ingests JVM `-Xlog:class+load`, JVM agent, eBPF, or Python `sys.modules` traces. Runtime class loads override any static `UNREACHABLE` verdict to `PROVEN_REACHABLE (99%)`, while KEV/deserialization CVEs require runtime zero-load proof before Track A OpenVEX is permitted (plus optional `--prefer-minor-over-vex`).
+
+### 4.8 Java Parent POM / BOM Cascade & Subsumption Architecture (`harness/lib/maven-bom-resolver.mjs`)
+
+Enterprise Java repositories frequently inherit a `<parent>` POM or `<scope>import</scope>` BOM that **also appears in the CVE list** alongside 5–10 child libraries it manages. The resolver handles all 4 enterprise Maven topologies without version skew or broken builds:
+
+| Topology | Ownership | Remediation Strategy |
+| :--- | :--- | :--- |
+| **External OSS Parent / BOM** | `OSS` (`spring-boot-starter-parent`, `spring-boot-dependencies`) | **Same-major:** Upgrade `<parent>` / BOM first (Pass 1), strip stale overrides (`<snakeyaml.version>` etc. `<=` new parent version), and auto-close resolved child CVEs as `SUBSUMED_BY_PARENT_UPGRADE`.<br>**Major:** Route Parent to Track D (`>= 3m` EOL), apply only compatible tactical child overrides. |
+| **Internal Corporate Parent BOM** | `CORPORATE` (`com.hkbank:*`) | **Never detach** from the corporate parent (preserves Nexus mirrors, Sonar/Checkstyle plugins, and HKMA audit standards). Route to Track E Platform Engineering escalation, apply annotated temporary cohesive family overrides, and roll up across all impacted apps into **1 deduplicated `PLATFORM_PARENT_BOM_ESCALATION` ticket**. |
+| **In-Repo Multi-Module Parent** | `IN_REPO` (`<relativePath>../pom.xml</relativePath>`) | Redirects via `IN_REPO_PARENT_REDIRECT` so the aggregator root `pom.xml` is patched once rather than scattering overrides into child modules. |
+| **Imported BOM (`scope=import`)** | `OSS` / `CORPORATE` | Upgrades literal `<version>` or `${prop}` in `<dependencyManagement>`, cleans stale overrides, and places any cohesive family BOM override **before** existing `<scope>import</scope>` BOMs (Maven first-declaration-wins rule). |
+
+- **Fail-Closed Parent Guard:** `<parent>` and `<scope>import</scope>` BOMs can never be classified as `UNREACHABLE` (Track A/B) and `REMOVE_DEPENDENCY` is blocked (`BLOCKED_PARENT_REMOVAL`).
+- **Cohesive BOM Family Map (12 Families):** Overrides tightly coupled families atomically via Spring Boot properties (`<jackson-bom.version>`, `<netty.version>`, `<tomcat.version>`, `<spring-framework.version>`, `<spring-security.version>`, `<logback.version>`, `<log4j2.version>`, etc.) or family BOM imports to eliminate runtime `NoSuchMethodError` version skew.
+- **Framework Compatibility-Boundary Gate:** Automatically blocks binary-incompatible tactical pins when the parent is locked (e.g., blocks Spring Framework 6+, Spring Security 6+, Tomcat 10+, Logback 1.4+, Hibernate 6+ inside Spring Boot `2.7.x` / Java `< 17` apps) and bundles them under the parent Track D upgrade plan.
+
+### 4.9 Adaptive & Dynamic DAG Wave Parallelism (`harness/lib/portfolio-scheduler.mjs`)
+
+Blindly fanning out parallel subagents across a multi-repo CSV causes race conditions whenever both an upstream Parent POM / shared library repository and its downstream consumer applications appear in the same portfolio. The scheduler replaces flat parallelism with a **3-part Adaptive Wave Engine**:
+
+```mermaid
+flowchart LR
+    SCAN["Pre-Scan Manifests<br/>(pom.xml, package.json,<br/>pyproject.toml)"] --> DAG["Build Producer -> Consumer DAG<br/>+ Deterministic Cycle Guard"]
+    DAG --> W0["Wave 0 (Full Parallelism)<br/>Upstream Parent BOMs +<br/>Unrelated Independent Apps"]
+    W0 -->|"Synthesize Outcomes<br/>(UPGRADED->2.4.2 / BLOCKED_MAJOR)"| W1["Wave 1 (Mid-Tier / Consumers)<br/>Adopt Upstream Bump + Subsume OR<br/>Compatibility-Guarded Overrides"]
+    W1 -->|"Transitive Propagation<br/>(UPGRADED->1.2.1)"| W2["Wave 2 (Grandchild Consumers)<br/>3-Tier Subsumption + Merge-Order Notes"]
+```
+
+1. **Zero-Penalty Topological Waves:** Unrelated repositories (React.js, Python Flask, standalone Java) run at full parallelism in Wave 0 alongside upstream Parent BOMs; only true downstream consumers wait for their own upstream wave(s). Circular dependencies are detected and broken deterministically on the weakest edge.
+2. **Cross-Wave Outcome Propagation:** Wave `k` synthesizes `{ status, plannedReleaseVersion, fixedChildPackages }` for every produced artifact. Wave `k+1` consumers either adopt the planned parent bump + auto-subsume downstream CVEs (recording explicit **Upstream PR / Release Merge Order** instructions) or dynamically engage compatibility-guarded tactical overrides if Wave `k` was blocked on Major/No-Fix/Failed.
+3. **AIMD Dynamic Concurrency Governor:** Uses TCP-style Additive Increase / Multiplicative Decrease throttling—automatically halving concurrency on Nexus `429`/5xx throttles, quarantine storms, or worker failures, ramping back up (`+1`) after consecutive healthy completions, and capping concurrent Maven builds (`<= 2`) under `--verify-build` to avoid `~/.m2` lock contention.
 
 ---
 

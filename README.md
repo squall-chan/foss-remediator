@@ -23,9 +23,9 @@ flowchart LR
     AGG --> EXEC["EXECUTIVE_PORTFOLIO_SUMMARY.md<br/>Criticality · Trend · Shared CVEs"]
 ```
 
-1. **Quick Wins First, Scrutiny Second:** Every application's `HUMAN_REVIEW_REPORT.md` puts safe, non-breaking wins upfront (**unused dependency removals**, **same-major minor/patch bumps with `>= 3` months OSS support**, and **unreachable OpenVEX attestations**) so junior and senior developers can merge low-risk fixes immediately, while **major upgrades** and **no-fix / EOL libraries** appear in a dedicated scrutiny section linked to per-CVE `DEEP_DIVE.md` reports.
-2. **Divide & Conquer at Portfolio Scale:** Feed a full-inventory CSV across dozens of applications. The harness runs applications **in parallel**, persists per-app results under `<outDir>/app-results/`, lets you **retry only failed apps** (`portfolio-retry`), and lets you run **aggregation separately** (`portfolio-aggregate`) to produce an executive summary with remaining items by criticality, multi-run burn-down trends, and shared cross-app CVEs.
-3. **Enterprise-Ready Integrations:** Automatically queries a CSV's **`sonatype_iq_report`** column for policy/CWE/dependency details, discovers repo **`Agent.md` / `AGENTS.md`** to align with internal **Confluence** SDLC processes, and handles **Nexus Firewall quarantined baselines** without weakening tests (`GR-002`) or bypassing major/EOL gates (`GR-007`/`GR-008`).
+1. **Reliable Source First -> Nexus Reconciliation -> Never Stop Midway:** For every CVE, the harness first checks reliable external fix sources (**OSV.dev**, **NVD**, **Sonatype IQ**, and local catalog overlays), then performs a best-effort check of available (non-quarantined) versions in **internal Nexus** to pick the best safe version. Even if a library is quarantined or a build fails, execution **never stops midway** — it completes best-effort minor/patch quick wins first, then major upgrades with complementary test cases & deep-dive analysis, then no-fix proposals with complementary seam tests.
+2. **Quick Wins First, Scrutiny Second — Reports Always Generated:** Regardless of whether the build succeeds, fails, or hits a Nexus quarantine, every application **always** generates a concise `HUMAN_REVIEW_REPORT.md` (documenting the exact **`Build Status`**, with Quick Wins upfront and Scrutiny later) plus per-CVE `DEEP_DIVE.md` reports showing the external-advisory vs. Nexus comparison.
+3. **Divide & Conquer at Portfolio Scale + Enterprise Integrations:** Feed a full-inventory CSV across dozens of applications. The harness runs apps **in parallel**, auto-queries **`sonatype_iq_report`** columns, discovers **`Agent.md` / Confluence** SDLC processes, isolates partial failures in `<outDir>/app-results/`, retries only failed apps (`portfolio-retry`), and aggregates separately (`portfolio-aggregate`) into `EXECUTIVE_PORTFOLIO_SUMMARY.md` with criticality counts, multi-run burn-down trends, shared cross-app CVEs, and per-app build status.
 
 ---
 
@@ -68,7 +68,7 @@ flowchart LR
 # 1. Build all 4 distribution packages from the single source of truth
 npm run build:packages
 
-# 2. Run all 62 automated unit, polyglot, guardrail, Sonatype IQ, Confluence, quarantine & E2E tests
+# 2. Run all 66 automated unit, polyglot, guardrail, advisory/Nexus, Sonatype IQ, Confluence, quarantine & E2E tests
 npm test
 
 # 3. Install globally once (choose your platform — ZERO files added to app repos)
@@ -88,6 +88,8 @@ node scripts/install-global.mjs --target all             # OpenCode v2 + VS Code
 | Parallel multi-app portfolio run | `/foss-portfolio <inventory.csv>` | `cli.mjs portfolio-run --csv <inventory.csv> --out-dir <dir> --concurrency 4` |
 | Retry only failed app(s) after a partial run | `foss_sca` (`action: "portfolio-retry"`) | `cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir>` |
 | Run executive aggregation separately later | `foss_sca` (`action: "portfolio-aggregate"`) | `cli.mjs portfolio-aggregate --out-dir <dir>` |
+| Query reliable external CVE fix sources | `foss_sca` (`action: "advisory-lookup"`) | `cli.mjs advisory-lookup --cve <CVE> [--live]` |
+| Compare reliable fixes vs. internal Nexus versions | `foss_sca` (`action: "nexus-check"`) | `cli.mjs nexus-check --cve <CVE> --pkg <pkg> --installed <ver>` |
 | Query a Sonatype IQ report directly | `foss_sca` (`action: "iq-query"`) | `cli.mjs iq-query --report <url-or-json> [--cve <CVE>]` |
 | Record Nexus Firewall baseline quarantine | `foss_state` (`action: "record-quarantine"`) | `cli.mjs record-quarantine --target <repo> --cve <CVE> --log <err>` |
 | Independent read-only 60-sec review brief | `/foss-review-brief` | Run `foss-review-summarizer` agent |
@@ -143,8 +145,8 @@ foss-remediator/
 │   ├── cli.mjs                           # Language-agnostic deterministic CLI
 │   ├── mcp-server.mjs & copilot-hook.mjs # Zero-dep stdio MCP server & VS Code Copilot Pre/Post hooks
 │   ├── data/                             # Air-gapped CVE, EOL, and vulnerable-symbol catalogs (+ FOSS_CATALOG_DIR overlays)
-│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, sonatype-iq, sdlc-context, nexus-quarantine, markdown-lint, env-preflight)
-│   └── tests/                            # 62 automated Node unit, polyglot, guardrail & enterprise E2E tests
+│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, advisory-lookup, nexus-registry, sonatype-iq, sdlc-context, nexus-quarantine, markdown-lint, env-preflight)
+│   └── tests/                            # 66 automated Node unit, polyglot, guardrail & enterprise E2E tests
 ├── .opencode/                            # Source definitions for OpenCode v2 plugin, 6 agents, 10 commands, and skills
 ├── scripts/
 │   ├── build-packages.mjs                # Syncs single source of truth into packages/

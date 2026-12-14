@@ -14,6 +14,8 @@ import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normali
 import { enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
+import { lookupReliableCveFix } from './advisory-lookup.mjs';
+import { queryNexusAvailableVersions, reconcileFixWithNexus } from './nexus-registry.mjs';
 import {
   PHASES,
   TRACKS,
@@ -96,7 +98,14 @@ export async function defaultAppWorker({
   iqFetchImpl = undefined,
   confluenceMap = {},
   confluenceFetchImpl = undefined,
-  baselineProbe = null
+  advisoryMap = {},
+  allowLiveAdvisory = false,
+  advisoryFetchImpl = undefined,
+  nexusUrl = null,
+  nexusVersionMap = {},
+  nexusFetchImpl = undefined,
+  baselineProbe = null,
+  postBuildProbe = null
 }) {
   const startedAt = Date.now();
   const det = await detectAdapter(repoDir);
@@ -117,19 +126,28 @@ export async function defaultAppWorker({
     ...(confluenceFetchImpl ? { fetchImpl: confluenceFetchImpl, fetchConfluence: true } : {})
   });
 
-  // Optional baseline build probe (detects internal Nexus Firewall 403 / Quarantine blocking unmodified builds)
+  // Optional baseline build probe (detects internal Nexus Firewall 403 / Quarantine or baseline build failure)
   let detectedQuarantine = null;
+  let baselineBuildFailed = false;
+  let baselineBuildDetail = null;
   if (typeof baselineProbe === 'function') {
-    const probeRes = await baselineProbe({ repoUrl, appName, repoDir, ecosystem: det.ecosystem });
-    if (probeRes && !probeRes.passed) {
-      const q = detectNexusQuarantine({
-        output: probeRes.output || '',
-        errorMessage: probeRes.error || '',
-        ecosystem: det.ecosystem
-      });
-      if (q.quarantined) {
-        detectedQuarantine = q;
+    try {
+      const probeRes = await baselineProbe({ repoUrl, appName, repoDir, ecosystem: det.ecosystem });
+      if (probeRes && !probeRes.passed) {
+        baselineBuildFailed = true;
+        baselineBuildDetail = String(probeRes.error || probeRes.output || 'Baseline build failed').slice(0, 300);
+        const q = detectNexusQuarantine({
+          output: probeRes.output || '',
+          errorMessage: probeRes.error || '',
+          ecosystem: det.ecosystem
+        });
+        if (q.quarantined) {
+          detectedQuarantine = q;
+        }
       }
+    } catch (err) {
+      baselineBuildFailed = true;
+      baselineBuildDetail = err.message;
     }
   }
 
@@ -153,38 +171,96 @@ export async function defaultAppWorker({
   const rowByCve = new Map(effectiveRows.map((r) => [r.cveId, r]));
   const cveRecords = [];
 
-  // Process Quick Wins first (Track B, Track C, Track A), then Scrutiny (Track D, Track E)
+  // Step 1: Query external reliable CVE sources + best-effort internal Nexus available versions,
+  // then classify tracks in strict Quick-Wins-first -> Major -> No-Fix order. Never stop midway!
+  const advisoryCache = new Map();
+  const nexusCache = new Map();
   const triagedItems = [];
   for (const finding of findings) {
-    const reach = await det.adapter.reachability(repoDir, finding, { coConsumers: inv.coConsumers });
-    const route = classifyTrack(finding, reach, { referenceDate, minEolMonths });
-    const csvRow = rowByCve.get(finding.cveId) || {};
-    const severity = normalizeSeverity(csvRow.severity || finding.severity);
-    finding.severity = severity;
-    finding.targetVersion = route.targetVersion;
-    finding.slaDueDate = csvRow.slaDueDate || null;
+    const advisoryInfo = await lookupReliableCveFix(finding.cveId, {
+      packageKey: finding.packageKey,
+      ecosystem: det.ecosystem,
+      overlayDir: getStateDir(repoDir),
+      advisoryMap,
+      baseDir: iqBaseDir,
+      allowNetwork: allowLiveAdvisory,
+      ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {}),
+      cache: advisoryCache
+    });
 
-    registerCve(repoDir, {
-      cveId: finding.cveId,
+    // Merge external reliable fixes with any finding/IQ fixes
+    finding.fixedVersions = Array.from(
+      new Set([...(finding.fixedVersions || []), ...(advisoryInfo.fixedVersions || [])].filter(Boolean))
+    );
+
+    const reach = await det.adapter.reachability(repoDir, finding, { coConsumers: inv.coConsumers });
+
+    // Best-effort internal Nexus lookup & comparison against external reliable fixes
+    const nexusInfo = await queryNexusAvailableVersions({
+      ecosystem: det.ecosystem,
+      packageKey: finding.packageKey,
+      nexusUrl,
+      nexusVersionMap,
+      baseDir: iqBaseDir,
+      ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {}),
+      cache: nexusCache
+    });
+
+    const nexusReconciliation = reconcileFixWithNexus({
       packageKey: finding.packageKey,
       installedVersion: finding.installedVersion,
+      reliableFixedVersions: finding.fixedVersions,
+      nexusInfo,
+      minEolMonths,
+      referenceDate
+    });
+
+    // Reconcile candidate versions with Nexus availability when Nexus was queried
+    let effectiveFinding = finding;
+    if (nexusInfo.queried) {
+      if (nexusReconciliation.selectedVersion) {
+        effectiveFinding = {
+          ...finding,
+          fixedVersions: [nexusReconciliation.selectedVersion]
+        };
+      } else {
+        effectiveFinding = {
+          ...finding,
+          fixedVersions: []
+        };
+      }
+    }
+
+    const route = classifyTrack(effectiveFinding, reach, { referenceDate, minEolMonths });
+    const csvRow = rowByCve.get(finding.cveId) || {};
+    const severity = normalizeSeverity(csvRow.severity || advisoryInfo.severity || finding.severity);
+    effectiveFinding.severity = severity;
+    effectiveFinding.targetVersion = route.targetVersion;
+    effectiveFinding.slaDueDate = csvRow.slaDueDate || null;
+
+    registerCve(repoDir, {
+      cveId: effectiveFinding.cveId,
+      packageKey: effectiveFinding.packageKey,
+      installedVersion: effectiveFinding.installedVersion,
       targetVersion: route.targetVersion,
       track: route.track,
       tier: route.tier,
       severity,
-      cvss: csvRow.cvss ?? finding.cvss ?? null,
-      slaDueDate: finding.slaDueDate,
-      sonatypeIqReport: csvRow.sonatypeIqReport || finding.sonatypeIqReport || null,
-      iqDetail: finding.iqDetail || csvRow.iqDetail || null,
+      cvss: csvRow.cvss ?? advisoryInfo.cvss ?? effectiveFinding.cvss ?? null,
+      slaDueDate: effectiveFinding.slaDueDate,
+      sonatypeIqReport: csvRow.sonatypeIqReport || effectiveFinding.sonatypeIqReport || null,
+      iqDetail: effectiveFinding.iqDetail || csvRow.iqDetail || null,
+      advisoryInfo,
+      nexusReconciliation,
       reachability: reach.status,
       rejectedImminentEol: route.rejectedImminentEol
     });
-    const curPhase = loadState(repoDir)?.cves?.[finding.cveId]?.phase;
+    const curPhase = loadState(repoDir)?.cves?.[effectiveFinding.cveId]?.phase;
     if (!curPhase || curPhase === PHASES.IDLE) {
-      transitionPhase(repoDir, finding.cveId, PHASES.TRIAGED);
+      transitionPhase(repoDir, effectiveFinding.cveId, PHASES.TRIAGED);
     }
 
-    triagedItems.push({ finding, reach, route, severity, csvRow });
+    triagedItems.push({ finding: effectiveFinding, reach, route, severity, csvRow, advisoryInfo, nexusReconciliation });
   }
 
   const trackPriority = {
@@ -196,7 +272,7 @@ export async function defaultAppWorker({
   };
   triagedItems.sort((a, b) => (trackPriority[a.route.track] || 9) - (trackPriority[b.route.track] || 9));
 
-  for (const { finding, reach, route, severity, csvRow } of triagedItems) {
+  for (const { finding, reach, route, severity, csvRow, advisoryInfo, nexusReconciliation } of triagedItems) {
     const slice = queryDependencySlice(repoMap, {
       repoDir,
       importPrefixes: finding.importPrefixes || [],
@@ -217,17 +293,19 @@ export async function defaultAppWorker({
     let evidencePath = null;
     let confidenceScore = null;
     let recommendedAction = '';
+    let cveError = null;
 
     // Check whether this CVE's package is impacted by a detected Nexus Firewall baseline quarantine
     const cveQuarantined = Boolean(
-      detectedQuarantine?.quarantined &&
+      (detectedQuarantine?.quarantined &&
         (detectedQuarantine.quarantinedArtifacts.length === 0 ||
           detectedQuarantine.quarantinedArtifacts.some((art) => {
             const artLower = art.toLowerCase();
             const pkgLower = String(finding.packageKey || '').toLowerCase();
             const shortPkg = pkgLower.includes(':') ? pkgLower.split(':')[1] : pkgLower;
             return (pkgLower && artLower.includes(pkgLower)) || (shortPkg && artLower.includes(shortPkg));
-          }))
+          }))) ||
+        (nexusReconciliation?.nexusQuarantinedVersions || []).includes(String(finding.installedVersion || ''))
     );
 
     const quarantineRecovery = cveQuarantined
@@ -237,85 +315,143 @@ export async function defaultAppWorker({
           packageKey: finding.packageKey,
           installedVersion: finding.installedVersion,
           targetVersion: route.targetVersion,
-          quarantineInfo: detectedQuarantine
+          quarantineInfo: detectedQuarantine || {
+            vendor: 'sonatype-nexus-firewall',
+            quarantinedArtifacts: [`${finding.packageKey}@${finding.installedVersion}`]
+          }
         })
       : null;
 
-    if (cveQuarantined) {
-      recordBaselineQuarantine(repoDir, finding.cveId, {
-        vendor: detectedQuarantine.vendor,
-        quarantinedArtifacts: detectedQuarantine.quarantinedArtifacts,
-        detail: detectedQuarantine.rawExcerpt,
-        sealedFiles: existingTestFiles,
-        allowQuickWinUnblock: Boolean(quarantineRecovery?.autoUnblockAllowed)
-      });
-    }
+    try {
+      if (cveQuarantined) {
+        recordBaselineQuarantine(repoDir, finding.cveId, {
+          vendor: detectedQuarantine?.vendor || 'sonatype-nexus-firewall',
+          quarantinedArtifacts: detectedQuarantine?.quarantinedArtifacts?.length
+            ? detectedQuarantine.quarantinedArtifacts
+            : [`${finding.packageKey}@${finding.installedVersion}`],
+          detail: detectedQuarantine?.rawExcerpt || nexusReconciliation?.note || 'Quarantined in internal Nexus',
+          sealedFiles: existingTestFiles,
+          allowQuickWinUnblock: Boolean(quarantineRecovery?.autoUnblockAllowed)
+        });
+      }
 
-    if (route.track === TRACKS.OPENVEX_NOT_AFFECTED) {
-      const purl = buildPurl(det.ecosystem, finding.packageKey, finding.installedVersion);
-      const doc = createOpenVexDocument({
-        productPurl: purl,
-        cveId: finding.cveId,
-        status: 'not_affected',
-        justification: 'vulnerable_code_not_in_execute_path',
-        impactStatement: `Static call-graph & source-map reachability confirmed 0 invocations of vulnerable symbols for ${finding.packageKey} in ${appName}.`
-      });
-      vexPath = path.join(getStateDir(repoDir), 'evidence', finding.cveId, `${finding.cveId}.openvex.json`);
-      writeOpenVexFile(vexPath, doc);
-      transitionPhase(repoDir, finding.cveId, PHASES.VERIFIED);
-      transitionPhase(repoDir, finding.cveId, PHASES.EVIDENCE_READY);
-      status = PHASES.EVIDENCE_READY;
-      const ev = writeEvidenceBundle(repoDir, finding.cveId, {
-        packageKey: finding.packageKey,
-        installedVersion: finding.installedVersion,
-        targetVersion: finding.installedVersion,
-        track: route.track,
-        status,
-        severity,
-        reachability: reach,
-        architecturalImpact,
-        summary: 'Vulnerable function unreachable from application code; OpenVEX v0.2.0 attestation generated with 0 code edits.'
-      });
-      evidencePath = ev.summaryMdPath;
-      recommendedAction = 'Attest OpenVEX v0.2.0 (0 code edits)';
-    } else if (
-      (route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL || route.track === TRACKS.MINOR_OR_PATCH_UPGRADE) &&
-      applyQuickWins
-    ) {
-      const action =
-        route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL ? 'REMOVE_DEPENDENCY' : 'UPDATE_VERSION';
-      const remRes = await det.adapter.remediate(repoDir, {
-        action,
-        packageKey: finding.packageKey,
-        targetVersion: route.targetVersion
-      });
-      if (remRes?.applied) {
-        const curPhaseAfterQ = loadState(repoDir)?.cves?.[finding.cveId]?.phase;
-        if (curPhaseAfterQ !== PHASES.BASELINE_LOCKED) {
-          transitionPhase(repoDir, finding.cveId, PHASES.BASELINE_LOCKED);
-        }
-        transitionPhase(repoDir, finding.cveId, PHASES.REMEDIATED);
+      if (route.track === TRACKS.OPENVEX_NOT_AFFECTED) {
+        const purl = buildPurl(det.ecosystem, finding.packageKey, finding.installedVersion);
+        const doc = createOpenVexDocument({
+          productPurl: purl,
+          cveId: finding.cveId,
+          status: 'not_affected',
+          justification: 'vulnerable_code_not_in_execute_path',
+          impactStatement: `Static call-graph & source-map reachability confirmed 0 invocations of vulnerable symbols for ${finding.packageKey} in ${appName}.`
+        });
+        vexPath = path.join(getStateDir(repoDir), 'evidence', finding.cveId, `${finding.cveId}.openvex.json`);
+        writeOpenVexFile(vexPath, doc);
+        transitionPhase(repoDir, finding.cveId, PHASES.VERIFIED);
+        transitionPhase(repoDir, finding.cveId, PHASES.EVIDENCE_READY);
+        status = PHASES.EVIDENCE_READY;
+        const ev = writeEvidenceBundle(repoDir, finding.cveId, {
+          packageKey: finding.packageKey,
+          installedVersion: finding.installedVersion,
+          targetVersion: finding.installedVersion,
+          track: route.track,
+          status,
+          severity,
+          reachability: reach,
+          advisoryInfo,
+          nexusReconciliation,
+          architecturalImpact,
+          summary: 'Vulnerable function unreachable from application code; OpenVEX v0.2.0 attestation generated with 0 code edits.'
+        });
+        evidencePath = ev.summaryMdPath;
+        recommendedAction = 'Attest OpenVEX v0.2.0 (0 code edits)';
+      } else if (
+        (route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL || route.track === TRACKS.MINOR_OR_PATCH_UPGRADE) &&
+        applyQuickWins
+      ) {
+        const action =
+          route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL ? 'REMOVE_DEPENDENCY' : 'UPDATE_VERSION';
+        const remRes = await det.adapter.remediate(repoDir, {
+          action,
+          packageKey: finding.packageKey,
+          targetVersion: route.targetVersion
+        });
+        if (remRes?.applied) {
+          const curPhaseAfterQ = loadState(repoDir)?.cves?.[finding.cveId]?.phase;
+          if (curPhaseAfterQ !== PHASES.BASELINE_LOCKED) {
+            transitionPhase(repoDir, finding.cveId, PHASES.BASELINE_LOCKED);
+          }
+          transitionPhase(repoDir, finding.cveId, PHASES.REMEDIATED);
 
-        const refreshedInv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
-        const rescanFinding = normalizeScaInput([{ cveId: finding.cveId, packageKey: finding.packageKey }], {
-          format: 'csv',
-          repoInventory: refreshedInv,
-          overlayDir: getStateDir(repoDir)
-        })[0];
-        const minFixed = rescanFinding.fixedVersions?.length
-          ? [...rescanFinding.fixedVersions].sort(compareVersions)[0]
-          : route.targetVersion;
-        const cleared =
-          !rescanFinding.installedVersion ||
-          (minFixed ? compareVersions(rescanFinding.installedVersion, minFixed) >= 0 : true);
+          const refreshedInv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
+          const rescanFinding = normalizeScaInput([{ cveId: finding.cveId, packageKey: finding.packageKey }], {
+            format: 'csv',
+            repoInventory: refreshedInv,
+            overlayDir: getStateDir(repoDir)
+          })[0];
+          const minFixed = rescanFinding.fixedVersions?.length
+            ? [...rescanFinding.fixedVersions].sort(compareVersions)[0]
+            : route.targetVersion;
+          const cleared =
+            !rescanFinding.installedVersion ||
+            (minFixed ? compareVersions(rescanFinding.installedVersion, minFixed) >= 0 : true);
 
-        if (cleared) {
-          transitionPhase(repoDir, finding.cveId, PHASES.VERIFIED);
-          transitionPhase(repoDir, finding.cveId, PHASES.EVIDENCE_READY);
-          status = PHASES.EVIDENCE_READY;
+          if (cleared) {
+            transitionPhase(repoDir, finding.cveId, PHASES.VERIFIED);
+            transitionPhase(repoDir, finding.cveId, PHASES.EVIDENCE_READY);
+            status = PHASES.EVIDENCE_READY;
+          } else {
+            status = PHASES.REMEDIATED;
+          }
+          const ev = writeEvidenceBundle(repoDir, finding.cveId, {
+            packageKey: finding.packageKey,
+            installedVersion: finding.installedVersion,
+            targetVersion: route.targetVersion,
+            track: route.track,
+            status,
+            severity,
+            reachability: reach,
+            advisoryInfo,
+            nexusReconciliation,
+            rejectedImminentEol: route.rejectedImminentEol,
+            architecturalImpact,
+            oracles: {
+              manifestPatch: remRes.detail || 'Applied',
+              scaRescanCleared: cleared,
+              ...(cveQuarantined
+                ? { baselineQuarantineUnblocked: true, quarantineVendor: detectedQuarantine?.vendor || 'sonatype-nexus-firewall' }
+                : {})
+            },
+            ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
+            summary:
+              route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+                ? `${cveQuarantined ? 'Unblocked Nexus Firewall quarantine: removed' : 'Removed'} unused dependency ${finding.packageKey} (${finding.installedVersion}) with 0 source references.`
+                : `${cveQuarantined ? 'Unblocked Nexus Firewall quarantine: upgraded' : 'Upgraded'} ${finding.packageKey} from ${finding.installedVersion} to non-breaking minor/patch ${route.targetVersion} (${nexusReconciliation?.status === 'MATCHED_OLDER_NEXUS_VERSION' ? 'best non-quarantined Nexus version' : '>= 3m OSS support'}).`
+          });
+          evidencePath = ev.summaryMdPath;
+          recommendedAction =
+            route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+              ? `${cveQuarantined ? '[Unblocked Nexus Quarantine] ' : ''}Merge quick-win unused dependency removal`
+              : `${cveQuarantined ? '[Unblocked Nexus Quarantine] ' : ''}Merge quick-win minor upgrade (${finding.installedVersion} -> ${route.targetVersion})`;
         } else {
-          status = PHASES.REMEDIATED;
+          transitionPhase(repoDir, finding.cveId, PHASES.PROPOSAL_READY);
+          status = PHASES.PROPOSAL_READY;
+          recommendedAction = `Manual manifest update needed (${remRes?.detail || 'adapter could not auto-patch'})`;
         }
+      } else if (route.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
+        const imp = analyzeMajorUpgradeImpact({ repoDir, repoMap, finding, reachability: reach });
+        const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: route.track, finding });
+        scaffoldTestCases({
+          repoDir,
+          repoMap,
+          ecosystem: det.ecosystem,
+          plan,
+          writeToTestDir: false
+        });
+        const confidence = evaluateTestConfidence({ repoDir, repoMap, plan });
+        confidenceScore = confidence.confidenceScore;
+        transitionPhase(repoDir, finding.cveId, PHASES.IMPACT_ASSESSED, { impactAssessed: true });
+        status = PHASES.IMPACT_ASSESSED;
+        proposalPath = imp.markdownPath;
         const ev = writeEvidenceBundle(repoDir, finding.cveId, {
           packageKey: finding.packageKey,
           installedVersion: finding.installedVersion,
@@ -324,93 +460,61 @@ export async function defaultAppWorker({
           status,
           severity,
           reachability: reach,
+          advisoryInfo,
+          nexusReconciliation,
           rejectedImminentEol: route.rejectedImminentEol,
-          architecturalImpact,
-          oracles: {
-            manifestPatch: remRes.detail || 'Applied',
-            scaRescanCleared: cleared,
-            ...(cveQuarantined ? { baselineQuarantineUnblocked: true, quarantineVendor: detectedQuarantine.vendor } : {})
-          },
+          architecturalImpact: imp.architecturalImpact || architecturalImpact,
+          testPlan: plan,
+          testConfidence: confidence,
           ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
-          summary:
-            route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
-              ? `${cveQuarantined ? 'Unblocked Nexus Firewall quarantine: removed' : 'Removed'} unused dependency ${finding.packageKey} (${finding.installedVersion}) with 0 source references.`
-              : `${cveQuarantined ? 'Unblocked Nexus Firewall quarantine: upgraded' : 'Upgraded'} ${finding.packageKey} from ${finding.installedVersion} to non-breaking minor/patch ${route.targetVersion} (>= 3m OSS support).`
+          summary: `${cveQuarantined ? '[Nexus Quarantined Baseline] ' : ''}Major upgrade (${finding.installedVersion} -> ${route.targetVersion}) requires breaking-API review & complementary confidence tests before merge.`
         });
         evidencePath = ev.summaryMdPath;
-        recommendedAction =
-          route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
-            ? `${cveQuarantined ? '[Unblocked Nexus Quarantine] ' : ''}Merge quick-win unused dependency removal`
-            : `${cveQuarantined ? '[Unblocked Nexus Quarantine] ' : ''}Merge quick-win minor upgrade (${finding.installedVersion} -> ${route.targetVersion})`;
+        recommendedAction = `${cveQuarantined ? '[URGENT: Nexus Quarantined] ' : ''}Review major upgrade (${finding.installedVersion} -> ${route.targetVersion}) & add confidence tests`;
       } else {
+        const prop = generateNoFixProposal({ repoDir, repoMap, finding, reachability: reach });
+        const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: route.track, finding });
+        scaffoldTestCases({
+          repoDir,
+          repoMap,
+          ecosystem: det.ecosystem,
+          plan,
+          writeToTestDir: false
+        });
+        const confidence = evaluateTestConfidence({ repoDir, repoMap, plan });
+        confidenceScore = confidence.confidenceScore;
         transitionPhase(repoDir, finding.cveId, PHASES.PROPOSAL_READY);
         status = PHASES.PROPOSAL_READY;
-        recommendedAction = `Manual manifest update needed (${remRes?.detail || 'adapter could not auto-patch'})`;
+        proposalPath = prop.markdownPath;
+        const nexusGapNote =
+          nexusReconciliation?.status === 'RELIABLE_FIX_MISSING_IN_NEXUS'
+            ? ` ${nexusReconciliation.note}`
+            : '';
+        const ev = writeEvidenceBundle(repoDir, finding.cveId, {
+          packageKey: finding.packageKey,
+          installedVersion: finding.installedVersion,
+          targetVersion: null,
+          track: route.track,
+          status,
+          severity,
+          reachability: reach,
+          advisoryInfo,
+          nexusReconciliation,
+          rejectedImminentEol: route.rejectedImminentEol,
+          architecturalImpact: prop.architecturalImpact || architecturalImpact,
+          testPlan: plan,
+          testConfidence: confidence,
+          ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
+          summary: `${cveQuarantined ? '[URGENT: Nexus Quarantined EOL Library] ' : ''}No available fix in Nexus/upstream (paused by GR-008). Recommended: ${prop.options?.[0]?.title || prop.recommendedOption}.${nexusGapNote}`
+        });
+        evidencePath = ev.summaryMdPath;
+        recommendedAction = `${cveQuarantined ? '[URGENT: Nexus Quarantined] ' : ''}${nexusReconciliation?.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' ? 'Request Nexus mirror/unblock of external fix OR ' : ''}Architect/AppSec decision on ${prop.options?.[0]?.title || prop.recommendedOption} (GR-008)`;
       }
-    } else if (route.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
-      const imp = analyzeMajorUpgradeImpact({ repoDir, repoMap, finding, reachability: reach });
-      const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: route.track, finding });
-      scaffoldTestCases({
-        repoDir,
-        repoMap,
-        ecosystem: det.ecosystem,
-        plan,
-        writeToTestDir: false
-      });
-      const confidence = evaluateTestConfidence({ repoDir, repoMap, plan });
-      confidenceScore = confidence.confidenceScore;
-      transitionPhase(repoDir, finding.cveId, PHASES.IMPACT_ASSESSED, { impactAssessed: true });
-      status = PHASES.IMPACT_ASSESSED;
-      proposalPath = imp.markdownPath;
-      const ev = writeEvidenceBundle(repoDir, finding.cveId, {
-        packageKey: finding.packageKey,
-        installedVersion: finding.installedVersion,
-        targetVersion: route.targetVersion,
-        track: route.track,
-        status,
-        severity,
-        reachability: reach,
-        rejectedImminentEol: route.rejectedImminentEol,
-        architecturalImpact: imp.architecturalImpact || architecturalImpact,
-        testPlan: plan,
-        testConfidence: confidence,
-        ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
-        summary: `${cveQuarantined ? '[Nexus Quarantined Baseline] ' : ''}Major upgrade (${finding.installedVersion} -> ${route.targetVersion}) requires breaking-API review & confidence tests before merge.`
-      });
-      evidencePath = ev.summaryMdPath;
-      recommendedAction = `${cveQuarantined ? '[URGENT: Nexus Quarantined] ' : ''}Review major upgrade (${finding.installedVersion} -> ${route.targetVersion}) & add confidence tests`;
-    } else {
-      const prop = generateNoFixProposal({ repoDir, repoMap, finding, reachability: reach });
-      const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: route.track, finding });
-      scaffoldTestCases({
-        repoDir,
-        repoMap,
-        ecosystem: det.ecosystem,
-        plan,
-        writeToTestDir: false
-      });
-      const confidence = evaluateTestConfidence({ repoDir, repoMap, plan });
-      confidenceScore = confidence.confidenceScore;
-      transitionPhase(repoDir, finding.cveId, PHASES.PROPOSAL_READY);
-      status = PHASES.PROPOSAL_READY;
-      proposalPath = prop.markdownPath;
-      const ev = writeEvidenceBundle(repoDir, finding.cveId, {
-        packageKey: finding.packageKey,
-        installedVersion: finding.installedVersion,
-        targetVersion: null,
-        track: route.track,
-        status,
-        severity,
-        reachability: reach,
-        rejectedImminentEol: route.rejectedImminentEol,
-        architecturalImpact: prop.architecturalImpact || architecturalImpact,
-        testPlan: plan,
-        testConfidence: confidence,
-        ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
-        summary: `${cveQuarantined ? '[URGENT: Nexus Quarantined EOL Library] ' : ''}No upstream fix available (paused by GR-008). Recommended: ${prop.options?.[0]?.title || prop.recommendedOption}.`
-      });
-      evidencePath = ev.summaryMdPath;
-      recommendedAction = `${cveQuarantined ? '[URGENT: Nexus Quarantined] ' : ''}Architect/AppSec decision on ${prop.options?.[0]?.title || prop.recommendedOption} (GR-008)`;
+    } catch (err) {
+      // Never stop midway: record CVE-level error and continue processing remaining CVEs & writing reports!
+      cveError = err.message;
+      status = 'ERROR_BEST_EFFORT';
+      recommendedAction = `Best-effort step encountered error (${err.message}); review manually`;
     }
 
     const deepDivePath = path.join(getStateDir(repoDir), 'evidence', finding.cveId, 'DEEP_DIVE.md');
@@ -428,6 +532,8 @@ export async function defaultAppWorker({
       slaDueDate: csvRow.slaDueDate || null,
       sonatypeIqReport: csvRow.sonatypeIqReport || finding.sonatypeIqReport || null,
       iqDetail: finding.iqDetail || csvRow.iqDetail || null,
+      advisoryStatus: advisoryInfo?.status || null,
+      nexusComparisonStatus: nexusReconciliation?.status || null,
       reachability: reach.status,
       track: route.track,
       status,
@@ -436,6 +542,7 @@ export async function defaultAppWorker({
       baselineQuarantined: cveQuarantined,
       quarantineStrategy: quarantineRecovery?.strategy || null,
       confidenceScore,
+      error: cveError,
       recommendedAction,
       evidencePath,
       deepDivePath,
@@ -444,10 +551,54 @@ export async function defaultAppWorker({
     });
   }
 
+  // Post-remediation build verification probe (optional — NEVER blocks report generation!)
+  let buildStatus = 'STATIC_VERIFIED_NO_BUILD';
+  let buildDetail = 'Manifest & SCA verified offline; run native build/test in target CI or with --verify-build.';
+  if (typeof postBuildProbe === 'function') {
+    try {
+      const postRes = await postBuildProbe({
+        repoUrl,
+        appName,
+        repoDir,
+        ecosystem: det.ecosystem,
+        cves: cveRecords
+      });
+      if (postRes?.passed) {
+        buildStatus = detectedQuarantine?.quarantined
+          ? 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK'
+          : 'BUILD_PASSED';
+        buildDetail = String(postRes.output || 'Build and regression tests passed.').slice(0, 300);
+      } else {
+        const postQ = detectNexusQuarantine({
+          output: postRes?.output || '',
+          errorMessage: postRes?.error || '',
+          ecosystem: det.ecosystem
+        });
+        buildStatus = postQ.quarantined ? 'BUILD_BLOCKED_QUARANTINE' : 'BUILD_FAILED';
+        buildDetail = String(postRes?.error || postRes?.output || 'Build failed after best-effort Quick Wins.').slice(0, 300);
+      }
+    } catch (err) {
+      buildStatus = 'BUILD_FAILED';
+      buildDetail = err.message;
+    }
+  } else if (detectedQuarantine?.quarantined) {
+    const stillQuarantined = cveRecords.some((c) => c.baselineQuarantined && !c.cleared);
+    buildStatus = stillQuarantined ? 'BUILD_BLOCKED_QUARANTINE' : 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK';
+    buildDetail = stillQuarantined
+      ? `Baseline quarantined by ${detectedQuarantine.vendor}; Quick Wins unblocked, remaining Track D/E item(s) still need Nexus unblock or waiver.`
+      : `Baseline quarantined by ${detectedQuarantine.vendor}; unblocked via Quick Wins under GR-002 sealed tests.`;
+  } else if (baselineBuildFailed) {
+    buildStatus = 'BUILD_FAILED';
+    buildDetail = baselineBuildDetail || 'Baseline build failed; best-effort fixes, impact analysis, and test proposals still generated.';
+  }
+
+  // GUARANTEED MARKDOWN REPORT GENERATION: always write HUMAN_REVIEW_REPORT.md + DEEP_DIVE.md regardless of build outcome!
   const review = writeHumanReviewReport(repoDir, {
+    buildStatus,
+    buildDetail,
     testVerificationSummary: applyQuickWins
-      ? 'Portfolio parallel mode: Quick Wins applied & SCA-rescanned; Scrutiny items deep-dived & scaffolded for review.'
-      : 'Portfolio parallel triage mode (dry-run).'
+      ? `Best-effort non-stop mode (${buildStatus}): Quick Wins applied using reliable source + Nexus comparison; Track D major & Track E no-fix deep-dived with complementary test scaffolds.`
+      : `Portfolio triage mode (${buildStatus}).`
   });
 
   return {
@@ -457,6 +608,8 @@ export async function defaultAppWorker({
     repoDir,
     branch,
     status: 'COMPLETED',
+    buildStatus,
+    buildDetail,
     durationMs: Date.now() - startedAt,
     reviewReportPath: review.reportPath,
     deepDivePaths: review.deepDivePaths,
@@ -871,6 +1024,11 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
     ).length;
     const relReport = app.reviewReportPath ? toRelPosix(outDir, app.reviewReportPath) : '';
     const link = relReport ? `[Human Review Report](${relReport})` : '-';
+    const buildBadge = app.buildStatus
+      ? `\`${app.buildStatus}\``
+      : app.status === 'COMPLETED'
+        ? '`STATIC_VERIFIED_NO_BUILD`'
+        : `**${app.status}**`;
     return mdTableRow([
       `**${app.appName}**`,
       `\`${app.ecosystem || 'unknown'}\``,
@@ -878,6 +1036,7 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
       String(cleared),
       `**${remaining}**`,
       `${remCrit}C / ${remHigh}H`,
+      buildBadge,
       app.status === 'COMPLETED' ? `${app.durationMs}ms` : `**${app.status}**`,
       link
     ]);
@@ -999,8 +1158,8 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
     '',
     '## 4. Application Portfolio Rollup (Divide & Conquer Results)',
     '',
-    '| Application | Ecosystem | Total CVEs | Cleared | Remaining | Remaining (C/H) | Worker Status | App Review Report |',
-    '| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |',
+    '| Application | Ecosystem | Total CVEs | Cleared | Remaining | Remaining (C/H) | Build Status | Worker Status | App Review Report |',
+    '| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |',
     ...appRollupRows,
     ...((metrics.sharedCves || []).length > 0
       ? [
@@ -1074,7 +1233,14 @@ export async function runParallelPortfolio({
   iqFetchImpl = undefined,
   confluenceMap = {},
   confluenceFetchImpl = undefined,
+  advisoryMap = {},
+  allowLiveAdvisory = false,
+  advisoryFetchImpl = undefined,
+  nexusUrl = null,
+  nexusVersionMap = {},
+  nexusFetchImpl = undefined,
   baselineProbe = null,
+  postBuildProbe = null,
   workRoot,
   outDir,
   concurrency = 4,
@@ -1140,7 +1306,14 @@ export async function runParallelPortfolio({
           iqFetchImpl,
           confluenceMap,
           confluenceFetchImpl,
-          baselineProbe
+          advisoryMap,
+          allowLiveAdvisory,
+          advisoryFetchImpl,
+          nexusUrl,
+          nexusVersionMap,
+          nexusFetchImpl,
+          baselineProbe,
+          postBuildProbe
         });
         appResults[idx] = result;
       } catch (err) {

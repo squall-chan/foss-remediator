@@ -25,6 +25,8 @@ import {
   buildQuarantineRecoveryPlan,
   detectNexusQuarantine
 } from './lib/nexus-quarantine.mjs';
+import { lookupReliableCveFix } from './lib/advisory-lookup.mjs';
+import { queryNexusAvailableVersions, reconcileFixWithNexus } from './lib/nexus-registry.mjs';
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
@@ -82,8 +84,10 @@ Usage:
   node harness/cli.mjs preflight --target <repoDir>
   node harness/cli.mjs sdlc-context --target <repoDir> [--agent-md <path>] [--confluence-map <map.json>] [--fetch-confluence]
   node harness/cli.mjs iq-query --report <sonatype-iq-url-or-json> [--cve <CVE-ID>] [--iq-map <map.json>]
+  node harness/cli.mjs advisory-lookup --cve <CVE-ID> [--pkg <pkgKey>] [--ecosystem <eco>] [--live] [--advisory-map <map.json>]
+  node harness/cli.mjs nexus-check --cve <CVE-ID> --pkg <pkgKey> --installed <ver> [--ecosystem <eco>] [--nexus-url <url>] [--nexus-map <map.json>] [--live]
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
-  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
+  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--live-advisory] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
   node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--concurrency 4] [--no-aggregate]
   node harness/cli.mjs portfolio-aggregate --out-dir <dir> [--repos <dir1,dir2,...>] [--run-id <id>]
   node harness/cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <build-error-log-or-text> [--seal <file1,file2>]
@@ -150,6 +154,49 @@ Usage:
     return;
   }
 
+  if (cmd === 'advisory-lookup') {
+    const cveId = String(opts.cve || positional[0] || '').toUpperCase();
+    if (!cveId) throw new Error('--cve <CVE-ID> is required');
+    const advisoryMap = opts['advisory-map'] ? JSON.parse(fs.readFileSync(opts['advisory-map'], 'utf8')) : {};
+    const res = await lookupReliableCveFix(cveId, {
+      packageKey: opts.pkg || null,
+      ecosystem: opts.ecosystem || null,
+      advisoryMap,
+      allowNetwork: Boolean(opts.live)
+    });
+    printJson(res);
+    return;
+  }
+
+  if (cmd === 'nexus-check') {
+    const cveId = String(opts.cve || '').toUpperCase();
+    if (!cveId || !opts.pkg) throw new Error('--cve <CVE-ID> and --pkg <pkgKey> are required');
+    const advisoryMap = opts['advisory-map'] ? JSON.parse(fs.readFileSync(opts['advisory-map'], 'utf8')) : {};
+    const nexusVersionMap = opts['nexus-map'] ? JSON.parse(fs.readFileSync(opts['nexus-map'], 'utf8')) : {};
+    const advisory = await lookupReliableCveFix(cveId, {
+      packageKey: opts.pkg,
+      ecosystem: opts.ecosystem || null,
+      advisoryMap,
+      allowNetwork: Boolean(opts.live)
+    });
+    const nexusInfo = await queryNexusAvailableVersions({
+      ecosystem: opts.ecosystem || null,
+      packageKey: opts.pkg,
+      nexusUrl: opts['nexus-url'] || null,
+      nexusVersionMap
+    });
+    const reconciliation = reconcileFixWithNexus({
+      packageKey: opts.pkg,
+      installedVersion: opts.installed || '0.0.0',
+      reliableFixedVersions: advisory.fixedVersions,
+      nexusInfo,
+      minEolMonths: Number(opts['min-eol-months'] || 3),
+      referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10)
+    });
+    printJson({ advisory, nexusInfo, reconciliation });
+    return;
+  }
+
   if (cmd === 'batch-intake') {
     const csvPath = opts.csv || positional[0];
     if (!csvPath) throw new Error('--csv <path> is required');
@@ -178,11 +225,17 @@ Usage:
     const confluenceMap = opts['confluence-map']
       ? JSON.parse(fs.readFileSync(opts['confluence-map'], 'utf8'))
       : {};
+    const advisoryMap = opts['advisory-map'] ? JSON.parse(fs.readFileSync(opts['advisory-map'], 'utf8')) : {};
+    const nexusVersionMap = opts['nexus-map'] ? JSON.parse(fs.readFileSync(opts['nexus-map'], 'utf8')) : {};
     const res = await runParallelPortfolio({
       csvPath: path.resolve(csvPath),
       repoMap,
       iqReportMap,
       confluenceMap,
+      advisoryMap,
+      allowLiveAdvisory: Boolean(opts['live-advisory']),
+      nexusUrl: opts['nexus-url'] || null,
+      nexusVersionMap,
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
       outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : path.resolve('.foss-remediator/portfolio'),
       concurrency: Number(opts.concurrency || 4),
@@ -629,6 +682,8 @@ Usage:
     }
     const out = writeHumanReviewReport(target, {
       blastRadius,
+      buildStatus: opts['build-status'] || null,
+      buildDetail: opts['build-detail'] || null,
       testVerificationSummary: opts['test-summary'] || null
     });
     printJson(out);

@@ -24,6 +24,8 @@ import {
   writeExecutivePortfolioSummary
 } from "../../harness/lib/portfolio-orchestrator.mjs";
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from "../../harness/lib/nexus-quarantine.mjs";
+import { lookupReliableCveFix } from "../../harness/lib/advisory-lookup.mjs";
+import { queryNexusAvailableVersions, reconcileFixWithNexus } from "../../harness/lib/nexus-registry.mjs";
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
@@ -254,12 +256,19 @@ export default Plugin.define({
         input: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["batch-csv", "portfolio-run", "portfolio-retry", "portfolio-aggregate", "iq-query", "triage-repo", "rescan"] },
+            action: { type: "string", enum: ["batch-csv", "portfolio-run", "portfolio-retry", "portfolio-aggregate", "iq-query", "advisory-lookup", "nexus-check", "triage-repo", "rescan"] },
             csvPath: { type: "string" },
             repoMapPath: { type: "string" },
             iqReport: { type: "string" },
             iqReportMapPath: { type: "string" },
             confluenceMapPath: { type: "string" },
+            advisoryMapPath: { type: "string" },
+            nexusMapPath: { type: "string" },
+            nexusUrl: { type: "string" },
+            allowLiveAdvisory: { type: "boolean" },
+            packageKey: { type: "string" },
+            installedVersion: { type: "string" },
+            ecosystem: { type: "string" },
             outDir: { type: "string" },
             workRoot: { type: "string" },
             concurrency: { type: "number" },
@@ -312,6 +321,50 @@ export default Plugin.define({
             return { content: JSON.stringify(out, null, 2) };
           }
 
+          if (input.action === "advisory-lookup") {
+            if (!input.cveId) throw new Error("cveId is required for advisory-lookup");
+            const advisoryMap = input.advisoryMapPath
+              ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.advisoryMapPath), "utf8"))
+              : {};
+            const out = await lookupReliableCveFix(input.cveId, {
+              packageKey: input.packageKey || null,
+              ecosystem: input.ecosystem || null,
+              advisoryMap,
+              allowNetwork: Boolean(input.allowLiveAdvisory)
+            });
+            return { content: JSON.stringify(out, null, 2) };
+          }
+
+          if (input.action === "nexus-check") {
+            if (!input.cveId || !input.packageKey) throw new Error("cveId and packageKey are required for nexus-check");
+            const advisoryMap = input.advisoryMapPath
+              ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.advisoryMapPath), "utf8"))
+              : {};
+            const nexusVersionMap = input.nexusMapPath
+              ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.nexusMapPath), "utf8"))
+              : {};
+            const advisory = await lookupReliableCveFix(input.cveId, {
+              packageKey: input.packageKey,
+              ecosystem: input.ecosystem || null,
+              advisoryMap,
+              allowNetwork: Boolean(input.allowLiveAdvisory)
+            });
+            const nexusInfo = await queryNexusAvailableVersions({
+              ecosystem: input.ecosystem || null,
+              packageKey: input.packageKey,
+              nexusUrl: input.nexusUrl || null,
+              nexusVersionMap
+            });
+            const reconciliation = reconcileFixWithNexus({
+              packageKey: input.packageKey,
+              installedVersion: input.installedVersion || "0.0.0",
+              reliableFixedVersions: advisory.fixedVersions,
+              nexusInfo,
+              minEolMonths: Number(input.minEolMonths ?? 3)
+            });
+            return { content: JSON.stringify({ advisory, nexusInfo, reconciliation }, null, 2) };
+          }
+
           if (input.action === "portfolio-run") {
             if (!input.csvPath) throw new Error("csvPath is required for portfolio-run");
             const repoMap = input.repoMapPath
@@ -323,11 +376,21 @@ export default Plugin.define({
             const confluenceMap = input.confluenceMapPath
               ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.confluenceMapPath), "utf8"))
               : {};
+            const advisoryMap = input.advisoryMapPath
+              ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.advisoryMapPath), "utf8"))
+              : {};
+            const nexusVersionMap = input.nexusMapPath
+              ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.nexusMapPath), "utf8"))
+              : {};
             const res = await runParallelPortfolio({
               csvPath: path.resolve(workspaceDir, input.csvPath),
               repoMap,
               iqReportMap,
               confluenceMap,
+              advisoryMap,
+              allowLiveAdvisory: Boolean(input.allowLiveAdvisory),
+              nexusUrl: input.nexusUrl || null,
+              nexusVersionMap,
               workRoot: input.workRoot ? path.resolve(workspaceDir, input.workRoot) : undefined,
               outDir: path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio"),
               concurrency: Number(input.concurrency || 4),
@@ -791,6 +854,8 @@ export default Plugin.define({
               content: JSON.stringify(
                 writeHumanReviewReport(dir, {
                   blastRadius,
+                  buildStatus: payload.buildStatus || null,
+                  buildDetail: payload.buildDetail || null,
                   testVerificationSummary: payload.testVerificationSummary || null
                 }),
                 null,

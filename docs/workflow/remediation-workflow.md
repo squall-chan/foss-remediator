@@ -135,16 +135,20 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
 
 ---
 
-### Phase 1 — Source Map Indexing, Reachability & 5-Track Routing
+### Phase 1 — Reliable External Advisory Lookup, Internal Nexus Comparison & 5-Track Routing
 
-- **In OpenCode / Copilot:** `/foss-triage .` *(or full repo workflow `/foss-run .`)*
+- **In OpenCode / Copilot:** `foss_sca` (`advisory-lookup` / `nexus-check`) + `/foss-triage .` *(or full repo workflow `/foss-run .`)*
 - **Standalone Skill CLI:**
   ```bash
-  node ~/.agents/skills/foss-remediator/scripts/cli.mjs triage \
-    --target . \
-    --csv path/to/ci-scan-report.csv \
-    --min-eol-months 3
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs advisory-lookup --cve CVE-2022-42889 [--live]
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs nexus-check --cve CVE-2022-42889 --pkg org.apache.commons:commons-text --installed 1.9 [--nexus-url https://nexus.internal]
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs triage --target . --csv path/to/ci-scan-report.csv --min-eol-months 3
   ```
+- **Best-Effort Non-Stop Execution Strategy:**
+  1. **Search External Reliable Sources First (`advisory-lookup`):** Queries OSV.dev, NVD CVE API v2, Sonatype IQ, and catalog overlays for authoritative fixed versions.
+  2. **Compare Against Internal Nexus Available Versions (`nexus-check`):** Best-effort checks Nexus REST API (or `--nexus-map` / `NEXUS_VERSION_CACHE_DIR`) to skip quarantined or missing versions and select the best non-quarantined EOL-safe version actually available in Nexus.
+  3. **Execute All Tracks Without Stopping Midway:** Applies Quick Wins (Track B unused removal, Track C minor/patch upgrade, Track A OpenVEX) first -> then completes Track D major-upgrade impact analysis + complementary confidence tests -> then completes Track E no-fix 5-option proposals + complementary seam tests.
+  4. **Always Generate Markdown Reports Regardless of Build Outcome:** Even if a build fails or a library is quarantined by Nexus, `HUMAN_REVIEW_REPORT.md`, per-CVE `DEEP_DIVE.md`, and `EXECUTIVE_PORTFOLIO_SUMMARY.md` are **always generated** with the exact `buildStatus` (`BUILD_PASSED`, `BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK`, `BUILD_FAILED`, `BUILD_BLOCKED_QUARANTINE`, or `STATIC_VERIFIED_NO_BUILD`) documented upfront.
 - **5 Deterministic Tracks:**
 
 | Priority | Track | Meaning | Next Step |

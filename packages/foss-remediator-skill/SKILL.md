@@ -11,11 +11,11 @@ This skill packages the **polyglot FOSS remediation workflow and zero-dependency
 
 ## Core Engineering Principles
 
-1. **Minimal Impact Only (No Big-Bang Refactoring):** Never refactor naive MVC into Hexagonal/DDD inside a vulnerability patch. Keep edits strictly localized (`<= 5` non-test files, `<= 150` net lines).
-2. **SemVer Minor-First + Minimum 3+ Month OSS EOL Horizon:** Always pick the latest EOL-safe (`>= 90` days remaining OSS support) minor/patch fix in the current major line first. Reject imminent-EOL branches (e.g., skip Spring Boot `4.0.x` in favor of `4.1.x`).
-3. **Context-Efficient Structural Source Map:** Index once into `.foss-remediator/repo-map.json` and query bounded dependency slices (`<= 1,500` tokens) instead of reading the entire codebase.
-4. **Test-First Confidence Before Risky Changes:** Never edit a dependency manifest before locking observable baseline behavior with characterization / Golden Master / wire-contract tests (`>= 80%` confidence readiness).
-5. **Architecture & Engineering Transparency:** Every report must clearly explain **Structural vs. Diff Blast Radius**, **concrete Execution Code Paths (`Entry Point -> Hops -> Sink @ file:line`) & Why**, **FMEA**, **Confidence Dimensions & Score Formula**, **Testing Principles & Traceability**, and **Residual Blind Spots**.
+1. **Reliable External Source First + Best-Effort Nexus Comparison:** Always look up known fixes from reliable external sources (`advisory-lookup`: OSV.dev, NVD, Sonatype IQ, catalog) first, then compare against available (non-quarantined) versions in internal Nexus (`nexus-check`) before selecting a version.
+2. **SemVer Minor-First Quick Wins -> Major + Complementary Tests -> No-Fix + Seam Tests (Never Stop Midway):** Apply minor/patch quick wins and unused removals first with best effort (even when internal Nexus quarantines older libraries), then produce full major-upgrade analysis + complementary confidence tests (`>= 80%`), then full no-fix 5-option proposals + complementary seam tests (`GR-008`). Never abort midway on a build or quarantine error.
+3. **Guaranteed Markdown Reports Regardless of Build Outcome:** Always generate `HUMAN_REVIEW_REPORT.md`, per-CVE `DEEP_DIVE.md`, and `EXECUTIVE_PORTFOLIO_SUMMARY.md` even when builds fail or are quarantined by Nexus, explicitly documenting `buildStatus` and error details.
+4. **Minimal Impact Only (No Big-Bang Refactoring):** Never refactor naive MVC into Hexagonal/DDD inside a vulnerability patch. Keep edits strictly localized (`<= 5` non-test files, `<= 150` net lines) and reject imminent-EOL branches (`< 3` months remaining OSS support, `GR-009`).
+5. **Context-Efficient Structural Source Map & Architecture Transparency:** Index once into `.foss-remediator/repo-map.json`, query bounded dependency slices (`<= 1,500` tokens), and explain **Blast Radius**, **Code Paths**, **FMEA**, **Advisory vs. Nexus Comparison**, **Confidence Dimensions**, and **Residual Blind Spots**.
 
 ## Standard 6-Phase Remediation Workflow
 

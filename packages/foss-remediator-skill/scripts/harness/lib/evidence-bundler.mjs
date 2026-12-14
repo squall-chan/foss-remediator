@@ -221,7 +221,15 @@ function plainWhySafe(cve, bundle, impact, remPlan) {
  *    and Scrutiny Items (Major Upgrades, No-Fix Libraries) in a dedicated later section
  *    with links to every separate deep-dive report.
  */
-export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerificationSummary = null } = {}) {
+export function writeHumanReviewReport(
+  repoDir,
+  {
+    blastRadius = null,
+    testVerificationSummary = null,
+    buildStatus = null,
+    buildDetail = null
+  } = {}
+) {
   const stateDir = getStateDir(repoDir);
   const evidenceRoot = path.join(stateDir, 'evidence');
   fs.mkdirSync(evidenceRoot, { recursive: true });
@@ -361,17 +369,53 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
           })()
         : [];
 
+    const advisoryInfo = cve.advisoryInfo || bundle?.advisoryInfo || null;
+    const nexusRecon = cve.nexusReconciliation || bundle?.nexusReconciliation || null;
+    const advisoryNexusSection =
+      advisoryInfo || nexusRecon
+        ? [
+            '## External Reliable Source vs. Internal Nexus Reconciliation',
+            ...(advisoryInfo
+              ? [
+                  `- **Reliable External Advisory Status:** \`${advisoryInfo.status}\` (Sources: ${(advisoryInfo.sources || []).map((s) => `\`${s}\``).join(', ') || 'none'})`,
+                  `- **Known Reliable Fix Versions:** ${(advisoryInfo.fixedVersions || []).length > 0 ? advisoryInfo.fixedVersions.map((v) => `\`${v}\``).join(', ') : 'None published upstream'}`
+                ]
+              : []),
+            ...(nexusRecon
+              ? [
+                  `- **Nexus Comparison Result:** \`${nexusRecon.status}\` — ${nexusRecon.note}`,
+                  ...(nexusRecon.nexusAvailableVersions?.length > 0
+                    ? [`- **Available (Non-Quarantined) in Nexus:** ${nexusRecon.nexusAvailableVersions.map((v) => `\`${v}\``).join(', ')}`]
+                    : []),
+                  ...(nexusRecon.nexusQuarantinedVersions?.length > 0
+                    ? [`- **Quarantined in Nexus:** ${nexusRecon.nexusQuarantinedVersions.map((v) => `\`${v}\``).join(', ')}`]
+                    : []),
+                  ...(nexusRecon.unavailableOrQuarantinedInNexus?.length > 0
+                    ? [
+                        `- **Reliable Fixes Blocked / Missing in Nexus:** ${nexusRecon.unavailableOrQuarantinedInNexus
+                          .map((u) => `\`${u.version}\` (${u.reason})`)
+                          .join(', ')}`
+                      ]
+                    : [])
+                ]
+              : []),
+            ''
+          ]
+        : [];
+
     const deepDiveMd = [
       `# Deep-Dive Technical Report — ${cve.cveId}`,
       '',
       `- **Package:** \`${cve.packageKey || 'unknown'}\` (\`${cve.installedVersion || '?'} -> ${cve.targetVersion || 'NO_UPSTREAM_FIX'}\`)`,
       `- **Track:** \`${cve.track || 'N/A'}\` | **Severity:** **${cve.severity || 'N/A'}** | **Status:** **${cve.phase || 'N/A'}** | **Reachability:** \`${cve.reachability || impact?.reachabilityStatus || 'N/A'}\``,
+      ...(buildStatus ? [`- **Application Build Status:** **${buildStatus}**`] : []),
       ...(generatedTests.length > 0
         ? [`- **Generated Confidence Tests:** ${generatedTests.map((f) => `\`${f}\``).join(', ')}`]
         : []),
       ...(relatedLinks.length > 0 ? [`- **Related Artifacts:** ${relatedLinks.join(' · ')}`] : []),
       ...(bundle?.summary ? [`- **Summary:** ${bundle.summary}`] : []),
       '',
+      ...advisoryNexusSection,
       ...quarantineSection,
       ...iqSection,
       ...(impact ? renderArchitecturalImpactMarkdown(impact) : []),
@@ -460,6 +504,11 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
     `- **Repository:** \`${state.repoUrl || path.resolve(repoDir)}\` (\`${state.ecosystem || 'unknown'}\` | branch \`${state.branch || 'working-tree'}\`)`,
     `- **At a Glance:** **${quickWinCount} Quick Win(s)** (safe to merge/attest first) · **${buckets.major.length} Major Upgrade(s)** (scrutiny + confidence tests) · **${buckets.noFix.length} No-Fix / EOL Item(s)** (paused for decision)`,
     `- **Guardrails & Audit:** **${auditLines.length}** recorded events, **${blockedEvents.length}** guardrail block(s) enforced, **${(state.sealedBaselineFiles || []).length}** sealed baseline test file(s)`,
+    ...(buildStatus
+      ? [
+          `- **Build Status:** **${buildStatus}**${buildDetail ? ` — ${String(buildDetail).replace(/\r?\n/g, ' ').slice(0, 260)}` : ''}`
+        ]
+      : []),
     ...(testVerificationSummary ? [`- **Build & Test Verification:** ${testVerificationSummary}`] : []),
     ...((state.quarantineEvents || []).length > 0
       ? [

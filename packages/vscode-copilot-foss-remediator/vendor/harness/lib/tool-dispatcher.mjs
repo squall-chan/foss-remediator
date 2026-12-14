@@ -26,6 +26,7 @@ import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quar
 import { lookupReliableCveFix } from './advisory-lookup.mjs';
 import { queryNexusAvailableVersions, reconcileFixWithNexus } from './nexus-registry.mjs';
 import { evaluateSessionCompletion } from './policy-engine.mjs';
+import { enhanceReachability } from './native-reachability.mjs';
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
@@ -101,6 +102,8 @@ export const FOSS_TOOL_SCHEMAS = [
         nexusMapPath: { type: 'string' },
         nexusUrl: { type: 'string' },
         allowLiveAdvisory: { type: 'boolean' },
+        runtimeTracePath: { type: 'string' },
+        preferMinorOverVex: { type: 'boolean' },
         packageKey: { type: 'string' },
         installedVersion: { type: 'string' },
         ecosystem: { type: 'string' },
@@ -402,6 +405,9 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       const nexusVersionMap = input.nexusMapPath
         ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.nexusMapPath), 'utf8'))
         : {};
+      const runtimeTrace = input.runtimeTracePath
+        ? fs.readFileSync(path.resolve(workspaceDir, input.runtimeTracePath), 'utf8')
+        : null;
       const res = await runParallelPortfolio({
         csvPath: path.resolve(workspaceDir, input.csvPath),
         repoMap,
@@ -415,6 +421,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         useWorktree: Boolean(input.useWorktree),
         enforceCooldown: Boolean(input.enforceCooldown),
         enableNativeReachability: Boolean(input.enableNativeReachability),
+        preferMinorOverVex: Boolean(input.preferMinorOverVex),
+        runtimeTrace,
         workRoot: input.workRoot ? path.resolve(workspaceDir, input.workRoot) : undefined,
         outDir: path.resolve(workspaceDir, input.outDir || '.foss-remediator/portfolio'),
         concurrency: Number(input.concurrency || 4),
@@ -511,7 +519,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       };
     }
 
-    buildRepoMap(dir, { ecosystem: det.ecosystem, profile: det.profile });
+    const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem, profile: det.profile });
     const inv = await det.adapter.inventory(dir, { skipMavenExec: Boolean(input.skipMavenExec) });
     const existingState = loadState(dir);
     const filterRepoUrl = input.repoUrl || existingState?.repoUrl || null;
@@ -541,9 +549,25 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     if (!existingState) initSession(dir, { ecosystem: det.ecosystem, repoUrl: filterRepoUrl, policy: { minEolMonths } });
     const findings = normalizeScaInput(rawInput, { format, repoInventory: inv, overlayDir: getStateDir(dir) });
     const triaged = [];
+    const runtimeTrace = input.runtimeTracePath
+      ? fs.readFileSync(path.resolve(workspaceDir, input.runtimeTracePath), 'utf8')
+      : null;
     for (const f of findings) {
-      const reach = await det.adapter.reachability(dir, f, { coConsumers: inv.coConsumers });
-      const route = classifyTrack(f, reach, { minEolMonths });
+      const baseReach = await det.adapter.reachability(dir, f, { coConsumers: inv.coConsumers });
+      const reach = enhanceReachability({
+        repoDir: dir,
+        repoMap,
+        ecosystem: det.ecosystem,
+        finding: f,
+        baseReachability: baseReach,
+        inventory: inv,
+        enableNativeTools: Boolean(input.enableNativeReachability),
+        runtimeTrace
+      });
+      const route = classifyTrack(f, reach, {
+        minEolMonths,
+        preferMinorOverVex: Boolean(input.preferMinorOverVex)
+      });
       const prevPhase = loadState(dir)?.cves?.[f.cveId]?.phase;
       registerCve(dir, {
         cveId: f.cveId,

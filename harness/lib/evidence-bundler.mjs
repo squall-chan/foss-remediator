@@ -416,6 +416,34 @@ export function writeHumanReviewReport(
           ]
         : [];
 
+    const reachProof = cve.reachabilityProof || bundle?.reachabilityProof || null;
+    const reachProofSection = reachProof
+      ? [
+          '## Reachability Verification & Fail-Closed Proof',
+          `- **Verdict Level:** \`${reachProof.verdictLevel}\` (Confidence: **${Math.round((reachProof.confidence ?? 0) * 100)}%** | Dependency Graph Resolved: **${reachProof.graphResolved ? 'Yes' : 'Static-Only'}**)`,
+          `- **OpenVEX Eligible:** **${reachProof.vexEligible ? 'Yes' : 'No (Fail-Closed)'}** | **Dead Removal Eligible:** **${reachProof.deadRemovalEligible ? 'Yes' : 'No'}**`,
+          ...(reachProof.runtimeConfirmed
+            ? ['- **Runtime Telemetry:** **CONFIRMED REACHABLE** (vulnerable class/module loaded at runtime)']
+            : reachProof.runtimeVerifiedZeroLoads
+              ? ['- **Runtime Telemetry:** **VERIFIED 0 LOADS** (empirical runtime trace confirms vulnerable class/module never loaded)']
+              : []),
+          ...(reachProof.proofSummary ? [`- **Proof Summary:** ${reachProof.proofSummary}`] : []),
+          ...(reachProof.failClosedReasons?.length > 0
+            ? [
+                '- **Fail-Closed Safeguards Triggered:**',
+                ...reachProof.failClosedReasons.map((r) => `  - ${r}`)
+              ]
+            : []),
+          ...(reachProof.enhancers?.length > 0
+            ? [
+                '- **Verification Layers Applied:**',
+                ...reachProof.enhancers.map((e) => `  - \`${e.tool}\`: ${e.detail}`)
+              ]
+            : []),
+          ''
+        ]
+      : [];
+
     const deepDiveMd = [
       `# Deep-Dive Technical Report — ${cve.cveId}`,
       '',
@@ -428,6 +456,7 @@ export function writeHumanReviewReport(
       ...(relatedLinks.length > 0 ? [`- **Related Artifacts:** ${relatedLinks.join(' · ')}`] : []),
       ...(bundle?.summary ? [`- **Summary:** ${bundle.summary}`] : []),
       '',
+      ...reachProofSection,
       ...advisoryNexusSection,
       ...quarantineSection,
       ...iqSection,

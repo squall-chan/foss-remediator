@@ -28,6 +28,7 @@ import {
 import { lookupReliableCveFix } from './lib/advisory-lookup.mjs';
 import { queryNexusAvailableVersions, reconcileFixWithNexus } from './lib/nexus-registry.mjs';
 import { evaluateSessionCompletion } from './lib/policy-engine.mjs';
+import { enhanceReachability } from './lib/native-reachability.mjs';
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
@@ -88,7 +89,7 @@ Usage:
   node harness/cli.mjs advisory-lookup --cve <CVE-ID> [--pkg <pkgKey>] [--ecosystem <eco>] [--live] [--advisory-map <map.json>]
   node harness/cli.mjs nexus-check --cve <CVE-ID> --pkg <pkgKey> --installed <ver> [--ecosystem <eco>] [--nexus-url <url>] [--nexus-map <map.json>] [--live]
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
-  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
+  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--prefer-minor-over-vex] [--runtime-trace <file>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
   node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--verify-build] [--concurrency 4] [--no-aggregate]
   node harness/cli.mjs portfolio-aggregate --out-dir <dir> [--repos <dir1,dir2,...>] [--run-id <id>]
   node harness/cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <build-error-log-or-text> [--seal <file1,file2>]
@@ -229,6 +230,7 @@ Usage:
       : {};
     const advisoryMap = opts['advisory-map'] ? JSON.parse(fs.readFileSync(opts['advisory-map'], 'utf8')) : {};
     const nexusVersionMap = opts['nexus-map'] ? JSON.parse(fs.readFileSync(opts['nexus-map'], 'utf8')) : {};
+    const runtimeTrace = opts['runtime-trace'] ? fs.readFileSync(path.resolve(opts['runtime-trace']), 'utf8') : null;
     const res = await runParallelPortfolio({
       csvPath: path.resolve(csvPath),
       repoMap,
@@ -240,6 +242,8 @@ Usage:
       nexusVersionMap,
       enforceCooldown: Boolean(opts['enforce-cooldown']),
       enableNativeReachability: Boolean(opts['native-reachability']),
+      preferMinorOverVex: Boolean(opts['prefer-minor-over-vex']),
+      runtimeTrace,
       verifyBuild: Boolean(opts['verify-build']),
       useWorktree: Boolean(opts['use-worktree']),
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
@@ -455,9 +459,24 @@ Usage:
     const findings = normalizeScaInput(rawInput, { format, repoInventory: inv });
     const triaged = [];
 
+    const runtimeTrace = opts['runtime-trace'] ? fs.readFileSync(path.resolve(opts['runtime-trace']), 'utf8') : null;
     for (const f of findings) {
-      const reach = await det.adapter.reachability(target, f, { coConsumers: inv.coConsumers });
-      const route = classifyTrack(f, reach, { referenceDate, minEolMonths });
+      const baseReach = await det.adapter.reachability(target, f, { coConsumers: inv.coConsumers });
+      const reach = enhanceReachability({
+        repoDir: target,
+        repoMap,
+        ecosystem: det.ecosystem,
+        finding: f,
+        baseReachability: baseReach,
+        inventory: inv,
+        enableNativeTools: Boolean(opts['native-reachability']),
+        runtimeTrace
+      });
+      const route = classifyTrack(f, reach, {
+        referenceDate,
+        minEolMonths,
+        preferMinorOverVex: Boolean(opts['prefer-minor-over-vex'])
+      });
       const prevPhase = loadState(target)?.cves?.[f.cveId]?.phase;
       registerCve(target, {
         cveId: f.cveId,
@@ -471,6 +490,17 @@ Usage:
         sonatypeIqReport: f.sonatypeIqReport || null,
         iqDetail: f.iqDetail || null,
         reachability: reach.status,
+        reachabilityProof: {
+          verdictLevel: reach.verdictLevel,
+          confidence: reach.confidence,
+          vexEligible: reach.vexEligible,
+          deadRemovalEligible: reach.deadRemovalEligible,
+          graphResolved: reach.graphResolved,
+          runtimeConfirmed: reach.runtimeConfirmed,
+          runtimeVerifiedZeroLoads: reach.runtimeVerifiedZeroLoads,
+          failClosedReasons: reach.failClosedReasons || [],
+          proofSummary: reach.proofSummary
+        },
         rejectedImminentEol: route.rejectedImminentEol
       });
       if (!prevPhase || prevPhase === PHASES.IDLE) {

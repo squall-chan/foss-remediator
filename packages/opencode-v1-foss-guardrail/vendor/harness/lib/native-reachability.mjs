@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeRelPath } from './state-machine.mjs';
 
 /**
  * Framework auto-configuration map:
@@ -37,6 +38,106 @@ const FRAMEWORK_AUTOCONFIG_DEPS = {
   }
 };
 
+const UNIVERSAL_DYNAMIC_LOADERS = {
+  java: [
+    { kind: 'dynamic-classload', re: /\bClass\.forName\s*\(/ },
+    { kind: 'dynamic-classload', re: /\bClassLoader[\s\S]{0,40}\.loadClass\s*\(/ },
+    { kind: 'spi-loader', re: /\bServiceLoader\.load\s*\(/ },
+    { kind: 'script-engine', re: /\bScriptEngineManager\b/ }
+  ],
+  python: [
+    { kind: 'dynamic-import', re: /\bimportlib\.import_module\s*\(/ },
+    { kind: 'dynamic-import', re: /\b__import__\s*\(/ }
+  ],
+  js: [
+    { kind: 'dynamic-require', re: /\brequire\s*\(\s*[^'"`\s)]/ },
+    { kind: 'dynamic-import', re: /\bimport\s*\(\s*[^'"`\s)]/ },
+    { kind: 'dynamic-eval', re: /\bnew\s+Function\s*\(/ },
+    { kind: 'dynamic-vm', re: /\bvm\.runIn(?:Context|NewContext|ThisContext)\s*\(/ }
+  ]
+};
+
+const DESERIALIZATION_SINKS = {
+  java: [
+    { kind: 'deserialization-sink', re: /\bObjectInputStream\b/ },
+    { kind: 'deserialization-sink', re: /\bXMLDecoder\b/ }
+  ],
+  python: [
+    { kind: 'deserialization-sink', re: /\bpickle\.loads?\s*\(/ },
+    { kind: 'deserialization-sink', re: /\byaml\.(?:unsafe_)?load\s*\(/ }
+  ],
+  js: []
+};
+
+const RESOLVED_GRAPH_SOURCES = new Set([
+  'mvn-dependency-tree',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'pipdeptree',
+  'poetry.lock',
+  'go.sum',
+  'Cargo.lock',
+  'Gemfile.lock',
+  'composer.lock'
+]);
+
+const IGNORE_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'target',
+  'build',
+  'dist',
+  'coverage',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.foss-remediator',
+  '.opencode',
+  'remediation-reference'
+]);
+
+function langFamilyForEcosystem(ecosystem) {
+  const eco = String(ecosystem || '').toLowerCase();
+  if (eco.startsWith('java')) return 'java';
+  if (eco.startsWith('python')) return 'python';
+  if (eco.startsWith('node')) return 'js';
+  return 'generic';
+}
+
+function isTestPath(relPath) {
+  const norm = normalizeRelPath(relPath).toLowerCase();
+  return (
+    /(^|\/)(test|tests|__tests__|spec|specs|remediation-reference)\//i.test(norm) ||
+    /(test|tests|spec)\.(java|kt|ts|tsx|js|jsx|mjs|cjs|py|go|cs|rb|php)$/i.test(norm) ||
+    /(^|\/)test_[^/]+\.py$/i.test(norm)
+  );
+}
+
+function isDeserializationCve(finding) {
+  const blob = [
+    finding?.title,
+    finding?.remediationNotes,
+    finding?.iqDetail?.cwe,
+    ...(finding?.vulnerableSymbols || [])
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return /CWE-502|deserializ|InvokerTransformer|ObjectInputStream|gadget/i.test(blob);
+}
+
+function walkRepoFiles(rootDir, predicate, acc = []) {
+  if (!fs.existsSync(rootDir)) return acc;
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    if (IGNORE_DIRS.has(entry.name)) continue;
+    const full = path.join(rootDir, entry.name);
+    if (entry.isDirectory()) walkRepoFiles(full, predicate, acc);
+    else if (entry.isFile() && predicate(full, entry.name)) acc.push(full);
+  }
+  return acc;
+}
+
 export function checkFrameworkAutoConfigRisk({ ecosystem, finding, inventory = null }) {
   const spec = FRAMEWORK_AUTOCONFIG_DEPS[ecosystem];
   if (!spec || !finding?.packageKey) return { autoConfigured: false, reason: null };
@@ -60,6 +161,262 @@ export function checkFrameworkAutoConfigRisk({ ecosystem, finding, inventory = n
     autoConfigured: true,
     framework: matchedFramework,
     reason: `Framework auto-configuration guard: '${matchedFramework}' implicitly wires '${finding.packageKey}' at runtime even without direct user imports; conservatively upgraded from UNREACHABLE to POTENTIALLY_REACHABLE.`
+  };
+}
+
+/**
+ * Layer 1: Scans non-code runtime assets (XML, YAML, properties, SPI META-INF/services,
+ * Jinja2/HTML/Thymeleaf templates, bundler plugin configs) so non-code references are never missed.
+ */
+export function scanNonCodeAssets(repoDir, finding, { ecosystem = null } = {}) {
+  const prefixes = (finding?.importPrefixes || []).filter(Boolean);
+  const pkgShort = finding?.packageKey
+    ? finding.packageKey.includes(':')
+      ? finding.packageKey.split(':')[1]
+      : finding.packageKey
+    : null;
+  const searchTokens = Array.from(new Set([...prefixes, finding?.packageKey, pkgShort].filter((t) => t && t.length >= 3)));
+  const symRes = (finding?.vulnerableSymbols || []).map((s) => new RegExp(s));
+
+  const assetFiles = walkRepoFiles(repoDir, (full, name) => {
+    const rel = normalizeRelPath(path.relative(repoDir, full));
+    if (isTestPath(rel)) return false;
+    if (/^(pom\.xml|package\.json|package-lock\.json|requirements\.txt|README\.md)$/i.test(name)) return false;
+    return (
+      /\.(xml|ya?ml|properties|factories|imports|html|htm|jinja|jinja2|j2|ftl|jsp)$/i.test(name) ||
+      rel.includes('META-INF/services/') ||
+      /^(vite|webpack|babel|postcss|eslint)\.config\.(js|mjs|cjs|ts)$/i.test(name)
+    );
+  });
+
+  const hits = [];
+  for (const absFile of assetFiles) {
+    const rel = normalizeRelPath(path.relative(repoDir, absFile));
+    const isTemplate = /\.(html|htm|jinja|jinja2|j2|ftl|jsp)$/i.test(rel);
+    const lines = fs.readFileSync(absFile, 'utf8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (isTemplate && symRes.length > 0 && symRes.some((re) => re.test(line))) {
+        hits.push({ file: rel, line: i + 1, snippet: line.trim(), kind: 'template-vulnerable-symbol', severity: 'REACHABLE' });
+      } else if (!isTemplate && searchTokens.some((tok) => line.includes(tok))) {
+        // Avoid noisy matches on generic maven coordinates in non-config XML unless prefix/SPI matches
+        if (prefixes.some((p) => line.includes(p)) || rel.includes('META-INF/services/') || /\.config\./i.test(rel) || /\.ya?ml$|\.properties$/i.test(rel)) {
+          hits.push({ file: rel, line: i + 1, snippet: line.trim(), kind: 'config-or-spi-ref', severity: 'POTENTIALLY_REACHABLE' });
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+/**
+ * Layer 2: Multi-hop cross-file call-graph & re-export propagation using repo-map.json.
+ * Catches the classic false-UNREACHABLE trap where File A imports/wraps/re-exports the library
+ * and File B imports File A and invokes the vulnerable function without importing the library directly.
+ */
+export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseReachability }) {
+  if (!repoMap?.files?.length) return { hits: [], reexportHits: [] };
+  const symRes = (finding?.vulnerableSymbols || []).map((s) => new RegExp(s));
+  const prefixes = (finding?.importPrefixes?.length ? finding.importPrefixes : [finding?.packageKey]).filter(Boolean);
+
+  // Identify seed files that import/reference the target library directly
+  const directImportFiles = new Set(
+    (baseReachability?.evidence || [])
+      .filter((e) => e.kind === 'import-or-ref' && e.file)
+      .map((e) => normalizeRelPath(e.file))
+  );
+  if (directImportFiles.size === 0) return { hits: [], reexportHits: [] };
+
+  const reexportHits = [];
+  for (const rel of directImportFiles) {
+    const abs = path.resolve(repoDir, rel);
+    if (!fs.existsSync(abs)) continue;
+    const text = fs.readFileSync(abs, 'utf8');
+    const isReexport = prefixes.some((p) => {
+      const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return (
+        new RegExp(`export\\s+(?:\\*|\\{[^}]+\\})\\s+from\\s+['"]${esc}`, 'i').test(text) ||
+        new RegExp(`module\\.exports\\s*=\\s*require\\s*\\(\\s*['"]${esc}`, 'i').test(text) ||
+        new RegExp(`from\\s+${esc}\\s+import\\s+\\*`, 'i').test(text)
+      );
+    });
+    if (isReexport) {
+      reexportHits.push({
+        file: rel,
+        line: 1,
+        snippet: `Re-exports ${prefixes[0]} — callers may invoke vulnerable symbols indirectly`,
+        kind: 'cross-file-reexport'
+      });
+    }
+  }
+
+  // BFS up to 2 hops through repoMap callers of directImportFiles
+  const visited = new Set(directImportFiles);
+  let frontier = Array.from(directImportFiles);
+  const callerCandidates = new Set();
+
+  for (let hop = 0; hop < 2 && frontier.length > 0; hop++) {
+    const nextFrontier = [];
+    for (const seed of frontier) {
+      const seedStem = path.basename(seed, path.extname(seed));
+      for (const f of repoMap.files) {
+        if (f.role === 'TEST' || visited.has(f.path)) continue;
+        const importsSeed = (f.imports || []).some(
+          (imp) =>
+            imp.includes(seedStem) ||
+            imp.endsWith(`/${seedStem}`) ||
+            imp.endsWith(`.${seedStem}`)
+        );
+        if (importsSeed) {
+          visited.add(f.path);
+          callerCandidates.add(f.path);
+          nextFrontier.push(f.path);
+        }
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  const hits = [];
+  if (symRes.length > 0) {
+    for (const callerRel of callerCandidates) {
+      const abs = path.resolve(repoDir, callerRel);
+      if (!fs.existsSync(abs)) continue;
+      const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+      lines.forEach((line, idx) => {
+        if (symRes.some((re) => re.test(line))) {
+          hits.push({
+            file: callerRel,
+            line: idx + 1,
+            snippet: line.trim(),
+            kind: 'cross-file-vulnerable-symbol'
+          });
+        }
+      });
+    }
+  }
+
+  return { hits, reexportHits };
+}
+
+/**
+ * Layer 3: Scans production source files for unresolved dynamic loaders (Class.forName,
+ * ServiceLoader, importlib, dynamic require/import) and deserialization sinks (ObjectInputStream,
+ * XMLDecoder, pickle) for deserialization/gadget CVEs.
+ */
+export function scanDynamicAndDeserializationSinks(repoDir, finding, { ecosystem = null } = {}) {
+  const family = langFamilyForEcosystem(ecosystem);
+  const loaderRules = UNIVERSAL_DYNAMIC_LOADERS[family] || [];
+  const deserRules = isDeserializationCve(finding) ? DESERIALIZATION_SINKS[family] || [] : [];
+  const allRules = [...loaderRules, ...deserRules];
+  if (allRules.length === 0) return [];
+
+  const extRe =
+    family === 'java'
+      ? /\.(java|kt)$/i
+      : family === 'python'
+        ? /\.py$/i
+        : family === 'js'
+          ? /\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)$/i
+          : null;
+  if (!extRe) return [];
+
+  const sourceFiles = walkRepoFiles(repoDir, (full, name) => {
+    const rel = normalizeRelPath(path.relative(repoDir, full));
+    return extRe.test(name) && !isTestPath(rel);
+  });
+
+  const hits = [];
+  for (const absFile of sourceFiles) {
+    const rel = normalizeRelPath(path.relative(repoDir, absFile));
+    const lines = fs.readFileSync(absFile, 'utf8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^\s*(\/\/|#|\/\*|\*)/.test(line)) continue;
+      for (const rule of allRules) {
+        if (rule.re.test(line)) {
+          hits.push({ file: rel, line: i + 1, snippet: line.trim(), kind: rule.kind });
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+/**
+ * Layer 5a: Zero-dependency runtime class/module load log parsers for JDK, Python, and Node.
+ */
+export function parseJvmClassLoadLog(logText) {
+  const classes = new Set();
+  for (const line of String(logText || '').split(/\r?\n/)) {
+    // JDK 11+ -Xlog:class+load=info -> [0.123s][info][class,load] org.apache.commons.io.FilenameUtils source: ...
+    let m = line.match(/\[class,load\]\s+([a-zA-Z0-9_$.]+)/);
+    if (m) classes.add(m[1]);
+    // JDK 8 -verbose:class -> [Loaded org.apache.commons.io.FilenameUtils from file:/...]
+    m = line.match(/\[Loaded\s+([a-zA-Z0-9_$.]+)\s+from\b/);
+    if (m) classes.add(m[1]);
+  }
+  return Array.from(classes);
+}
+
+export function parseRuntimeTraceInput(traceInput) {
+  if (!traceInput) return null;
+  if (typeof traceInput === 'string') {
+    const trimmed = traceInput.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        // treat as raw JVM/log text
+      }
+    }
+    return {
+      source: 'jvm-classload-log',
+      loadedClasses: parseJvmClassLoadLog(trimmed),
+      loadedModules: [],
+      executedSymbols: []
+    };
+  }
+  return traceInput;
+}
+
+/**
+ * Layer 5b: Evaluates runtime empirical telemetry (JVM -Xlog:class+load, JVM agent, eBPF,
+ * Python sys.modules, Node require.cache) against a CVE's package & vulnerable symbols.
+ */
+export function ingestRuntimeTrace(traceInput, { finding }) {
+  const trace = parseRuntimeTraceInput(traceInput);
+  if (!trace) return null;
+
+  const loadedItems = [
+    ...(trace.loadedClasses || []),
+    ...(trace.loadedModules || []),
+    ...(trace.executedSymbols || [])
+  ].map(String);
+
+  const prefixes = (finding?.importPrefixes?.length ? finding.importPrefixes : [finding?.packageKey]).filter(Boolean);
+  const symRes = (finding?.vulnerableSymbols || []).map((s) => new RegExp(s));
+
+  const matchedClasses = loadedItems.filter((item) =>
+    prefixes.some((p) => item.toLowerCase().includes(p.toLowerCase()))
+  );
+  const matchedSymbols = (trace.executedSymbols || []).filter((sym) =>
+    symRes.some((re) => re.test(String(sym)))
+  );
+
+  const runtimeLoaded = matchedClasses.length > 0 || matchedSymbols.length > 0;
+  const observationWindowDays = trace.observationWindowDays ?? null;
+
+  return {
+    tool: trace.source || 'runtime-telemetry',
+    runtimeLoaded,
+    runtimeVerifiedZeroLoads: !runtimeLoaded && loadedItems.length > 0,
+    matchedClasses: matchedClasses.slice(0, 10),
+    matchedSymbols: matchedSymbols.slice(0, 10),
+    observationWindowDays,
+    detail: runtimeLoaded
+      ? `Runtime telemetry (${trace.source || 'agent'}) confirmed ${matchedClasses.length || matchedSymbols.length} loaded/executed vulnerable class(es)/symbol(s): ${[...matchedSymbols, ...matchedClasses].slice(0, 3).join(', ')}`
+      : `Runtime telemetry (${trace.source || 'agent'}${observationWindowDays ? `, ${observationWindowDays}d window` : ''}) observed ${loadedItems.length} loaded class(es)/module(s) with 0 matches for ${prefixes.join(', ')}.`
   };
 }
 
@@ -94,7 +451,7 @@ function tryJavaJdeps(repoDir, finding, { spawnImpl = spawnSync, timeoutMs = 100
   const prefixes = finding?.importPrefixes || [];
   if (prefixes.length === 0) return null;
   try {
-    const res = spawnImpl('jdeps', ['-verbose:package', classesDir], {
+    const res = spawnImpl('jdeps', ['-verbose:class', classesDir], {
       cwd: repoDir,
       encoding: 'utf8',
       timeout: timeoutMs,
@@ -116,58 +473,242 @@ function tryJavaJdeps(repoDir, finding, { spawnImpl = spawnSync, timeoutMs = 100
 }
 
 /**
- * Fault-tolerant reachability enhancer layered on top of the conservative static adapter engine.
- * 1. Applies framework auto-configuration guard (prevents false OpenVEX on implicit Spring/Flask/Express libs)
- * 2. Optionally runs native AST/bytecode reachability tools (`govulncheck`, `jdeps`) when installed & enabled,
- *    silently falling back to the built-in static result whenever tools are absent in restricted environments.
+ * 5-Layer Fail-Closed Reachability Engine:
+ *   Layer 1: Non-code runtime assets (XML, YAML, properties, SPI META-INF/services, Jinja2/HTML templates, bundler configs)
+ *   Layer 2: Multi-hop cross-file call-graph & re-export propagation via repo-map.json
+ *   Layer 3: Universal dynamic-loading, reflection, deserialization & framework auto-configuration guard
+ *   Layer 4: Optional native bytecode/AST analyzers (jdeps, govulncheck) + conservative external-tool union
+ *   Layer 5: Optional runtime empirical verification (JVM -Xlog:class+load, JVM agent, eBPF, sys.modules)
+ *
+ * Guarantees fail-closed safety: any uncertainty upgrades UNREACHABLE -> POTENTIALLY_REACHABLE
+ * and blocks unsafe Track A OpenVEX / Track B removal.
  */
 export function enhanceReachability({
   repoDir,
+  repoMap = null,
   ecosystem,
   finding,
   baseReachability,
   inventory = null,
   enableNativeTools = false,
+  runtimeTrace = null,
+  externalReachability = null,
   spawnImpl = spawnSync
 }) {
-  const enhanced = {
-    ...baseReachability,
-    enhancers: []
-  };
+  const evidence = [...(baseReachability?.evidence || [])];
+  const enhancers = [];
+  const failClosedReasons = [];
+  if (baseReachability?.failClosedReason) failClosedReasons.push(baseReachability.failClosedReason);
 
-  // 1. Framework auto-configuration safety guard
-  if (enhanced.status === 'UNREACHABLE') {
-    const fw = checkFrameworkAutoConfigRisk({ ecosystem, finding, inventory });
-    if (fw.autoConfigured) {
-      enhanced.status = 'POTENTIALLY_REACHABLE';
-      enhanced.confidence = Math.min(enhanced.confidence ?? 0.8, 0.72);
-      enhanced.autoConfigGuard = fw;
-      enhanced.enhancers.push({ tool: 'framework-autoconfig-guard', detail: fw.reason });
+  let status = baseReachability?.status || 'POTENTIALLY_REACHABLE';
+  let confidence = baseReachability?.confidence ?? 0.6;
+  let packageReferenceCount = baseReachability?.packageReferenceCount ?? 0;
+  let symbolMatchCount = baseReachability?.symbolMatchCount ?? 0;
+
+  // Layer 1: Non-code assets (templates, XML/YAML/properties, SPI, bundler configs)
+  const assetHits = scanNonCodeAssets(repoDir, finding, { ecosystem });
+  if (assetHits.length > 0) {
+    for (const h of assetHits) {
+      if (!evidence.some((e) => e.file === h.file && e.line === h.line)) {
+        evidence.push({ file: h.file, line: h.line, snippet: h.snippet, kind: h.kind });
+      }
+    }
+    const templateSymbolHits = assetHits.filter((h) => h.severity === 'REACHABLE');
+    if (templateSymbolHits.length > 0) {
+      status = 'REACHABLE';
+      symbolMatchCount += templateSymbolHits.length;
+      packageReferenceCount += templateSymbolHits.length;
+      confidence = Math.max(confidence, 0.95);
+      enhancers.push({
+        tool: 'layer1-noncode-asset-scan',
+        detail: `Vulnerable template symbol detected in ${templateSymbolHits[0].file}:${templateSymbolHits[0].line}`
+      });
+    } else if (status === 'UNREACHABLE') {
+      status = 'POTENTIALLY_REACHABLE';
+      confidence = Math.min(confidence, 0.72);
+      const reason = `Non-code runtime config/SPI reference found in ${assetHits[0].file}:${assetHits[0].line}`;
+      failClosedReasons.push(reason);
+      enhancers.push({ tool: 'layer1-noncode-asset-scan', detail: reason });
     }
   }
 
-  // 2. Optional native call-graph / bytecode enhancers (fault-tolerant)
+  // Layer 2: Multi-hop cross-file call-graph & re-export propagation
+  if (repoMap) {
+    const cross = analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseReachability });
+    if (cross.hits.length > 0) {
+      status = 'REACHABLE';
+      symbolMatchCount += cross.hits.length;
+      confidence = Math.max(confidence, 0.93);
+      for (const h of cross.hits) evidence.push(h);
+      enhancers.push({
+        tool: 'layer2-crossfile-callgraph',
+        detail: `Vulnerable symbol invoked indirectly across files at ${cross.hits[0].file}:${cross.hits[0].line}`
+      });
+    } else if (cross.reexportHits.length > 0 && status === 'UNREACHABLE') {
+      status = 'POTENTIALLY_REACHABLE';
+      confidence = Math.min(confidence, 0.7);
+      for (const h of cross.reexportHits) evidence.push(h);
+      const reason = `Library is re-exported/wrapped in ${cross.reexportHits[0].file}; cannot prove callers do not invoke vulnerable symbols`;
+      failClosedReasons.push(reason);
+      enhancers.push({ tool: 'layer2-crossfile-callgraph', detail: reason });
+    }
+  }
+
+  // Layer 3a: Framework auto-configuration safety guard
+  let autoConfigGuard = null;
+  if (status === 'UNREACHABLE') {
+    const fw = checkFrameworkAutoConfigRisk({ ecosystem, finding, inventory });
+    if (fw.autoConfigured) {
+      status = 'POTENTIALLY_REACHABLE';
+      confidence = Math.min(confidence, 0.72);
+      autoConfigGuard = fw;
+      failClosedReasons.push(fw.reason);
+      enhancers.push({ tool: 'layer3-framework-autoconfig-guard', detail: fw.reason });
+    }
+  }
+
+  // Layer 3b: Universal dynamic loading, reflection & deserialization sinks
+  const dynamicHits = scanDynamicAndDeserializationSinks(repoDir, finding, { ecosystem });
+  if (dynamicHits.length > 0 && status === 'UNREACHABLE') {
+    status = 'POTENTIALLY_REACHABLE';
+    confidence = Math.min(confidence, 0.65);
+    for (const h of dynamicHits.slice(0, 5)) evidence.push(h);
+    const reason = `Unresolved ${dynamicHits[0].kind} detected at ${dynamicHits[0].file}:${dynamicHits[0].line} — fail closed from UNREACHABLE to POTENTIALLY_REACHABLE`;
+    failClosedReasons.push(reason);
+    enhancers.push({ tool: 'layer3-dynamic-sink-guard', detail: reason });
+  }
+
+  // Layer 4: Native bytecode/AST analyzers + conservative union with external reachability
   if (enableNativeTools) {
     if (ecosystem === 'go-mod') {
       const gv = tryGoVulnCheck(repoDir, finding.cveId, { spawnImpl });
       if (gv) {
-        enhanced.enhancers.push(gv);
+        enhancers.push(gv);
         if (gv.reachable) {
-          enhanced.status = 'REACHABLE';
-          enhanced.confidence = 0.98;
+          status = 'REACHABLE';
+          confidence = 0.98;
         }
       }
     } else if (ecosystem === 'java-maven' || ecosystem === 'java-gradle') {
       const jd = tryJavaJdeps(repoDir, finding, { spawnImpl });
       if (jd) {
-        enhanced.enhancers.push(jd);
-        if (jd.packageReferencedInBytecode && enhanced.status === 'UNREACHABLE' && enhanced.packageReferenceCount === 0) {
-          enhanced.status = 'POTENTIALLY_REACHABLE';
-          enhanced.confidence = 0.85;
+        enhancers.push(jd);
+        if (jd.packageReferencedInBytecode && status === 'UNREACHABLE' && packageReferenceCount === 0) {
+          status = 'POTENTIALLY_REACHABLE';
+          confidence = 0.85;
+          failClosedReasons.push(jd.detail);
         }
       }
     }
   }
 
-  return enhanced;
+  if (externalReachability) {
+    const extStatus = String(externalReachability.status || '').toUpperCase();
+    if (extStatus === 'REACHABLE' || externalReachability.reachable === true) {
+      status = 'REACHABLE';
+      confidence = Math.max(confidence, 0.96);
+      enhancers.push({
+        tool: externalReachability.source || 'external-analyzer',
+        detail: `Conservative union: external analyzer (${externalReachability.source || 'SAST/SCA'}) reported REACHABLE`
+      });
+    }
+  }
+
+  // Layer 5: Runtime empirical telemetry verification (JVM -Xlog:class+load, JVM agent, eBPF, sys.modules)
+  const runtimeResult = ingestRuntimeTrace(runtimeTrace, { finding });
+  let runtimeConfirmed = false;
+  let runtimeVerifiedZeroLoads = false;
+  if (runtimeResult) {
+    enhancers.push(runtimeResult);
+    if (runtimeResult.runtimeLoaded) {
+      status = 'REACHABLE';
+      confidence = 0.99;
+      runtimeConfirmed = true;
+      evidence.push({
+        file: 'runtime-telemetry',
+        line: 0,
+        snippet: runtimeResult.detail,
+        kind: 'runtime-loaded-class'
+      });
+    } else if (runtimeResult.runtimeVerifiedZeroLoads && status === 'UNREACHABLE') {
+      runtimeVerifiedZeroLoads = true;
+      confidence = Math.max(confidence, 0.97);
+    }
+  }
+
+  // Transitive graph completeness check
+  const graphResolved = RESOLVED_GRAPH_SOURCES.has(String(inventory?.resolutionSource || ''));
+  const isDirectDep = (inventory?.components || []).some((c) => {
+    const key = c.group ? `${c.group}:${c.name}` : c.name;
+    return key.toLowerCase() === String(finding?.packageKey || '').toLowerCase() && c.direct !== false;
+  });
+
+  // Strict 4-Level Verdict & Fail-Closed VEX / Removal Eligibility Gate
+  const isHighRiskVex = Boolean(finding?.kev || isDeserializationCve(finding));
+  let verdictLevel;
+  let vexEligible = false;
+  let deadRemovalEligible = false;
+
+  if (status === 'REACHABLE') {
+    verdictLevel = 'PROVEN_REACHABLE';
+  } else if (status === 'POTENTIALLY_REACHABLE') {
+    verdictLevel = 'POTENTIALLY_REACHABLE';
+  } else {
+    // status === 'UNREACHABLE'
+    const deadCandidate = packageReferenceCount === 0 && (baseReachability?.transitiveDependents ?? 0) === 0;
+    if (deadCandidate) {
+      if (!isDirectDep && !graphResolved) {
+        // Transitive/unknown component in an unresolved graph -> fail closed, do NOT delete!
+        status = 'POTENTIALLY_REACHABLE';
+        verdictLevel = 'POTENTIALLY_REACHABLE';
+        failClosedReasons.push(
+          `Dependency graph was not fully resolved (${inventory?.resolutionSource || 'static'}); cannot prove 0 transitive dependents for dead removal.`
+        );
+      } else {
+        verdictLevel = 'VERIFIED_UNREACHABLE';
+        deadRemovalEligible = true;
+      }
+    } else {
+      // Used package with 0 symbol hits -> Track A OpenVEX candidate
+      if (isHighRiskVex && !runtimeVerifiedZeroLoads) {
+        // KEV or deserialization CVE on an imported library cannot rely on static analysis alone for OpenVEX!
+        verdictLevel = 'STATICALLY_UNREACHABLE_REQUIRES_VERIFICATION';
+        vexEligible = false;
+        failClosedReasons.push(
+          'High-risk KEV/deserialization CVE on an imported library requires runtime telemetry proof (JVM agent/eBPF/-Xlog:class+load) or safe Track C upgrade before accepting OpenVEX not_affected.'
+        );
+      } else {
+        verdictLevel = 'VERIFIED_UNREACHABLE';
+        vexEligible = true;
+      }
+    }
+  }
+
+  const proofSummary =
+    verdictLevel === 'PROVEN_REACHABLE'
+      ? `Proven reachable (${runtimeConfirmed ? 'runtime-confirmed' : `${symbolMatchCount} vulnerable symbol hit(s)`}; confidence ${Math.round(confidence * 100)}%).`
+      : verdictLevel === 'VERIFIED_UNREACHABLE'
+        ? `Verified unreachable across source, non-code configs/templates, cross-file call graph, and dynamic/framework guards${runtimeVerifiedZeroLoads ? ' + runtime telemetry (0 loads)' : ''} (confidence ${Math.round(confidence * 100)}%).`
+        : verdictLevel === 'STATICALLY_UNREACHABLE_REQUIRES_VERIFICATION'
+          ? `Statically unreachable, but gated fail-closed: ${failClosedReasons[0]}`
+          : `Fail-closed POTENTIALLY_REACHABLE: ${failClosedReasons[0] || 'conservative fallback — upgrade preferred over OpenVEX'}.`;
+
+  return {
+    ...baseReachability,
+    status,
+    verdictLevel,
+    confidence,
+    packageReferenceCount,
+    symbolMatchCount,
+    vexEligible,
+    deadRemovalEligible,
+    graphResolved,
+    runtimeConfirmed,
+    runtimeVerifiedZeroLoads,
+    autoConfigGuard,
+    failClosedReasons,
+    proofSummary,
+    enhancers,
+    evidence
+  };
 }

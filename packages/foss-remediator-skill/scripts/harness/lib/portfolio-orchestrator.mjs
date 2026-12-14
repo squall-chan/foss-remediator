@@ -107,6 +107,9 @@ export async function defaultAppWorker({
   nexusFetchImpl = undefined,
   enforceCooldown = false,
   enableNativeReachability = false,
+  preferMinorOverVex = false,
+  runtimeTrace = null,
+  externalReachabilityByCve = {},
   verifyBuild = false,
   baselineProbe = null,
   postBuildProbe = null
@@ -230,11 +233,14 @@ export async function defaultAppWorker({
     const baseReach = await det.adapter.reachability(repoDir, finding, { coConsumers: inv.coConsumers });
     const reach = enhanceReachability({
       repoDir,
+      repoMap,
       ecosystem: det.ecosystem,
-      finding,
+      finding: { ...finding, kev: Boolean(advisoryInfo.kev ?? finding.kev) },
       baseReachability: baseReach,
       inventory: inv,
-      enableNativeTools: enableNativeReachability
+      enableNativeTools: enableNativeReachability,
+      runtimeTrace,
+      externalReachability: externalReachabilityByCve?.[finding.cveId] || null
     });
 
     // Best-effort internal Nexus lookup & comparison against external reliable fixes
@@ -274,7 +280,11 @@ export async function defaultAppWorker({
       }
     }
 
-    const route = classifyTrack(effectiveFinding, reach, { referenceDate, minEolMonths });
+    const route = classifyTrack(effectiveFinding, reach, {
+      referenceDate,
+      minEolMonths,
+      preferMinorOverVex
+    });
     const csvRow = rowByCve.get(finding.cveId) || {};
     const severity = normalizeSeverity(csvRow.severity || advisoryInfo.severity || finding.severity);
     effectiveFinding.severity = severity;
@@ -298,6 +308,18 @@ export async function defaultAppWorker({
       advisoryInfo,
       nexusReconciliation,
       reachability: reach.status,
+      reachabilityProof: {
+        verdictLevel: reach.verdictLevel,
+        confidence: reach.confidence,
+        vexEligible: reach.vexEligible,
+        deadRemovalEligible: reach.deadRemovalEligible,
+        graphResolved: reach.graphResolved,
+        runtimeConfirmed: reach.runtimeConfirmed,
+        runtimeVerifiedZeroLoads: reach.runtimeVerifiedZeroLoads,
+        failClosedReasons: reach.failClosedReasons || [],
+        proofSummary: reach.proofSummary,
+        enhancers: (reach.enhancers || []).map((e) => ({ tool: e.tool, detail: e.detail }))
+      },
       rejectedImminentEol: route.rejectedImminentEol
     });
     const curPhase = loadState(repoDir)?.cves?.[effectiveFinding.cveId]?.phase;
@@ -387,7 +409,9 @@ export async function defaultAppWorker({
           cveId: finding.cveId,
           status: 'not_affected',
           justification: 'vulnerable_code_not_in_execute_path',
-          impactStatement: `Static call-graph & source-map reachability confirmed 0 invocations of vulnerable symbols for ${finding.packageKey} in ${appName}.`
+          impactStatement:
+            reach.proofSummary ||
+            `Static call-graph & source-map reachability confirmed 0 invocations of vulnerable symbols for ${finding.packageKey} in ${appName}.`
         });
         vexPath = path.join(getStateDir(repoDir), 'evidence', finding.cveId, `${finding.cveId}.openvex.json`);
         writeOpenVexFile(vexPath, doc);
@@ -1368,6 +1392,9 @@ export async function runParallelPortfolio({
   nexusFetchImpl = undefined,
   enforceCooldown = false,
   enableNativeReachability = false,
+  preferMinorOverVex = false,
+  runtimeTrace = null,
+  externalReachabilityByCve = {},
   verifyBuild = false,
   useWorktree = false,
   baselineProbe = null,
@@ -1446,6 +1473,9 @@ export async function runParallelPortfolio({
           nexusFetchImpl,
           enforceCooldown,
           enableNativeReachability,
+          preferMinorOverVex,
+          runtimeTrace,
+          externalReachabilityByCve,
           verifyBuild,
           baselineProbe,
           postBuildProbe

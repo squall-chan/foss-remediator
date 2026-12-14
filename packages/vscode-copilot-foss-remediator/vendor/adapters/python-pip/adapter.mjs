@@ -68,13 +68,31 @@ export async function inventory(repoDir) {
 }
 
 export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
-  const prefixes = finding.importPrefixes?.length ? finding.importPrefixes : [finding.packageKey];
+  const normPkg = finding.packageKey ? String(finding.packageKey).toLowerCase().replace(/-/g, '_') : null;
+  const prefixes = (
+    finding.importPrefixes?.length ? finding.importPrefixes : [finding.packageKey, normPkg]
+  ).filter(Boolean);
+  if (prefixes.length === 0) {
+    return {
+      status: 'POTENTIALLY_REACHABLE',
+      confidence: 0.4,
+      packageReferenceCount: 0,
+      symbolMatchCount: 0,
+      reflectionHitCount: 0,
+      templateSymbolCount: 0,
+      transitiveDependents: (coConsumers[finding.packageKey] || []).length,
+      transitiveParents: coConsumers[finding.packageKey] || [],
+      failClosedReason: 'No importPrefixes or packageKey available',
+      evidence: []
+    };
+  }
   const symRes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
   const refRes = (finding.reflectionSinks || []).map((s) => new RegExp(s));
   const evidence = [];
   let packageReferenceCount = 0;
   let symbolMatchCount = 0;
   let reflectionHitCount = 0;
+  let templateSymbolCount = 0;
 
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -104,6 +122,19 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
             evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'vulnerable-symbol' });
           }
         });
+      } else if (/\.(html|htm|jinja|jinja2|j2)$/i.test(e.name) && symRes.length > 0) {
+        // Scan Jinja2 / HTML template files for template-filter vulnerabilities (e.g., |xmlattr CVE-2024-34064)
+        const rel = normalizeRelPath(path.relative(repoDir, full));
+        if (/(^|\/)tests?\//i.test(rel)) continue;
+        const rawLines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
+        rawLines.forEach((line, idx) => {
+          if (symRes.some((re) => re.test(line))) {
+            templateSymbolCount++;
+            symbolMatchCount++;
+            packageReferenceCount++;
+            evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'template-vulnerable-symbol' });
+          }
+        });
       }
     }
   };
@@ -113,16 +144,19 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   const status =
     symbolMatchCount > 0
       ? 'REACHABLE'
-      : reflectionHitCount > 0 || (packageReferenceCount > 0 && symRes.length === 0)
+      : reflectionHitCount > 0 ||
+          (packageReferenceCount > 0 && symRes.length === 0) ||
+          (packageReferenceCount === 0 && transitiveParents.length > 0)
         ? 'POTENTIALLY_REACHABLE'
         : 'UNREACHABLE';
 
   return {
     status,
-    confidence: symbolMatchCount > 0 ? 0.92 : 0.85,
+    confidence: symbolMatchCount > 0 ? 0.94 : 0.85,
     packageReferenceCount,
     symbolMatchCount,
     reflectionHitCount,
+    templateSymbolCount,
     transitiveDependents: transitiveParents.length,
     transitiveParents,
     evidence

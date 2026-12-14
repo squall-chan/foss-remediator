@@ -290,6 +290,19 @@ export function createGenericAdapter(ecosystemId, profile) {
       const prefixes = finding.importPrefixes?.length
         ? finding.importPrefixes
         : Array.from(new Set([rawPkg, shortPkg].filter(Boolean)));
+      if (prefixes.length === 0) {
+        return {
+          status: 'POTENTIALLY_REACHABLE',
+          confidence: 0.4,
+          packageReferenceCount: 0,
+          symbolMatchCount: 0,
+          reflectionHitCount: 0,
+          transitiveDependents: (coConsumers[finding.packageKey] || []).length,
+          transitiveParents: coConsumers[finding.packageKey] || [],
+          failClosedReason: 'No importPrefixes or packageKey available',
+          evidence: []
+        };
+      }
       const symRes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
       const refRes = (finding.reflectionSinks || []).map((s) => new RegExp(s));
 

@@ -177,17 +177,66 @@ function stripJavaCommentsPreservingLines(source) {
   );
 }
 
+function deriveFallbackJavaPrefixes(packageKey) {
+  const pkg = String(packageKey || '').trim();
+  if (!pkg) return [];
+  const [group, artifact] = pkg.includes(':') ? pkg.split(':') : [pkg, null];
+  const out = new Set();
+  if (group && group.includes('.')) out.add(group);
+  if (artifact) {
+    const cleanArt = artifact.replace(/-/g, '.');
+    if (group) out.add(`${group}.${cleanArt}`);
+    out.add(artifact);
+  }
+  return Array.from(out).filter((p) => p.length >= 3);
+}
+
+function collectResourceFiles(resourcesRoot, acc = []) {
+  if (!fs.existsSync(resourcesRoot)) return acc;
+  for (const entry of fs.readdirSync(resourcesRoot, { withFileTypes: true })) {
+    const full = path.join(resourcesRoot, entry.name);
+    if (entry.isDirectory()) collectResourceFiles(full, acc);
+    else if (
+      /\.(xml|ya?ml|properties|factories|imports|html|ftl|jsp|vm)$/i.test(entry.name) ||
+      full.replace(/\\/g, '/').includes('/META-INF/services/')
+    ) {
+      acc.push(full);
+    }
+  }
+  return acc;
+}
+
 export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
   const mainRoot = path.join(repoDir, 'src', 'main');
   const files = collectJavaFiles(mainRoot);
-  const importPrefixes = finding.importPrefixes || [];
+  const resourceFiles = collectResourceFiles(path.join(mainRoot, 'resources'));
+  const explicitPrefixes = (finding.importPrefixes || []).filter(Boolean);
+  const derivedPrefixes = explicitPrefixes.length > 0 ? [] : deriveFallbackJavaPrefixes(finding.packageKey);
+  const importPrefixes = explicitPrefixes.length > 0 ? explicitPrefixes : derivedPrefixes;
   const symbolRegexes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
   const reflectionRegexes = (finding.reflectionSinks || []).map((s) => new RegExp(s));
+
+  // Fail-closed: if neither importPrefixes nor packageKey is known, NEVER claim UNREACHABLE
+  if (importPrefixes.length === 0) {
+    return {
+      status: 'POTENTIALLY_REACHABLE',
+      confidence: 0.4,
+      packageReferenceCount: 0,
+      symbolMatchCount: 0,
+      reflectionHitCount: 0,
+      configRefCount: 0,
+      transitiveDependents: (coConsumers[finding.packageKey] || []).length,
+      transitiveParents: coConsumers[finding.packageKey] || [],
+      failClosedReason: 'No importPrefixes or resolvable packageKey available — fail closed to POTENTIALLY_REACHABLE',
+      evidence: []
+    };
+  }
 
   const evidence = [];
   let packageReferenceCount = 0;
   let symbolMatchCount = 0;
   let reflectionHitCount = 0;
+  let configRefCount = 0;
 
   for (const absFile of files) {
     const rel = normalizeRelPath(path.relative(repoDir, absFile));
@@ -220,6 +269,22 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
     }
   }
 
+  // Scan non-code Spring/XML/YAML/properties/SPI resources under src/main/resources
+  for (const absRes of resourceFiles) {
+    const rel = normalizeRelPath(path.relative(repoDir, absRes));
+    const lines = fs.readFileSync(absRes, 'utf8').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (importPrefixes.some((p) => line.includes(p))) {
+        configRefCount++;
+        evidence.push({ file: rel, line: i + 1, snippet: line.trim(), kind: 'config-or-spi-ref' });
+      } else if (symbolRegexes.length > 0 && symbolRegexes.some((re) => re.test(line))) {
+        configRefCount++;
+        evidence.push({ file: rel, line: i + 1, snippet: line.trim(), kind: 'config-or-template-symbol' });
+      }
+    }
+  }
+
   const transitiveParents = coConsumers[finding.packageKey] || [];
   const transitiveDependents = transitiveParents.length;
 
@@ -228,9 +293,9 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   if (symbolMatchCount > 0) {
     status = 'REACHABLE';
     confidence = 0.95;
-  } else if (reflectionHitCount > 0) {
+  } else if (reflectionHitCount > 0 || configRefCount > 0) {
     status = 'POTENTIALLY_REACHABLE';
-    confidence = 0.7;
+    confidence = 0.72;
   } else if (packageReferenceCount > 0 && symbolRegexes.length === 0) {
     // Fail-safe conservatism: referenced package with unknown vulnerable symbol cannot be called UNREACHABLE
     status = 'POTENTIALLY_REACHABLE';
@@ -239,6 +304,10 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
     // Fail-safe conservatism: a transitive dependency pulled in by a parent library may still be invoked inside that JAR
     status = 'POTENTIALLY_REACHABLE';
     confidence = 0.6;
+  } else if (derivedPrefixes.length > 0 && symbolRegexes.length === 0) {
+    // Uncataloged CVE with derived fallback prefixes only: cannot prove 0 usage safely
+    status = 'POTENTIALLY_REACHABLE';
+    confidence = 0.55;
   } else {
     status = 'UNREACHABLE';
     confidence = packageReferenceCount === 0 ? 0.92 : 0.88;
@@ -250,6 +319,7 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
     packageReferenceCount,
     symbolMatchCount,
     reflectionHitCount,
+    configRefCount,
     transitiveDependents,
     transitiveParents,
     evidence

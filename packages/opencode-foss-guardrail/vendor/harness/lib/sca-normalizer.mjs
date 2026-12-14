@@ -159,12 +159,18 @@ export function selectTargetVersion({
   };
 }
 
-export function classifyTrack(finding, reachability, { referenceDate, minEolMonths = 3, eolCatalog } = {}) {
+export function classifyTrack(
+  finding,
+  reachability,
+  { referenceDate, minEolMonths = 3, eolCatalog, preferMinorOverVex = false } = {}
+) {
   const pkgRefs = reachability?.packageReferenceCount ?? 0;
   const transitiveDeps = reachability?.transitiveDependents ?? 0;
+  const deadAllowed = reachability?.deadRemovalEligible !== false;
+  const vexAllowed = reachability?.vexEligible !== false;
 
-  // Track B: Dead dependency (0 references across repo and not required transitively)
-  if (reachability?.status === 'UNREACHABLE' && pkgRefs === 0 && transitiveDeps === 0) {
+  // Track B: Dead dependency (0 references across repo, 0 transitive dependents, and fail-closed dead-removal gate passed)
+  if (reachability?.status === 'UNREACHABLE' && pkgRefs === 0 && transitiveDeps === 0 && deadAllowed) {
     return {
       track: TRACKS.DEAD_DEPENDENCY_REMOVAL,
       tier: 1,
@@ -174,18 +180,7 @@ export function classifyTrack(finding, reachability, { referenceDate, minEolMont
     };
   }
 
-  // Track A: Installed/used package, but specific vulnerable symbol is provably unreachable -> OpenVEX
-  if (reachability?.status === 'UNREACHABLE' && pkgRefs > 0) {
-    return {
-      track: TRACKS.OPENVEX_NOT_AFFECTED,
-      tier: 0,
-      targetVersion: null,
-      rejectedImminentEol: [],
-      reason: 'Library is used, but vulnerable symbol has 0 reachable call sites and no reflection sink — emit OpenVEX not_affected.'
-    };
-  }
-
-  // Reachable or Potentially Reachable: apply SemVer minor-first + >= 3-month EOL filter
+  // Pre-evaluate EOL-safe target version so preferMinorOverVex can safely prefer Track C minor bump over OpenVEX
   const sel = selectTargetVersion({
     packageKey: finding.packageKey,
     installedVersion: finding.installedVersion || '0.0.0',
@@ -194,6 +189,30 @@ export function classifyTrack(finding, reachability, { referenceDate, minEolMont
     minEolMonths,
     eolCatalog
   });
+
+  // Track A: Installed/used package, but specific vulnerable symbol is provably unreachable -> OpenVEX
+  // Fail-closed: blocked if vexEligible === false (KEV/deserialization without runtime proof, dynamic/config risk)
+  // OR if preferMinorOverVex is set and a safe non-breaking Track C minor upgrade exists without runtime 0-load proof.
+  if (reachability?.status === 'UNREACHABLE' && pkgRefs > 0 && vexAllowed) {
+    const saferMinorPreferred =
+      preferMinorOverVex &&
+      sel.upgradeKind === 'SAME_MAJOR' &&
+      Boolean(sel.selectedVersion) &&
+      !reachability?.runtimeVerifiedZeroLoads;
+    if (!saferMinorPreferred) {
+      return {
+        track: TRACKS.OPENVEX_NOT_AFFECTED,
+        tier: 0,
+        targetVersion: null,
+        rejectedImminentEol: [],
+        reason:
+          reachability?.proofSummary ||
+          'Library is used, but vulnerable symbol has 0 reachable call sites and no reflection sink — emit OpenVEX not_affected.'
+      };
+    }
+  }
+
+  // Reachable, Potentially Reachable, or fail-closed from OpenVEX: apply SemVer minor-first + >= 3-month EOL filter
 
   if (sel.upgradeKind === 'SAME_MAJOR' && sel.selectedVersion) {
     return {

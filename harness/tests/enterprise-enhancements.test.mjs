@@ -204,7 +204,7 @@ test('Enhancement 4: Framework auto-config guard prevents false OpenVEX and nati
     spawnImpl: () => ({ error: new Error('ENOENT: jdeps not found') })
   });
   assert.equal(enhanced.status, 'POTENTIALLY_REACHABLE');
-  assert.equal(enhanced.enhancers[0].tool, 'framework-autoconfig-guard');
+  assert.equal(enhanced.enhancers[0].tool, 'layer3-framework-autoconfig-guard');
 
   // Mocked govulncheck confirming Go call-stack reachability
   const goEnhanced = enhanceReachability({

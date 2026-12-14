@@ -26,6 +26,7 @@ import {
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from "../../harness/lib/nexus-quarantine.mjs";
 import { lookupReliableCveFix } from "../../harness/lib/advisory-lookup.mjs";
 import { queryNexusAvailableVersions, reconcileFixWithNexus } from "../../harness/lib/nexus-registry.mjs";
+import { enhanceReachability } from "../../harness/lib/native-reachability.mjs";
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
@@ -266,6 +267,8 @@ export default Plugin.define({
             nexusMapPath: { type: "string" },
             nexusUrl: { type: "string" },
             allowLiveAdvisory: { type: "boolean" },
+            runtimeTracePath: { type: "string" },
+            preferMinorOverVex: { type: "boolean" },
             packageKey: { type: "string" },
             installedVersion: { type: "string" },
             ecosystem: { type: "string" },
@@ -382,6 +385,9 @@ export default Plugin.define({
             const nexusVersionMap = input.nexusMapPath
               ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.nexusMapPath), "utf8"))
               : {};
+            const runtimeTrace = input.runtimeTracePath
+              ? fs.readFileSync(path.resolve(workspaceDir, input.runtimeTracePath), "utf8")
+              : null;
             const res = await runParallelPortfolio({
               csvPath: path.resolve(workspaceDir, input.csvPath),
               repoMap,
@@ -395,6 +401,8 @@ export default Plugin.define({
               useWorktree: Boolean(input.useWorktree),
               enforceCooldown: Boolean(input.enforceCooldown),
               enableNativeReachability: Boolean(input.enableNativeReachability),
+              preferMinorOverVex: Boolean(input.preferMinorOverVex),
+              runtimeTrace,
               workRoot: input.workRoot ? path.resolve(workspaceDir, input.workRoot) : undefined,
               outDir: path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio"),
               concurrency: Number(input.concurrency || 4),
@@ -511,7 +519,7 @@ export default Plugin.define({
             };
           }
 
-          buildRepoMap(dir, { ecosystem: det.ecosystem });
+          const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem });
           const inv = await det.adapter.inventory(dir, { skipMavenExec: Boolean(input.skipMavenExec) });
           const existingState = loadState(dir);
           const filterRepoUrl = input.repoUrl || existingState?.repoUrl || null;
@@ -545,9 +553,25 @@ export default Plugin.define({
 
           const findings = normalizeScaInput(rawInput, { format, repoInventory: inv });
           const triaged = [];
+          const runtimeTrace = input.runtimeTracePath
+            ? fs.readFileSync(path.resolve(workspaceDir, input.runtimeTracePath), "utf8")
+            : null;
           for (const f of findings) {
-            const reach = await det.adapter.reachability(dir, f, { coConsumers: inv.coConsumers });
-            const route = classifyTrack(f, reach, { minEolMonths });
+            const baseReach = await det.adapter.reachability(dir, f, { coConsumers: inv.coConsumers });
+            const reach = enhanceReachability({
+              repoDir: dir,
+              repoMap,
+              ecosystem: det.ecosystem,
+              finding: f,
+              baseReachability: baseReach,
+              inventory: inv,
+              enableNativeTools: Boolean(input.enableNativeReachability),
+              runtimeTrace
+            });
+            const route = classifyTrack(f, reach, {
+              minEolMonths,
+              preferMinorOverVex: Boolean(input.preferMinorOverVex)
+            });
             const prevPhase = loadState(dir)?.cves?.[f.cveId]?.phase;
             registerCve(dir, {
               cveId: f.cveId,

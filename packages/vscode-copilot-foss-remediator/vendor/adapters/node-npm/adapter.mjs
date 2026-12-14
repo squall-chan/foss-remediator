@@ -9,7 +9,7 @@ function walkCode(dir, acc = []) {
     if (['node_modules', '.git', 'dist', 'build', '.foss-remediator', '.opencode', 'coverage'].includes(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) walkCode(full, acc);
-    else if (/\.(ts|tsx|js|jsx|mjs|cjs)$/.test(entry.name)) acc.push(full);
+    else if (/\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/.test(entry.name)) acc.push(full);
   }
   return acc;
 }
@@ -106,7 +106,20 @@ export async function inventory(repoDir) {
 
 export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
   const files = walkCode(repoDir);
-  const prefixes = finding.importPrefixes?.length ? finding.importPrefixes : [finding.packageKey];
+  const prefixes = (finding.importPrefixes?.length ? finding.importPrefixes : [finding.packageKey]).filter(Boolean);
+  if (prefixes.length === 0) {
+    return {
+      status: 'POTENTIALLY_REACHABLE',
+      confidence: 0.4,
+      packageReferenceCount: 0,
+      symbolMatchCount: 0,
+      reflectionHitCount: 0,
+      transitiveDependents: (coConsumers[finding.packageKey] || []).length,
+      transitiveParents: coConsumers[finding.packageKey] || [],
+      failClosedReason: 'No importPrefixes or packageKey available',
+      evidence: []
+    };
+  }
   const symRes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
   const refRes = (finding.reflectionSinks || []).map((s) => new RegExp(s));
   const evidence = [];
@@ -116,7 +129,7 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
 
   for (const f of files) {
     const rel = normalizeRelPath(path.relative(repoDir, f));
-    if (/(^|\/)(__tests__|tests?)\//i.test(rel) || /(test|spec)\.(ts|tsx|js|jsx|mjs)$/i.test(rel)) continue;
+    if (/(^|\/)(__tests__|tests?)\//i.test(rel) || /(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(rel)) continue;
     const rawText = fs.readFileSync(f, 'utf8');
     const rawLines = rawText.split(/\r?\n/);
     const codeLines = stripJsComments(rawText).split(/\r?\n/);
@@ -149,7 +162,9 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   const status =
     symbolMatchCount > 0
       ? 'REACHABLE'
-      : reflectionHitCount > 0 || (packageReferenceCount > 0 && symRes.length === 0)
+      : reflectionHitCount > 0 ||
+          (packageReferenceCount > 0 && symRes.length === 0) ||
+          (packageReferenceCount === 0 && transitiveParents.length > 0)
         ? 'POTENTIALLY_REACHABLE'
         : 'UNREACHABLE';
 

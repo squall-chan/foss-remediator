@@ -55,7 +55,8 @@ flowchart LR
 - **Parallel Portfolio Orchestration, Targeted Retry & Executive Trends:** Runs applications concurrently (`portfolio-run`), isolates failures via `<outDir>/app-results/*.json`, retries only failed apps (`portfolio-retry`), runs aggregation separately anytime (`portfolio-aggregate`), and outputs `EXECUTIVE_PORTFOLIO_SUMMARY.md` with criticality counts, multi-run burn-down trends (`portfolio-history.jsonl` + Mermaid chart), and shared cross-app CVEs.
 - **Enterprise Integrations (Sonatype IQ, Confluence SDLC, Nexus/Artifactory, KEV/EPSS, Quarantine & Pre-Flight — All Fault-Tolerant Offline):**
   - Auto-queries external reliable sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) and `sonatype_iq_report` CSV columns once per report, reconciling against **Sonatype Nexus, JFrog Artifactory, Maven XML, npm JSON, or PyPI Simple** mirrors with an optional **72h supply-chain release-age cooldown** — gracefully falling back offline whenever corporate firewalls restrict outbound access.
-  - Supports **direct and transitive dependency overrides** (`<dependencyManagement>`, npm/pnpm `overrides`, pip transitive constraints) plus **framework auto-configuration reachability safety** (Spring Boot, Flask, Express) and optional `govulncheck`/`jdeps` enhancers.
+  - **5-Layer Fail-Closed Reachability Engine (`native-reachability.mjs`):** Eliminates false `UNREACHABLE` verdicts via non-code asset scanning (Spring XML/YAML/properties/`META-INF/services`, Jinja2/HTML templates), cross-file `repo-map` wrapper/re-export propagation, universal dynamic-loading/deserialization & framework auto-configuration guards, optional `jdeps`/`govulncheck`/external-tool union, and **Layer 5 runtime telemetry verification** (`--runtime-trace` for JVM `-Xlog:class+load`, JVM agent, eBPF, `sys.modules`) + `--prefer-minor-over-vex` & KEV fail-closed gating.
+  - Supports **direct and transitive dependency overrides** (`<dependencyManagement>`, npm/pnpm `overrides`, pip transitive constraints).
   - Discovers `Agent.md` / `AGENTS.md` / `.github/copilot-instructions.md` and connects to internal **Confluence** (PAT, Basic auth, Confluence MCP, or offline cache) to align SDLC gates.
   - Detects internal **Nexus Firewall / JFrog Xray `403` Quarantined Baselines** (`record-quarantine`), unblocking Quick Wins safely under sealed tests (`GR-002`) while keeping `GR-007`/`GR-008` strictly enforced on Tracks D/E.
   - Archives immutable point-in-time executive reports (`<outDir>/runs/<runId>/EXECUTIVE_PORTFOLIO_SUMMARY.md`), exports ready-to-import **Jira/ServiceNow tickets** (`tickets-export.json`/`.csv`), supports `--verify-build` & `--use-worktree`, and provides a deterministic completion Stop-Hook (`check-completion`).
@@ -69,7 +70,7 @@ flowchart LR
 # 1. Build all 4 distribution packages from the single source of truth
 npm run build:packages
 
-# 2. Run all 71 automated unit, polyglot, guardrail, advisory/Nexus, KEV/EPSS, transitive, Sonatype IQ, Confluence, quarantine & E2E tests
+# 2. Run all 76 automated unit, polyglot, guardrail, fail-closed reachability, advisory/Nexus, KEV/EPSS, transitive, Sonatype IQ, Confluence, quarantine & E2E tests
 npm test
 
 # 3. Install globally once (choose your platform — ZERO files added to app repos)
@@ -147,7 +148,7 @@ foss-remediator/
 │   ├── mcp-server.mjs & copilot-hook.mjs # Zero-dep stdio MCP server & VS Code Copilot Pre/Post hooks
 │   ├── data/                             # Air-gapped CVE, EOL, and vulnerable-symbol catalogs (+ FOSS_CATALOG_DIR overlays)
 │   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, advisory-lookup, nexus-registry, native-reachability, sonatype-iq, sdlc-context, nexus-quarantine, markdown-lint, env-preflight)
-│   └── tests/                            # 71 automated Node unit, polyglot, guardrail & enterprise E2E tests
+│   └── tests/                            # 76 automated Node unit, polyglot, fail-closed reachability, guardrail & enterprise E2E tests
 ├── .opencode/                            # Source definitions for OpenCode v2 plugin, 6 agents, 10 commands, and skills
 ├── scripts/
 │   ├── build-packages.mjs                # Syncs single source of truth into packages/

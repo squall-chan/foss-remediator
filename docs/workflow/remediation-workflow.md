@@ -8,7 +8,8 @@ This guide walks developers, architects, QA leads, and AppSec reviewers step-by-
 
 ```mermaid
 flowchart TD
-    P0["Phase 0: CI CSV / SCA Intake<br/>/foss-batch report.csv<br/>Group CVEs by repo, isolate branch"] --> P1
+    PREP["Phase 0A: Restricted Environment Preparation<br/>/foss-preflight (cli.mjs preflight)<br/>Verify runtime, proxy/CA, warm caches & baseline test"] --> P0
+    P0["Phase 0B: CI CSV / SCA Intake<br/>/foss-batch report.csv<br/>Group CVEs by repo, isolate branch"] --> P1
     P1["Phase 1: Source Map, Reachability & 5-Track Triage<br/>/foss-triage (repo-map <=1,500 tokens)<br/>SemVer Minor-First + >=3m EOL (GR-009)"]
 
     P1 -->|"Track A: Unreachable"| TA["OpenVEX v0.2.0 not_affected<br/>(0 code edits)"]
@@ -32,7 +33,21 @@ flowchart TD
 
 ## 2. Step-by-Step User Playbook
 
-### Phase 0 — Portfolio CSV Intake (Optional for Multi-Repo Batches)
+### Phase 0A — Restricted Environment Preparation & Pre-Flight Check
+Before launching remediation in a restricted or corporate workstation environment, ensure your application runtime is installed and libraries can be fetched via permitted internet, corporate proxy, or internal Nexus/Artifactory mirrors:
+
+- **In OpenCode / VS Code Copilot:** `/foss-preflight` (calls `foss_audit` `action: "preflight"`)
+- **Standalone Skill CLI:**
+  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs preflight --target /path/to/target-repo
+  ```
+- **Checklist Before Phase 1:**
+  1. Confirm the detected runtime (`java`/`JAVA_HOME`, `node`/`npm`, `python`/`.venv`, `go`, `cargo`, `dotnet`) shows **`PASS`** in `.foss-remediator/ENV_PREPARATION_GUIDE.md`.
+  2. Configure corporate TLS Root CA certificates (`NODE_EXTRA_CA_CERTS`, `PIP_CERT`, `SSL_CERT_FILE`, or JDK `cacerts`) and internal mirrors (`~/.m2/settings.xml`, `.npmrc`, `pip.conf`) if operating behind a corporate proxy.
+  3. Pre-warm baseline dependencies and verify the untouched repo passes its existing smoke tests (`mvnw dependency:go-offline test`, `npm install && npm test`, or `python -m venv .venv && pip install -r requirements.txt && pytest`).
+  4. See [docs/INSTALLATION.md — Environment Preparation Phase](../INSTALLATION.md#environment-preparation-phase-restricted-workstations--corporate-sandboxes) for full copy-paste commands.
+
+### Phase 0B — Portfolio CSV Intake (Optional for Multi-Repo Batches)
 Prepare your CI SAST/SCA CSV export with at least `github_url, cve_id` (plus optional `severity`, `component`, `fixed_versions`):
 
 ```csv

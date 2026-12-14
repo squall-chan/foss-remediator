@@ -7,6 +7,7 @@ import {
   renderArchitecturalImpactMarkdown,
   renderTestConfidenceMarkdown
 } from './architectural-narrative.mjs';
+import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 
 function readJsonIfExists(filePath) {
   if (!fs.existsSync(filePath)) return null;
@@ -115,7 +116,7 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
   ].join('\n');
 
   const summaryMdPath = path.join(outDir, 'SUMMARY.md');
-  fs.writeFileSync(summaryMdPath, summaryMd, 'utf8');
+  fs.writeFileSync(summaryMdPath, normalizeMarkdown(summaryMd), 'utf8');
 
   const callPathBullets = architecturalImpact?.callPaths?.length
     ? architecturalImpact.callPaths.map(
@@ -152,7 +153,7 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
   ].join('\n');
 
   const prDescriptionPath = path.join(outDir, 'PR_DESCRIPTION.md');
-  fs.writeFileSync(prDescriptionPath, prMd, 'utf8');
+  fs.writeFileSync(prDescriptionPath, normalizeMarkdown(prMd), 'utf8');
 
   return { bundleJsonPath, summaryMdPath, prDescriptionPath };
 }
@@ -170,14 +171,20 @@ export function writeSessionSummary(repoDir, cveResults) {
     '',
     '| CVE | Package | Track | Status | Target | Notes |',
     '| :--- | :--- | :--- | :--- | :--- | :--- |',
-    ...cveResults.map(
-      (r) =>
-        `| ${r.cveId} | \`${r.packageKey || '-'}\` | \`${r.track || '-'}\` | **${r.status}** | \`${r.targetVersion || '-'}\` | ${r.note || '-'} |`
+    ...cveResults.map((r) =>
+      mdTableRow([
+        r.cveId,
+        `\`${r.packageKey || '-'}\``,
+        `\`${r.track || '-'}\``,
+        `**${r.status}**`,
+        `\`${r.targetVersion || '-'}\``,
+        r.note || '-'
+      ])
     ),
     ''
   ].join('\n');
 
-  fs.writeFileSync(summaryPath, md, 'utf8');
+  fs.writeFileSync(summaryPath, normalizeMarkdown(md), 'utf8');
   return summaryPath;
 }
 
@@ -237,7 +244,16 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
           : 'Review minimal diff & approve PR';
 
     overviewRows.push(
-      `| \`${cve.cveId}\` | \`${cve.packageKey || '-'}\` | \`${cve.installedVersion || '-'} -> ${cve.targetVersion || 'N/A'}\` | \`${cve.track || '-'}\` | ${riskCell} | **${cve.phase || '-'}** | ${confCell} | ${humanAction} |`
+      mdTableRow([
+        `\`${cve.cveId}\``,
+        `\`${cve.packageKey || '-'}\``,
+        `\`${cve.installedVersion || '-'} -> ${cve.targetVersion || 'N/A'}\``,
+        `\`${cve.track || '-'}\``,
+        riskCell,
+        `**${cve.phase || '-'}**`,
+        confCell,
+        humanAction
+      ])
     );
 
     const narrative = testPlan
@@ -247,7 +263,7 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
     detailSections.push(
       [
         `---`,
-        `## ${cve.cveId} — \`${cve.packageKey || 'unknown'}\` (\`${cve.installedVersion || '?'} -> ${cve.targetVersion || 'NO_UPSTREAM_FIX'}\`)`,
+        `### ${cve.cveId} — \`${cve.packageKey || 'unknown'}\` (\`${cve.installedVersion || '?'} -> ${cve.targetVersion || 'NO_UPSTREAM_FIX'}\`)`,
         '',
         `- **Remediation Track:** \`${cve.track}\` | **Current Phase:** **${cve.phase}** | **Reachability:** \`${cve.reachability || impact?.reachabilityStatus || 'N/A'}\``,
         ...(generatedTests.length > 0
@@ -255,11 +271,11 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
           : []),
         ...(bundle?.summary ? [`- **Disposition Summary:** ${bundle.summary}`] : []),
         '',
-        ...(impact ? renderArchitecturalImpactMarkdown(impact) : []),
-        ...(narrative ? renderTestConfidenceMarkdown(narrative) : []),
+        ...(impact ? renderArchitecturalImpactMarkdown(impact, { headingOffset: 2 }) : []),
+        ...(narrative ? renderTestConfidenceMarkdown(narrative, { headingOffset: 2 }) : []),
         ...(remPlan
           ? [
-              '### Track E Recommended Option (Awaiting Human Sign-Off — GR-008)',
+              '#### Track E Recommended Option (Awaiting Human Sign-Off — GR-008)',
               `- **Recommended:** **${remPlan.options?.[0]?.title || remPlan.recommendedOptionId}**`,
               `- **Action:** ${remPlan.options?.[0]?.description || ''}`,
               `- **Full 5-Option Proposal:** \`.foss-remediator/evidence/${cve.cveId}/REMEDIATION_PLAN_PROPOSAL.md\``,
@@ -309,6 +325,6 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
   ].join('\n');
 
   const reportPath = path.join(evidenceRoot, 'HUMAN_REVIEW_REPORT.md');
-  fs.writeFileSync(reportPath, reportMd, 'utf8');
+  fs.writeFileSync(reportPath, normalizeMarkdown(reportMd), 'utf8');
   return { reportPath, cveCount: cveEntries.length, auditEvents: auditLines.length, guardrailBlocks: blockedEvents.length };
 }

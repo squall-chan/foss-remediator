@@ -9,6 +9,7 @@ import {
   renderArchitecturalImpactMarkdown,
   renderTestConfidenceMarkdown
 } from './architectural-narrative.mjs';
+import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 
 export const TEST_DIMENSIONS = Object.freeze({
   BOUNDARY_HAPPY_PATH: 'BOUNDARY_HAPPY_PATH',
@@ -243,8 +244,8 @@ export function generateTestPlan({
     '## Confidence Test Matrix',
     '| ID | Priority | Dimension | Target | Objective | Verification Oracle |',
     '| :--- | :---: | :--- | :--- | :--- | :--- |',
-    ...testCases.map(
-      (tc) => `| \`${tc.id}\` | **${tc.priority}** | \`${tc.dimension}\` | \`${tc.target}\` | ${tc.objective} | ${tc.verificationOracle} |`
+    ...testCases.map((tc) =>
+      mdTableRow([`\`${tc.id}\``, `**${tc.priority}**`, `\`${tc.dimension}\``, `\`${tc.target}\``, tc.objective, tc.verificationOracle])
     ),
     '',
     '## Recommended Execution Sequence',
@@ -255,7 +256,7 @@ export function generateTestPlan({
     ''
   ].join('\n');
 
-  fs.writeFileSync(planMdPath, md, 'utf8');
+  fs.writeFileSync(planMdPath, normalizeMarkdown(md), 'utf8');
   return plan;
 }
 

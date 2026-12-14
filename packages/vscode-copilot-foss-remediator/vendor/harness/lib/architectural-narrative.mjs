@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { TRACKS } from './state-machine.mjs';
+import { mdTableRow, shiftHeadings } from './markdown-lint.mjs';
 
 function shortName(relPath) {
   return path.basename(String(relPath || 'unknown'));
@@ -522,9 +523,9 @@ export function buildTestConfidenceNarrative({ plan, architecturalImpact, confid
   };
 }
 
-export function renderArchitecturalImpactMarkdown(impact) {
+export function renderArchitecturalImpactMarkdown(impact, { headingOffset = 0 } = {}) {
   if (!impact) return [];
-  return [
+  const lines = [
     '## Architectural Blast Radius & Why',
     `- **Reachability Status:** \`${impact.reachabilityStatus}\``,
     `- **Structural Blast Score:** **${impact.structuralBlastScore}** → Risk Tier: **${impact.riskTier}** *(Formula: \`4×DirectCallers + 1×TransitiveCallers + 2×Endpoints + 2×CoConsumers + SinkBase\`)*`,
@@ -555,17 +556,18 @@ export function renderArchitecturalImpactMarkdown(impact) {
     '### Failure Mode & Effect Analysis (FMEA)',
     '| Failure Mode | Affected Path | Severity | Why It Can Happen | Safeguard / Verification Oracle |',
     '| :--- | :--- | :--- | :--- | :--- |',
-    ...impact.fmea.map(
-      (r) => `| **${r.failureMode}** | \`${r.affectedPath}\` | ${r.severity} | ${r.whyItHappens} | ${r.safeguard} |`
+    ...impact.fmea.map((r) =>
+      mdTableRow([`**${r.failureMode}**`, `\`${r.affectedPath}\``, r.severity, r.whyItHappens, r.safeguard])
     ),
     ''
   ];
+  return shiftHeadings(lines, headingOffset);
 }
 
-export function renderTestConfidenceMarkdown(narrative) {
+export function renderTestConfidenceMarkdown(narrative, { headingOffset = 0 } = {}) {
   if (!narrative) return [];
   const f = narrative.confidenceFormula;
-  return [
+  const lines = [
     '## Engineering & Testing Principles (Industry Grounding)',
     ...narrative.principles.map(
       (p, i) => `${i + 1}. **${p.name}** *(${p.reference})*\n   - **Why Applied Here:** ${p.whyApplied}`
@@ -582,8 +584,8 @@ export function renderTestConfidenceMarkdown(narrative) {
     '',
     '| Dimension | Status | What It Proves | How It Is Satisfied |',
     '| :--- | :---: | :--- | :--- |',
-    ...(narrative.dimensionBreakdown || []).map(
-      (d) => `| \`${d.dimension}\` (${d.label}) | **${d.status}** | ${d.proves} | ${d.howSatisfied} |`
+    ...(narrative.dimensionBreakdown || []).map((d) =>
+      mdTableRow([`\`${d.dimension}\` (${d.label})`, `**${d.status}**`, d.proves, d.howSatisfied])
     ),
     '',
     '## Why These Test Cases Provide Sufficient Confidence',
@@ -592,9 +594,8 @@ export function renderTestConfidenceMarkdown(narrative) {
     '### Traceability Matrix (Code Path → Principle → Test Case → Oracle)',
     '| Test ID | Affected Target / Path | Testing Principle | Dimension | Verification Oracle |',
     '| :--- | :--- | :--- | :--- | :--- |',
-    ...narrative.traceability.map(
-      (row) =>
-        `| \`${row.testId}\` | \`${row.targetPath}\` | ${row.principle} | \`${row.dimension}\` | ${row.oracle} |`
+    ...narrative.traceability.map((row) =>
+      mdTableRow([`\`${row.testId}\``, `\`${row.targetPath}\``, row.principle, `\`${row.dimension}\``, row.oracle])
     ),
     '',
     '## Residual Blind Spots & Recommended Pre-Production Gates',
@@ -602,4 +603,5 @@ export function renderTestConfidenceMarkdown(narrative) {
     ...narrative.residualBlindSpots.map((b) => `- ${b}`),
     ''
   ];
+  return shiftHeadings(lines, headingOffset);
 }

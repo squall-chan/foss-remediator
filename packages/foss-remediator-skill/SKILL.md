@@ -19,9 +19,15 @@ This skill packages the **polyglot FOSS remediation workflow and zero-dependency
 
 ## Standard 6-Phase Remediation Workflow
 
-Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill directory) or via pinned OpenCode v2 tools (`foss_*`) when `@hkbank/opencode-foss-guardrail` is installed:
+Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill directory) or via pinned OpenCode v2 / MCP tools (`foss_*`):
 
-1. **Phase 0 — Portfolio CSV Intake (Optional for multi-repo batches):**
+0. **Phase 0A — Restricted Environment Preparation & Pre-Flight Check (Run First):**
+   ```bash
+   node <skill-dir>/scripts/cli.mjs preflight --target <repoDir>
+   ```
+   Verifies the target application runtime, local dependency cache, and corporate proxy/mirror readiness, emitting `.foss-remediator/ENV_PREPARATION_GUIDE.md`. If any runtime or dependency cache is missing in a restricted environment, guide the user to install the runtime, configure proxy/CA/mirror settings, and pre-warm baseline dependencies before starting Phase 1.
+
+1. **Phase 0B — Portfolio CSV Intake (Optional for multi-repo batches):**
    ```bash
    node <skill-dir>/scripts/cli.mjs batch-intake --csv <ci-scan-report.csv> [--repo-map <map.json>]
    ```

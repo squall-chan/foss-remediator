@@ -13,6 +13,7 @@ import { createCheckpoint, measureBlastRadius, rollbackCheckpoint } from './blas
 import { writeEvidenceBundle, writeHumanReviewReport, writeSessionSummary } from './evidence-bundler.mjs';
 import { computeArchitecturalImpact } from './architectural-narrative.mjs';
 import { evaluateTestConfidence, generateTestPlan, scaffoldTestCases } from './test-generator.mjs';
+import { runEnvPreflight } from './env-preflight.mjs';
 import {
   PHASES,
   TRACKS,
@@ -140,7 +141,7 @@ export const FOSS_TOOL_SCHEMAS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['checkpoint', 'rollback', 'blast-radius', 'bundle-evidence', 'session-summary', 'human-review-report']
+          enum: ['preflight', 'checkpoint', 'rollback', 'blast-radius', 'bundle-evidence', 'session-summary', 'human-review-report']
         },
         targetDir: { type: 'string' },
         cveId: { type: 'string' },
@@ -395,6 +396,9 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
   if (name === 'foss_audit') {
     const dir = resolveDir(input.targetDir);
     const state = loadState(dir);
+    if (input.action === 'preflight') {
+      return runEnvPreflight(dir, { writeGuide: true });
+    }
     if (input.action === 'checkpoint') {
       if (!input.cveId) throw new Error('cveId is required');
       const cp = createCheckpoint(dir, String(input.cveId).toUpperCase());

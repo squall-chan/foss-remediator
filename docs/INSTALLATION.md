@@ -11,8 +11,61 @@ The FOSS Remediator is packaged as a **2-part global distribution** so you insta
 
 - **Node.js `>= 20.0.0`** (the core harness has **zero runtime npm dependencies**)
 - **Git `>= 2.30`**
-- **OpenCode v2.5+** (`@opencode/cli@2.5.1` or later) for Mode A (OpenCode with deterministic guardrails)
+- **OpenCode v2.5+** (`@opencode/cli@2.5.1` or later) for Mode A, **OpenCode v1.19.x** for Mode B, or **VS Code GitHub Copilot** for Mode C
 - **Target project's native build/test toolchain** (e.g., JDK 17 + Maven/Gradle, Node/npm, Python/venv/pytest, Go, Cargo, .NET SDK)
+
+---
+
+## Environment Preparation Phase (Restricted Workstations & Corporate Sandboxes)
+
+In restricted corporate or banking environments (e.g., locked-down developer VMs, sandboxed AI agent terminals, corporate TLS proxies, or internal Nexus/Artifactory mirrors), the **user** should complete **Environment Preparation** before invoking the remediation agent—especially where the user can install application runtimes and pull libraries via permitted internet or corporate mirrors, while the AI agent runs with restricted permissions:
+
+### Step 0.1 — Install Application Runtimes & Verify `PATH`
+Install the required runtime for each target repository (via your corporate software catalog or approved internet distribution) and confirm it resolves cleanly on `PATH`:
+- **Java (Maven / Gradle):** JDK 17+ with `JAVA_HOME` configured (`java -version`).
+- **Node / React / TypeScript:** Node.js `>= 20` and `npm` (`node -v && npm -v`).
+- **Python (Flask / FastAPI / Django):** Python `>= 3.10` with `venv` (`python --version`).
+- **Go / Rust / .NET:** `go version`, `cargo --version`, or `dotnet --version`.
+
+### Step 0.2 — Configure Corporate TLS Proxy, Root CA & Package Mirrors (If Applicable)
+If outbound traffic goes through a corporate proxy or internal Nexus/Artifactory mirror, configure TLS trust and registry URLs **before** downloading libraries:
+
+| Ecosystem | Corporate CA / Proxy Env Vars | Registry / Mirror Config |
+| :--- | :--- | :--- |
+| **Java (Maven)** | Import corporate Root CA into JDK `cacerts` (or `-Djavax.net.ssl.trustStore=...`) | `~/.m2/settings.xml` (`<mirrors>`, `<proxies>`) |
+| **Node / React (npm)** | `NODE_EXTRA_CA_CERTS=/path/to/corp-ca.pem`, `HTTPS_PROXY` | `.npmrc` (`registry=https://nexus.internal/repository/npm-group/`) |
+| **Python (pip)** | `PIP_CERT=/path/to/corp-ca.pem`, `REQUESTS_CA_BUNDLE=...`, `HTTPS_PROXY` | `pip.conf` / `pip.ini` (`index-url = https://nexus.internal/repository/pypi/simple`) |
+| **Go / .NET** | `SSL_CERT_FILE=/path/to/corp-ca.pem` | `GOPROXY=https://nexus.internal/repository/go-group/`, `NuGet.Config` |
+
+### Step 0.3 — Pre-Install Libraries & Warm Local Caches (Confirm Green Baseline)
+While your user shell has permitted internet or corporate mirror access, install baseline dependencies and verify the untouched repository passes its existing tests:
+
+```bash
+# Java (Maven) — warm ~/.m2 cache and verify baseline build
+./mvnw -B dependency:go-offline test          # Windows: .\mvnw.cmd -B dependency:go-offline test
+
+# React / Node (npm) — install node_modules and verify baseline tests & build
+npm install --no-audit --no-fund && npm test
+
+# Python (Flask / pip) — create isolated .venv, install requirements, verify baseline pytest
+python -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt   # Windows: .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+./.venv/bin/python -m pytest -q                         # Windows: .\.venv\Scripts\python.exe -m pytest -q
+```
+
+> **Tip for Sandboxed Agent Runs:** When the agent upgrades a vulnerable library during Phase 3 (Tracks C/D), the package manager will fetch the target version from the internet or your configured corporate mirror (`npm install`, `pip install <pkg>==<ver>`, or `mvnw`). Ensure your user shell / agent execution policy allows package fetches from your approved registry (or pre-cache approved upgrade versions in your local `~/.m2`, npm cache, or Python `wheelhouse/`).
+
+### Step 0.4 — Run the Automated Pre-Flight Check (`preflight`)
+Before starting Phase 1, run the deterministic pre-flight check against your target repository:
+
+```bash
+# Standalone CLI (from repo or installed skill)
+node harness/cli.mjs preflight --target /path/to/target-repo
+
+# Or inside OpenCode / VS Code Copilot
+/foss-preflight
+```
+This inspects runtimes, lockfiles, local dependency caches, and `FOSS_CATALOG_DIR`, and writes a tailored **`.foss-remediator/ENV_PREPARATION_GUIDE.md`** confirming whether the environment is **`READY`** or listing the exact setup commands needed.
 
 ---
 

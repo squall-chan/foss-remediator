@@ -14,6 +14,7 @@ import { captureGoldenMaster, diffGoldenMaster } from "../../harness/lib/golden-
 import { createCheckpoint, measureBlastRadius, rollbackCheckpoint } from "../../harness/lib/blast-radius.mjs";
 import { writeEvidenceBundle, writeHumanReviewReport, writeSessionSummary } from "../../harness/lib/evidence-bundler.mjs";
 import { computeArchitecturalImpact } from "../../harness/lib/architectural-narrative.mjs";
+import { runEnvPreflight } from "../../harness/lib/env-preflight.mjs";
 import {
   evaluateTestConfidence,
   generateTestPlan,
@@ -487,7 +488,7 @@ export default Plugin.define({
           properties: {
             action: {
               type: "string",
-              enum: ["checkpoint", "rollback", "blast-radius", "bundle-evidence", "session-summary", "human-review-report"]
+              enum: ["preflight", "checkpoint", "rollback", "blast-radius", "bundle-evidence", "session-summary", "human-review-report"]
             },
             targetDir: { type: "string" },
             cveId: { type: "string" },
@@ -499,6 +500,9 @@ export default Plugin.define({
         async execute(input: any) {
           const dir = path.resolve(workspaceDir, input.targetDir);
           const state = loadState(dir);
+          if (input.action === "preflight") {
+            return { content: JSON.stringify(await runEnvPreflight(dir, { writeGuide: true }), null, 2) };
+          }
           if (input.action === "checkpoint") {
             if (!input.cveId) throw new Error("cveId is required");
             const cp = createCheckpoint(dir, String(input.cveId).toUpperCase());

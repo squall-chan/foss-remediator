@@ -12,6 +12,7 @@ import { diffGoldenMaster } from './lib/golden-master.mjs';
 import { writeEvidenceBundle, writeHumanReviewReport } from './lib/evidence-bundler.mjs';
 import { computeArchitecturalImpact } from './lib/architectural-narrative.mjs';
 import { measureBlastRadius } from './lib/blast-radius.mjs';
+import { runEnvPreflight } from './lib/env-preflight.mjs';
 import {
   evaluateTestConfidence,
   generateTestPlan,
@@ -58,6 +59,7 @@ async function main() {
     console.log(`FOSS Remediator Polyglot CLI
 
 Usage:
+  node harness/cli.mjs preflight --target <repoDir>
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
   node harness/cli.mjs repo-map --target <repoDir> [--cve <CVE-ID>] [--max-tokens 1500]
   node harness/cli.mjs triage --target <repoDir> [--sca <sca-report.json>] [--csv <report.csv>] [--repo-url <url>] [--min-eol-months 3]
@@ -73,6 +75,13 @@ Usage:
   node harness/cli.mjs diff-golden --baseline <base.json> --candidate <cand.json>
   node harness/cli.mjs status --target <repoDir>
 `);
+    return;
+  }
+
+  if (cmd === 'preflight') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    const res = await runEnvPreflight(target, { writeGuide: !opts['no-write'] });
+    printJson(res);
     return;
   }
 

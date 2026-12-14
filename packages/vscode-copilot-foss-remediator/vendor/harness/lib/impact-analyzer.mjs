@@ -6,6 +6,7 @@ import {
   computeArchitecturalImpact,
   renderArchitecturalImpactMarkdown
 } from './architectural-narrative.mjs';
+import { normalizeMarkdown } from './markdown-lint.mjs';
 
 function evidenceDir(repoDir, cveId) {
   const dir = path.join(getStateDir(repoDir), 'evidence', cveId);
@@ -134,7 +135,7 @@ export function analyzeMajorUpgradeImpact({
     ''
   ].join('\n');
 
-  fs.writeFileSync(markdownPath, md, 'utf8');
+  fs.writeFileSync(markdownPath, normalizeMarkdown(md), 'utf8');
 
   return {
     cveId: finding.cveId,
@@ -289,7 +290,7 @@ export function generateNoFixProposal({
     ''
   ].join('\n');
 
-  fs.writeFileSync(markdownPath, md, 'utf8');
+  fs.writeFileSync(markdownPath, normalizeMarkdown(md), 'utf8');
 
   return {
     recommendedOption: options[0],

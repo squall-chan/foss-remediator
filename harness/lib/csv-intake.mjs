@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 
 const HEADER_ALIASES = {
   repoUrl: ['github_url', 'repo_url', 'repository_url', 'repository', 'repo', 'url', 'git_url'],
@@ -225,15 +226,21 @@ export function writePortfolioReport(outDir, records) {
     '',
     '| Repository | CVE | Track | Status | Installed -> Target | Artifact |',
     '| :--- | :--- | :--- | :--- | :--- | :--- |',
-    ...records.map(
-      (r) =>
-        `| ${r.repoUrl} | ${r.cveId} | ${r.track || '-'} | **${r.status}** | ${r.installedVersion || '-'} -> ${r.targetVersion || '-'} | ${r.vexPath || r.proposalPath || r.evidencePath || '-'} |`
+    ...records.map((r) =>
+      mdTableRow([
+        r.repoUrl,
+        r.cveId,
+        r.track || '-',
+        `**${r.status}**`,
+        `${r.installedVersion || '-'} -> ${r.targetVersion || '-'}`,
+        r.vexPath || r.proposalPath || r.evidencePath || '-'
+      ])
     ),
     ''
   ].join('\n');
 
   const summaryPath = path.join(outDir, 'PORTFOLIO_SUMMARY.md');
-  fs.writeFileSync(summaryPath, md, 'utf8');
+  fs.writeFileSync(summaryPath, normalizeMarkdown(md), 'utf8');
 
   return { csvPath, summaryPath };
 }

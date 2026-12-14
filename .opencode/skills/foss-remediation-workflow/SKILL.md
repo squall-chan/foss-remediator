@@ -7,8 +7,12 @@ description: Master polyglot minimal-impact FOSS vulnerability remediation workf
 
 ## Governing Principles
 1. **Minimal Impact Only — Never Big-Bang Refactor:** Do NOT refactor naive-MVC controllers, services, or models into Hexagonal/DDD inside a security remediation change set. Keep non-test edits strictly within the per-CVE blast-radius budget (`maxNonTestFiles <= 5`, `maxNetLines <= 150`).
-2. **Source-Map First (No Context Bloat):** Always call `foss_repo_map` (`build` -> `slice`) BEFORE reading source files. Only read exact line ranges returned in the dependency slice (`<= 1,500` tokens).
-3. **SemVer Minor-First + Minimum 3+ Month EOL Horizon:**
+2. **Parallel External Reliable Search → Multi-Nexus Triage → Adaptive Parallelism:**
+   - First query reliable external CVE fix sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**, plus **Sonatype IQ** with dynamic internal URLs and 10s automatic external failover) **in parallel** for efficiency.
+   - Triage fixes concurrently against **all available Nexus / Artifactory registries** (supporting multiple internal registries via `--nexus-urls` / `NEXUS_URLS`, conservatively honoring any quarantine).
+   - Across portfolios, **run all apps in full parallel when no Parent BOM dependencies exist**, and switch to **Adaptive DAG Waves** when Parent BOM / shared library dependencies exist (Wave 0 Parents + independent apps → Wave 1+ consumers). Inside a Java repo, always process `<parent>` / imported BOMs in Pass 1 before child CVEs.
+3. **Source-Map First & 5-Layer Fail-Closed Reachability (No Context Bloat):** Always call `foss_repo_map` (`build` -> `slice`) BEFORE reading source files (`<= 1,500` tokens), and rely on 5-layer fail-closed reachability (non-code assets, cross-file call graph, dynamic/framework guards, native tools, runtime telemetry) so false `UNREACHABLE` verdicts never expose production.
+4. **SemVer Minor-First + Minimum 3+ Month EOL Horizon:**
    - Reject any candidate target version whose OSS End-of-Life (`eolDate`) is `< 90` days away (Guardrail `GR-009`).
    - Always prefer the latest EOL-safe **minor/patch** version within the same major line first (**Track C**).
    - If a **major version jump** is required (**Track D**), perform a mandatory coverage & breaking-API impact deep-dive and seal supplemented test cases before editing the manifest (`GR-007`).

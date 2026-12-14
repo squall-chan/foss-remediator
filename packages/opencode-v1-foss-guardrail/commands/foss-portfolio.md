@@ -3,10 +3,11 @@ description: Run divide-and-conquer parallel application-level FOSS remediation 
 agent: foss-orchestrator
 ---
 
-Run adaptive DAG wave portfolio remediation on `$ARGUMENTS`:
-1. **Never blindly fan out parallel subagents** when shared corporate Parent POMs, imported BOMs, or internal libraries may exist in the same CSV. First inspect the dependency wave DAG (`cli.mjs portfolio-plan --csv <path> --repo-map <map>`) or call `foss_sca` with `action: "portfolio-run"` (passing `csvPath`, optional `repoMapPath`, `outDir`, and `concurrency`, default `4`), which runs the **Adaptive DAG Wave Scheduler** automatically:
-   - **Wave 0** runs upstream Parent POM / BOM repos **and** unrelated independent apps (React, Python, standalone Java) concurrently at full parallelism.
-   - **Wave 1+** runs downstream consumer apps strictly after their upstream wave completes, propagating Wave `k` outcomes (`UPGRADED` planned version vs. `BLOCKED_MAJOR`/`BLOCKED_NO_FIX`/`FAILED`) and adapting live concurrency via the AIMD governor.
+Run portfolio remediation on `$ARGUMENTS` following the **Parallel External Intel → Multi-Nexus Triage → Adaptive Parallelism** principle:
+1. First inspect the dependency graph (`cli.mjs portfolio-plan --csv <path> --repo-map <map>`) or call `foss_sca` with `action: "portfolio-run"` (passing `csvPath`, optional `repoMapPath`, `nexusUrls`, `outDir`, and `concurrency`, default `4`):
+   - **Parallel External Search & Multi-Nexus Triage:** Queries OSV.dev / NVD / CISA KEV / FIRST EPSS in parallel (deduplicated across apps) and triages concurrently against all available internal/multiple Nexus registries (`--nexus-urls` / `NEXUS_URLS`).
+   - **No Parent BOM Dependencies (`PARALLEL_SINGLE_WAVE`):** Runs **all applications in full parallel** immediately in Wave 0.
+   - **Parent BOM Dependencies Present (`ADAPTIVE_DAG_WAVES`):** **Wave 0** runs upstream Parent POM / BOM repos **and** unrelated independent apps concurrently; **Wave 1+** runs downstream consumers strictly after their upstream wave completes with live outcome propagation and AIMD concurrency control.
 2. Within each isolated workspace, the harness runs Two-Pass Parent/BOM-first remediation:
    - Applies safe **Quick Wins** upfront (Parent/BOM same-major bumps + child subsumption, Track B unused dependency removals, Track C minor/patch upgrades with >= 3-month EOL, Track A OpenVEX attestations).
    - Performs **Scrutiny** deep-dives (Track D major-upgrade impact + 6-dimension confidence test plans, compatibility-blocked child pins bundled with parents, Track E 5-option proposals paused by `GR-008`, corporate parent Platform escalations).

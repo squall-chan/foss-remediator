@@ -15,8 +15,8 @@ import { enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
 import { loadIntelBundle } from './intel-prefetch.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
-import { lookupReliableCveFix } from './advisory-lookup.mjs';
-import { queryNexusAvailableVersions, reconcileFixWithNexus } from './nexus-registry.mjs';
+import { lookupReliableCveFix, lookupReliableCveFixesBatch } from './advisory-lookup.mjs';
+import { queryNexusAvailableVersions, queryNexusAvailableVersionsBatch, reconcileFixWithNexus } from './nexus-registry.mjs';
 import { enhanceReachability } from './native-reachability.mjs';
 import {
   evaluateChildSubsumption,
@@ -116,8 +116,11 @@ export async function defaultAppWorker({
   allowLiveAdvisory = false,
   advisoryFetchImpl = undefined,
   nexusUrl = null,
+  nexusUrls = null,
   nexusVersionMap = {},
   nexusFetchImpl = undefined,
+  sharedAdvisoryCache = null,
+  sharedNexusCache = null,
   enforceCooldown = false,
   enableNativeReachability = false,
   preferMinorOverVex = false,
@@ -238,42 +241,74 @@ export async function defaultAppWorker({
   const rowByCve = new Map(effectiveRows.map((r) => [r.cveId, r]));
   const cveRecords = [];
 
-  // Step 1: Query external reliable CVE sources + best-effort internal Nexus available versions,
-  // then classify tracks in strict Quick-Wins-first -> Major -> No-Fix order. Never stop midway!
-  const advisoryCache = new Map();
-  const nexusCache = new Map();
+  // Step 1A: Parallel external reliable CVE fix search (OSV.dev + NVD + CISA KEV + FIRST EPSS)
+  // Deduplicates across the app (and shared portfolio cache) for maximum efficiency!
+  const advisoryCache = sharedAdvisoryCache || new Map();
+  const nexusCache = sharedNexusCache || new Map();
+  const { resultsByKey: advisoryResults } = await lookupReliableCveFixesBatch(findings, {
+    concurrency: 6,
+    ecosystem: det.ecosystem,
+    overlayDir: getStateDir(repoDir),
+    advisoryMap,
+    kevFile: kevFile || process.env.FOSS_KEV_FILE || null,
+    cacheDir: advisoryCacheDir || process.env.FOSS_ADVISORY_CACHE_DIR,
+    baseDir: iqBaseDir,
+    allowNetwork: effectiveAllowLiveAdvisory,
+    ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {}),
+    cache: advisoryCache
+  });
+
+  // Backfill any missing packageKey/installedVersion from parallel advisory results BEFORE querying Nexus
+  for (const finding of findings) {
+    const advKey = `${finding.cveId}::${finding.packageKey || ''}::${det.ecosystem || ''}`;
+    const adv = advisoryResults.get(advKey) || advisoryResults.get(finding.cveId);
+    if (adv) {
+      if (!finding.packageKey && adv.packageKey) {
+        finding.packageKey = adv.packageKey;
+        const matchedComp = (inv.components || []).find((c) => {
+          const key = c.group ? `${c.group}:${c.name}` : c.name;
+          return key.toLowerCase() === String(finding.packageKey).toLowerCase();
+        });
+        if (matchedComp && !finding.installedVersion) {
+          finding.installedVersion = matchedComp.version;
+        }
+      }
+      finding.fixedVersions = Array.from(
+        new Set([...(finding.fixedVersions || []), ...(adv.fixedVersions || [])].filter(Boolean))
+      );
+    }
+  }
+
+  // Step 1B: Parallel multi-Nexus triage across all configured internal/multiple registries
+  const { resultsByKey: nexusResults } = await queryNexusAvailableVersionsBatch(findings, {
+    concurrency: 6,
+    ecosystem: det.ecosystem,
+    nexusUrl: offline ? null : nexusUrl,
+    nexusUrls: offline ? null : nexusUrls,
+    nexusVersionMap,
+    baseDir: iqBaseDir,
+    ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {}),
+    cache: nexusCache
+  });
+
   const triagedItems = [];
   for (const finding of findings) {
-    const advisoryInfo = await lookupReliableCveFix(finding.cveId, {
-      packageKey: finding.packageKey,
-      ecosystem: det.ecosystem,
-      overlayDir: getStateDir(repoDir),
-      advisoryMap,
-      kevFile: kevFile || process.env.FOSS_KEV_FILE || null,
-      cacheDir: advisoryCacheDir || process.env.FOSS_ADVISORY_CACHE_DIR,
-      baseDir: iqBaseDir,
-      allowNetwork: effectiveAllowLiveAdvisory,
-      ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {}),
-      cache: advisoryCache
-    });
-
-    // Degraded-mode backfill: if Sonatype IQ was unreachable in the sandbox and CSV omitted packageKey,
-    // recover packageKey & installedVersion from OSV/NVD/catalog + repository inventory!
-    if (!finding.packageKey && advisoryInfo.packageKey) {
-      finding.packageKey = advisoryInfo.packageKey;
-      const matchedComp = (inv.components || []).find((c) => {
-        const key = c.group ? `${c.group}:${c.name}` : c.name;
-        return key.toLowerCase() === String(finding.packageKey).toLowerCase();
-      });
-      if (matchedComp && !finding.installedVersion) {
-        finding.installedVersion = matchedComp.version;
-      }
-    }
-
-    // Merge external reliable fixes with any finding/IQ fixes
-    finding.fixedVersions = Array.from(
-      new Set([...(finding.fixedVersions || []), ...(advisoryInfo.fixedVersions || [])].filter(Boolean))
-    );
+    const advKey = `${finding.cveId}::${finding.packageKey || ''}::${det.ecosystem || ''}`;
+    const advisoryInfo =
+      advisoryResults.get(advKey) ||
+      advisoryResults.get(finding.cveId) ||
+      (await lookupReliableCveFix(finding.cveId, {
+        packageKey: finding.packageKey,
+        ecosystem: det.ecosystem,
+        overlayDir: getStateDir(repoDir),
+        advisoryMap,
+        kevFile: kevFile || process.env.FOSS_KEV_FILE || null,
+        cacheDir: advisoryCacheDir || process.env.FOSS_ADVISORY_CACHE_DIR,
+        baseDir: iqBaseDir,
+        allowNetwork: effectiveAllowLiveAdvisory,
+        ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {}),
+        cache: advisoryCache
+      }));
 
     const baseReach = await det.adapter.reachability(repoDir, finding, {
       coConsumers: inv.coConsumers,
@@ -292,16 +327,21 @@ export async function defaultAppWorker({
     });
     const bomRole = inv.bomGraph ? matchFindingToBomRole(finding, inv.bomGraph) : { isBomOrParent: false, role: null, ownership: null, artifact: null };
 
-    // Best-effort internal Nexus lookup & comparison against external reliable fixes
-    const nexusInfo = await queryNexusAvailableVersions({
-      ecosystem: det.ecosystem,
-      packageKey: finding.packageKey,
-      nexusUrl,
-      nexusVersionMap,
-      baseDir: iqBaseDir,
-      ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {}),
-      cache: nexusCache
-    });
+    // Use pre-fetched multi-Nexus availability result for this package
+    const nexusKey = `${det.ecosystem || ''}::${String(finding.packageKey || '').toLowerCase()}`;
+    const nexusInfo =
+      nexusResults.get(nexusKey) ||
+      nexusResults.get(String(finding.packageKey || '').toLowerCase()) ||
+      (await queryNexusAvailableVersions({
+        ecosystem: det.ecosystem,
+        packageKey: finding.packageKey,
+        nexusUrl: offline ? null : nexusUrl,
+        nexusUrls: offline ? null : nexusUrls,
+        nexusVersionMap,
+        baseDir: iqBaseDir,
+        ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {}),
+        cache: nexusCache
+      }));
 
     const nexusReconciliation = reconcileFixWithNexus({
       packageKey: finding.packageKey,
@@ -1982,6 +2022,7 @@ export async function runParallelPortfolio({
   allowLiveAdvisory = false,
   advisoryFetchImpl = undefined,
   nexusUrl = null,
+  nexusUrls = null,
   nexusVersionMap = {},
   nexusFetchImpl = undefined,
   enforceCooldown = false,
@@ -2023,6 +2064,8 @@ export async function runParallelPortfolio({
   const mergedNexusMap = { ...intelBundle.nexusVersionMap, ...nexusVersionMap };
   const effectiveOffline = Boolean(offline || process.env.FOSS_OFFLINE_MODE === 'true');
   const iqUnreachableOrigins = new Set();
+  const sharedAdvisoryCache = new Map();
+  const sharedNexusCache = new Map();
 
   const startedAt = Date.now();
   const { rows, warnings } = parseCiCsvFile(resolvedCsvPath);
@@ -2097,8 +2140,11 @@ export async function runParallelPortfolio({
             allowLiveAdvisory: effectiveOffline ? false : allowLiveAdvisory,
             advisoryFetchImpl,
             nexusUrl: effectiveOffline ? null : nexusUrl,
+            nexusUrls: effectiveOffline ? null : nexusUrls,
             nexusVersionMap: mergedNexusMap,
             nexusFetchImpl,
+            sharedAdvisoryCache,
+            sharedNexusCache,
             enforceCooldown,
             enableNativeReachability,
             preferMinorOverVex,

@@ -6,10 +6,10 @@ description: Context-efficient reachability analysis, SemVer minor-first and >=3
 # FOSS Triage, Reachability & OpenVEX Procedure
 
 1. **Index First, Never Bulk-Read:** Call `foss-repo-map` (`action: "build"`) to build `.foss-remediator/repo-map.json`, then load the ecosystem supplement (`adapters/<ecosystem>/SKILL-SUPPLEMENT.md`).
-2. **Ingest & Enrich:** Call `foss-sca` (`action: "triage-repo"`). This normalizes CI CSV / CycloneDX / OSV / Trivy / SARIF findings, cross-matches installed versions against live inventory, and evaluates KEV + EPSS + CVSS priority.
-3. **Verify Reachability Conservatively:**
+2. **Parallel External Search & Multi-Nexus Triage:** Query reliable external CVE fix sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**, plus **Sonatype IQ** with 10s automatic external failover and zero hardcoded IQ URLs) **in parallel**, then triage concurrently against **all available internal/multiple Nexus registries** (`--nexus-urls` / `NEXUS_URLS`). Call `foss-sca` (`action: "triage-repo"`) to normalize findings, cross-match installed versions, and compute KEV + EPSS + CVSS priority.
+3. **Verify Reachability Fail-Closed (5-Layer Engine):**
    - Query `foss-repo-map` (`action: "slice"`, `cveId`, `maxTokens: 1500`) to inspect ONLY relevant call sites and reaching HTTP/CLI endpoints.
-   - Check reflection and framework config sinks. If vulnerable symbol metadata is missing for a referenced package, treat it as `POTENTIALLY_REACHABLE` (never false `UNREACHABLE`).
+   - Non-code runtime configs/templates (Spring XML/YAML/SPI, Jinja2 HTML), cross-file wrappers, dynamic loaders, framework auto-config, and Maven `<parent>` / `<scope>import</scope>` BOMs always fail closed (never false `UNREACHABLE`). KEV/deserialization CVEs on imported libraries require Layer 5 runtime zero-load proof (`--runtime-trace`) before Track A OpenVEX is permitted.
 4. **Enforce SemVer Minor-First & ≥ 3-Month EOL Horizon:**
    - Reject any target version with `< 90` days remaining OSS support (`GR-009`).
    - Route deterministically:

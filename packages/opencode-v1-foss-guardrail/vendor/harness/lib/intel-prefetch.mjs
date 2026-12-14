@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { lookupReliableCveFix } from './advisory-lookup.mjs';
+import { lookupReliableCveFixesBatch } from './advisory-lookup.mjs';
 import { parseCiCsvFile } from './csv-intake.mjs';
-import { queryNexusAvailableVersions } from './nexus-registry.mjs';
+import { parseNexusUrls, queryNexusAvailableVersionsBatch } from './nexus-registry.mjs';
 import { fetchSonatypeIqReport, parseSonatypeIqRef } from './sonatype-iq.mjs';
 
 function safeSlug(val) {
@@ -25,7 +25,9 @@ export async function prefetchIntelBundle({
   outDir,
   iqBaseUrl = process.env.SONATYPE_IQ_URL || null,
   nexusUrl = process.env.NEXUS_URL || null,
+  nexusUrls = process.env.NEXUS_URLS || null,
   allowLiveAdvisory = true,
+  concurrency = 6,
   iqFetchImpl = undefined,
   advisoryFetchImpl = undefined,
   nexusFetchImpl = undefined,
@@ -71,7 +73,7 @@ export async function prefetchIntelBundle({
   }
   fs.writeFileSync(path.join(resolvedOut, 'iq-map.json'), JSON.stringify(iqMap, null, 2) + '\n', 'utf8');
 
-  // 2. Pre-fetch deduplicated CVE advisories (OSV.dev + NVD + CISA KEV + FIRST EPSS)
+  // 2. Parallel pre-fetch of deduplicated CVE advisories (OSV.dev + NVD + CISA KEV + FIRST EPSS)
   const uniqueCves = new Map();
   for (const r of rows) {
     if (!r.cveId) continue;
@@ -82,17 +84,17 @@ export async function prefetchIntelBundle({
   }
   const advisoryMap = {};
   const kevCves = [];
-  const advCache = new Map();
   let advisoriesFetched = 0;
 
-  for (const { cveId, packageKey } of uniqueCves.values()) {
-    const adv = await lookupReliableCveFix(cveId, {
-      packageKey,
-      allowNetwork: allowLiveAdvisory,
-      env,
-      cache: advCache,
-      ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {})
-    });
+  const { resultsByKey: advResults } = await lookupReliableCveFixesBatch(Array.from(uniqueCves.values()), {
+    concurrency,
+    allowNetwork: allowLiveAdvisory,
+    env,
+    ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {})
+  });
+  for (const { cveId } of uniqueCves.values()) {
+    const adv = advResults.get(cveId);
+    if (!adv) continue;
     const fileName = `${cveId}.json`;
     fs.writeFileSync(path.join(advDir, fileName), JSON.stringify(adv, null, 2) + '\n', 'utf8');
     advisoryMap[cveId] = path.join('advisories', fileName).replace(/\\/g, '/');
@@ -103,30 +105,32 @@ export async function prefetchIntelBundle({
   fs.writeFileSync(path.join(resolvedOut, 'advisory-map.json'), JSON.stringify(advisoryMap, null, 2) + '\n', 'utf8');
   fs.writeFileSync(path.join(resolvedOut, 'kev.json'), JSON.stringify(Array.from(new Set(kevCves)).sort(), null, 2) + '\n', 'utf8');
 
-  // 3. Pre-fetch internal Nexus available/quarantined versions (when nexusUrl is provided)
+  // 3. Parallel pre-fetch of internal/multiple Nexus available & quarantined versions
   const nexusMap = {};
   let nexusPackagesFetched = 0;
-  if (nexusUrl) {
-    const uniquePkgs = Array.from(new Set(rows.map((r) => r.packageKey).filter(Boolean)));
-    const nexusCache = new Map();
-    for (const pkg of uniquePkgs) {
-      const ecosystem = pkg.includes(':') ? 'java-maven' : 'node-npm';
-      const nRes = await queryNexusAvailableVersions({
-        ecosystem,
-        packageKey: pkg,
-        nexusUrl,
-        env,
-        cache: nexusCache,
-        ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {})
-      });
-      if (nRes.queried) {
+  const resolvedNexusList = parseNexusUrls({ nexusUrl, nexusUrls, env });
+  if (resolvedNexusList.length > 0) {
+    const uniquePkgs = Array.from(new Set(rows.map((r) => r.packageKey).filter(Boolean))).map((pkg) => ({
+      packageKey: pkg,
+      ecosystem: pkg.includes(':') ? 'java-maven' : 'node-npm'
+    }));
+    const { resultsByKey: nexusResults } = await queryNexusAvailableVersionsBatch(uniquePkgs, {
+      concurrency,
+      nexusUrls: resolvedNexusList,
+      env,
+      ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {})
+    });
+    for (const { packageKey: pkg } of uniquePkgs) {
+      const nRes = nexusResults.get(pkg.toLowerCase());
+      if (nRes?.queried) {
         nexusMap[pkg] = {
           availableVersions: nRes.availableVersions || [],
-          quarantinedVersions: nRes.quarantinedVersions || []
+          quarantinedVersions: nRes.quarantinedVersions || [],
+          registrySources: nRes.registrySources || []
         };
         nexusPackagesFetched += 1;
-      } else if (nRes.warnings?.length) {
-        warnings.push(...nRes.warnings);
+      } else if (nRes?.warning) {
+        warnings.push(nRes.warning);
       }
     }
   }

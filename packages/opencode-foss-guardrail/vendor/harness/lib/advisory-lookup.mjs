@@ -312,8 +312,21 @@ export async function lookupReliableCveFix(
     status = 'EXTERNAL_SOURCE_VERIFIED';
   }
 
-  // 2. Live query external reliable sources (OSV.dev primary, NVD secondary) when enabled
+  // 2. Live query external reliable sources (OSV.dev primary + CISA KEV + FIRST EPSS in parallel,
+  //    NVD CVE API v2 secondary confirmation on OSV miss/empty) when enabled
   const liveEnabled = Boolean(allowNetwork || env.FOSS_ENABLE_LIVE_ADVISORY === 'true');
+  const threatIntelPromise = lookupKevAndEpss(upper, {
+    catalogEntry,
+    kevFile,
+    kevSet,
+    cacheDir,
+    allowNetwork,
+    fetchImpl,
+    timeoutMs: Math.min(timeoutMs, 5000),
+    env,
+    cache
+  });
+
   if (liveEnabled && !cached && typeof fetchImpl === 'function') {
     let liveHit = false;
     // 2a. OSV.dev
@@ -394,18 +407,8 @@ export async function lookupReliableCveFix(
     }
   }
 
-  // 3. Fault-tolerant CISA KEV + FIRST EPSS threat intelligence enrichment
-  const threatIntel = await lookupKevAndEpss(upper, {
-    catalogEntry,
-    kevFile,
-    kevSet,
-    cacheDir,
-    allowNetwork,
-    fetchImpl,
-    timeoutMs: Math.min(timeoutMs, 5000),
-    env,
-    cache
-  });
+  // 3. Await parallel CISA KEV + FIRST EPSS threat intelligence enrichment
+  const threatIntel = await threatIntelPromise;
   warnings.push(...threatIntel.warnings);
   if (threatIntel.epssSource === 'first.org-epss') sources.push('first.org-epss');
   if (threatIntel.kevSource.startsWith('cisa-kev')) sources.push(threatIntel.kevSource);
@@ -430,4 +433,49 @@ export async function lookupReliableCveFix(
 
   if (cache) cache.set(cacheKey, result);
   return result;
+}
+
+/**
+ * Parallel batch external reliable CVE fix search (OSV.dev + NVD + CISA KEV + FIRST EPSS).
+ * Deduplicates by (cveId, packageKey, ecosystem) and queries concurrently up to `concurrency`
+ * for high-throughput triage across large CVE lists.
+ */
+export async function lookupReliableCveFixesBatch(
+  items = [],
+  { concurrency = 6, cache = new Map(), ...options } = {}
+) {
+  const uniqueEntries = [];
+  const seen = new Set();
+  for (const item of items || []) {
+    const cveId = String(item?.cveId || item || '').trim().toUpperCase();
+    if (!cveId) continue;
+    const pkg = item?.packageKey || null;
+    const eco = item?.ecosystem || options.ecosystem || null;
+    const key = `${cveId}::${pkg || ''}::${eco || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueEntries.push({ cveId, packageKey: pkg, ecosystem: eco, key });
+  }
+
+  const resultsByKey = new Map();
+  const limit = Math.max(1, Number(concurrency) || 6);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < uniqueEntries.length) {
+      const entry = uniqueEntries[cursor++];
+      const res = await lookupReliableCveFix(entry.cveId, {
+        ...options,
+        packageKey: entry.packageKey,
+        ecosystem: entry.ecosystem,
+        cache
+      });
+      resultsByKey.set(entry.key, res);
+      resultsByKey.set(entry.cveId, res);
+    }
+  }
+
+  const slots = Math.min(limit, uniqueEntries.length);
+  await Promise.all(Array.from({ length: slots }, () => worker()));
+  return { resultsByKey, cache, queriedCount: uniqueEntries.length };
 }

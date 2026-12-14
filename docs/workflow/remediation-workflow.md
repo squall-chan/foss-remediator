@@ -116,8 +116,8 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
     --repo-map path/to/repo-map.json \
     --concurrency 4
   ```
-  - **Wave 0** schedules upstream Parent BOM / shared library repos **and** completely independent apps (React, Python, standalone Java) concurrently at full parallelism.
-  - **Wave 1 / Wave 2+** hold only downstream consumers until their upstream wave completes, propagating Wave `k` outcomes (`UPGRADED->X.Y.Z` vs. `BLOCKED_MAJOR`/`BLOCKED_NO_FIX`/`FAILED`) dynamically.
+  - **No Parent BOM Dependencies (`PARALLEL_SINGLE_WAVE`):** When pre-scan finds 0 intra-portfolio Parent BOM / shared library edges, **all applications run in full parallel immediately** in Wave 0.
+  - **Parent BOM Dependencies Present (`ADAPTIVE_DAG_WAVES`):** **Wave 0** schedules upstream Parent BOM / shared library repos **and** completely independent apps concurrently; **Wave 1 / Wave 2+** hold only downstream consumers until their upstream wave completes, propagating Wave `k` outcomes (`UPGRADED->X.Y.Z` vs. `BLOCKED_MAJOR`/`BLOCKED_NO_FIX`/`FAILED`) dynamically.
 - **Option 1 — Full Adaptive Wave Portfolio Run (Recommended):**
   - **In OpenCode / VS Code Copilot:** `/foss-portfolio path/to/enterprise-inventory.csv`
   - **Standalone Skill CLI:**
@@ -161,10 +161,10 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs nexus-check --cve CVE-2022-42889 --pkg org.apache.commons:commons-text --installed 1.9 [--nexus-url https://nexus.internal]
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs triage --target . --csv path/to/ci-scan-report.csv --min-eol-months 3
   ```
-- **Best-Effort Non-Stop Execution Strategy:**
-  1. **Search External Reliable Sources First (`advisory-lookup`):** Queries OSV.dev, NVD CVE API v2, Sonatype IQ, and catalog overlays for authoritative fixed versions.
-  2. **Compare Against Internal Nexus Available Versions (`nexus-check`):** Best-effort checks Nexus REST API (or `--nexus-map` / `NEXUS_VERSION_CACHE_DIR`) to skip quarantined or missing versions and select the best non-quarantined EOL-safe version actually available in Nexus.
-  3. **Execute All Tracks Without Stopping Midway:** Applies Quick Wins (Track B unused removal, Track C minor/patch upgrade, Track A OpenVEX) first -> then completes Track D major-upgrade impact analysis + complementary confidence tests -> then completes Track E no-fix 5-option proposals + complementary seam tests.
+- **Best-Effort Non-Stop Execution Strategy (Parallel Intel → Multi-Nexus Triage → Adaptive Parallelism):**
+  1. **Search External Reliable Sources in Parallel First (`lookupReliableCveFixesBatch` / `advisory-lookup`):** Deduplicates CVEs and queries **OSV.dev**, **NVD CVE API v2**, **CISA KEV**, **FIRST EPSS**, Sonatype IQ (10s timeout + automatic external failover), and catalog overlays **in parallel** for efficiency.
+  2. **Triage Against All Available Internal / Multiple Nexus Registries in Parallel (`queryNexusAvailableVersionsBatch` / `nexus-check`):** Best-effort queries one or **multiple Nexus / Artifactory URLs** (`--nexus-urls url1,url2` / `NEXUS_URLS` or `--nexus-map`) concurrently, merging available non-quarantined versions while fail-safe excluding any version quarantined by *any* corporate Nexus Firewall, to pick the best EOL-safe version actually buildable.
+  3. **Execute in Parallel When No Parent BOM Dependencies Exist (or Adaptive DAG Waves When Present):** Runs all independent repos concurrently in Wave 0; sequences only downstream Parent BOM consumers into Wave 1+. Within each app, applies Quick Wins (Track B unused removal, Track C minor/patch upgrade, Track A OpenVEX) first -> then Track D major-upgrade impact analysis + complementary confidence tests -> then Track E no-fix 5-option proposals + complementary seam tests without stopping midway.
   4. **Always Generate Markdown Reports Regardless of Build Outcome:** Even if a build fails or a library is quarantined by Nexus, `HUMAN_REVIEW_REPORT.md`, per-CVE `DEEP_DIVE.md`, and `EXECUTIVE_PORTFOLIO_SUMMARY.md` are **always generated** with the exact `buildStatus` (`BUILD_PASSED`, `BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK`, `BUILD_FAILED`, `BUILD_BLOCKED_QUARANTINE`, or `STATIC_VERIFIED_NO_BUILD`) documented upfront.
 - **5 Deterministic Tracks:**
 

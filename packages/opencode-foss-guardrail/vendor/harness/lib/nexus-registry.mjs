@@ -84,67 +84,35 @@ export function parsePypiRegistryMetadata(textOrJson) {
 }
 
 /**
- * Queries internal Nexus Repository (REST API v1 / Maven metadata / npm registry / PyPI simple index)
- * OR offline `--nexus-map` / `NEXUS_VERSION_CACHE_DIR` on a best-effort basis to discover which
- * non-quarantined versions of a package are actually available for build.
+ * Parses one or more internal/external Nexus/Artifactory registry URLs from CLI flags or env vars
+ * (`--nexus-urls`, comma/semicolon-separated `--nexus-url`, `NEXUS_URLS`, `NEXUS_URL`).
  */
-export async function queryNexusAvailableVersions({
-  ecosystem = null,
-  packageKey,
-  nexusUrl = null,
-  nexusVersionMap = {},
-  cacheDir = process.env.NEXUS_VERSION_CACHE_DIR,
-  baseDir = process.cwd(),
-  fetchImpl = globalThis.fetch,
-  timeoutMs = 8000,
-  env = process.env,
-  cache = null
-} = {}) {
-  const pkg = String(packageKey || '').trim();
-  const cacheKey = `${ecosystem || ''}::${pkg.toLowerCase()}`;
-  if (cache && cache.has(cacheKey)) {
-    return cache.get(cacheKey);
+export function parseNexusUrls({ nexusUrl = null, nexusUrls = null, env = process.env } = {}) {
+  const rawList = [];
+  if (Array.isArray(nexusUrls)) rawList.push(...nexusUrls);
+  else if (typeof nexusUrls === 'string') rawList.push(nexusUrls);
+  if (Array.isArray(nexusUrl)) rawList.push(...nexusUrl);
+  else if (typeof nexusUrl === 'string') rawList.push(nexusUrl);
+  if (rawList.length === 0) {
+    if (env.NEXUS_URLS) rawList.push(env.NEXUS_URLS);
+    if (env.NEXUS_URL) rawList.push(env.NEXUS_URL);
   }
-
-  const offline = lookupOfflineNexusEntry(pkg, { nexusVersionMap, cacheDir, baseDir });
-  if (offline) {
-    const qSet = new Set((offline.quarantinedVersions || []).map(String));
-    const avail = Array.from(new Set((offline.availableVersions || []).map(String)))
-      .filter((v) => !qSet.has(v))
-      .sort(compareVersions);
-    const res = {
-      queried: true,
-      source: offline.source,
-      packageKey: pkg,
-      availableVersions: avail,
-      quarantinedVersions: Array.from(qSet).sort(compareVersions),
-      versionTimestamps: offline.versionTimestamps || {},
-      warning: null
-    };
-    if (cache) cache.set(cacheKey, res);
-    return res;
+  const urls = [];
+  for (const item of rawList) {
+    for (const part of String(item || '').split(/[,;\r\n]+/)) {
+      const cleaned = part.trim().replace(/\/+$/, '');
+      if (cleaned) urls.push(cleaned);
+    }
   }
+  return Array.from(new Set(urls));
+}
 
-  const resolvedNexusUrl = String(nexusUrl || env.NEXUS_URL || '').trim().replace(/\/+$/, '');
-  if (!resolvedNexusUrl || typeof fetchImpl !== 'function') {
-    const res = {
-      queried: false,
-      source: 'not-configured',
-      packageKey: pkg,
-      availableVersions: [],
-      quarantinedVersions: [],
-      warning: resolvedNexusUrl ? 'HTTP fetch unavailable' : 'NEXUS_URL not configured (using reliable advisory source directly)'
-    };
-    if (cache) cache.set(cacheKey, res);
-    return res;
-  }
-
-  const headers = buildNexusAuthHeaders(env);
+async function querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl, headers, fetchImpl, timeoutMs }) {
   const availSet = new Set();
   const quarSet = new Set();
   const errors = [];
 
-  // Build Nexus Repository v1 search URL
+  // 1. Nexus Repository REST API v1 search
   let searchUrl;
   if ((ecosystem === 'java-maven' || ecosystem === 'java-gradle') && pkg.includes(':')) {
     const [groupId, artifactId] = pkg.split(':');
@@ -175,24 +143,22 @@ export async function queryNexusAvailableVersions({
         if (isQuarantined) quarSet.add(String(ver));
         else availSet.add(String(ver));
       }
-      const res = {
+      return {
         queried: true,
+        registryUrl: resolvedNexusUrl,
         source: 'nexus-rest-v1',
-        packageKey: pkg,
         availableVersions: Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions),
         quarantinedVersions: Array.from(quarSet).sort(compareVersions),
         versionTimestamps: {},
-        warning: null
+        errors
       };
-      if (cache) cache.set(cacheKey, res);
-      return res;
     }
     errors.push(`HTTP ${resp.status} from ${searchUrl}`);
   } catch (err) {
-    errors.push(`${err.name === 'AbortError' ? 'timeout' : err.message}`);
+    errors.push(`${resolvedNexusUrl}: ${err.name === 'AbortError' ? 'timeout' : err.message}`);
   }
 
-  // Fallback 2: Standard registry protocols (Artifactory, Azure Artifacts, GitHub Packages, Maven/npm/PyPI mirrors)
+  // 2. Standard registry protocols (Artifactory, Azure Artifacts, GitHub Packages, Maven/npm/PyPI mirrors)
   const fallbackTargets = [];
   if ((ecosystem === 'java-maven' || ecosystem === 'java-gradle') && pkg.includes(':')) {
     const [g, a] = pkg.split(':');
@@ -225,28 +191,137 @@ export async function queryNexusAvailableVersions({
       if (target.kind === 'maven-xml') {
         const versions = parseMavenMetadataXml(text);
         if (versions.length > 0) {
-          const res = { queried: true, source: 'maven-metadata-xml', packageKey: pkg, availableVersions: versions, quarantinedVersions: [], versionTimestamps: {}, warning: null };
-          if (cache) cache.set(cacheKey, res);
-          return res;
+          return { queried: true, registryUrl: resolvedNexusUrl, source: 'maven-metadata-xml', availableVersions: versions, quarantinedVersions: [], versionTimestamps: {}, errors };
         }
       } else if (target.kind === 'npm-json') {
         const parsed = parseNpmRegistryMetadata(JSON.parse(text));
         if (parsed.versions.length > 0) {
-          const res = { queried: true, source: 'npm-registry-json', packageKey: pkg, availableVersions: parsed.versions, quarantinedVersions: [], versionTimestamps: parsed.versionTimestamps, warning: null };
-          if (cache) cache.set(cacheKey, res);
-          return res;
+          return { queried: true, registryUrl: resolvedNexusUrl, source: 'npm-registry-json', availableVersions: parsed.versions, quarantinedVersions: [], versionTimestamps: parsed.versionTimestamps, errors };
         }
       } else if (target.kind === 'pypi-json' || target.kind === 'pypi-simple') {
         const parsed = parsePypiRegistryMetadata(target.kind === 'pypi-json' ? JSON.parse(text) : text);
         if (parsed.versions.length > 0) {
-          const res = { queried: true, source: target.kind, packageKey: pkg, availableVersions: parsed.versions, quarantinedVersions: [], versionTimestamps: parsed.versionTimestamps, warning: null };
-          if (cache) cache.set(cacheKey, res);
-          return res;
+          return { queried: true, registryUrl: resolvedNexusUrl, source: target.kind, availableVersions: parsed.versions, quarantinedVersions: [], versionTimestamps: parsed.versionTimestamps, errors };
         }
       }
     } catch (err) {
-      errors.push(`${target.kind}: ${err.name === 'AbortError' ? 'timeout' : err.message}`);
+      errors.push(`${resolvedNexusUrl} (${target.kind}): ${err.name === 'AbortError' ? 'timeout' : err.message}`);
     }
+  }
+
+  return {
+    queried: false,
+    registryUrl: resolvedNexusUrl,
+    source: 'nexus-error',
+    availableVersions: [],
+    quarantinedVersions: [],
+    versionTimestamps: {},
+    errors
+  };
+}
+
+/**
+ * Queries one or MULTIPLE internal/external Nexus or Artifactory registries IN PARALLEL
+ * (REST API v1 / Maven metadata XML / npm registry JSON / PyPI Simple) OR offline `--nexus-map` /
+ * `NEXUS_VERSION_CACHE_DIR` on a best-effort basis, merging all available non-quarantined versions
+ * while conservatively honoring any quarantine flag from any configured internal Nexus Firewall.
+ */
+export async function queryNexusAvailableVersions({
+  ecosystem = null,
+  packageKey,
+  nexusUrl = null,
+  nexusUrls = null,
+  nexusVersionMap = {},
+  cacheDir = process.env.NEXUS_VERSION_CACHE_DIR,
+  baseDir = process.cwd(),
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 8000,
+  env = process.env,
+  cache = null
+} = {}) {
+  const pkg = String(packageKey || '').trim();
+  const resolvedUrls = parseNexusUrls({ nexusUrl, nexusUrls, env });
+  const cacheKey = `${ecosystem || ''}::${pkg.toLowerCase()}::${resolvedUrls.join('|')}`;
+  if (cache && cache.has(cacheKey)) {
+    return cache.get(cacheKey);
+  }
+
+  const offline = lookupOfflineNexusEntry(pkg, { nexusVersionMap, cacheDir, baseDir });
+  if (offline) {
+    const qSet = new Set((offline.quarantinedVersions || []).map(String));
+    const avail = Array.from(new Set((offline.availableVersions || []).map(String)))
+      .filter((v) => !qSet.has(v))
+      .sort(compareVersions);
+    const res = {
+      queried: true,
+      source: offline.source,
+      packageKey: pkg,
+      availableVersions: avail,
+      quarantinedVersions: Array.from(qSet).sort(compareVersions),
+      versionTimestamps: offline.versionTimestamps || {},
+      registrySources: [{ url: 'offline-map', source: offline.source, availableCount: avail.length, quarantinedCount: qSet.size }],
+      warning: null
+    };
+    if (cache) cache.set(cacheKey, res);
+    return res;
+  }
+
+  if (resolvedUrls.length === 0 || typeof fetchImpl !== 'function') {
+    const res = {
+      queried: false,
+      source: 'not-configured',
+      packageKey: pkg,
+      availableVersions: [],
+      quarantinedVersions: [],
+      versionTimestamps: {},
+      registrySources: [],
+      warning: resolvedUrls.length > 0 ? 'HTTP fetch unavailable' : 'NEXUS_URL / NEXUS_URLS not configured (using reliable advisory source directly)'
+    };
+    if (cache) cache.set(cacheKey, res);
+    return res;
+  }
+
+  const headers = buildNexusAuthHeaders(env);
+  const perRegistry = await Promise.all(
+    resolvedUrls.map((url) =>
+      querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl: url, headers, fetchImpl, timeoutMs })
+    )
+  );
+
+  const succeeded = perRegistry.filter((r) => r.queried);
+  const allErrors = perRegistry.flatMap((r) => r.errors || []);
+  const quarSet = new Set();
+  const availSet = new Set();
+  const mergedTimestamps = {};
+  const registrySources = [];
+
+  for (const r of succeeded) {
+    for (const q of r.quarantinedVersions || []) quarSet.add(String(q));
+    for (const a of r.availableVersions || []) availSet.add(String(a));
+    Object.assign(mergedTimestamps, r.versionTimestamps || {});
+    registrySources.push({
+      url: r.registryUrl,
+      source: r.source,
+      availableCount: (r.availableVersions || []).length,
+      quarantinedCount: (r.quarantinedVersions || []).length
+    });
+  }
+
+  if (succeeded.length > 0) {
+    // Fail-safe across multiple corporate Nexus registries: if ANY internal Nexus Firewall quarantined a version, exclude it!
+    const availableVersions = Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions);
+    const res = {
+      queried: true,
+      source: succeeded.length > 1 ? `multi-registry(${succeeded.map((s) => s.source).join('+')})` : succeeded[0].source,
+      packageKey: pkg,
+      availableVersions,
+      quarantinedVersions: Array.from(quarSet).sort(compareVersions),
+      versionTimestamps: mergedTimestamps,
+      registrySources,
+      warning: allErrors.length > 0 && succeeded.length < resolvedUrls.length ? `Partial registry reachability: ${allErrors.join('; ')}` : null
+    };
+    if (cache) cache.set(cacheKey, res);
+    return res;
   }
 
   const res = {
@@ -256,10 +331,53 @@ export async function queryNexusAvailableVersions({
     availableVersions: [],
     quarantinedVersions: [],
     versionTimestamps: {},
-    warning: `Best-effort registry query failed for ${pkg}: ${errors.join('; ')}`
+    registrySources: [],
+    warning: `Best-effort registry query failed across ${resolvedUrls.length} registry(ies) for ${pkg}: ${allErrors.join('; ')}`
   };
   if (cache) cache.set(cacheKey, res);
   return res;
+}
+
+/**
+ * Parallel batch triage across multiple packages against one or multiple internal Nexus/Artifactory registries.
+ */
+export async function queryNexusAvailableVersionsBatch(
+  items = [],
+  { concurrency = 6, cache = new Map(), ...options } = {}
+) {
+  const uniqueEntries = [];
+  const seen = new Set();
+  for (const item of items || []) {
+    const pkg = String(item?.packageKey || item || '').trim();
+    if (!pkg) continue;
+    const eco = item?.ecosystem || options.ecosystem || null;
+    const key = `${eco || ''}::${pkg.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueEntries.push({ packageKey: pkg, ecosystem: eco, key });
+  }
+
+  const resultsByKey = new Map();
+  const limit = Math.max(1, Number(concurrency) || 6);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < uniqueEntries.length) {
+      const entry = uniqueEntries[cursor++];
+      const res = await queryNexusAvailableVersions({
+        ...options,
+        ecosystem: entry.ecosystem,
+        packageKey: entry.packageKey,
+        cache
+      });
+      resultsByKey.set(entry.key, res);
+      resultsByKey.set(entry.packageKey.toLowerCase(), res);
+    }
+  }
+
+  const slots = Math.min(limit, uniqueEntries.length);
+  await Promise.all(Array.from({ length: slots }, () => worker()));
+  return { resultsByKey, cache, queriedCount: uniqueEntries.length };
 }
 
 /**

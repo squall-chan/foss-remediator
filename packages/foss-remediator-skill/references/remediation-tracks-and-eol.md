@@ -10,6 +10,11 @@
 | **Track D (`MAJOR_UPGRADE_DEEP_DIVE`)** | Only major-version jump fixes CVE (or current major line is `< 90` days from EOL). | Mandatory Phase 1.5 impact deep-dive (`GR-007`) + 6-dimension confidence test generation + baseline seal before editing. | Localized (`<= 5` files) |
 | **Track E (`NO_FIX_REMEDIATION_PLAN`)** | No upstream fix even at latest version, or all fixed versions have `< 90` days EOL. | Emit 5-option architectural proposal + wire-contract/removal-proof test scaffold; **pause at `PROPOSAL_READY` (`GR-008`)** for Architect/AppSec approval. | **0 until signed off** |
 
+## Parallel Intel, Multi-Nexus Triage & Adaptive Parallelism
+- **Parallel External Reliable Search First:** Deduplicate CVEs and query **OSV.dev**, **NVD**, **CISA KEV**, and **FIRST EPSS** in parallel for efficiency (and auto-failover within 10s if Sonatype IQ is unreachable; zero hardcoded IQ URLs).
+- **Multi-Nexus Triage:** Query all available internal/multiple Nexus or Artifactory registries (`--nexus-urls` / `NEXUS_URLS`) concurrently, merging available versions while fail-safe excluding any version quarantined in *any* corporate Nexus Firewall.
+- **Parent-BOM-Aware Parallelism:** Run all applications in full parallel (`PARALLEL_SINGLE_WAVE`) when 0 intra-portfolio Parent BOM dependencies exist; automatically switch to **Adaptive DAG Waves (`ADAPTIVE_DAG_WAVES`)** when Parent POM / imported BOM dependencies exist. Within a Java repo, upgrade `<parent>` / imported BOMs first (Pass 1) so child CVEs subsume cleanly without redundant overrides.
+
 ## Imminent-EOL Rejection Rule (`GR-009`)
 - Every candidate version is checked against `eol-lifecycle.json` (and configurable `--min-eol-months`, default `3` = `90` days).
 - Example: Spring Boot `4.0.x` with `< 3` months remaining OSS support is deterministically rejected in favor of `4.1.x`.

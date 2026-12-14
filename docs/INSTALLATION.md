@@ -74,7 +74,8 @@ No Sonatype IQ URL is hardcoded anywhere in the framework—internal URLs are pa
 | :--- | :--- |
 | `SONATYPE_IQ_URL` / `--iq-url <url>` | Your internal Sonatype IQ base URL (e.g., `https://iq.yourbank.internal:8070` or `https://tools.yourbank.internal/nexus-iq`). Resolves relative CSV report paths or overrides host/port. |
 | `SONATYPE_IQ_USER` + `SONATYPE_IQ_PASSWORD` (or `SONATYPE_IQ_TOKEN`) | Credentials for live Sonatype IQ REST API v2 (`/raw` & `/policy`). |
-| `SONATYPE_IQ_TIMEOUT_MS` | Timeout guard before tripping the origin circuit breaker and auto-failing over to external reliable intel (**OSV.dev / NVD / KEV / EPSS**). Default: **`10000`** (10 seconds). |
+| `SONATYPE_IQ_TIMEOUT_MS` | Timeout guard before tripping the origin circuit breaker and auto-failing over to parallel external reliable intel (**OSV.dev / NVD / KEV / EPSS**). Default: **`10000`** (10 seconds). |
+| `NEXUS_URLS` / `--nexus-urls <u1,u2>` | One or **multiple internal/regional Nexus or Artifactory URLs** (comma-separated) queried in parallel during triage; any quarantine in any corporate registry is conservatively respected. |
 | `FOSS_INTEL_DIR` / `--intel-dir <dir>` + `--offline` | Mount a pre-fetched offline intel bundle inside a restricted zero-network agent sandbox. |
 
 **Host-to-Sandbox Pre-Fetch (when your agent sandbox cannot reach Sonatype IQ or Nexus):**
@@ -116,7 +117,7 @@ git clone <your-internal-git-url>/foss-remediator.git
 cd foss-remediator
 npm run build:packages
 ```
-*(Optional: run `npm test` to verify all 94 automated unit, polyglot, reachability, Parent BOM, adaptive DAG wave, and IQ sandbox failover tests pass locally.)*
+*(Optional: run `npm test` to verify all 96 automated unit, polyglot, reachability, Parent BOM, adaptive DAG wave, multi-Nexus, and IQ sandbox failover tests pass locally.)*
 
 ### Step 2 — Install Globally (Zero Target-Repo Pollution)
 ```bash

@@ -6,8 +6,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { lookupReliableCveFix, parseNvdAdvisory, parseOsvAdvisory } from '../lib/advisory-lookup.mjs';
-import { queryNexusAvailableVersions, reconcileFixWithNexus } from '../lib/nexus-registry.mjs';
+import { lookupReliableCveFix, lookupReliableCveFixesBatch, parseNvdAdvisory, parseOsvAdvisory } from '../lib/advisory-lookup.mjs';
+import { parseNexusUrls, queryNexusAvailableVersions, queryNexusAvailableVersionsBatch, reconcileFixWithNexus } from '../lib/nexus-registry.mjs';
 import { runParallelPortfolio } from '../lib/portfolio-orchestrator.mjs';
 import { validateMarkdownFormat } from '../lib/markdown-lint.mjs';
 
@@ -293,4 +293,103 @@ test('CLI advisory-lookup and nexus-check commands work cleanly', () => {
   );
   assert.equal(nexusOut.reconciliation.selectedVersion, '1.11.0');
   assert.equal(nexusOut.reconciliation.status, 'MATCHED_OLDER_NEXUS_VERSION');
+});
+
+test('lookupReliableCveFixesBatch runs external CVE searches concurrently and deduplicates identical CVEs', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let osvCalls = 0;
+  const mockFetch = async (url) => {
+    if (url.includes('api.osv.dev')) {
+      osvCalls += 1;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 25));
+      inFlight -= 1;
+      const cve = url.split('/').pop();
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            id: cve,
+            affected: [{ package: { ecosystem: 'Maven', name: 'org.example:demo' }, ranges: [{ events: [{ fixed: '2.0.1' }] }] }]
+          })
+      };
+    }
+    return { ok: false, status: 404, text: async () => '{}' };
+  };
+
+  const { resultsByKey, queriedCount } = await lookupReliableCveFixesBatch(
+    [
+      { cveId: 'CVE-2026-10001' },
+      { cveId: 'CVE-2026-10002' },
+      { cveId: 'CVE-2026-10003' },
+      { cveId: 'CVE-2026-10004' },
+      { cveId: 'CVE-2026-10001' } // duplicate should be deduplicated
+    ],
+    { concurrency: 4, allowNetwork: true, fetchImpl: mockFetch }
+  );
+
+  assert.equal(queriedCount, 4);
+  assert.equal(osvCalls, 4);
+  assert.ok(maxInFlight >= 2, `Expected concurrent in-flight OSV calls >= 2, got ${maxInFlight}`);
+  assert.deepEqual(resultsByKey.get('CVE-2026-10003').fixedVersions, ['2.0.1']);
+});
+
+test('Multi-Nexus parallel triage queries multiple internal registries concurrently and fail-safe honors quarantines across all registries', async () => {
+  const urls = parseNexusUrls({
+    nexusUrls: 'https://nexus-hk.internal, https://nexus-sg.internal; https://artifactory-uk.internal/artifactory/maven'
+  });
+  assert.equal(urls.length, 3);
+
+  const queriedUrls = [];
+  const mockFetch = async (url) => {
+    queriedUrls.push(url);
+    if (url.startsWith('https://nexus-hk.internal/service/rest/v1/search')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            items: [
+              { version: '1.9', quarantined: true },
+              { version: '1.10.0', quarantined: false },
+              { version: '1.11.0', quarantined: false }
+            ]
+          })
+      };
+    }
+    if (url.startsWith('https://nexus-sg.internal/service/rest/v1/search')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            items: [
+              { version: '1.11.0', quarantined: true }, // Quarantined in SG Nexus Firewall -> must be excluded fail-safe!
+              { version: '1.12.0', quarantined: false }
+            ]
+          })
+      };
+    }
+    return { ok: false, status: 503, text: async () => 'unavailable' };
+  };
+
+  const { resultsByKey } = await queryNexusAvailableVersionsBatch(
+    [{ ecosystem: 'java-maven', packageKey: 'org.apache.commons:commons-text' }],
+    {
+      nexusUrls: urls,
+      fetchImpl: mockFetch
+    }
+  );
+
+  const info = resultsByKey.get('org.apache.commons:commons-text');
+  assert.equal(info.queried, true);
+  assert.equal(info.registrySources.length, 2);
+  // 1.12.0 available from SG, 1.10.0 from HK; 1.9 and 1.11.0 excluded because quarantined in at least one internal Nexus!
+  assert.deepEqual(info.availableVersions, ['1.10.0', '1.12.0']);
+  assert.deepEqual(info.quarantinedVersions, ['1.9', '1.11.0']);
+  assert.ok(queriedUrls.some((u) => u.startsWith('https://nexus-hk.internal')));
+  assert.ok(queriedUrls.some((u) => u.startsWith('https://nexus-sg.internal')));
 });

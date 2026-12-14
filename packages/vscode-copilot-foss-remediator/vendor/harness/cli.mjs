@@ -192,6 +192,7 @@ Usage:
       ecosystem: opts.ecosystem || null,
       packageKey: opts.pkg,
       nexusUrl: opts['nexus-url'] || null,
+      nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null,
       nexusVersionMap
     });
     const reconciliation = reconcileFixWithNexus({
@@ -234,6 +235,7 @@ Usage:
       outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : undefined,
       iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
       nexusUrl: opts['nexus-url'] || process.env.NEXUS_URL || null,
+      nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null,
       allowLiveAdvisory: !opts['no-live-advisory']
     });
     printJson(manifest);
@@ -280,6 +282,7 @@ Usage:
       advisoryMap,
       allowLiveAdvisory: Boolean(opts['live-advisory']),
       nexusUrl: opts['nexus-url'] || null,
+      nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null,
       nexusVersionMap,
       enforceCooldown: Boolean(opts['enforce-cooldown']),
       enableNativeReachability: Boolean(opts['native-reachability']),

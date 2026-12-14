@@ -65,16 +65,19 @@ Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill dir
    ```
    Present `.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md` plus per-CVE proposals and PR descriptions for Architect, AppSec, and CAB HITL sign-off.
 
-## Multi-Application Portfolio & Adaptive Wave Parallelism (Subagent Coordination)
+## Multi-Application Portfolio, Parallel Intel & Adaptive Wave Parallelism
 
-**NEVER fan out subagents blindly in parallel across a multi-repo CSV** when shared Parent POMs, imported BOMs, or internal libraries may exist in the same portfolio:
-1. Run **`portfolio-plan`** first to build the intra-portfolio Producer -> Consumer DAG and topological waves:
-   ```bash
-   node <skill-dir>/scripts/cli.mjs portfolio-plan --csv <intake.csv> --repo-map <repo-map.json> --concurrency 4
-   ```
-2. Dispatch subagents **wave-by-wave** (or use `portfolio-run`, which enforces adaptive DAG waves + AIMD dynamic concurrency throttling automatically):
-   - **Wave 0** runs upstream Parent POM / BOM repos **and** unrelated independent apps (React/Python/standalone Java) concurrently at full parallelism.
-   - **Wave 1+** runs downstream consumer apps **after** Wave 0 finishes, passing Wave 0 outcomes (`UPGRADED` planned version vs `BLOCKED_MAJOR` / `BLOCKED_NO_FIX` / `FAILED`) so consumers either bump `<parent>` & auto-subsume child CVEs (noting the upstream PR merge order) or switch dynamically to compatibility-guarded cohesive family overrides.
+Follow this 3-step efficiency & safety principle:
+1. **Parallel External Reliable Search First → Multi-Nexus Triage:**
+   - Query reliable external CVE fix sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) **in parallel** (deduplicated across CVEs/apps) for efficiency (and auto-failover within 10s whenever Sonatype IQ is unreachable).
+   - Triage those fixes concurrently against **all available Nexus / Artifactory registries** (supports multiple internal Nexus instances via `--nexus-urls <u1,u2>` / `NEXUS_URLS`).
+2. **Run in Full Parallel When No Parent BOM Dependencies Exist — Adaptive DAG Waves When They Do:**
+   - Run **`portfolio-plan`** first before dispatching parallel subagents:
+     ```bash
+     node <skill-dir>/scripts/cli.mjs portfolio-plan --csv <intake.csv> --repo-map <repo-map.json> --concurrency 4
+     ```
+   - If **no Parent BOM dependencies** exist (`PARALLEL_SINGLE_WAVE`), run all applications in full parallel immediately.
+   - If **Parent BOM / shared library dependencies** exist (`ADAPTIVE_DAG_WAVES`), dispatch wave-by-wave (or use `portfolio-run`, which handles waves + AIMD concurrency automatically): **Wave 0** runs upstream Parent BOMs **and** unrelated independent apps concurrently; **Wave 1+** runs downstream consumers after Wave 0 with live outcome propagation.
    - Reduce concurrency dynamically if workers hit Nexus throttling (429/5xx), quarantine storms, or shared Maven `~/.m2` build contention.
 3. **Sonatype IQ & Restricted-Sandbox Intel Resilience (Zero Hardcoded URLs):**
    - Pass `--iq-url <url>` (or `SONATYPE_IQ_URL`) whenever internal Sonatype IQ uses a custom host/port/subpath or relative CSV links.

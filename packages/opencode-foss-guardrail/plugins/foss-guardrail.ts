@@ -17,10 +17,13 @@ import { computeArchitecturalImpact } from "../vendor/harness/lib/architectural-
 import { runEnvPreflight } from "../vendor/harness/lib/env-preflight.mjs";
 import {
   aggregatePortfolioResults,
+  aggregateSavedPortfolio,
   collectAppResultsFromWorkspaces,
+  retryFailedPortfolioApps,
   runParallelPortfolio,
   writeExecutivePortfolioSummary
 } from "../vendor/harness/lib/portfolio-orchestrator.mjs";
+import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from "../vendor/harness/lib/nexus-quarantine.mjs";
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
@@ -40,6 +43,7 @@ import {
   getStateDir,
   initSession,
   loadState,
+  recordBaselineQuarantine,
   registerCve,
   saveState,
   sealBaselineFiles,
@@ -118,13 +122,14 @@ export default Plugin.define({
           properties: {
             action: {
               type: "string",
-              enum: ["status", "init", "set-active", "transition", "seal-baseline", "approve-plan"]
+              enum: ["status", "init", "set-active", "transition", "seal-baseline", "approve-plan", "record-quarantine"]
             },
             targetDir: { type: "string", description: "Target repository directory" },
             ecosystem: { type: "string" },
             cveId: { type: "string" },
             nextPhase: { type: "string" },
-            files: { type: "array", items: { type: "string" } }
+            files: { type: "array", items: { type: "string" } },
+            buildLog: { type: "string" }
           },
           required: ["action", "targetDir"]
         },
@@ -144,6 +149,30 @@ export default Plugin.define({
           } else if (input.action === "approve-plan") {
             if (!cveId) throw new Error("cveId is required");
             res = registerCve(dir, { cveId, humanApprovedPlan: true });
+          } else if (input.action === "record-quarantine") {
+            if (!cveId) throw new Error("cveId is required");
+            const detected = detectNexusQuarantine({ output: input.buildLog || "" });
+            const st = recordBaselineQuarantine(dir, cveId, {
+              vendor: detected.vendor || "sonatype-nexus-firewall",
+              quarantinedArtifacts: detected.quarantinedArtifacts,
+              detail: detected.rawExcerpt || input.buildLog || "",
+              sealedFiles: input.files || []
+            });
+            const c = st.cves[cveId];
+            res = {
+              recorded: true,
+              cveId,
+              phase: c.phase,
+              detected,
+              recoveryPlan: buildQuarantineRecoveryPlan({
+                track: c.track,
+                cveId,
+                packageKey: c.packageKey,
+                installedVersion: c.installedVersion,
+                targetVersion: c.targetVersion,
+                quarantineInfo: detected
+              })
+            };
           } else {
             throw new Error(`Unsupported action: ${input.action}`);
           }
@@ -225,16 +254,18 @@ export default Plugin.define({
         input: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["batch-csv", "portfolio-run", "portfolio-aggregate", "iq-query", "triage-repo", "rescan"] },
+            action: { type: "string", enum: ["batch-csv", "portfolio-run", "portfolio-retry", "portfolio-aggregate", "iq-query", "triage-repo", "rescan"] },
             csvPath: { type: "string" },
             repoMapPath: { type: "string" },
             iqReport: { type: "string" },
             iqReportMapPath: { type: "string" },
+            confluenceMapPath: { type: "string" },
             outDir: { type: "string" },
             workRoot: { type: "string" },
             concurrency: { type: "number" },
             runId: { type: "string" },
             applyQuickWins: { type: "boolean" },
+            skipAggregate: { type: "boolean" },
             repoDirs: { type: "array", items: { type: "string" } },
             repoUrl: { type: "string" },
             targetDir: { type: "string" },
@@ -289,22 +320,32 @@ export default Plugin.define({
             const iqReportMap = input.iqReportMapPath
               ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.iqReportMapPath), "utf8"))
               : {};
+            const confluenceMap = input.confluenceMapPath
+              ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.confluenceMapPath), "utf8"))
+              : {};
             const res = await runParallelPortfolio({
               csvPath: path.resolve(workspaceDir, input.csvPath),
               repoMap,
               iqReportMap,
+              confluenceMap,
               workRoot: input.workRoot ? path.resolve(workspaceDir, input.workRoot) : undefined,
               outDir: path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio"),
               concurrency: Number(input.concurrency || 4),
               minEolMonths: Number(input.minEolMonths ?? 3),
               runId: input.runId || null,
-              applyQuickWins: input.applyQuickWins !== false
+              applyQuickWins: input.applyQuickWins !== false,
+              skipAggregate: Boolean(input.skipAggregate)
             });
+            if (!res.aggregated) {
+              return { content: JSON.stringify({ runId: res.runId, aggregated: false, appResultsDir: res.appResultsDir, warnings: res.warnings }, null, 2) };
+            }
             return {
               content: JSON.stringify(
                 {
                   runId: res.runId,
+                  aggregated: true,
                   warnings: res.warnings,
+                  appResultsDir: res.appResultsDir,
                   summary: {
                     totalApps: res.metrics.totalApps,
                     succeededApps: res.metrics.succeededApps,
@@ -312,6 +353,8 @@ export default Plugin.define({
                     concurrency: res.metrics.concurrency,
                     durationMs: res.metrics.durationMs,
                     totalCves: res.metrics.totalCves,
+                    sharedCvesCount: (res.metrics.sharedCves || []).length,
+                    quarantinedTotal: res.metrics.quarantinedTotal,
                     clearedTotal: res.metrics.clearedTotal,
                     remainingTotal: res.metrics.remainingTotal,
                     clearanceRatePct: res.metrics.clearanceRatePct,
@@ -325,27 +368,44 @@ export default Plugin.define({
             };
           }
 
-          if (input.action === "portfolio-aggregate") {
-            if (!input.repoDirs?.length) throw new Error("repoDirs array is required for portfolio-aggregate");
-            const outDir = path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio");
-            const appResults = collectAppResultsFromWorkspaces(
-              input.repoDirs.map((d: string) => path.resolve(workspaceDir, d))
-            );
-            const metrics = aggregatePortfolioResults(appResults, {
+          if (input.action === "portfolio-retry") {
+            if (!input.csvPath) throw new Error("csvPath is required for portfolio-retry");
+            const repoMap = input.repoMapPath
+              ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.repoMapPath), "utf8"))
+              : {};
+            const res = await retryFailedPortfolioApps({
+              csvPath: path.resolve(workspaceDir, input.csvPath),
+              outDir: path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio"),
+              repoMap,
+              concurrency: Number(input.concurrency || 4),
               runId: input.runId || null,
-              concurrency: appResults.length
+              skipAggregate: Boolean(input.skipAggregate)
             });
-            const outputs = writeExecutivePortfolioSummary(outDir, metrics);
+            return { content: JSON.stringify(res, null, 2) };
+          }
+
+          if (input.action === "portfolio-aggregate") {
+            const outDir = path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio");
+            const repoDirs = (input.repoDirs || []).map((d: string) => path.resolve(workspaceDir, d));
+            const res = aggregateSavedPortfolio({
+              outDir,
+              repoDirs,
+              runId: input.runId || null
+            });
             return {
               content: JSON.stringify(
                 {
-                  runId: metrics.runId,
-                  totalApps: metrics.totalApps,
-                  totalCves: metrics.totalCves,
-                  clearedTotal: metrics.clearedTotal,
-                  remainingTotal: metrics.remainingTotal,
-                  remainingByCriticality: metrics.remainingByCriticality,
-                  outputs
+                  runId: res.runId,
+                  totalApps: res.metrics.totalApps,
+                  succeededApps: res.metrics.succeededApps,
+                  failedApps: res.metrics.failedApps,
+                  totalCves: res.metrics.totalCves,
+                  sharedCvesCount: (res.metrics.sharedCves || []).length,
+                  quarantinedTotal: res.metrics.quarantinedTotal,
+                  clearedTotal: res.metrics.clearedTotal,
+                  remainingTotal: res.metrics.remainingTotal,
+                  remainingByCriticality: res.metrics.remainingByCriticality,
+                  outputs: res.outputs
                 },
                 null,
                 2

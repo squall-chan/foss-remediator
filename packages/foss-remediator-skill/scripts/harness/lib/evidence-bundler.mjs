@@ -9,6 +9,7 @@ import {
 } from './architectural-narrative.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { readPersistedSdlcContext } from './sdlc-context.mjs';
+import { buildQuarantineRecoveryPlan } from './nexus-quarantine.mjs';
 
 function readJsonIfExists(filePath) {
   if (!fs.existsSync(filePath)) return null;
@@ -190,26 +191,26 @@ export function writeSessionSummary(repoDir, cveResults) {
 }
 
 function plainWhySafe(cve, bundle, impact, remPlan) {
+  const qPrefix = cve.baselineQuarantined ? '[Nexus Quarantined Baseline] ' : '';
   if (cve.track === 'DEAD_DEPENDENCY_REMOVAL') {
-    return 'Unused library (0 source imports & 0 transitive dependents) — safe quick-win removal.';
+    return `${qPrefix}Unused library (0 source imports & 0 transitive dependents) — safe quick-win removal.`;
   }
   if (cve.track === 'MINOR_OR_PATCH_UPGRADE') {
-    return `Same-major non-breaking bump (\`${cve.installedVersion} -> ${cve.targetVersion}\`) with >= 3m OSS support & passing regression tests.`;
+    return `${qPrefix}Same-major non-breaking bump (\`${cve.installedVersion} -> ${cve.targetVersion}\`) with >= 3m OSS support & passing regression tests.`;
   }
   if (cve.track === 'OPENVEX_NOT_AFFECTED') {
-    return 'Vulnerable function is never called by app code — 0 code edits needed (OpenVEX attestation issued).';
+    return `${qPrefix}Vulnerable function is never called by app code — 0 code edits needed (OpenVEX attestation issued).`;
   }
   if (cve.track === 'MAJOR_UPGRADE_DEEP_DIVE') {
     return (
-      bundle?.summary ||
-      `Major jump (\`${cve.installedVersion} -> ${cve.targetVersion}\`) with breaking-API adaptation & sealed behavior tests.`
+      `${qPrefix}${bundle?.summary || `Major jump (\`${cve.installedVersion} -> ${cve.targetVersion}\`) with breaking-API adaptation & sealed behavior tests.`}`
     );
   }
   if (cve.track === 'NO_FIX_REMEDIATION_PLAN') {
     const rec = remPlan?.options?.[0]?.title || 'Micro-seam replacement';
-    return `No upstream fix exists — paused safely by GR-008. Recommended: ${rec}.`;
+    return `${qPrefix}No upstream fix exists — paused safely by GR-008. Recommended: ${rec}.`;
   }
-  return bundle?.summary || 'Verified under minimal-impact policy.';
+  return `${qPrefix}${bundle?.summary || 'Verified under minimal-impact policy.'}`;
 }
 
 /**
@@ -332,6 +333,34 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
           ]
         : [];
 
+    const quarantineInfo = cve.quarantineInfo || bundle?.quarantineInfo || null;
+    const quarantineSection =
+      cve.baselineQuarantined || quarantineInfo
+        ? (() => {
+            const plan = buildQuarantineRecoveryPlan({
+              track: cve.track,
+              cveId: cve.cveId,
+              packageKey: cve.packageKey,
+              installedVersion: cve.installedVersion,
+              targetVersion: cve.targetVersion,
+              quarantineInfo
+            });
+            return [
+              '## Nexus Firewall Quarantine & Baseline Recovery',
+              `- **Quarantine Vendor:** \`${plan.vendor}\``,
+              `- **Recovery Strategy:** \`${plan.strategy}\``,
+              `- **Status Banner:** ${plan.banner}`,
+              ...(plan.quarantinedArtifacts.length > 0
+                ? [`- **Quarantined Artifact(s):** ${plan.quarantinedArtifacts.map((a) => `\`${a}\``).join(', ')}`]
+                : []),
+              ...(quarantineInfo?.detail ? [`- **Build Error Excerpt:** \`${String(quarantineInfo.detail).replace(/\r?\n/g, ' ').slice(0, 240)}\``] : []),
+              '- **Mandatory Recovery Steps:**',
+              ...plan.steps.map((s, idx) => `  ${idx + 1}. ${s}`),
+              ''
+            ];
+          })()
+        : [];
+
     const deepDiveMd = [
       `# Deep-Dive Technical Report — ${cve.cveId}`,
       '',
@@ -343,6 +372,7 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
       ...(relatedLinks.length > 0 ? [`- **Related Artifacts:** ${relatedLinks.join(' · ')}`] : []),
       ...(bundle?.summary ? [`- **Summary:** ${bundle.summary}`] : []),
       '',
+      ...quarantineSection,
       ...iqSection,
       ...(impact ? renderArchitecturalImpactMarkdown(impact) : []),
       ...(narrative ? renderTestConfidenceMarkdown(narrative) : []),
@@ -431,6 +461,11 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
     `- **At a Glance:** **${quickWinCount} Quick Win(s)** (safe to merge/attest first) · **${buckets.major.length} Major Upgrade(s)** (scrutiny + confidence tests) · **${buckets.noFix.length} No-Fix / EOL Item(s)** (paused for decision)`,
     `- **Guardrails & Audit:** **${auditLines.length}** recorded events, **${blockedEvents.length}** guardrail block(s) enforced, **${(state.sealedBaselineFiles || []).length}** sealed baseline test file(s)`,
     ...(testVerificationSummary ? [`- **Build & Test Verification:** ${testVerificationSummary}`] : []),
+    ...((state.quarantineEvents || []).length > 0
+      ? [
+          `- **Nexus Firewall Quarantine Notice:** **${state.quarantineEvents.length}** baseline quarantine event(s) detected (${state.quarantineEvents.map((q) => `\`${q.cveId}\``).join(', ')}). Quick Wins were unblocked under \`GR-002\` sealed-test protection; Scrutiny items carry explicit quarantine recovery instructions in their \`DEEP_DIVE.md\`.`
+        ]
+      : []),
     '',
     '## 1. Quick Wins — Safe to Review & Merge First',
     '',

@@ -13,12 +13,14 @@ import { buildRepoMap, queryDependencySlice } from './repo-map.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
 import { enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
+import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
 import {
   PHASES,
   TRACKS,
   getStateDir,
   initSession,
   loadState,
+  recordBaselineQuarantine,
   registerCve,
   transitionPhase
 } from './state-machine.mjs';
@@ -93,7 +95,8 @@ export async function defaultAppWorker({
   iqBaseDir = process.cwd(),
   iqFetchImpl = undefined,
   confluenceMap = {},
-  confluenceFetchImpl = undefined
+  confluenceFetchImpl = undefined,
+  baselineProbe = null
 }) {
   const startedAt = Date.now();
   const det = await detectAdapter(repoDir);
@@ -113,6 +116,26 @@ export async function defaultAppWorker({
     confluenceMap,
     ...(confluenceFetchImpl ? { fetchImpl: confluenceFetchImpl, fetchConfluence: true } : {})
   });
+
+  // Optional baseline build probe (detects internal Nexus Firewall 403 / Quarantine blocking unmodified builds)
+  let detectedQuarantine = null;
+  if (typeof baselineProbe === 'function') {
+    const probeRes = await baselineProbe({ repoUrl, appName, repoDir, ecosystem: det.ecosystem });
+    if (probeRes && !probeRes.passed) {
+      const q = detectNexusQuarantine({
+        output: probeRes.output || '',
+        errorMessage: probeRes.error || '',
+        ecosystem: det.ecosystem
+      });
+      if (q.quarantined) {
+        detectedQuarantine = q;
+      }
+    }
+  }
+
+  const existingTestFiles = (repoMap.files || [])
+    .filter((f) => f.role === 'TEST')
+    .map((f) => f.path);
 
   const iqEnriched = await enrichCsvRowsWithSonatypeIq(rows, {
     iqReportMap,
@@ -195,6 +218,39 @@ export async function defaultAppWorker({
     let confidenceScore = null;
     let recommendedAction = '';
 
+    // Check whether this CVE's package is impacted by a detected Nexus Firewall baseline quarantine
+    const cveQuarantined = Boolean(
+      detectedQuarantine?.quarantined &&
+        (detectedQuarantine.quarantinedArtifacts.length === 0 ||
+          detectedQuarantine.quarantinedArtifacts.some((art) => {
+            const artLower = art.toLowerCase();
+            const pkgLower = String(finding.packageKey || '').toLowerCase();
+            const shortPkg = pkgLower.includes(':') ? pkgLower.split(':')[1] : pkgLower;
+            return (pkgLower && artLower.includes(pkgLower)) || (shortPkg && artLower.includes(shortPkg));
+          }))
+    );
+
+    const quarantineRecovery = cveQuarantined
+      ? buildQuarantineRecoveryPlan({
+          track: route.track,
+          cveId: finding.cveId,
+          packageKey: finding.packageKey,
+          installedVersion: finding.installedVersion,
+          targetVersion: route.targetVersion,
+          quarantineInfo: detectedQuarantine
+        })
+      : null;
+
+    if (cveQuarantined) {
+      recordBaselineQuarantine(repoDir, finding.cveId, {
+        vendor: detectedQuarantine.vendor,
+        quarantinedArtifacts: detectedQuarantine.quarantinedArtifacts,
+        detail: detectedQuarantine.rawExcerpt,
+        sealedFiles: existingTestFiles,
+        allowQuickWinUnblock: Boolean(quarantineRecovery?.autoUnblockAllowed)
+      });
+    }
+
     if (route.track === TRACKS.OPENVEX_NOT_AFFECTED) {
       const purl = buildPurl(det.ecosystem, finding.packageKey, finding.installedVersion);
       const doc = createOpenVexDocument({
@@ -234,7 +290,10 @@ export async function defaultAppWorker({
         targetVersion: route.targetVersion
       });
       if (remRes?.applied) {
-        transitionPhase(repoDir, finding.cveId, PHASES.BASELINE_LOCKED);
+        const curPhaseAfterQ = loadState(repoDir)?.cves?.[finding.cveId]?.phase;
+        if (curPhaseAfterQ !== PHASES.BASELINE_LOCKED) {
+          transitionPhase(repoDir, finding.cveId, PHASES.BASELINE_LOCKED);
+        }
         transitionPhase(repoDir, finding.cveId, PHASES.REMEDIATED);
 
         const refreshedInv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
@@ -269,18 +328,20 @@ export async function defaultAppWorker({
           architecturalImpact,
           oracles: {
             manifestPatch: remRes.detail || 'Applied',
-            scaRescanCleared: cleared
+            scaRescanCleared: cleared,
+            ...(cveQuarantined ? { baselineQuarantineUnblocked: true, quarantineVendor: detectedQuarantine.vendor } : {})
           },
+          ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
           summary:
             route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
-              ? `Removed unused dependency ${finding.packageKey} (${finding.installedVersion}) with 0 source references.`
-              : `Upgraded ${finding.packageKey} from ${finding.installedVersion} to non-breaking minor/patch ${route.targetVersion} (>= 3m OSS support).`
+              ? `${cveQuarantined ? 'Unblocked Nexus Firewall quarantine: removed' : 'Removed'} unused dependency ${finding.packageKey} (${finding.installedVersion}) with 0 source references.`
+              : `${cveQuarantined ? 'Unblocked Nexus Firewall quarantine: upgraded' : 'Upgraded'} ${finding.packageKey} from ${finding.installedVersion} to non-breaking minor/patch ${route.targetVersion} (>= 3m OSS support).`
         });
         evidencePath = ev.summaryMdPath;
         recommendedAction =
           route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
-            ? 'Merge quick-win unused dependency removal'
-            : `Merge quick-win minor upgrade (${finding.installedVersion} -> ${route.targetVersion})`;
+            ? `${cveQuarantined ? '[Unblocked Nexus Quarantine] ' : ''}Merge quick-win unused dependency removal`
+            : `${cveQuarantined ? '[Unblocked Nexus Quarantine] ' : ''}Merge quick-win minor upgrade (${finding.installedVersion} -> ${route.targetVersion})`;
       } else {
         transitionPhase(repoDir, finding.cveId, PHASES.PROPOSAL_READY);
         status = PHASES.PROPOSAL_READY;
@@ -313,10 +374,11 @@ export async function defaultAppWorker({
         architecturalImpact: imp.architecturalImpact || architecturalImpact,
         testPlan: plan,
         testConfidence: confidence,
-        summary: `Major upgrade (${finding.installedVersion} -> ${route.targetVersion}) requires breaking-API review & confidence tests before merge.`
+        ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
+        summary: `${cveQuarantined ? '[Nexus Quarantined Baseline] ' : ''}Major upgrade (${finding.installedVersion} -> ${route.targetVersion}) requires breaking-API review & confidence tests before merge.`
       });
       evidencePath = ev.summaryMdPath;
-      recommendedAction = `Review major upgrade (${finding.installedVersion} -> ${route.targetVersion}) & add confidence tests`;
+      recommendedAction = `${cveQuarantined ? '[URGENT: Nexus Quarantined] ' : ''}Review major upgrade (${finding.installedVersion} -> ${route.targetVersion}) & add confidence tests`;
     } else {
       const prop = generateNoFixProposal({ repoDir, repoMap, finding, reachability: reach });
       const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: route.track, finding });
@@ -344,10 +406,11 @@ export async function defaultAppWorker({
         architecturalImpact: prop.architecturalImpact || architecturalImpact,
         testPlan: plan,
         testConfidence: confidence,
-        summary: `No upstream fix available (paused by GR-008). Recommended: ${prop.options?.[0]?.title || prop.recommendedOption}.`
+        ...(cveQuarantined ? { quarantineInfo: loadState(repoDir)?.cves?.[finding.cveId]?.quarantineInfo } : {}),
+        summary: `${cveQuarantined ? '[URGENT: Nexus Quarantined EOL Library] ' : ''}No upstream fix available (paused by GR-008). Recommended: ${prop.options?.[0]?.title || prop.recommendedOption}.`
       });
       evidencePath = ev.summaryMdPath;
-      recommendedAction = `Architect/AppSec decision on ${prop.options?.[0]?.title || prop.recommendedOption} (GR-008)`;
+      recommendedAction = `${cveQuarantined ? '[URGENT: Nexus Quarantined] ' : ''}Architect/AppSec decision on ${prop.options?.[0]?.title || prop.recommendedOption} (GR-008)`;
     }
 
     const deepDivePath = path.join(getStateDir(repoDir), 'evidence', finding.cveId, 'DEEP_DIVE.md');
@@ -370,6 +433,8 @@ export async function defaultAppWorker({
       status,
       cleared: CLEARED_PHASES.has(status),
       prReady: CLEARED_PHASES.has(status),
+      baselineQuarantined: cveQuarantined,
+      quarantineStrategy: quarantineRecovery?.strategy || null,
       confidenceScore,
       recommendedAction,
       evidencePath,
@@ -403,8 +468,44 @@ export async function defaultAppWorker({
       confluencePagesLoaded: sdlcContext.confluencePages.filter((p) => p.loaded !== false).length,
       directivesCount: sdlcContext.sdlcDirectives.length
     },
+    quarantineDetected: Boolean(detectedQuarantine?.quarantined),
+    quarantineInfo: detectedQuarantine,
     cves: cveRecords
   };
+}
+
+export function getAppResultsDir(outDir) {
+  return path.join(path.resolve(outDir), 'app-results');
+}
+
+export function saveAppResultManifest(outDir, appResult) {
+  const dir = getAppResultsDir(outDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const slug = slugifyRepoUrl(appResult.repoUrl || appResult.appName || 'app');
+  const filePath = path.join(dir, `${slug}.json`);
+  const tmp = `${filePath}.tmp`;
+  fs.writeFileSync(
+    tmp,
+    JSON.stringify({ ...appResult, updatedAt: new Date().toISOString() }, null, 2) + '\n',
+    'utf8'
+  );
+  fs.renameSync(tmp, filePath);
+  return filePath;
+}
+
+export function loadAppResultManifests(outDir) {
+  const dir = getAppResultsDir(outDir);
+  if (!fs.existsSync(dir)) return [];
+  const results = [];
+  for (const name of fs.readdirSync(dir).sort()) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      results.push(JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')));
+    } catch {
+      // skip corrupt temp file
+    }
+  }
+  return results;
 }
 
 /**
@@ -496,11 +597,51 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
   const priorityRemaining = allCves
     .filter((c) => !(c.cleared || CLEARED_PHASES.has(c.status)))
     .sort((a, b) => {
+      if (Boolean(a.baselineQuarantined) !== Boolean(b.baselineQuarantined)) {
+        return a.baselineQuarantined ? -1 : 1;
+      }
       const sa = CRITICALITY_ORDER.indexOf(normalizeSeverity(a.severity));
       const sb = CRITICALITY_ORDER.indexOf(normalizeSeverity(b.severity));
       if (sa !== sb) return sa - sb;
       return String(a.appName || '').localeCompare(String(b.appName || ''));
     });
+
+  // Compute Shared (cross-application systemic) vs Unique (single-app) CVE analytics
+  const cveMap = new Map();
+  for (const item of allCves) {
+    if (!cveMap.has(item.cveId)) {
+      cveMap.set(item.cveId, {
+        cveId: item.cveId,
+        packageKey: item.packageKey,
+        severity: normalizeSeverity(item.severity),
+        apps: new Set(),
+        clearedApps: 0,
+        remainingApps: 0,
+        quarantinedCount: 0
+      });
+    }
+    const entry = cveMap.get(item.cveId);
+    entry.apps.add(item.appName || item.repoUrl);
+    if (item.cleared || CLEARED_PHASES.has(item.status)) entry.clearedApps += 1;
+    else entry.remainingApps += 1;
+    if (item.baselineQuarantined) entry.quarantinedCount += 1;
+  }
+
+  const sharedCves = Array.from(cveMap.values())
+    .filter((e) => e.apps.size >= 2)
+    .map((e) => ({ ...e, apps: Array.from(e.apps).sort(), appCount: e.apps.size }))
+    .sort((a, b) => {
+      const sa = CRITICALITY_ORDER.indexOf(a.severity);
+      const sb = CRITICALITY_ORDER.indexOf(b.severity);
+      if (sa !== sb) return sa - sb;
+      return b.appCount - a.appCount;
+    });
+  const uniqueCveIds = Array.from(cveMap.values())
+    .filter((e) => e.apps.size === 1)
+    .map((e) => e.cveId);
+
+  const quarantinedItems = allCves.filter((c) => c.baselineQuarantined);
+  const failedAppsList = appResults.filter((a) => a.status !== 'COMPLETED');
 
   return {
     runId: runId || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
@@ -509,8 +650,20 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
     durationMs,
     totalApps: appResults.length,
     succeededApps: appResults.filter((a) => a.status === 'COMPLETED').length,
-    failedApps: appResults.filter((a) => a.status !== 'COMPLETED').length,
+    failedApps: failedAppsList.length,
+    failedAppsList: failedAppsList.map((a) => ({
+      appName: a.appName,
+      repoUrl: a.repoUrl,
+      status: a.status,
+      error: a.error || 'Worker failed'
+    })),
     totalCves,
+    uniqueDistinctCves: cveMap.size,
+    sharedCves,
+    uniqueOnlyCveCount: uniqueCveIds.length,
+    quarantinedTotal: quarantinedItems.length,
+    quarantinedUnblocked: quarantinedItems.filter((c) => c.cleared || CLEARED_PHASES.has(c.status)).length,
+    quarantinedStillBlocked: quarantinedItems.filter((c) => !(c.cleared || CLEARED_PHASES.has(c.status))).length,
     clearedTotal,
     remainingTotal,
     clearanceRatePct,
@@ -752,7 +905,19 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
     '',
     `- **Run ID:** \`${metrics.runId}\` | **Generated At:** ${metrics.timestamp}`,
     `- **Divide & Conquer Execution:** ${metrics.succeededApps}/${metrics.totalApps} applications completed (${metrics.failedApps} failed) | Parallel workers: \`${metrics.concurrency}\``,
+    `- **CVE Distribution:** **${metrics.uniqueDistinctCves ?? 0}** distinct CVEs across **${metrics.totalCves}** findings (**${(metrics.sharedCves || []).length}** shared cross-app CVEs · **${metrics.uniqueOnlyCveCount ?? 0}** app-specific unique CVEs)`,
+    ...((metrics.quarantinedTotal || 0) > 0
+      ? [
+          `- **Nexus Firewall Quarantine Impact:** **${metrics.quarantinedTotal}** quarantined baseline finding(s) detected (**${metrics.quarantinedUnblocked}** auto-unblocked via Quick Wins under \`GR-002\`, **${metrics.quarantinedStillBlocked}** urgent build-blocker(s) requiring Scrutiny/Decision)`
+        ]
+      : []),
     `- **Trend vs. ${prev ? `Previous Run (${prev.runId})` : 'Pre-Remediation Baseline'}:** Remaining Open **${formatDelta(deltaRemaining)}** | Remaining Critical + High **${formatDelta(deltaCritHigh)}**`,
+    ...((metrics.failedAppsList || []).length > 0
+      ? [
+          '',
+          `> **Partial Run Recovery Notice:** ${metrics.failedAppsList.length} application(s) failed during execution (${metrics.failedAppsList.map((f) => `\`${f.appName}\``).join(', ')}). Re-run only failed apps via \`portfolio-retry\` and then run standalone \`portfolio-aggregate\` without re-running completed apps.`
+        ]
+      : []),
     '',
     '## 1. Remaining Open Items by Criticality',
     '',
@@ -837,6 +1002,29 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
     '| Application | Ecosystem | Total CVEs | Cleared | Remaining | Remaining (C/H) | Worker Status | App Review Report |',
     '| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |',
     ...appRollupRows,
+    ...((metrics.sharedCves || []).length > 0
+      ? [
+          '',
+          '### Shared Cross-Application CVEs (Systemic Exposure)',
+          '',
+          '| CVE | Criticality | Package | Affected Applications | Cleared / Total | Systemic Action Note |',
+          '| :--- | :---: | :--- | :--- | :---: | :--- |',
+          ...metrics.sharedCves.map((s) =>
+            mdTableRow([
+              `\`${s.cveId}\``,
+              `**${s.severity}**`,
+              `\`${s.packageKey || '-'}\``,
+              s.apps.join(', '),
+              `${s.clearedApps}/${s.appCount}`,
+              s.remainingApps === 0
+                ? 'Cleared across all affected apps (Quick Win)'
+                : s.quarantinedCount > 0
+                  ? `${s.remainingApps} app(s) open — includes Nexus Firewall quarantine blocker`
+                  : `${s.remainingApps} app(s) open — reuse confidence test template across apps`
+            ])
+          )
+        ]
+      : []),
     '',
     '## 5. Priority Executive Action Queue (Remaining Open Items)',
     ...(actionQueue.length > 0
@@ -886,6 +1074,7 @@ export async function runParallelPortfolio({
   iqFetchImpl = undefined,
   confluenceMap = {},
   confluenceFetchImpl = undefined,
+  baselineProbe = null,
   workRoot,
   outDir,
   concurrency = 4,
@@ -895,7 +1084,9 @@ export async function runParallelPortfolio({
   applyQuickWins = true,
   skipBuildExec = true,
   executeAppWorker = null,
-  recordHistory = true
+  recordHistory = true,
+  skipAggregate = false,
+  appFilter = null
 }) {
   if (!csvPath) throw new Error('csvPath is required');
   const resolvedCsvPath = path.resolve(csvPath);
@@ -907,11 +1098,17 @@ export async function runParallelPortfolio({
   const startedAt = Date.now();
   const { rows, warnings } = parseCiCsvFile(resolvedCsvPath);
   const grouped = groupByRepo(rows);
-  const queue = Array.from(grouped.entries()).map(([repoUrl, repoRows]) => ({
+  let queue = Array.from(grouped.entries()).map(([repoUrl, repoRows]) => ({
     repoUrl,
     appName: deriveAppName(repoUrl, repoRows),
     rows: repoRows
   }));
+  if (Array.isArray(appFilter) && appFilter.length > 0) {
+    const allowSet = new Set(appFilter.map((s) => String(s).trim().toLowerCase()));
+    queue = queue.filter(
+      (j) => allowSet.has(j.appName.toLowerCase()) || allowSet.has(j.repoUrl.toLowerCase())
+    );
+  }
 
   const workerFn = executeAppWorker || defaultAppWorker;
   const appResults = new Array(queue.length);
@@ -942,7 +1139,8 @@ export async function runParallelPortfolio({
           iqBaseDir: path.dirname(resolvedCsvPath),
           iqFetchImpl,
           confluenceMap,
-          confluenceFetchImpl
+          confluenceFetchImpl,
+          baselineProbe
         });
         appResults[idx] = result;
       } catch (err) {
@@ -974,13 +1172,29 @@ export async function runParallelPortfolio({
           }))
         };
       }
+      // Persist each application's result immediately so partial failures never lose completed apps
+      saveAppResultManifest(resolvedOutDir, appResults[idx]);
     }
   }
 
   const slotCount = Math.min(maxWorkers, Math.max(1, queue.length));
   await Promise.all(Array.from({ length: slotCount }, () => runSlot()));
 
-  const metrics = aggregatePortfolioResults(appResults, {
+  if (skipAggregate) {
+    return {
+      runId: resolvedRunId,
+      warnings,
+      aggregated: false,
+      appResultsDir: getAppResultsDir(resolvedOutDir),
+      apps: appResults
+    };
+  }
+
+  // Merge with any previously persisted manifests (useful when appFilter ran a subset)
+  const mergedResults =
+    Array.isArray(appFilter) && appFilter.length > 0 ? loadAppResultManifests(resolvedOutDir) : appResults;
+
+  const metrics = aggregatePortfolioResults(mergedResults, {
     runId: resolvedRunId,
     durationMs: Date.now() - startedAt,
     concurrency: slotCount
@@ -991,7 +1205,74 @@ export async function runParallelPortfolio({
   return {
     runId: resolvedRunId,
     warnings,
+    aggregated: true,
+    appResultsDir: getAppResultsDir(resolvedOutDir),
     metrics,
     outputs
+  };
+}
+
+/**
+ * Standalone aggregation run — can be executed separately at any time after parallel app runs
+ * (or after retrying previously failed apps) by loading persisted `<outDir>/app-results/*.json`
+ * and/or explicit `repoDirs`.
+ */
+export function aggregateSavedPortfolio({
+  outDir,
+  repoDirs = [],
+  runId = null,
+  recordHistory = true
+}) {
+  const resolvedOutDir = path.resolve(outDir || '.foss-remediator/portfolio');
+  const saved = loadAppResultManifests(resolvedOutDir);
+  const fromWorkspaces = repoDirs.length > 0 ? collectAppResultsFromWorkspaces(repoDirs) : [];
+
+  const byKey = new Map();
+  for (const app of saved) {
+    byKey.set(app.repoUrl || app.appName, app);
+  }
+  for (const app of fromWorkspaces) {
+    byKey.set(app.repoUrl || app.appName, app);
+  }
+
+  const merged = Array.from(byKey.values());
+  const metrics = aggregatePortfolioResults(merged, {
+    runId: runId || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
+    concurrency: merged.length
+  });
+  const outputs = writeExecutivePortfolioSummary(resolvedOutDir, metrics, { recordHistory });
+  return {
+    runId: metrics.runId,
+    appResultsDir: getAppResultsDir(resolvedOutDir),
+    metrics,
+    outputs
+  };
+}
+
+/**
+ * Targeted recovery runner: reads `<outDir>/app-results/*.json` and re-runs ONLY applications
+ * whose status is not `COMPLETED` (e.g. FAILED), updating their manifests in place.
+ * Set `skipAggregate: true` to run aggregation as a separate step afterward.
+ */
+export async function retryFailedPortfolioApps(options) {
+  const resolvedOutDir = path.resolve(options.outDir || '.foss-remediator/portfolio');
+  const saved = loadAppResultManifests(resolvedOutDir);
+  const failed = saved.filter((a) => a.status !== 'COMPLETED');
+  if (failed.length === 0) {
+    return {
+      retriedApps: [],
+      message: 'No failed applications found in app-results.',
+      ...(options.skipAggregate ? { aggregated: false } : aggregateSavedPortfolio({ outDir: resolvedOutDir, runId: options.runId }))
+    };
+  }
+
+  const failedNames = failed.map((f) => f.repoUrl || f.appName);
+  const res = await runParallelPortfolio({
+    ...options,
+    appFilter: failedNames
+  });
+  return {
+    retriedApps: failed.map((f) => f.appName),
+    ...res
   };
 }

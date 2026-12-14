@@ -199,6 +199,69 @@ export function sealBaselineFiles(targetDir, cveId, relPaths) {
   return saveState(targetDir, state);
 }
 
+export function recordBaselineQuarantine(
+  targetDir,
+  cveId,
+  {
+    vendor = 'sonatype-nexus-firewall',
+    quarantinedArtifacts = [],
+    detail = '',
+    sealedFiles = [],
+    allowQuickWinUnblock = true
+  } = {}
+) {
+  const state = loadState(targetDir);
+  if (!state) throw new Error(`No active remediation session in ${targetDir}`);
+  const key = String(cveId || '').toUpperCase();
+  const cve = state.cves?.[key];
+  if (!cve) throw new Error(`Unknown CVE ${key} in session`);
+
+  if (sealedFiles.length > 0) {
+    sealBaselineFiles(targetDir, key, sealedFiles);
+  }
+  const refreshed = loadState(targetDir);
+  const targetCve = refreshed.cves[key];
+  const recordedAt = new Date().toISOString();
+
+  targetCve.baselineQuarantined = true;
+  targetCve.quarantineInfo = {
+    vendor,
+    quarantinedArtifacts,
+    detail: String(detail || '').slice(0, 600),
+    recordedAt
+  };
+  refreshed.quarantineEvents = refreshed.quarantineEvents || [];
+  refreshed.quarantineEvents.push({
+    cveId: key,
+    packageKey: targetCve.packageKey,
+    vendor,
+    quarantinedArtifacts,
+    recordedAt
+  });
+  saveState(targetDir, refreshed);
+
+  appendAuditLog(targetDir, {
+    event: 'BASELINE_QUARANTINED',
+    cveId: key,
+    track: targetCve.track,
+    vendor,
+    quarantinedArtifacts,
+    detail: String(detail || '').slice(0, 300)
+  });
+
+  // For Quick Wins (Track B/C), allow deterministic quarantine unblock transition to BASELINE_LOCKED
+  // while preserving GR-002 (existing tests sealed), GR-005 (blast radius), GR-009 (EOL), and GR-007/GR-008 for Tracks D/E.
+  const isQuickWin =
+    targetCve.track === TRACKS.DEAD_DEPENDENCY_REMOVAL ||
+    targetCve.track === TRACKS.MINOR_OR_PATCH_UPGRADE;
+  if (allowQuickWinUnblock && isQuickWin && [PHASES.TRIAGED, PHASES.IMPACT_ASSESSED].includes(targetCve.phase)) {
+    return transitionPhase(targetDir, key, PHASES.BASELINE_LOCKED, {
+      baselineQuarantined: true
+    });
+  }
+  return loadState(targetDir);
+}
+
 export function appendAuditLog(targetDir, entry) {
   const dir = getStateDir(targetDir);
   fs.mkdirSync(dir, { recursive: true });

@@ -126,6 +126,24 @@
       "importPrefixes": ["Newtonsoft.Json"],
       "vulnerableSymbols": ["JsonConvert\\.Deserialize", "JToken\\.Parse", "JObject\\.Parse"],
       "reflectionSinks": ["TypeNameHandling"]
+    },
+    "CVE-2020-36518": {
+      "packageKey": "com.fasterxml.jackson.core:jackson-databind",
+      "importPrefixes": ["com.fasterxml.jackson.databind"],
+      "vulnerableSymbols": ["ObjectMapper", "readValue\\s*\\(", "readTree\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2021-44906": {
+      "packageKey": "minimist",
+      "importPrefixes": ["minimist"],
+      "vulnerableSymbols": ["minimist\\s*\\("],
+      "reflectionSinks": []
+    },
+    "CVE-2023-30861": {
+      "packageKey": "Flask",
+      "importPrefixes": ["flask"],
+      "vulnerableSymbols": ["\\bsession\\b", "Flask\\s*\\("],
+      "reflectionSinks": []
     }
   }
 }

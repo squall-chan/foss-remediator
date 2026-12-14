@@ -15,10 +15,16 @@ import { measureBlastRadius } from './lib/blast-radius.mjs';
 import { runEnvPreflight } from './lib/env-preflight.mjs';
 import {
   aggregatePortfolioResults,
+  aggregateSavedPortfolio,
   collectAppResultsFromWorkspaces,
+  retryFailedPortfolioApps,
   runParallelPortfolio,
   writeExecutivePortfolioSummary
 } from './lib/portfolio-orchestrator.mjs';
+import {
+  buildQuarantineRecoveryPlan,
+  detectNexusQuarantine
+} from './lib/nexus-quarantine.mjs';
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
@@ -37,6 +43,7 @@ import {
   getStateDir,
   initSession,
   loadState,
+  recordBaselineQuarantine,
   registerCve,
   transitionPhase
 } from './lib/state-machine.mjs';
@@ -76,8 +83,10 @@ Usage:
   node harness/cli.mjs sdlc-context --target <repoDir> [--agent-md <path>] [--confluence-map <map.json>] [--fetch-confluence]
   node harness/cli.mjs iq-query --report <sonatype-iq-url-or-json> [--cve <CVE-ID>] [--iq-map <map.json>]
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
-  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--dry-run]
-  node harness/cli.mjs portfolio-aggregate --repos <dir1,dir2,...> --out-dir <dir> [--run-id <id>]
+  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
+  node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--concurrency 4] [--no-aggregate]
+  node harness/cli.mjs portfolio-aggregate --out-dir <dir> [--repos <dir1,dir2,...>] [--run-id <id>]
+  node harness/cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <build-error-log-or-text> [--seal <file1,file2>]
   node harness/cli.mjs repo-map --target <repoDir> [--cve <CVE-ID>] [--max-tokens 1500]
   node harness/cli.mjs triage --target <repoDir> [--sca <sca-report.json>] [--csv <report.csv>] [--repo-url <url>] [--min-eol-months 3]
   node harness/cli.mjs impact --target <repoDir> --cve <CVE-ID> [--skip-maven]
@@ -180,11 +189,31 @@ Usage:
       minEolMonths: Number(opts['min-eol-months'] || 3),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
-      applyQuickWins: !opts['dry-run']
+      applyQuickWins: !opts['dry-run'],
+      skipAggregate: Boolean(opts['no-aggregate']),
+      appFilter: opts.apps ? String(opts.apps).split(',').map((s) => s.trim()).filter(Boolean) : null
     });
+    if (!res.aggregated) {
+      printJson({
+        runId: res.runId,
+        aggregated: false,
+        warnings: res.warnings,
+        appResultsDir: res.appResultsDir,
+        apps: res.apps.map((a) => ({
+          appName: a.appName,
+          ecosystem: a.ecosystem,
+          status: a.status,
+          error: a.error || null,
+          cveCount: (a.cves || []).length
+        }))
+      });
+      return;
+    }
     printJson({
       runId: res.runId,
+      aggregated: true,
       warnings: res.warnings,
+      appResultsDir: res.appResultsDir,
       summary: {
         totalApps: res.metrics.totalApps,
         succeededApps: res.metrics.succeededApps,
@@ -192,6 +221,9 @@ Usage:
         concurrency: res.metrics.concurrency,
         durationMs: res.metrics.durationMs,
         totalCves: res.metrics.totalCves,
+        sharedCvesCount: (res.metrics.sharedCves || []).length,
+        uniqueOnlyCveCount: res.metrics.uniqueOnlyCveCount,
+        quarantinedTotal: res.metrics.quarantinedTotal,
         clearedTotal: res.metrics.clearedTotal,
         remainingTotal: res.metrics.remainingTotal,
         clearanceRatePct: res.metrics.clearanceRatePct,
@@ -202,29 +234,102 @@ Usage:
     return;
   }
 
+  if (cmd === 'portfolio-retry') {
+    const csvPath = opts.csv || positional[0];
+    if (!csvPath) throw new Error('--csv <path> is required');
+    const outDir = path.resolve(opts['out-dir'] || '.foss-remediator/portfolio');
+    const repoMap = opts['repo-map'] ? JSON.parse(fs.readFileSync(opts['repo-map'], 'utf8')) : {};
+    const iqReportMap = opts['iq-map'] ? JSON.parse(fs.readFileSync(opts['iq-map'], 'utf8')) : {};
+    const confluenceMap = opts['confluence-map']
+      ? JSON.parse(fs.readFileSync(opts['confluence-map'], 'utf8'))
+      : {};
+    const res = await retryFailedPortfolioApps({
+      csvPath: path.resolve(csvPath),
+      outDir,
+      workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
+      repoMap,
+      iqReportMap,
+      confluenceMap,
+      concurrency: Number(opts.concurrency || 4),
+      minEolMonths: Number(opts['min-eol-months'] || 3),
+      referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
+      runId: opts['run-id'] || null,
+      applyQuickWins: !opts['dry-run'],
+      skipAggregate: Boolean(opts['no-aggregate'])
+    });
+    printJson({
+      retriedApps: res.retriedApps,
+      aggregated: Boolean(res.aggregated ?? res.outputs),
+      ...(res.metrics
+        ? {
+            summary: {
+              totalApps: res.metrics.totalApps,
+              succeededApps: res.metrics.succeededApps,
+              failedApps: res.metrics.failedApps,
+              totalCves: res.metrics.totalCves,
+              clearedTotal: res.metrics.clearedTotal,
+              remainingTotal: res.metrics.remainingTotal,
+              remainingByCriticality: res.metrics.remainingByCriticality
+            }
+          }
+        : {}),
+      ...(res.outputs ? { outputs: res.outputs } : {})
+    });
+    return;
+  }
+
   if (cmd === 'portfolio-aggregate') {
-    const rawRepos = opts.repos || positional[0];
-    if (!rawRepos) throw new Error('--repos <dir1,dir2,...> is required');
+    const outDir = path.resolve(opts['out-dir'] || '.foss-remediator/portfolio');
+    const rawRepos = opts.repos || positional[0] || '';
     const repoDirs = String(rawRepos)
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    const outDir = path.resolve(opts['out-dir'] || '.foss-remediator/portfolio');
-    const appResults = collectAppResultsFromWorkspaces(repoDirs);
-    const metrics = aggregatePortfolioResults(appResults, {
-      runId: opts['run-id'] || null,
-      concurrency: appResults.length
+    const res = aggregateSavedPortfolio({
+      outDir,
+      repoDirs,
+      runId: opts['run-id'] || null
     });
-    const outputs = writeExecutivePortfolioSummary(outDir, metrics);
     printJson({
-      runId: metrics.runId,
-      totalApps: metrics.totalApps,
-      totalCves: metrics.totalCves,
-      clearedTotal: metrics.clearedTotal,
-      remainingTotal: metrics.remainingTotal,
-      remainingByCriticality: metrics.remainingByCriticality,
-      outputs
+      runId: res.runId,
+      totalApps: res.metrics.totalApps,
+      succeededApps: res.metrics.succeededApps,
+      failedApps: res.metrics.failedApps,
+      totalCves: res.metrics.totalCves,
+      sharedCvesCount: (res.metrics.sharedCves || []).length,
+      quarantinedTotal: res.metrics.quarantinedTotal,
+      clearedTotal: res.metrics.clearedTotal,
+      remainingTotal: res.metrics.remainingTotal,
+      remainingByCriticality: res.metrics.remainingByCriticality,
+      outputs: res.outputs
     });
+    return;
+  }
+
+  if (cmd === 'record-quarantine') {
+    const target = path.resolve(opts.target || '.');
+    const cveId = String(opts.cve || '').toUpperCase();
+    if (!cveId) throw new Error('--cve <CVE-ID> is required');
+    const logInput = opts.log || '';
+    const logText = logInput && fs.existsSync(logInput) ? fs.readFileSync(logInput, 'utf8') : String(logInput);
+    const detected = detectNexusQuarantine({ output: logText });
+    const sealedFiles = opts.seal ? String(opts.seal).split(',').map((s) => s.trim()).filter(Boolean) : [];
+    const state = recordBaselineQuarantine(target, cveId, {
+      vendor: detected.vendor || 'sonatype-nexus-firewall',
+      quarantinedArtifacts: detected.quarantinedArtifacts,
+      detail: detected.rawExcerpt || logText,
+      sealedFiles
+    });
+    const cve = state.cves[cveId];
+    const recoveryPlan = buildQuarantineRecoveryPlan({
+      track: cve.track,
+      cveId,
+      packageKey: cve.packageKey,
+      installedVersion: cve.installedVersion,
+      targetVersion: cve.targetVersion,
+      quarantineInfo: detected
+    });
+    printJson({ recorded: true, cveId, phase: cve.phase, detected, recoveryPlan });
     return;
   }
 

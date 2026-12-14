@@ -28,10 +28,18 @@ Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill dir
    ```
    Verifies the target application runtime, local dependency cache, and corporate proxy/mirror readiness (`.foss-remediator/ENV_PREPARATION_GUIDE.md`), and reads any `Agent.md` / `AGENTS.md` / `.github/copilot-instructions.md` to discover internal **Confluence SDLC policy links** (connecting via `CONFLUENCE_PAT`, Confluence MCP server, or `CONFLUENCE_CACHE_DIR` / `--confluence-map`) so branch naming, Jira/CAB tickets, and merge gates align with bank SDLC processes.
 
-1. **Phase 0B — Portfolio CSV Intake (Optional for multi-repo batches):**
+1. **Phase 0B — Enterprise Portfolio Parallel Execution, Retry & Standalone Aggregation:**
    ```bash
-   node <skill-dir>/scripts/cli.mjs batch-intake --csv <ci-scan-report.csv> [--repo-map <map.json>]
+   # Trigger parallel divide-and-conquer runs across all applications in the CSV (persists <outDir>/app-results/*.json)
+   node <skill-dir>/scripts/cli.mjs portfolio-run --csv <inventory.csv> --out-dir .foss-remediator/portfolio --concurrency 4 [--no-aggregate]
+
+   # If any application failed mid-run, retry ONLY failed app(s) without re-running completed apps
+   node <skill-dir>/scripts/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir .foss-remediator/portfolio --concurrency 4
+
+   # Run aggregation separately at any time to regenerate EXECUTIVE_PORTFOLIO_SUMMARY.md and append trend history
+   node <skill-dir>/scripts/cli.mjs portfolio-aggregate --out-dir .foss-remediator/portfolio
    ```
+   - **Nexus Firewall Quarantined Baseline Recovery:** If internal Nexus Firewall already quarantined a vulnerable baseline artifact (`403 Forbidden` / `quarantined`), run `cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <error-log> --seal <existing-tests>` so Quick Wins (Tracks B/C) can unblock safely while sealing existing tests (`GR-002`) and Scrutiny items (Tracks D/E) escalate cleanly with static impact & seam test plans (`GR-007`/`GR-008`).
 2. **Phase 1 — Source Map, Reachability & 5-Track Routing:**
    ```bash
    node <skill-dir>/scripts/cli.mjs triage --target <repoDir> --csv <ci-scan-report.csv> --min-eol-months 3

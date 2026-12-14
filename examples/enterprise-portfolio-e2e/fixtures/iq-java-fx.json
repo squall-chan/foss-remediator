@@ -1,0 +1,97 @@
+{
+  "reportHtmlUrl": "https://iq.hkbank.internal/ui/links/application/hk-fx-settlement-service/report/rpt-fx-02",
+  "components": [
+    {
+      "hash": "sha1-fx-commonstext",
+      "packageUrl": "pkg:maven/org.apache.commons/commons-text@1.9",
+      "componentIdentifier": {
+        "format": "maven",
+        "coordinates": { "groupId": "org.apache.commons", "artifactId": "commons-text", "version": "1.9" }
+      },
+      "pathnames": ["BOOT-INF/lib/commons-text-1.9.jar"],
+      "dependencyData": { "directDependency": true, "parentComponentPurls": [] },
+      "securityData": {
+        "securityIssues": [
+          {
+            "source": "cve",
+            "reference": "CVE-2022-42889",
+            "severity": 9.8,
+            "threatCategory": "critical",
+            "cwe": "CWE-94",
+            "cvssVector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+          }
+        ]
+      },
+      "violations": [
+        {
+          "policyName": "Security-Critical-Nexus-Firewall",
+          "policyThreatLevel": 10,
+          "policyThreatCategory": "SECURITY",
+          "waived": false,
+          "grandfathered": false,
+          "constraints": [
+            {
+              "conditions": [
+                {
+                  "conditionSummary": "Artifact Quarantined by Nexus Firewall",
+                  "conditionReason": "CVE-2022-42889 (CVSS 9.8) exceeded raised baseline threshold"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "remediation": {
+        "versionChanges": [
+          {
+            "type": "next-no-violations",
+            "data": {
+              "component": {
+                "componentIdentifier": {
+                  "format": "maven",
+                  "coordinates": { "groupId": "org.apache.commons", "artifactId": "commons-text", "version": "1.12.0" }
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "hash": "sha1-fx-snakeyaml",
+      "packageUrl": "pkg:maven/org.yaml/snakeyaml@1.33",
+      "componentIdentifier": {
+        "format": "maven",
+        "coordinates": { "groupId": "org.yaml", "artifactId": "snakeyaml", "version": "1.33" }
+      },
+      "pathnames": ["BOOT-INF/lib/snakeyaml-1.33.jar"],
+      "dependencyData": { "directDependency": true, "parentComponentPurls": [] },
+      "securityData": {
+        "securityIssues": [
+          {
+            "source": "cve",
+            "reference": "CVE-2022-1471",
+            "severity": 9.8,
+            "threatCategory": "critical",
+            "cwe": "CWE-502"
+          }
+        ]
+      },
+      "remediation": {
+        "versionChanges": [
+          {
+            "type": "next-no-violations",
+            "data": {
+              "component": {
+                "componentIdentifier": {
+                  "format": "maven",
+                  "coordinates": { "groupId": "org.yaml", "artifactId": "snakeyaml", "version": "2.2" }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

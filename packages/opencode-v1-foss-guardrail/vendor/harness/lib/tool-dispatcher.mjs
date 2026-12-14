@@ -16,10 +16,13 @@ import { evaluateTestConfidence, generateTestPlan, scaffoldTestCases } from './t
 import { runEnvPreflight } from './env-preflight.mjs';
 import {
   aggregatePortfolioResults,
+  aggregateSavedPortfolio,
   collectAppResultsFromWorkspaces,
+  retryFailedPortfolioApps,
   runParallelPortfolio,
   writeExecutivePortfolioSummary
 } from './portfolio-orchestrator.mjs';
+import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
@@ -33,6 +36,7 @@ import {
   getStateDir,
   initSession,
   loadState,
+  recordBaselineQuarantine,
   registerCve,
   saveState,
   sealBaselineFiles,
@@ -48,13 +52,14 @@ export const FOSS_TOOL_SCHEMAS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['status', 'init', 'set-active', 'transition', 'seal-baseline', 'approve-plan'] },
+        action: { type: 'string', enum: ['status', 'init', 'set-active', 'transition', 'seal-baseline', 'approve-plan', 'record-quarantine'] },
         targetDir: { type: 'string', description: 'Target repository directory (relative or absolute)' },
         cveId: { type: 'string' },
         phase: { type: 'string' },
         ecosystem: { type: 'string' },
         files: { type: 'array', items: { type: 'string' } },
-        note: { type: 'string' }
+        note: { type: 'string' },
+        buildLog: { type: 'string', description: 'Build/install error output for Nexus quarantine detection' }
       },
       required: ['action', 'targetDir']
     }
@@ -83,16 +88,18 @@ export const FOSS_TOOL_SCHEMAS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['batch-csv', 'portfolio-run', 'portfolio-aggregate', 'iq-query', 'triage-repo', 'rescan'] },
+        action: { type: 'string', enum: ['batch-csv', 'portfolio-run', 'portfolio-retry', 'portfolio-aggregate', 'iq-query', 'triage-repo', 'rescan'] },
         csvPath: { type: 'string' },
         repoMapPath: { type: 'string' },
         iqReport: { type: 'string', description: 'Sonatype IQ report URL or local JSON path (for iq-query)' },
         iqReportMapPath: { type: 'string', description: 'Optional JSON map from Sonatype IQ report URL to local JSON fixture' },
+        confluenceMapPath: { type: 'string' },
         outDir: { type: 'string' },
         workRoot: { type: 'string' },
         concurrency: { type: 'number' },
         runId: { type: 'string' },
         applyQuickWins: { type: 'boolean' },
+        skipAggregate: { type: 'boolean' },
         repoDirs: { type: 'array', items: { type: 'string' } },
         repoUrl: { type: 'string' },
         targetDir: { type: 'string' },
@@ -221,6 +228,32 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       saveState(dir, state);
       return state.cves[input.cveId];
     }
+    if (input.action === 'record-quarantine') {
+      if (!input.cveId) throw new Error('cveId is required for record-quarantine');
+      const cveId = String(input.cveId).toUpperCase();
+      const detected = detectNexusQuarantine({ output: input.buildLog || input.note || '' });
+      const state = recordBaselineQuarantine(dir, cveId, {
+        vendor: detected.vendor || 'sonatype-nexus-firewall',
+        quarantinedArtifacts: detected.quarantinedArtifacts,
+        detail: detected.rawExcerpt || input.note || '',
+        sealedFiles: input.files || []
+      });
+      const cve = state.cves[cveId];
+      return {
+        recorded: true,
+        cveId,
+        phase: cve.phase,
+        detected,
+        recoveryPlan: buildQuarantineRecoveryPlan({
+          track: cve.track,
+          cveId,
+          packageKey: cve.packageKey,
+          installedVersion: cve.installedVersion,
+          targetVersion: cve.targetVersion,
+          quarantineInfo: detected
+        })
+      };
+    }
     throw new Error(`Unsupported action: ${input.action}`);
   }
 
@@ -307,20 +340,30 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       const iqReportMap = input.iqReportMapPath
         ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.iqReportMapPath), 'utf8'))
         : {};
+      const confluenceMap = input.confluenceMapPath
+        ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.confluenceMapPath), 'utf8'))
+        : {};
       const res = await runParallelPortfolio({
         csvPath: path.resolve(workspaceDir, input.csvPath),
         repoMap,
         iqReportMap,
+        confluenceMap,
         workRoot: input.workRoot ? path.resolve(workspaceDir, input.workRoot) : undefined,
         outDir: path.resolve(workspaceDir, input.outDir || '.foss-remediator/portfolio'),
         concurrency: Number(input.concurrency || 4),
         minEolMonths: Number(input.minEolMonths ?? 3),
         runId: input.runId || null,
-        applyQuickWins: input.applyQuickWins !== false
+        applyQuickWins: input.applyQuickWins !== false,
+        skipAggregate: Boolean(input.skipAggregate)
       });
+      if (!res.aggregated) {
+        return { runId: res.runId, aggregated: false, appResultsDir: res.appResultsDir, warnings: res.warnings };
+      }
       return {
         runId: res.runId,
+        aggregated: true,
         warnings: res.warnings,
+        appResultsDir: res.appResultsDir,
         summary: {
           totalApps: res.metrics.totalApps,
           succeededApps: res.metrics.succeededApps,
@@ -328,6 +371,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           concurrency: res.metrics.concurrency,
           durationMs: res.metrics.durationMs,
           totalCves: res.metrics.totalCves,
+          sharedCvesCount: (res.metrics.sharedCves || []).length,
+          quarantinedTotal: res.metrics.quarantinedTotal,
           clearedTotal: res.metrics.clearedTotal,
           remainingTotal: res.metrics.remainingTotal,
           clearanceRatePct: res.metrics.clearanceRatePct,
@@ -337,23 +382,41 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       };
     }
 
-    if (input.action === 'portfolio-aggregate') {
-      if (!input.repoDirs?.length) throw new Error('repoDirs array is required for portfolio-aggregate');
-      const outDir = path.resolve(workspaceDir, input.outDir || '.foss-remediator/portfolio');
-      const appResults = collectAppResultsFromWorkspaces(input.repoDirs.map((d) => path.resolve(workspaceDir, d)));
-      const metrics = aggregatePortfolioResults(appResults, {
+    if (input.action === 'portfolio-retry') {
+      if (!input.csvPath) throw new Error('csvPath is required for portfolio-retry');
+      const repoMap = input.repoMapPath
+        ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.repoMapPath), 'utf8'))
+        : {};
+      return retryFailedPortfolioApps({
+        csvPath: path.resolve(workspaceDir, input.csvPath),
+        outDir: path.resolve(workspaceDir, input.outDir || '.foss-remediator/portfolio'),
+        repoMap,
+        concurrency: Number(input.concurrency || 4),
         runId: input.runId || null,
-        concurrency: appResults.length
+        skipAggregate: Boolean(input.skipAggregate)
       });
-      const outputs = writeExecutivePortfolioSummary(outDir, metrics);
+    }
+
+    if (input.action === 'portfolio-aggregate') {
+      const outDir = path.resolve(workspaceDir, input.outDir || '.foss-remediator/portfolio');
+      const repoDirs = (input.repoDirs || []).map((d) => path.resolve(workspaceDir, d));
+      const res = aggregateSavedPortfolio({
+        outDir,
+        repoDirs,
+        runId: input.runId || null
+      });
       return {
-        runId: metrics.runId,
-        totalApps: metrics.totalApps,
-        totalCves: metrics.totalCves,
-        clearedTotal: metrics.clearedTotal,
-        remainingTotal: metrics.remainingTotal,
-        remainingByCriticality: metrics.remainingByCriticality,
-        outputs
+        runId: res.runId,
+        totalApps: res.metrics.totalApps,
+        succeededApps: res.metrics.succeededApps,
+        failedApps: res.metrics.failedApps,
+        totalCves: res.metrics.totalCves,
+        sharedCvesCount: (res.metrics.sharedCves || []).length,
+        quarantinedTotal: res.metrics.quarantinedTotal,
+        clearedTotal: res.metrics.clearedTotal,
+        remainingTotal: res.metrics.remainingTotal,
+        remainingByCriticality: res.metrics.remainingByCriticality,
+        outputs: res.outputs
       };
     }
 

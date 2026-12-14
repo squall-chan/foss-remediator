@@ -12,6 +12,7 @@ import { acquireRepo, slugifyRepoUrl } from './repo-manager.mjs';
 import { buildRepoMap, queryDependencySlice } from './repo-map.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
 import { enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
+import { loadSdlcContext } from './sdlc-context.mjs';
 import {
   PHASES,
   TRACKS,
@@ -90,7 +91,9 @@ export async function defaultAppWorker({
   skipBuildExec = true,
   iqReportMap = {},
   iqBaseDir = process.cwd(),
-  iqFetchImpl = undefined
+  iqFetchImpl = undefined,
+  confluenceMap = {},
+  confluenceFetchImpl = undefined
 }) {
   const startedAt = Date.now();
   const det = await detectAdapter(repoDir);
@@ -105,6 +108,11 @@ export async function defaultAppWorker({
       policy: { minEolMonths }
     });
   }
+
+  const sdlcContext = await loadSdlcContext(repoDir, {
+    confluenceMap,
+    ...(confluenceFetchImpl ? { fetchImpl: confluenceFetchImpl, fetchConfluence: true } : {})
+  });
 
   const iqEnriched = await enrichCsvRowsWithSonatypeIq(rows, {
     iqReportMap,
@@ -390,6 +398,11 @@ export async function defaultAppWorker({
     quickWinCount: review.quickWinCount,
     scrutinyCount: review.scrutinyCount,
     iqSummary: iqEnriched.iqSummary,
+    sdlcContextSummary: {
+      agentFiles: sdlcContext.agentFiles.map((f) => f.path),
+      confluencePagesLoaded: sdlcContext.confluencePages.filter((p) => p.loaded !== false).length,
+      directivesCount: sdlcContext.sdlcDirectives.length
+    },
     cves: cveRecords
   };
 }
@@ -871,6 +884,8 @@ export async function runParallelPortfolio({
   repoMap = {},
   iqReportMap = {},
   iqFetchImpl = undefined,
+  confluenceMap = {},
+  confluenceFetchImpl = undefined,
   workRoot,
   outDir,
   concurrency = 4,
@@ -925,7 +940,9 @@ export async function runParallelPortfolio({
           skipBuildExec,
           iqReportMap,
           iqBaseDir: path.dirname(resolvedCsvPath),
-          iqFetchImpl
+          iqFetchImpl,
+          confluenceMap,
+          confluenceFetchImpl
         });
         appResults[idx] = result;
       } catch (err) {

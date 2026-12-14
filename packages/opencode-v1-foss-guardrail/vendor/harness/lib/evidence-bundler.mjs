@@ -8,6 +8,7 @@ import {
   renderTestConfidenceMarkdown
 } from './architectural-narrative.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
+import { readPersistedSdlcContext } from './sdlc-context.mjs';
 
 function readJsonIfExists(filePath) {
   if (!fs.existsSync(filePath)) return null;
@@ -224,6 +225,7 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
   const evidenceRoot = path.join(stateDir, 'evidence');
   fs.mkdirSync(evidenceRoot, { recursive: true });
   const state = loadState(repoDir) || { cves: {}, sealedBaselineFiles: [] };
+  const sdlcContext = readPersistedSdlcContext(repoDir);
   const auditPath = path.join(stateDir, 'audit-log.jsonl');
   const auditLines = fs.existsSync(auditPath)
     ? fs
@@ -496,8 +498,37 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
     ...Object.entries(CONFIDENCE_DIMENSION_GUIDE).map(
       ([dim, meta]) => `  - \`${dim}\` (*${meta.label}*): ${meta.proves}`
     ),
+    ...(sdlcContext && (sdlcContext.agentFiles?.length > 0 || sdlcContext.confluencePages?.length > 0)
+      ? [
+          '',
+          '## 5. SDLC & Internal Confluence Alignment',
+          ...(sdlcContext.agentFiles?.length > 0
+            ? [
+                `- **Context Files Read:** ${sdlcContext.agentFiles.map((f) => `\`${f.path}\``).join(', ')}`
+              ]
+            : []),
+          ...(sdlcContext.confluencePages?.length > 0
+            ? [
+                `- **Internal Confluence SDLC References:** ${sdlcContext.confluencePages
+                  .map((p) =>
+                    /^https?:\/\//i.test(p.url)
+                      ? `[${p.title || 'Confluence SDLC Page'}](${p.url})${p.loaded === false ? ' *(not fetched — verify via Confluence MCP / PAT)*' : ''}`
+                      : `\`${p.url}\``
+                  )
+                  .join(' · ')}`
+              ]
+            : []),
+          ...(sdlcContext.sdlcDirectives?.length > 0
+            ? [
+                '- **Key SDLC Directives Aligned:**',
+                ...sdlcContext.sdlcDirectives.slice(0, 6).map((d) => `  - ${d}`)
+              ]
+            : []),
+          ...(sdlcContext.agentGuidance ? [`- **Note:** ${sdlcContext.agentGuidance}`] : [])
+        ]
+      : []),
     '',
-    '## 5. Sign-Off Checklist (HITL)',
+    `## ${sdlcContext && (sdlcContext.agentFiles?.length > 0 || sdlcContext.confluencePages?.length > 0) ? '6' : '5'}. Sign-Off Checklist (HITL)`,
     '- [ ] **Quick Wins (Section 1):** Developer / Reviewer verified dead-dependency removals, minor upgrades, and OpenVEX attestations.',
     '- [ ] **Major Upgrades (Section 2A):** Reviewer checked linked `DEEP_DIVE.md`, breaking-API patch, and test confidence score (`>= 80%`).',
     '- [ ] **No-Fix / EOL Items (Section 2B):** Application Architect & AppSec recorded chosen option (`Option 1–5`) from `REMEDIATION_PLAN_PROPOSAL.md`.',

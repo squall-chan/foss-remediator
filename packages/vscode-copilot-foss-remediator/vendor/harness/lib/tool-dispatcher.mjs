@@ -26,6 +26,7 @@ import {
   fetchSonatypeIqReport,
   summarizeSonatypeIqReport
 } from './sonatype-iq.mjs';
+import { loadSdlcContext } from './sdlc-context.mjs';
 import {
   PHASES,
   TRACKS,
@@ -161,10 +162,13 @@ export const FOSS_TOOL_SCHEMAS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['preflight', 'checkpoint', 'rollback', 'blast-radius', 'bundle-evidence', 'session-summary', 'human-review-report']
+          enum: ['preflight', 'sdlc-context', 'checkpoint', 'rollback', 'blast-radius', 'bundle-evidence', 'session-summary', 'human-review-report']
         },
         targetDir: { type: 'string' },
         cveId: { type: 'string' },
+        agentMdPath: { type: 'string' },
+        confluenceMapPath: { type: 'string' },
+        fetchConfluence: { type: 'boolean' },
         checkpointPath: { type: 'string' },
         payloadJson: { type: 'string' }
       },
@@ -512,6 +516,16 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     const state = loadState(dir);
     if (input.action === 'preflight') {
       return runEnvPreflight(dir, { writeGuide: true });
+    }
+    if (input.action === 'sdlc-context') {
+      const confluenceMap = input.confluenceMapPath
+        ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.confluenceMapPath), 'utf8'))
+        : {};
+      return loadSdlcContext(dir, {
+        extraAgentMdPaths: input.agentMdPath ? [path.resolve(workspaceDir, input.agentMdPath)] : [],
+        confluenceMap,
+        fetchConfluence: Boolean(input.fetchConfluence)
+      });
     }
     if (input.action === 'checkpoint') {
       if (!input.cveId) throw new Error('cveId is required');

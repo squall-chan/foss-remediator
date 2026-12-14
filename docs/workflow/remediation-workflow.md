@@ -36,11 +36,15 @@ flowchart TD
 ### Phase 0A — Restricted Environment Preparation & Pre-Flight Check
 Before launching remediation in a restricted or corporate workstation environment, ensure your application runtime is installed and libraries can be fetched via permitted internet, corporate proxy, or internal Nexus/Artifactory mirrors:
 
-- **In OpenCode / VS Code Copilot:** `/foss-preflight` (calls `foss_audit` `action: "preflight"`)
+- **In OpenCode / VS Code Copilot:** `/foss-preflight` (calls `foss_audit` `action: "preflight"`) and `foss_audit` (`action: "sdlc-context"`)
 - **Standalone Skill CLI:**
   ```bash
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs preflight --target /path/to/target-repo
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs sdlc-context --target /path/to/target-repo [--fetch-confluence]
   ```
+- **SDLC & Internal Confluence Alignment (`Agent.md` / `AGENTS.md`):**
+  - Automatically discovers `Agent.md`, `AGENTS.md`, `.opencode/AGENTS.md`, `.github/copilot-instructions.md`, and `CLAUDE.md` in the target repo (plus optional `--agent-md` / `FOSS_AGENT_MD`).
+  - Extracts SDLC directives and internal **Confluence** URLs, fetching Confluence pages via `CONFLUENCE_PAT` / `CONFLUENCE_USER`+`CONFLUENCE_API_TOKEN` (REST API), an installed Confluence MCP server, or offline `CONFLUENCE_CACHE_DIR` / `--confluence-map` so branch naming, Jira/CAB tickets, and merge gates align with bank SDLC processes and appear in `HUMAN_REVIEW_REPORT.md`.
 - **Checklist Before Phase 1:**
   1. Confirm the detected runtime (`java`/`JAVA_HOME`, `node`/`npm`, `python`/`.venv`, `go`, `cargo`, `dotnet`) shows **`PASS`** in `.foss-remediator/ENV_PREPARATION_GUIDE.md`.
   2. Configure corporate TLS Root CA certificates (`NODE_EXTRA_CA_CERTS`, `PIP_CERT`, `SSL_CERT_FILE`, or JDK `cacerts`) and internal mirrors (`~/.m2/settings.xml`, `.npmrc`, `pip.conf`) if operating behind a corporate proxy.

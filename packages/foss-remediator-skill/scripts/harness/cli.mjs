@@ -25,6 +25,7 @@ import {
   fetchSonatypeIqReport,
   summarizeSonatypeIqReport
 } from './lib/sonatype-iq.mjs';
+import { loadSdlcContext } from './lib/sdlc-context.mjs';
 import {
   evaluateTestConfidence,
   generateTestPlan,
@@ -72,6 +73,7 @@ async function main() {
 
 Usage:
   node harness/cli.mjs preflight --target <repoDir>
+  node harness/cli.mjs sdlc-context --target <repoDir> [--agent-md <path>] [--confluence-map <map.json>] [--fetch-confluence]
   node harness/cli.mjs iq-query --report <sonatype-iq-url-or-json> [--cve <CVE-ID>] [--iq-map <map.json>]
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
   node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--dry-run]
@@ -97,6 +99,21 @@ Usage:
     const target = path.resolve(opts.target || positional[0] || '.');
     const res = await runEnvPreflight(target, { writeGuide: !opts['no-write'] });
     printJson(res);
+    return;
+  }
+
+  if (cmd === 'sdlc-context') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    const confluenceMap = opts['confluence-map']
+      ? JSON.parse(fs.readFileSync(opts['confluence-map'], 'utf8'))
+      : {};
+    const ctx = await loadSdlcContext(target, {
+      extraAgentMdPaths: opts['agent-md'] ? [opts['agent-md']] : [],
+      includeGlobal: Boolean(opts['include-global']),
+      confluenceMap,
+      fetchConfluence: Boolean(opts['fetch-confluence'])
+    });
+    printJson(ctx);
     return;
   }
 
@@ -149,10 +166,14 @@ Usage:
     if (!csvPath) throw new Error('--csv <path> is required');
     const repoMap = opts['repo-map'] ? JSON.parse(fs.readFileSync(opts['repo-map'], 'utf8')) : {};
     const iqReportMap = opts['iq-map'] ? JSON.parse(fs.readFileSync(opts['iq-map'], 'utf8')) : {};
+    const confluenceMap = opts['confluence-map']
+      ? JSON.parse(fs.readFileSync(opts['confluence-map'], 'utf8'))
+      : {};
     const res = await runParallelPortfolio({
       csvPath: path.resolve(csvPath),
       repoMap,
       iqReportMap,
+      confluenceMap,
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
       outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : path.resolve('.foss-remediator/portfolio'),
       concurrency: Number(opts.concurrency || 4),
@@ -259,6 +280,14 @@ Usage:
     if (!existingState) {
       initSession(target, { ecosystem: det.ecosystem, repoUrl: filterRepoUrl, policy: { minEolMonths } });
     }
+    const confluenceMap = opts['confluence-map']
+      ? JSON.parse(fs.readFileSync(opts['confluence-map'], 'utf8'))
+      : {};
+    const sdlcContext = await loadSdlcContext(target, {
+      extraAgentMdPaths: opts['agent-md'] ? [opts['agent-md']] : [],
+      confluenceMap,
+      fetchConfluence: Boolean(opts['fetch-confluence'])
+    });
     const findings = normalizeScaInput(rawInput, { format, repoInventory: inv });
     const triaged = [];
 
@@ -293,7 +322,14 @@ Usage:
       });
     }
 
-    printJson({ ecosystem: det.ecosystem, repoUrl: filterRepoUrl, repoSummary: repoMap.summary, ...(iqSummary ? { iqSummary } : {}), triaged });
+    printJson({
+      ecosystem: det.ecosystem,
+      repoUrl: filterRepoUrl,
+      repoSummary: repoMap.summary,
+      ...(iqSummary ? { iqSummary } : {}),
+      ...(sdlcContext.agentFiles.length > 0 ? { sdlcContext } : {}),
+      triaged
+    });
     return;
   }
 

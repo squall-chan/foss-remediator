@@ -21,11 +21,12 @@ This skill packages the **polyglot FOSS remediation workflow and zero-dependency
 
 Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill directory) or via pinned OpenCode v2 / MCP tools (`foss_*`):
 
-0. **Phase 0A — Restricted Environment Preparation & Pre-Flight Check (Run First):**
+0. **Phase 0A — Restricted Environment Pre-Flight & SDLC / Confluence Context Alignment (Run First):**
    ```bash
    node <skill-dir>/scripts/cli.mjs preflight --target <repoDir>
+   node <skill-dir>/scripts/cli.mjs sdlc-context --target <repoDir> [--fetch-confluence]
    ```
-   Verifies the target application runtime, local dependency cache, and corporate proxy/mirror readiness, emitting `.foss-remediator/ENV_PREPARATION_GUIDE.md`. If any runtime or dependency cache is missing in a restricted environment, guide the user to install the runtime, configure proxy/CA/mirror settings, and pre-warm baseline dependencies before starting Phase 1.
+   Verifies the target application runtime, local dependency cache, and corporate proxy/mirror readiness (`.foss-remediator/ENV_PREPARATION_GUIDE.md`), and reads any `Agent.md` / `AGENTS.md` / `.github/copilot-instructions.md` to discover internal **Confluence SDLC policy links** (connecting via `CONFLUENCE_PAT`, Confluence MCP server, or `CONFLUENCE_CACHE_DIR` / `--confluence-map`) so branch naming, Jira/CAB tickets, and merge gates align with bank SDLC processes.
 
 1. **Phase 0B — Portfolio CSV Intake (Optional for multi-repo batches):**
    ```bash

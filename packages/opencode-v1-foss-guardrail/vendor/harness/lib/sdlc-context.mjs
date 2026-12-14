@@ -1,0 +1,625 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { getStateDir } from './state-machine.mjs';
+
+const REPO_CONTEXT_CANDIDATES = [
+  'Agent.md',
+  'AGENT.md',
+  'AGENTS.md',
+  '.opencode/AGENTS.md',
+  '.github/copilot-instructions.md',
+  'CLAUDE.md'
+];
+
+const SDLC_KEYWORD_RE =
+  /\b(sdlc|confluence|jira|cab|change\s*(request|ticket|control|id)|branch|pr\s*template|pull\s*request|approv|sign-?off|release|freeze|sonatype|nexus\s*iq|hkma|compliance|audit|pipeline|ci\/cd|deployment|uat|staging|rollout|snow|servicenow)\b/i;
+
+function canonicalPathKey(p) {
+  try {
+    const real = fs.realpathSync(p);
+    return process.platform === 'win32' ? real.toLowerCase() : real;
+  } catch {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+}
+
+function slugifyUrl(u) {
+  return String(u || 'page')
+    .replace(/^https?:\/\//i, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 100);
+}
+
+/**
+ * Discovers Agent.md / AGENTS.md / copilot-instructions.md files in the target repository,
+ * optional explicit paths, and optional global user config directories — deduplicating
+ * Windows case-insensitive aliases (Agent.md vs AGENT.md vs AGENTS.md).
+ */
+export function discoverAgentContextFiles(
+  repoDir,
+  {
+    extraPaths = [],
+    includeGlobal = false,
+    env = process.env
+  } = {}
+) {
+  const absRepo = path.resolve(repoDir);
+  const candidates = [];
+
+  for (const rel of REPO_CONTEXT_CANDIDATES) {
+    candidates.push({ filePath: path.join(absRepo, rel), scope: 'repo', label: rel });
+  }
+
+  const envExtra = env.FOSS_AGENT_MD
+    ? String(env.FOSS_AGENT_MD)
+        .split(path.delimiter)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  for (const p of [...extraPaths, ...envExtra].filter(Boolean)) {
+    candidates.push({ filePath: path.resolve(absRepo, p), scope: 'explicit', label: p });
+  }
+
+  if (includeGlobal) {
+    const home = os.homedir();
+    const globalCandidates = [
+      path.join(home, '.config', 'opencode', 'AGENTS.md'),
+      path.join(home, '.config', 'opencode', 'Agent.md'),
+      path.join(home, '.agents', 'AGENTS.md'),
+      path.join(home, '.agents', 'Agent.md')
+    ];
+    for (const gp of globalCandidates) {
+      candidates.push({ filePath: gp, scope: 'global', label: path.basename(gp) });
+    }
+  }
+
+  const seen = new Set();
+  const discovered = [];
+  for (const item of candidates) {
+    if (!fs.existsSync(item.filePath)) continue;
+    let stat;
+    try {
+      stat = fs.statSync(item.filePath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    const key = canonicalPathKey(item.filePath);
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const content = fs.readFileSync(item.filePath, 'utf8');
+    discovered.push({
+      path: item.filePath,
+      relPath: item.scope === 'repo' ? path.relative(absRepo, item.filePath).replace(/\\/g, '/') : item.filePath,
+      scope: item.scope,
+      bytes: Buffer.byteLength(content, 'utf8'),
+      content
+    });
+  }
+  return discovered;
+}
+
+/**
+ * Extracts Confluence links, MCP hints, and SDLC policy bullets from an Agent.md / AGENTS.md text.
+ */
+export function extractAgentDirectives(content) {
+  const text = String(content || '');
+  const lines = text.split(/\r?\n/);
+
+  const urls = new Set();
+  const urlRe = /https?:\/\/[^\s)>"'`]+/gi;
+  let m;
+  while ((m = urlRe.exec(text)) !== null) {
+    const cleaned = m[0].replace(/[.,;:]+$/, '');
+    if (
+      /confluence|\/wiki\/|viewpage\.action|\/display\/|\/rest\/api\/content/i.test(cleaned)
+    ) {
+      urls.add(cleaned);
+    }
+  }
+
+  const mentionsConfluenceMcp =
+    /confluence/i.test(text) && /\b(mcp|atlassian|plugin|tool|connector)\b/i.test(text);
+
+  const sdlcDirectives = [];
+  let inSdlcSection = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^#{1,6}\s+/.test(line)) {
+      inSdlcSection = SDLC_KEYWORD_RE.test(line);
+      continue;
+    }
+    const isBullet = /^([-*]|\d+\.)\s+/.test(line);
+    if ((inSdlcSection && isBullet) || (isBullet && SDLC_KEYWORD_RE.test(line))) {
+      const cleaned = line.replace(/^([-*]|\d+\.)\s+/, '').trim();
+      if (cleaned.length >= 6 && sdlcDirectives.length < 25) {
+        sdlcDirectives.push(cleaned.slice(0, 260));
+      }
+    }
+  }
+
+  return {
+    confluenceUrls: Array.from(urls),
+    mentionsConfluenceMcp,
+    sdlcDirectives
+  };
+}
+
+/**
+ * Parses a Confluence page reference (Server/DC viewpage URL, Cloud/DC /wiki/spaces URL,
+ * /display/<SPACE>/<Title> URL, REST API URL, or local cached file) into candidate REST API endpoints.
+ */
+export function parseConfluenceRef(rawRef) {
+  const ref = String(rawRef || '').trim();
+  if (!ref) return null;
+
+  if (/^file:\/\//i.test(ref)) {
+    return {
+      kind: 'local-file',
+      originalRef: ref,
+      filePath: fileURLToPath(ref),
+      pageId: null,
+      spaceKey: null,
+      title: null,
+      candidateUrls: []
+    };
+  }
+
+  if (!/^https?:\/\//i.test(ref)) {
+    return {
+      kind: 'local-file',
+      originalRef: ref,
+      filePath: path.resolve(ref),
+      pageId: null,
+      spaceKey: null,
+      title: null,
+      candidateUrls: []
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(ref);
+  } catch {
+    return { kind: 'unknown', originalRef: ref, filePath: null, pageId: null, spaceKey: null, title: null, candidateUrls: [] };
+  }
+
+  const origin = parsed.origin;
+  const pathname = parsed.pathname;
+
+  // Already a REST API endpoint
+  const restMatch = pathname.match(/\/rest\/api\/content\/(\d+)/i);
+  if (restMatch) {
+    return {
+      kind: 'http-confluence',
+      originalRef: ref,
+      filePath: null,
+      pageId: restMatch[1],
+      spaceKey: null,
+      title: null,
+      candidateUrls: [ref]
+    };
+  }
+
+  // Pattern 1: /pages/viewpage.action?pageId=123456
+  const pageIdParam = parsed.searchParams.get('pageId');
+  if (pageIdParam && /^\d+$/.test(pageIdParam)) {
+    const basePrefix = pathname.replace(/\/pages\/viewpage\.action$/i, '');
+    return {
+      kind: 'http-confluence',
+      originalRef: ref,
+      filePath: null,
+      pageId: pageIdParam,
+      spaceKey: null,
+      title: null,
+      candidateUrls: [
+        `${origin}${basePrefix}/rest/api/content/${pageIdParam}?expand=body.storage,version,space`,
+        `${origin}/rest/api/content/${pageIdParam}?expand=body.storage,version,space`
+      ]
+    };
+  }
+
+  // Pattern 2: /wiki/spaces/<SPACE>/pages/<pageId>/<slug> OR /spaces/<SPACE>/pages/<pageId>
+  const spacesMatch = pathname.match(/(\/wiki)?\/spaces\/([^/]+)\/pages\/(\d+)/i);
+  if (spacesMatch) {
+    const hasWiki = Boolean(spacesMatch[1]);
+    const spaceKey = decodeURIComponent(spacesMatch[2]);
+    const pageId = spacesMatch[3];
+    const urls = hasWiki
+      ? [
+          `${origin}/wiki/rest/api/content/${pageId}?expand=body.storage,version,space`,
+          `${origin}/rest/api/content/${pageId}?expand=body.storage,version,space`
+        ]
+      : [
+          `${origin}/rest/api/content/${pageId}?expand=body.storage,version,space`,
+          `${origin}/wiki/rest/api/content/${pageId}?expand=body.storage,version,space`
+        ];
+    return {
+      kind: 'http-confluence',
+      originalRef: ref,
+      filePath: null,
+      pageId,
+      spaceKey,
+      title: null,
+      candidateUrls: Array.from(new Set(urls))
+    };
+  }
+
+  // Pattern 3: /display/<SPACE>/<Page+Title>
+  const displayMatch = pathname.match(/(.*)\/display\/([^/]+)\/([^/?#]+)/i);
+  if (displayMatch) {
+    const prefix = displayMatch[1] || '';
+    const spaceKey = decodeURIComponent(displayMatch[2]);
+    const title = decodeURIComponent(displayMatch[3].replace(/\+/g, ' '));
+    const q = `spaceKey=${encodeURIComponent(spaceKey)}&title=${encodeURIComponent(title)}&expand=body.storage,version,space`;
+    return {
+      kind: 'http-confluence',
+      originalRef: ref,
+      filePath: null,
+      pageId: null,
+      spaceKey,
+      title,
+      candidateUrls: [
+        `${origin}${prefix}/rest/api/content?${q}`,
+        `${origin}/wiki/rest/api/content?${q}`
+      ]
+    };
+  }
+
+  return {
+    kind: 'http-generic',
+    originalRef: ref,
+    filePath: null,
+    pageId: null,
+    spaceKey: null,
+    title: null,
+    candidateUrls: [ref]
+  };
+}
+
+function buildConfluenceAuthHeaders(env = process.env) {
+  const headers = { Accept: 'application/json' };
+  if (env.CONFLUENCE_PAT || env.CONFLUENCE_TOKEN) {
+    headers.Authorization = `Bearer ${env.CONFLUENCE_PAT || env.CONFLUENCE_TOKEN}`;
+  } else if (env.CONFLUENCE_USER && (env.CONFLUENCE_API_TOKEN || env.CONFLUENCE_PASSWORD)) {
+    const secret = env.CONFLUENCE_API_TOKEN || env.CONFLUENCE_PASSWORD;
+    headers.Authorization = `Basic ${Buffer.from(`${env.CONFLUENCE_USER}:${secret}`).toString('base64')}`;
+  }
+  return headers;
+}
+
+export function stripConfluenceHtml(html) {
+  const text = String(html || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<(h[1-6])[^>]*>/gi, '\n## ')
+    .replace(/<\/(h[1-6]|p|div|tr)>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '\n- ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<t[hd][^>]*>/gi, ' | ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return text;
+}
+
+function extractPagePayload(rawData, fallbackUrl) {
+  if (typeof rawData === 'string') {
+    const trimmed = rawData.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        return extractPagePayload(JSON.parse(trimmed), fallbackUrl);
+      } catch {
+        // treat as plain text/markdown
+      }
+    }
+    const cleanText = /<[a-z][\s\S]*>/i.test(trimmed) ? stripConfluenceHtml(trimmed) : trimmed;
+    const titleMatch = cleanText.match(/^#{1,3}\s+(.+)$/m);
+    const directives = extractAgentDirectives(cleanText).sdlcDirectives;
+    return {
+      title: titleMatch ? titleMatch[1].trim() : path.basename(fallbackUrl || 'Confluence Page'),
+      spaceKey: null,
+      version: null,
+      url: fallbackUrl,
+      excerpt: cleanText.slice(0, 1800),
+      sdlcDirectives: directives
+    };
+  }
+
+  // Handle Confluence search list shape `{ results: [ { ... } ] }`
+  const page = Array.isArray(rawData?.results) ? rawData.results[0] : rawData;
+  if (!page) return null;
+
+  const storage =
+    page?.body?.storage?.value ||
+    page?.body?.view?.value ||
+    page?.content ||
+    page?.markdown ||
+    '';
+  const cleanText = /<[a-z][\s\S]*>/i.test(storage) ? stripConfluenceHtml(storage) : String(storage);
+  const directives = extractAgentDirectives(cleanText).sdlcDirectives;
+
+  return {
+    id: page.id || null,
+    title: page.title || 'Confluence SDLC Page',
+    spaceKey: page.space?.key || page.spaceKey || null,
+    version: page.version?.number ?? null,
+    url: fallbackUrl,
+    excerpt: cleanText.slice(0, 1800),
+    sdlcDirectives: directives
+  };
+}
+
+function resolveCachedConfluenceFile(
+  parsed,
+  { confluenceMap = {}, cacheDir = process.env.CONFLUENCE_CACHE_DIR, baseDir = process.cwd() } = {}
+) {
+  const mapped = confluenceMap?.[parsed.originalRef];
+  if (mapped) {
+    const abs = path.resolve(baseDir, mapped);
+    if (fs.existsSync(abs)) return abs;
+  }
+  if (parsed.kind === 'local-file') {
+    const abs = path.isAbsolute(parsed.originalRef) || /^file:\/\//i.test(parsed.originalRef)
+      ? parsed.filePath
+      : path.resolve(baseDir, parsed.originalRef);
+    if (abs && fs.existsSync(abs)) return abs;
+  }
+  if (cacheDir && fs.existsSync(cacheDir)) {
+    const names = [
+      parsed.pageId ? `${parsed.pageId}.json` : null,
+      parsed.pageId ? `${parsed.pageId}.md` : null,
+      `${slugifyUrl(parsed.originalRef)}.json`,
+      `${slugifyUrl(parsed.originalRef)}.md`
+    ].filter(Boolean);
+    for (const n of names) {
+      const p = path.join(cacheDir, n);
+      if (fs.existsSync(p)) return p;
+    }
+  }
+  return null;
+}
+
+/**
+ * Fetches or loads a Confluence page (REST API via PAT/Basic auth or offline cache/map).
+ * Gracefully degrades if unauthenticated or unreachable, recommending Confluence MCP if available.
+ */
+export async function fetchConfluencePage(
+  rawRef,
+  {
+    confluenceMap = {},
+    cacheDir = process.env.CONFLUENCE_CACHE_DIR,
+    baseDir = process.cwd(),
+    fetchImpl = globalThis.fetch,
+    allowNetwork = true,
+    timeoutMs = 15000,
+    env = process.env
+  } = {}
+) {
+  const parsed = parseConfluenceRef(rawRef);
+  if (!parsed) {
+    return { loaded: false, source: 'invalid', url: rawRef || null, page: null, warning: 'Empty Confluence reference' };
+  }
+
+  const cached = resolveCachedConfluenceFile(parsed, { confluenceMap, cacheDir, baseDir });
+  if (cached) {
+    try {
+      const raw = fs.readFileSync(cached, 'utf8');
+      const page = extractPagePayload(raw, parsed.originalRef);
+      return { loaded: Boolean(page), source: 'local-cache', localPath: cached, url: parsed.originalRef, page, warning: null };
+    } catch (err) {
+      return { loaded: false, source: 'cache-error', url: parsed.originalRef, page: null, warning: err.message };
+    }
+  }
+
+  if (parsed.kind === 'local-file') {
+    return {
+      loaded: false,
+      source: 'missing-file',
+      url: parsed.originalRef,
+      page: null,
+      warning: `Local Confluence file not found: ${parsed.originalRef}`
+    };
+  }
+
+  if (!allowNetwork) {
+    return {
+      loaded: false,
+      source: 'deferred',
+      url: parsed.originalRef,
+      page: null,
+      warning:
+        'Live Confluence fetch skipped (no CONFLUENCE_PAT/CONFLUENCE_USER set and not in cache). Query via an installed Confluence MCP server or re-run with --fetch-confluence / CONFLUENCE_PAT / --confluence-map.'
+    };
+  }
+
+  if (typeof fetchImpl !== 'function') {
+    return {
+      loaded: false,
+      source: 'no-fetch',
+      url: parsed.originalRef,
+      page: null,
+      warning: 'HTTP fetch unavailable; query via Confluence MCP or provide CONFLUENCE_CACHE_DIR.'
+    };
+  }
+
+  const headers = buildConfluenceAuthHeaders(env);
+  const errors = [];
+  for (const url of parsed.candidateUrls) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let resp;
+      try {
+        resp = await fetchImpl(url, { method: 'GET', headers, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (resp.status === 401 || resp.status === 403) {
+        errors.push(
+          `${url}: HTTP ${resp.status} (set CONFLUENCE_PAT or CONFLUENCE_USER+CONFLUENCE_API_TOKEN, or query via Confluence MCP)`
+        );
+        break;
+      }
+      if (!resp.ok) {
+        errors.push(`${url}: HTTP ${resp.status}`);
+        continue;
+      }
+      const text = await resp.text();
+      const page = extractPagePayload(text, parsed.originalRef);
+      if (page) {
+        return { loaded: true, source: 'http-api', url: parsed.originalRef, page, warning: null };
+      }
+      errors.push(`${url}: empty Confluence response`);
+    } catch (err) {
+      errors.push(`${url}: ${err.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : err.message}`);
+    }
+  }
+
+  return {
+    loaded: false,
+    source: 'http-error',
+    url: parsed.originalRef,
+    page: null,
+    warning: `Could not fetch Confluence page (${parsed.originalRef}): ${errors.join(' | ')}`
+  };
+}
+
+/**
+ * Loads full SDLC context for a repository:
+ *  1. Discovers & parses Agent.md / AGENTS.md / .github/copilot-instructions.md
+ *  2. Extracts SDLC directives & internal Confluence page URLs
+ *  3. Loads Confluence pages from cache/map (and live REST API when authorized or requested)
+ *  4. Persists `.foss-remediator/sdlc-context.json` for report & PR alignment
+ */
+export async function loadSdlcContext(
+  repoDir,
+  {
+    extraAgentMdPaths = [],
+    includeGlobal = false,
+    confluenceMap = {},
+    cacheDir = process.env.CONFLUENCE_CACHE_DIR,
+    fetchConfluence = false,
+    fetchImpl = globalThis.fetch,
+    env = process.env,
+    persist = true
+  } = {}
+) {
+  const absRepo = path.resolve(repoDir);
+  const files = discoverAgentContextFiles(absRepo, {
+    extraPaths: extraAgentMdPaths,
+    includeGlobal,
+    env
+  });
+
+  const allDirectives = [];
+  const allConfluenceUrls = new Set();
+  let mentionsConfluenceMcp = false;
+
+  const agentFiles = files.map((f) => {
+    const ext = extractAgentDirectives(f.content);
+    for (const u of ext.confluenceUrls) allConfluenceUrls.add(u);
+    if (ext.mentionsConfluenceMcp) mentionsConfluenceMcp = true;
+    for (const d of ext.sdlcDirectives) {
+      if (!allDirectives.includes(d)) allDirectives.push(d);
+    }
+    return {
+      path: f.relPath,
+      scope: f.scope,
+      bytes: f.bytes,
+      confluenceUrls: ext.confluenceUrls,
+      directiveCount: ext.sdlcDirectives.length
+    };
+  });
+
+  const hasAuth = Boolean(
+    env.CONFLUENCE_PAT ||
+      env.CONFLUENCE_TOKEN ||
+      (env.CONFLUENCE_USER && (env.CONFLUENCE_API_TOKEN || env.CONFLUENCE_PASSWORD))
+  );
+  const allowNetwork = Boolean(fetchConfluence || hasAuth);
+
+  const confluencePages = [];
+  const warnings = [];
+  for (const url of allConfluenceUrls) {
+    const res = await fetchConfluencePage(url, {
+      confluenceMap,
+      cacheDir,
+      baseDir: absRepo,
+      fetchImpl,
+      allowNetwork,
+      env
+    });
+    if (res.loaded && res.page) {
+      confluencePages.push({
+        url: res.url,
+        source: res.source,
+        title: res.page.title,
+        spaceKey: res.page.spaceKey,
+        version: res.page.version,
+        sdlcDirectives: res.page.sdlcDirectives,
+        excerpt: res.page.excerpt
+      });
+      for (const d of res.page.sdlcDirectives || []) {
+        if (!allDirectives.includes(d)) allDirectives.push(d);
+      }
+    } else {
+      confluencePages.push({
+        url: res.url,
+        source: res.source,
+        title: null,
+        loaded: false,
+        warning: res.warning
+      });
+      if (res.warning) warnings.push(res.warning);
+    }
+  }
+
+  const context = {
+    schemaVersion: '1.0.0',
+    generatedAt: new Date().toISOString(),
+    repoDir: absRepo,
+    agentFiles,
+    mentionsConfluenceMcp,
+    confluenceUrls: Array.from(allConfluenceUrls),
+    confluencePages,
+    sdlcDirectives: allDirectives.slice(0, 30),
+    warnings,
+    agentGuidance:
+      allConfluenceUrls.size > 0 && confluencePages.some((p) => p.loaded === false)
+        ? 'Agent.md references internal Confluence SDLC page(s) not fetched locally. If a Confluence MCP server is enabled, read those page(s) via MCP to align branch naming, Jira/CAB tickets, and merge gates; or provide CONFLUENCE_PAT / --confluence-map.'
+        : null
+  };
+
+  if (persist && (agentFiles.length > 0 || confluencePages.length > 0)) {
+    const stateDir = getStateDir(absRepo);
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'sdlc-context.json'), JSON.stringify(context, null, 2) + '\n', 'utf8');
+  }
+
+  return context;
+}
+
+export function readPersistedSdlcContext(repoDir) {
+  const p = path.join(getStateDir(repoDir), 'sdlc-context.json');
+  if (!fs.existsSync(p)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    return null;
+  }
+}

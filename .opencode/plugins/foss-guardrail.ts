@@ -27,6 +27,7 @@ import {
   fetchSonatypeIqReport,
   summarizeSonatypeIqReport
 } from "../../harness/lib/sonatype-iq.mjs";
+import { loadSdlcContext } from "../../harness/lib/sdlc-context.mjs";
 import {
   evaluateTestConfidence,
   generateTestPlan,
@@ -610,10 +611,13 @@ export default Plugin.define({
           properties: {
             action: {
               type: "string",
-              enum: ["preflight", "checkpoint", "rollback", "blast-radius", "bundle-evidence", "session-summary", "human-review-report"]
+              enum: ["preflight", "sdlc-context", "checkpoint", "rollback", "blast-radius", "bundle-evidence", "session-summary", "human-review-report"]
             },
             targetDir: { type: "string" },
             cveId: { type: "string" },
+            agentMdPath: { type: "string" },
+            confluenceMapPath: { type: "string" },
+            fetchConfluence: { type: "boolean" },
             checkpointPath: { type: "string" },
             payloadJson: { type: "string" }
           },
@@ -624,6 +628,17 @@ export default Plugin.define({
           const state = loadState(dir);
           if (input.action === "preflight") {
             return { content: JSON.stringify(await runEnvPreflight(dir, { writeGuide: true }), null, 2) };
+          }
+          if (input.action === "sdlc-context") {
+            const confluenceMap = input.confluenceMapPath
+              ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.confluenceMapPath), "utf8"))
+              : {};
+            const ctx = await loadSdlcContext(dir, {
+              extraAgentMdPaths: input.agentMdPath ? [path.resolve(workspaceDir, input.agentMdPath)] : [],
+              confluenceMap,
+              fetchConfluence: Boolean(input.fetchConfluence)
+            });
+            return { content: JSON.stringify(ctx, null, 2) };
           }
           if (input.action === "checkpoint") {
             if (!input.cveId) throw new Error("cveId is required");

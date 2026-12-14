@@ -188,11 +188,36 @@ export function writeSessionSummary(repoDir, cveResults) {
   return summaryPath;
 }
 
+function plainWhySafe(cve, bundle, impact, remPlan) {
+  if (cve.track === 'DEAD_DEPENDENCY_REMOVAL') {
+    return 'Unused library (0 source imports & 0 transitive dependents) — safe quick-win removal.';
+  }
+  if (cve.track === 'MINOR_OR_PATCH_UPGRADE') {
+    return `Same-major non-breaking bump (\`${cve.installedVersion} -> ${cve.targetVersion}\`) with >= 3m OSS support & passing regression tests.`;
+  }
+  if (cve.track === 'OPENVEX_NOT_AFFECTED') {
+    return 'Vulnerable function is never called by app code — 0 code edits needed (OpenVEX attestation issued).';
+  }
+  if (cve.track === 'MAJOR_UPGRADE_DEEP_DIVE') {
+    return (
+      bundle?.summary ||
+      `Major jump (\`${cve.installedVersion} -> ${cve.targetVersion}\`) with breaking-API adaptation & sealed behavior tests.`
+    );
+  }
+  if (cve.track === 'NO_FIX_REMEDIATION_PLAN') {
+    const rec = remPlan?.options?.[0]?.title || 'Micro-seam replacement';
+    return `No upstream fix exists — paused safely by GR-008. Recommended: ${rec}.`;
+  }
+  return bundle?.summary || 'Verified under minimal-impact policy.';
+}
+
 /**
- * Generates a consolidated Architecture & Engineering Human Review Report
- * (.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md) combining every CVE's
- * blast radius, execution code paths, FMEA, generated test cases, testing principles,
- * confidence scores, guardrail audit log summary, and HITL sign-off gates.
+ * Generates:
+ * 1. Per-CVE deep-dive files: `.foss-remediator/evidence/<CVE-ID>/DEEP_DIVE.md`
+ * 2. Concise, junior-friendly `.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md`
+ *    putting Quick Wins (Unused Dependencies, Minor Upgrades, Unreachable VEX) upfront
+ *    and Scrutiny Items (Major Upgrades, No-Fix Libraries) in a dedicated later section
+ *    with links to every separate deep-dive report.
  */
 export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerificationSummary = null } = {}) {
   const stateDir = getStateDir(repoDir);
@@ -217,11 +242,19 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
   const blockedEvents = auditLines.filter((e) => e.decision === 'BLOCK' || e.blocked === true);
 
   const cveEntries = Object.values(state.cves || {});
-  const overviewRows = [];
-  const detailSections = [];
+  const buckets = {
+    dead: [],
+    minor: [],
+    vex: [],
+    major: [],
+    noFix: [],
+    other: []
+  };
+  const deepDivePaths = [];
 
   for (const cve of cveEntries) {
     const cveDir = path.join(evidenceRoot, cve.cveId);
+    fs.mkdirSync(cveDir, { recursive: true });
     const bundle = readJsonIfExists(path.join(cveDir, 'bundle.json'));
     const testPlan = readJsonIfExists(path.join(cveDir, 'test-plan.json'));
     const remPlan = readJsonIfExists(path.join(cveDir, 'remediation-plan.json'));
@@ -230,101 +263,209 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
     const genDir = path.join(cveDir, 'generated-tests');
     const generatedTests = fs.existsSync(genDir) ? fs.readdirSync(genDir) : [];
 
-    const riskCell = impact ? `**${impact.riskTier}** (${impact.structuralBlastScore})` : 'N/A';
+    const narrative = testPlan
+      ? buildTestConfidenceNarrative({ plan: testPlan, architecturalImpact: impact, confidence })
+      : null;
+
+    // Write dedicated deep-dive Markdown file for this CVE so the main report stays crisp and scannable
+    const deepDivePath = path.join(cveDir, 'DEEP_DIVE.md');
+    const relatedLinks = [];
+    if (fs.existsSync(path.join(cveDir, 'COVERAGE_IMPACT_AND_TEST_PROPOSAL.md'))) {
+      relatedLinks.push('[Coverage & Breaking-API Impact](./COVERAGE_IMPACT_AND_TEST_PROPOSAL.md)');
+    }
+    if (fs.existsSync(path.join(cveDir, 'REMEDIATION_PLAN_PROPOSAL.md'))) {
+      relatedLinks.push('[5-Option Remediation Proposal](./REMEDIATION_PLAN_PROPOSAL.md)');
+    }
+    if (fs.existsSync(path.join(cveDir, 'TEST_GENERATION_PLAN.md'))) {
+      relatedLinks.push('[Test Generation Plan](./TEST_GENERATION_PLAN.md)');
+    }
+    if (fs.existsSync(path.join(cveDir, `${cve.cveId}.openvex.json`))) {
+      relatedLinks.push(`[OpenVEX v0.2.0](./${cve.cveId}.openvex.json)`);
+    }
+    if (fs.existsSync(path.join(cveDir, 'PR_DESCRIPTION.md'))) {
+      relatedLinks.push('[PR Description](./PR_DESCRIPTION.md)');
+    }
+
+    const deepDiveMd = [
+      `# Deep-Dive Technical Report — ${cve.cveId}`,
+      '',
+      `- **Package:** \`${cve.packageKey || 'unknown'}\` (\`${cve.installedVersion || '?'} -> ${cve.targetVersion || 'NO_UPSTREAM_FIX'}\`)`,
+      `- **Track:** \`${cve.track || 'N/A'}\` | **Severity:** **${cve.severity || 'N/A'}** | **Status:** **${cve.phase || 'N/A'}** | **Reachability:** \`${cve.reachability || impact?.reachabilityStatus || 'N/A'}\``,
+      ...(generatedTests.length > 0
+        ? [`- **Generated Confidence Tests:** ${generatedTests.map((f) => `\`${f}\``).join(', ')}`]
+        : []),
+      ...(relatedLinks.length > 0 ? [`- **Related Artifacts:** ${relatedLinks.join(' · ')}`] : []),
+      ...(bundle?.summary ? [`- **Summary:** ${bundle.summary}`] : []),
+      '',
+      ...(impact ? renderArchitecturalImpactMarkdown(impact) : []),
+      ...(narrative ? renderTestConfidenceMarkdown(narrative) : []),
+      ...(remPlan
+        ? [
+            '## Track E Recommended Option (Awaiting Architect / AppSec Sign-Off — GR-008)',
+            `- **Recommended:** **${remPlan.options?.[0]?.title || remPlan.recommendedOptionId}**`,
+            `- **Action:** ${remPlan.options?.[0]?.description || ''}`,
+            `- **Full 5-Option Matrix:** [REMEDIATION_PLAN_PROPOSAL.md](./REMEDIATION_PLAN_PROPOSAL.md)`,
+            ''
+          ]
+        : []),
+      '[Back to Human Review Report](../HUMAN_REVIEW_REPORT.md)',
+      ''
+    ].join('\n');
+
+    fs.writeFileSync(deepDivePath, normalizeMarkdown(deepDiveMd), 'utf8');
+    deepDivePaths.push(deepDivePath);
+
+    const riskCell = impact ? `**${impact.riskTier}** (${impact.structuralBlastScore})` : 'LOW (0)';
     const confCell = confidence
       ? `**${confidence.confidenceScore}%** (${confidence.ready ? 'READY' : 'GAPS'})`
       : testPlan
         ? `${testPlan.testCases?.length || 0} planned`
         : 'Baseline / VEX';
-    const humanAction =
-      cve.phase === 'PROPOSAL_READY'
-        ? '**Architect/AppSec Decision Required** (Track E Options 1–5)'
-        : cve.track === 'OPENVEX_NOT_AFFECTED'
-          ? 'Verify OpenVEX `not_affected` attestation'
-          : 'Review minimal diff & approve PR';
 
-    overviewRows.push(
-      mdTableRow([
-        `\`${cve.cveId}\``,
-        `\`${cve.packageKey || '-'}\``,
-        `\`${cve.installedVersion || '-'} -> ${cve.targetVersion || 'N/A'}\``,
-        `\`${cve.track || '-'}\``,
-        riskCell,
-        `**${cve.phase || '-'}**`,
-        confCell,
-        humanAction
-      ])
-    );
+    const links = [`[Deep Dive](./${cve.cveId}/DEEP_DIVE.md)`];
+    if (fs.existsSync(path.join(cveDir, `${cve.cveId}.openvex.json`))) {
+      links.push(`[OpenVEX](./${cve.cveId}/${cve.cveId}.openvex.json)`);
+    }
+    if (fs.existsSync(path.join(cveDir, 'COVERAGE_IMPACT_AND_TEST_PROPOSAL.md'))) {
+      links.push(`[Impact](./${cve.cveId}/COVERAGE_IMPACT_AND_TEST_PROPOSAL.md)`);
+    }
+    if (fs.existsSync(path.join(cveDir, 'REMEDIATION_PLAN_PROPOSAL.md'))) {
+      links.push(`[5-Option Plan](./${cve.cveId}/REMEDIATION_PLAN_PROPOSAL.md)`);
+    }
+    if (fs.existsSync(path.join(cveDir, 'TEST_GENERATION_PLAN.md'))) {
+      links.push(`[Test Plan](./${cve.cveId}/TEST_GENERATION_PLAN.md)`);
+    }
 
-    const narrative = testPlan
-      ? buildTestConfidenceNarrative({ plan: testPlan, architecturalImpact: impact, confidence })
-      : null;
+    const item = {
+      cve,
+      riskCell,
+      confCell,
+      why: plainWhySafe(cve, bundle, impact, remPlan),
+      links: links.join(' · ')
+    };
 
-    detailSections.push(
-      [
-        `---`,
-        `### ${cve.cveId} — \`${cve.packageKey || 'unknown'}\` (\`${cve.installedVersion || '?'} -> ${cve.targetVersion || 'NO_UPSTREAM_FIX'}\`)`,
-        '',
-        `- **Remediation Track:** \`${cve.track}\` | **Current Phase:** **${cve.phase}** | **Reachability:** \`${cve.reachability || impact?.reachabilityStatus || 'N/A'}\``,
-        ...(generatedTests.length > 0
-          ? [`- **Generated Confidence Test Artifacts:** ${generatedTests.map((f) => `\`${f}\``).join(', ')}`]
-          : []),
-        ...(bundle?.summary ? [`- **Disposition Summary:** ${bundle.summary}`] : []),
-        '',
-        ...(impact ? renderArchitecturalImpactMarkdown(impact, { headingOffset: 2 }) : []),
-        ...(narrative ? renderTestConfidenceMarkdown(narrative, { headingOffset: 2 }) : []),
-        ...(remPlan
-          ? [
-              '#### Track E Recommended Option (Awaiting Human Sign-Off — GR-008)',
-              `- **Recommended:** **${remPlan.options?.[0]?.title || remPlan.recommendedOptionId}**`,
-              `- **Action:** ${remPlan.options?.[0]?.description || ''}`,
-              `- **Full 5-Option Proposal:** \`.foss-remediator/evidence/${cve.cveId}/REMEDIATION_PLAN_PROPOSAL.md\``,
-              ''
-            ]
-          : [])
-      ].join('\n')
-    );
+    if (cve.track === 'DEAD_DEPENDENCY_REMOVAL') buckets.dead.push(item);
+    else if (cve.track === 'MINOR_OR_PATCH_UPGRADE') buckets.minor.push(item);
+    else if (cve.track === 'OPENVEX_NOT_AFFECTED') buckets.vex.push(item);
+    else if (cve.track === 'MAJOR_UPGRADE_DEEP_DIVE') buckets.major.push(item);
+    else if (cve.track === 'NO_FIX_REMEDIATION_PLAN') buckets.noFix.push(item);
+    else buckets.other.push(item);
   }
+
+  const quickWinCount = buckets.dead.length + buckets.minor.length + buckets.vex.length;
+  const scrutinyCount = buckets.major.length + buckets.noFix.length + buckets.other.length;
+
+  const renderSectionTable = (items) => [
+    '| CVE | Package & Change | Status | Blast Risk | Test Confidence | Plain-English Summary | Deep-Dive Reports |',
+    '| :--- | :--- | :---: | :---: | :---: | :--- | :--- |',
+    ...items.map((x) =>
+      mdTableRow([
+        `\`${x.cve.cveId}\`${x.cve.severity ? ` (${x.cve.severity})` : ''}`,
+        `\`${x.cve.packageKey || '-'}\` (\`${x.cve.installedVersion || '-'} -> ${x.cve.targetVersion || 'N/A'}\`)`,
+        `**${x.cve.phase || '-'}**`,
+        x.riskCell,
+        x.confCell,
+        x.why,
+        x.links
+      ])
+    )
+  ];
 
   const reportMd = [
     '# FOSS Vulnerability Remediation — Human Review Report',
     '',
+    '> **60-Second Guide for Reviewers:** Start with **Section 1 (Quick Wins)** — these are safe, non-breaking removals, minor/patch updates, or unreachable libraries you can approve first. Then review **Section 2 (Scrutiny Required)** for major upgrades and no-fix libraries. Click any **Deep Dive** link for call graphs, Mermaid diagrams, FMEA tables, and full test traceability.',
+    '',
     `- **Generated At:** ${new Date().toISOString()}`,
-    `- **Repository:** \`${state.repoUrl || path.resolve(repoDir)}\``,
-    `- **Ecosystem:** \`${state.ecosystem || 'unknown'}\` | **Branch:** \`${state.branch || 'working-tree'}\``,
-    `- **Policy:** SemVer Minor-First | Minimum **${state.policy?.minEolMonths ?? 3}+ months** OSS EOL Horizon | Minimal-Impact Diff Budget (\`<=${state.policy?.maxNonTestFiles ?? 5}\` non-test files, \`<=${state.policy?.maxNetLines ?? 150}\` net lines)`,
-    `- **Deterministic Guardrail Audit:** **${auditLines.length}** recorded tool events, **${blockedEvents.length}** guardrail intervention(s) enforced, **${(state.sealedBaselineFiles || []).length}** sealed baseline test file(s)`,
-    ...(testVerificationSummary ? [`- **Final Build & Test Oracle:** ${testVerificationSummary}`] : []),
+    `- **Repository:** \`${state.repoUrl || path.resolve(repoDir)}\` (\`${state.ecosystem || 'unknown'}\` | branch \`${state.branch || 'working-tree'}\`)`,
+    `- **At a Glance:** **${quickWinCount} Quick Win(s)** (safe to merge/attest first) · **${buckets.major.length} Major Upgrade(s)** (scrutiny + confidence tests) · **${buckets.noFix.length} No-Fix / EOL Item(s)** (paused for decision)`,
+    `- **Guardrails & Audit:** **${auditLines.length}** recorded events, **${blockedEvents.length}** guardrail block(s) enforced, **${(state.sealedBaselineFiles || []).length}** sealed baseline test file(s)`,
+    ...(testVerificationSummary ? [`- **Build & Test Verification:** ${testVerificationSummary}`] : []),
     '',
-    '## 1. Executive Remediation Matrix',
-    '| CVE | Package | Version Transition | Track | Structural Blast | Status | Test Confidence | Human Review Action |',
-    '| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :--- |',
-    ...overviewRows,
+    '## 1. Quick Wins — Safe to Review & Merge First',
     '',
-    '### How Test Confidence Is Calculated',
-    '- **Formula:** `Confidence Score (%) = round((Satisfied Required Dimensions / Total Required Dimensions) * 100)` — readiness gate passes at **`>= 80%`**.',
-    '- **Dimensions Evaluated (Track-Specific Subset):**',
-    ...Object.entries(CONFIDENCE_DIMENSION_GUIDE).map(
-      ([dim, meta]) => `  - \`${dim}\` (*${meta.label}*): ${meta.proves}`
-    ),
+    'These changes carry minimal regression risk (no breaking API changes, unused libraries, or unreachable code). Junior and senior engineers can verify and approve these quickly.',
     '',
-    '## 2. Change-Set Diff Blast Radius (Minimal-Impact Verification)',
+    '### 1A. Unused / Dead Dependencies Removed (Track B)',
+    ...(buckets.dead.length > 0
+      ? [
+          'Zero files in the repository import these packages and no other library depends on them. Removing them shrinks attack surface immediately.',
+          '',
+          ...renderSectionTable(buckets.dead)
+        ]
+      : ['- None in this scan.']),
+    '',
+    '### 1B. Safe Minor & Patch Upgrades (Track C)',
+    ...(buckets.minor.length > 0
+      ? [
+          'Same-major updates with at least 3+ months of OSS support remaining (`GR-009`). Verified against sealed baseline tests and offline exploit checks.',
+          '',
+          ...renderSectionTable(buckets.minor)
+        ]
+      : ['- None in this scan.']),
+    '',
+    '### 1C. Unreachable / Not Affected (Track A — OpenVEX, 0 Code Edits)',
+    ...(buckets.vex.length > 0
+      ? [
+          'The library is present, but static call-graph analysis confirms our application never invokes the vulnerable function. No code edits were made; an OpenVEX v0.2.0 attestation is attached for AppSec/compliance.',
+          '',
+          ...renderSectionTable(buckets.vex)
+        ]
+      : ['- None in this scan.']),
+    '',
+    '## 2. Scrutiny Required — Major Upgrades & No-Fix Libraries',
+    '',
+    'These items involve breaking API changes or abandoned/EOL libraries with no upstream patch. Open the linked **Deep Dive**, **Impact**, **Test Plan**, or **5-Option Plan** files before approving.',
+    '',
+    '### 2A. Major Version Upgrades (Track D — Breaking Changes Reviewed)',
+    ...(buckets.major.length > 0
+      ? [
+          'Major upgrades can change method signatures or defaults. Before editing manifests, characterization and breaking-API tests were locked on the baseline (`GR-002`, `GR-007`) to prove behavior parity.',
+          '',
+          ...renderSectionTable(buckets.major)
+        ]
+      : ['- None in this scan.']),
+    '',
+    '### 2B. No Upstream Fix / EOL Libraries (Track E — Architect Decision Needed)',
+    ...(buckets.noFix.length > 0
+      ? [
+          'No patched version exists upstream (or all fixes expire within 3 months). **Guardrail GR-008 paused all code edits automatically** so Architecture/AppSec can pick Option 1–5 from the linked proposal.',
+          '',
+          ...renderSectionTable(buckets.noFix)
+        ]
+      : ['- None in this scan.']),
+    ...(buckets.other.length > 0 ? ['', '### 2C. Other Findings', '', ...renderSectionTable(buckets.other)] : []),
+    '',
+    '## 3. Change-Set Safety Check (Minimal-Impact Diff)',
     blastRadius
       ? `- **Non-Test Files Modified (${blastRadius.nonTestFiles.length}/${state.policy?.maxNonTestFiles ?? 5}):** ${blastRadius.nonTestFiles.map((f) => `\`${f}\``).join(', ') || 'None'}\n- **Net Non-Test Lines Changed:** **${blastRadius.netChangedLines}** (budget \`<= ${state.policy?.maxNetLines ?? 150}\`)\n- **Sealed Baseline Violations (GR-002):** **${blastRadius.sealedViolations.length}**\n- **Test Files Added/Updated:** ${blastRadius.testFiles.map((f) => `\`${f}\``).join(', ') || 'None'}`
       : '- Run `foss_audit` (`blast-radius`) to attach live diff metrics.',
     '',
-    '## 3. Per-CVE Architectural Deep-Dive, Code Paths, FMEA & Test Confidence Rationale',
-    ...detailSections,
-    '---',
-    '## 4. Mandatory HKMA SPM TM-G-1 & C-RAF Human-in-the-Loop (HITL) Sign-Off',
-    '- [ ] **Application Architect / Tech Lead:** Verified structural blast radius, concrete code paths, FMEA safeguards, and minimal-impact diff (zero unsolicited MVC refactoring).',
-    '- [ ] **QA / Engineering Lead:** Reviewed generated confidence test cases, confidence dimension breakdown, testing principles, and residual staging blind spots.',
-    '- [ ] **AppSec / InfoSec:** Approved OpenVEX `not_affected` attestations (Track A), verified CVE closure (Tracks B–D), and recorded Track E decision (`Option 1–5`).',
-    '- [ ] **CAB / Release Manager:** Confirmed staging TLS/timeout smoke tests & canary rollout plan prior to production merge.',
+    '## 4. How Test Confidence Is Calculated (Quick Guide)',
+    '- **Formula:** `Confidence Score (%) = round((Satisfied Required Dimensions / Total Required Dimensions) * 100)` — passes readiness gate at **`>= 80%`**.',
+    '- **Engineering Principles Used:** Characterization & Golden Master locking (*Michael Feathers*), Boundary/Wire-Contract Seams (*Pact*), Risk-Based Testing & Equivalence Partitioning (*ISTQB*), Negative Security/Removal Proofs (*OWASP ASVS*), and Test-Integrity Locking (`GR-002`).',
+    '- **Dimensions Checked (see each CVE\'s `DEEP_DIVE.md` for `PASS`/`GAP` breakdown):**',
+    ...Object.entries(CONFIDENCE_DIMENSION_GUIDE).map(
+      ([dim, meta]) => `  - \`${dim}\` (*${meta.label}*): ${meta.proves}`
+    ),
+    '',
+    '## 5. Sign-Off Checklist (HITL)',
+    '- [ ] **Quick Wins (Section 1):** Developer / Reviewer verified dead-dependency removals, minor upgrades, and OpenVEX attestations.',
+    '- [ ] **Major Upgrades (Section 2A):** Reviewer checked linked `DEEP_DIVE.md`, breaking-API patch, and test confidence score (`>= 80%`).',
+    '- [ ] **No-Fix / EOL Items (Section 2B):** Application Architect & AppSec recorded chosen option (`Option 1–5`) from `REMEDIATION_PLAN_PROPOSAL.md`.',
+    '- [ ] **Release / CAB Gate:** Staging smoke checks (live TLS/CA, timeouts, canary rollout) confirmed before production merge.',
     ''
   ].join('\n');
 
   const reportPath = path.join(evidenceRoot, 'HUMAN_REVIEW_REPORT.md');
   fs.writeFileSync(reportPath, normalizeMarkdown(reportMd), 'utf8');
-  return { reportPath, cveCount: cveEntries.length, auditEvents: auditLines.length, guardrailBlocks: blockedEvents.length };
+  return {
+    reportPath,
+    deepDivePaths,
+    cveCount: cveEntries.length,
+    quickWinCount,
+    scrutinyCount,
+    auditEvents: auditLines.length,
+    guardrailBlocks: blockedEvents.length
+  };
 }

@@ -75,13 +75,25 @@ test('build-packages produces standalone agentskills.io Skill and global OpenCod
     )
   );
   assert.ok(fs.existsSync(reviewOut.reportPath), 'HUMAN_REVIEW_REPORT.md must be written');
+  assert.ok(Array.isArray(reviewOut.deepDivePaths) && reviewOut.deepDivePaths.length === 5, 'per-CVE DEEP_DIVE.md reports must be written');
   const reviewMd = fs.readFileSync(reviewOut.reportPath, 'utf8');
   assert.match(reviewMd, /FOSS Vulnerability Remediation — Human Review Report/);
   assert.ok(!/Principal Engineer/i.test(reviewMd), 'generated reports must not contain Principal Engineer wording');
+  assert.ok(
+    reviewMd.indexOf('## 1. Quick Wins') < reviewMd.indexOf('## 2. Scrutiny Required'),
+    'Quick Wins section must appear before Scrutiny Required section'
+  );
   assert.match(reviewMd, /How Test Confidence Is Calculated/);
-  assert.match(reviewMd, /Confidence Dimensions & Score Calculation/);
+  assert.match(reviewMd, /\[Deep Dive\]\(\.\/CVE-2014-3577\/DEEP_DIVE\.md\)/);
   assert.match(reviewMd, /CVE-2014-3577/);
   assert.match(reviewMd, /Michael Feathers/);
+
+  const deepDivePath = path.join(path.dirname(reviewOut.reportPath), 'CVE-2014-3577', 'DEEP_DIVE.md');
+  assert.ok(fs.existsSync(deepDivePath), 'linked per-CVE DEEP_DIVE.md must exist');
+  const deepDiveMd = fs.readFileSync(deepDivePath, 'utf8');
+  assert.ok(!/Principal Engineer/i.test(deepDiveMd), 'DEEP_DIVE.md must not contain Principal Engineer wording');
+  assert.match(deepDiveMd, /Confidence Dimensions & Score Calculation/);
+  assert.match(deepDiveMd, /Michael Feathers/);
 
   // Ensure ZERO .opencode/harness/adapters files were injected into cleanTarget
   assert.ok(!fs.existsSync(path.join(cleanTarget, '.opencode')));

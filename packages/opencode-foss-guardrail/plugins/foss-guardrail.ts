@@ -16,6 +16,12 @@ import { writeEvidenceBundle, writeHumanReviewReport, writeSessionSummary } from
 import { computeArchitecturalImpact } from "../vendor/harness/lib/architectural-narrative.mjs";
 import { runEnvPreflight } from "../vendor/harness/lib/env-preflight.mjs";
 import {
+  aggregatePortfolioResults,
+  collectAppResultsFromWorkspaces,
+  runParallelPortfolio,
+  writeExecutivePortfolioSummary
+} from "../vendor/harness/lib/portfolio-orchestrator.mjs";
+import {
   evaluateTestConfidence,
   generateTestPlan,
   scaffoldTestCases
@@ -208,13 +214,19 @@ export default Plugin.define({
         name: "foss_sca",
         options: pinnedOpts,
         description:
-          "Polyglot CI CSV/SCA/SBOM intake, reachability triage, SemVer minor-first + >=3-month EOL track routing, and read-only Oracle 4 rescan.",
+          "Polyglot CI CSV/SCA/SBOM intake, parallel divide-and-conquer portfolio remediation & executive summary aggregation, reachability triage, SemVer minor-first + >=3-month EOL track routing, and read-only Oracle 4 rescan.",
         input: {
           type: "object",
           properties: {
-            action: { type: "string", enum: ["batch-csv", "triage-repo", "rescan"] },
+            action: { type: "string", enum: ["batch-csv", "portfolio-run", "portfolio-aggregate", "triage-repo", "rescan"] },
             csvPath: { type: "string" },
             repoMapPath: { type: "string" },
+            outDir: { type: "string" },
+            workRoot: { type: "string" },
+            concurrency: { type: "number" },
+            runId: { type: "string" },
+            applyQuickWins: { type: "boolean" },
+            repoDirs: { type: "array", items: { type: "string" } },
             repoUrl: { type: "string" },
             targetDir: { type: "string" },
             scaReportPath: { type: "string" },
@@ -243,6 +255,74 @@ export default Plugin.define({
               repos.push({ ...acq, cves: repoRows.map((r) => r.cveId) });
             }
             return { content: JSON.stringify({ runId, totalRows: rows.length, warnings, repositories: repos }, null, 2) };
+          }
+
+          if (input.action === "portfolio-run") {
+            if (!input.csvPath) throw new Error("csvPath is required for portfolio-run");
+            const repoMap = input.repoMapPath
+              ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.repoMapPath), "utf8"))
+              : {};
+            const res = await runParallelPortfolio({
+              csvPath: path.resolve(workspaceDir, input.csvPath),
+              repoMap,
+              workRoot: input.workRoot ? path.resolve(workspaceDir, input.workRoot) : undefined,
+              outDir: path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio"),
+              concurrency: Number(input.concurrency || 4),
+              minEolMonths: Number(input.minEolMonths ?? 3),
+              runId: input.runId || null,
+              applyQuickWins: input.applyQuickWins !== false
+            });
+            return {
+              content: JSON.stringify(
+                {
+                  runId: res.runId,
+                  warnings: res.warnings,
+                  summary: {
+                    totalApps: res.metrics.totalApps,
+                    succeededApps: res.metrics.succeededApps,
+                    failedApps: res.metrics.failedApps,
+                    concurrency: res.metrics.concurrency,
+                    durationMs: res.metrics.durationMs,
+                    totalCves: res.metrics.totalCves,
+                    clearedTotal: res.metrics.clearedTotal,
+                    remainingTotal: res.metrics.remainingTotal,
+                    clearanceRatePct: res.metrics.clearanceRatePct,
+                    remainingByCriticality: res.metrics.remainingByCriticality
+                  },
+                  outputs: res.outputs
+                },
+                null,
+                2
+              )
+            };
+          }
+
+          if (input.action === "portfolio-aggregate") {
+            if (!input.repoDirs?.length) throw new Error("repoDirs array is required for portfolio-aggregate");
+            const outDir = path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio");
+            const appResults = collectAppResultsFromWorkspaces(
+              input.repoDirs.map((d: string) => path.resolve(workspaceDir, d))
+            );
+            const metrics = aggregatePortfolioResults(appResults, {
+              runId: input.runId || null,
+              concurrency: appResults.length
+            });
+            const outputs = writeExecutivePortfolioSummary(outDir, metrics);
+            return {
+              content: JSON.stringify(
+                {
+                  runId: metrics.runId,
+                  totalApps: metrics.totalApps,
+                  totalCves: metrics.totalCves,
+                  clearedTotal: metrics.clearedTotal,
+                  remainingTotal: metrics.remainingTotal,
+                  remainingByCriticality: metrics.remainingByCriticality,
+                  outputs
+                },
+                null,
+                2
+              )
+            };
           }
 
           const dir = path.resolve(workspaceDir, input.targetDir || ".");
@@ -310,6 +390,8 @@ export default Plugin.define({
               targetVersion: route.targetVersion,
               track: route.track,
               tier: route.tier,
+              severity: f.severity || null,
+              slaDueDate: f.slaDueDate || null,
               reachability: reach.status,
               rejectedImminentEol: route.rejectedImminentEol
             });

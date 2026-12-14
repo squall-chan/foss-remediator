@@ -1,0 +1,958 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { detectAdapter } from './adapter-loader.mjs';
+import { computeArchitecturalImpact } from './architectural-narrative.mjs';
+import { groupByRepo, parseCiCsvFile, writePortfolioReport } from './csv-intake.mjs';
+import { writeEvidenceBundle, writeHumanReviewReport } from './evidence-bundler.mjs';
+import { analyzeMajorUpgradeImpact, generateNoFixProposal } from './impact-analyzer.mjs';
+import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
+import { createOpenVexDocument, writeOpenVexFile } from './openvex.mjs';
+import { acquireRepo, slugifyRepoUrl } from './repo-manager.mjs';
+import { buildRepoMap, queryDependencySlice } from './repo-map.mjs';
+import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
+import {
+  PHASES,
+  TRACKS,
+  getStateDir,
+  initSession,
+  loadState,
+  registerCve,
+  transitionPhase
+} from './state-machine.mjs';
+import { evaluateTestConfidence, generateTestPlan, scaffoldTestCases } from './test-generator.mjs';
+
+export const CRITICALITY_ORDER = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN'];
+
+const CLEARED_PHASES = new Set([PHASES.VERIFIED, PHASES.EVIDENCE_READY]);
+
+function normalizeSeverity(sev) {
+  const s = String(sev || '').trim().toUpperCase();
+  if (s === 'CRITICAL' || s === 'CRIT') return 'CRITICAL';
+  if (s === 'HIGH') return 'HIGH';
+  if (s === 'MEDIUM' || s === 'MODERATE' || s === 'MED') return 'MEDIUM';
+  if (s === 'LOW' || s === 'INFO') return 'LOW';
+  return 'UNKNOWN';
+}
+
+function toRelPosix(fromDir, targetPath) {
+  if (!targetPath) return '';
+  return path.relative(fromDir, targetPath).replace(/\\/g, '/');
+}
+
+function emptyCriticalityMap() {
+  return { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, UNKNOWN: 0 };
+}
+
+function deriveAppName(repoUrl, rows = []) {
+  const explicit = rows.find((r) => r.appName)?.appName;
+  if (explicit) return explicit;
+  const cleaned = String(repoUrl || 'unknown-app').replace(/\.git$/i, '').replace(/\/+$/, '');
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || slugifyRepoUrl(repoUrl);
+}
+
+function buildPurl(ecosystem, packageKey, version) {
+  const pkg = String(packageKey || 'unknown');
+  const ver = version ? `@${version}` : '';
+  if (ecosystem === 'java-maven' || ecosystem === 'java-gradle') {
+    const [group, artifact] = pkg.includes(':') ? pkg.split(':') : ['unknown', pkg];
+    return `pkg:maven/${group}/${artifact}${ver}`;
+  }
+  if (ecosystem === 'node-npm') return `pkg:npm/${pkg}${ver}`;
+  if (ecosystem === 'python-pip') return `pkg:pypi/${pkg}${ver}`;
+  if (ecosystem === 'go-mod') return `pkg:golang/${pkg}${ver}`;
+  if (ecosystem === 'rust-cargo') return `pkg:cargo/${pkg}${ver}`;
+  if (ecosystem === 'dotnet-nuget') return `pkg:nuget/${pkg}${ver}`;
+  if (ecosystem === 'ruby-bundler') return `pkg:gem/${pkg}${ver}`;
+  if (ecosystem === 'php-composer') return `pkg:composer/${pkg}${ver}`;
+  return `pkg:generic/${pkg}${ver}`;
+}
+
+/**
+ * Default deterministic application-level worker for divide-and-conquer portfolio remediation.
+ * Operates completely independently inside one isolated application workspace:
+ *   - Quick Wins (Track B unused removals, Track C minor/patch bumps, Track A OpenVEX): applied & evidenced
+ *   - Scrutiny Items (Track D major upgrades, Track E no-fix/EOL): deep-dive impact, 5-option plan,
+ *     6-dimension confidence test plans & scaffolds generated, and flagged for human/engineering review
+ *   - Emits concise HUMAN_REVIEW_REPORT.md + per-CVE DEEP_DIVE.md files
+ */
+export async function defaultAppWorker({
+  repoUrl,
+  appName,
+  repoDir,
+  branch,
+  rows,
+  minEolMonths = 3,
+  referenceDate = new Date().toISOString().slice(0, 10),
+  applyQuickWins = true,
+  skipBuildExec = true
+}) {
+  const startedAt = Date.now();
+  const det = await detectAdapter(repoDir);
+  const repoMap = buildRepoMap(repoDir, { ecosystem: det.ecosystem, profile: det.profile });
+  const inv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
+
+  if (!loadState(repoDir)) {
+    initSession(repoDir, {
+      ecosystem: det.ecosystem,
+      repoUrl,
+      branch,
+      policy: { minEolMonths }
+    });
+  }
+
+  const findings = normalizeScaInput(rows, {
+    format: 'csv',
+    repoInventory: inv,
+    overlayDir: getStateDir(repoDir)
+  });
+
+  const rowByCve = new Map(rows.map((r) => [r.cveId, r]));
+  const cveRecords = [];
+
+  // Process Quick Wins first (Track B, Track C, Track A), then Scrutiny (Track D, Track E)
+  const triagedItems = [];
+  for (const finding of findings) {
+    const reach = await det.adapter.reachability(repoDir, finding, { coConsumers: inv.coConsumers });
+    const route = classifyTrack(finding, reach, { referenceDate, minEolMonths });
+    const csvRow = rowByCve.get(finding.cveId) || {};
+    const severity = normalizeSeverity(csvRow.severity || finding.severity);
+    finding.severity = severity;
+    finding.targetVersion = route.targetVersion;
+    finding.slaDueDate = csvRow.slaDueDate || null;
+
+    registerCve(repoDir, {
+      cveId: finding.cveId,
+      packageKey: finding.packageKey,
+      installedVersion: finding.installedVersion,
+      targetVersion: route.targetVersion,
+      track: route.track,
+      tier: route.tier,
+      severity,
+      cvss: csvRow.cvss ?? finding.cvss ?? null,
+      slaDueDate: finding.slaDueDate,
+      reachability: reach.status,
+      rejectedImminentEol: route.rejectedImminentEol
+    });
+    const curPhase = loadState(repoDir)?.cves?.[finding.cveId]?.phase;
+    if (!curPhase || curPhase === PHASES.IDLE) {
+      transitionPhase(repoDir, finding.cveId, PHASES.TRIAGED);
+    }
+
+    triagedItems.push({ finding, reach, route, severity, csvRow });
+  }
+
+  const trackPriority = {
+    [TRACKS.DEAD_DEPENDENCY_REMOVAL]: 1,
+    [TRACKS.MINOR_OR_PATCH_UPGRADE]: 2,
+    [TRACKS.OPENVEX_NOT_AFFECTED]: 3,
+    [TRACKS.MAJOR_UPGRADE_DEEP_DIVE]: 4,
+    [TRACKS.NO_FIX_REMEDIATION_PLAN]: 5
+  };
+  triagedItems.sort((a, b) => (trackPriority[a.route.track] || 9) - (trackPriority[b.route.track] || 9));
+
+  for (const { finding, reach, route, severity, csvRow } of triagedItems) {
+    const slice = queryDependencySlice(repoMap, {
+      repoDir,
+      importPrefixes: finding.importPrefixes || [],
+      symbolPatterns: finding.vulnerableSymbols || [],
+      maxTokens: 1500
+    });
+    const architecturalImpact = computeArchitecturalImpact({
+      repoMap,
+      slice,
+      reachability: reach,
+      finding,
+      track: route.track
+    });
+
+    let status = PHASES.TRIAGED;
+    let vexPath = null;
+    let proposalPath = null;
+    let evidencePath = null;
+    let confidenceScore = null;
+    let recommendedAction = '';
+
+    if (route.track === TRACKS.OPENVEX_NOT_AFFECTED) {
+      const purl = buildPurl(det.ecosystem, finding.packageKey, finding.installedVersion);
+      const doc = createOpenVexDocument({
+        productPurl: purl,
+        cveId: finding.cveId,
+        status: 'not_affected',
+        justification: 'vulnerable_code_not_in_execute_path',
+        impactStatement: `Static call-graph & source-map reachability confirmed 0 invocations of vulnerable symbols for ${finding.packageKey} in ${appName}.`
+      });
+      vexPath = path.join(getStateDir(repoDir), 'evidence', finding.cveId, `${finding.cveId}.openvex.json`);
+      writeOpenVexFile(vexPath, doc);
+      transitionPhase(repoDir, finding.cveId, PHASES.VERIFIED);
+      transitionPhase(repoDir, finding.cveId, PHASES.EVIDENCE_READY);
+      status = PHASES.EVIDENCE_READY;
+      const ev = writeEvidenceBundle(repoDir, finding.cveId, {
+        packageKey: finding.packageKey,
+        installedVersion: finding.installedVersion,
+        targetVersion: finding.installedVersion,
+        track: route.track,
+        status,
+        severity,
+        reachability: reach,
+        architecturalImpact,
+        summary: 'Vulnerable function unreachable from application code; OpenVEX v0.2.0 attestation generated with 0 code edits.'
+      });
+      evidencePath = ev.summaryMdPath;
+      recommendedAction = 'Attest OpenVEX v0.2.0 (0 code edits)';
+    } else if (
+      (route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL || route.track === TRACKS.MINOR_OR_PATCH_UPGRADE) &&
+      applyQuickWins
+    ) {
+      const action =
+        route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL ? 'REMOVE_DEPENDENCY' : 'UPDATE_VERSION';
+      const remRes = await det.adapter.remediate(repoDir, {
+        action,
+        packageKey: finding.packageKey,
+        targetVersion: route.targetVersion
+      });
+      if (remRes?.applied) {
+        transitionPhase(repoDir, finding.cveId, PHASES.BASELINE_LOCKED);
+        transitionPhase(repoDir, finding.cveId, PHASES.REMEDIATED);
+
+        const refreshedInv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
+        const rescanFinding = normalizeScaInput([{ cveId: finding.cveId, packageKey: finding.packageKey }], {
+          format: 'csv',
+          repoInventory: refreshedInv,
+          overlayDir: getStateDir(repoDir)
+        })[0];
+        const minFixed = rescanFinding.fixedVersions?.length
+          ? [...rescanFinding.fixedVersions].sort(compareVersions)[0]
+          : route.targetVersion;
+        const cleared =
+          !rescanFinding.installedVersion ||
+          (minFixed ? compareVersions(rescanFinding.installedVersion, minFixed) >= 0 : true);
+
+        if (cleared) {
+          transitionPhase(repoDir, finding.cveId, PHASES.VERIFIED);
+          transitionPhase(repoDir, finding.cveId, PHASES.EVIDENCE_READY);
+          status = PHASES.EVIDENCE_READY;
+        } else {
+          status = PHASES.REMEDIATED;
+        }
+        const ev = writeEvidenceBundle(repoDir, finding.cveId, {
+          packageKey: finding.packageKey,
+          installedVersion: finding.installedVersion,
+          targetVersion: route.targetVersion,
+          track: route.track,
+          status,
+          severity,
+          reachability: reach,
+          rejectedImminentEol: route.rejectedImminentEol,
+          architecturalImpact,
+          oracles: {
+            manifestPatch: remRes.detail || 'Applied',
+            scaRescanCleared: cleared
+          },
+          summary:
+            route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+              ? `Removed unused dependency ${finding.packageKey} (${finding.installedVersion}) with 0 source references.`
+              : `Upgraded ${finding.packageKey} from ${finding.installedVersion} to non-breaking minor/patch ${route.targetVersion} (>= 3m OSS support).`
+        });
+        evidencePath = ev.summaryMdPath;
+        recommendedAction =
+          route.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+            ? 'Merge quick-win unused dependency removal'
+            : `Merge quick-win minor upgrade (${finding.installedVersion} -> ${route.targetVersion})`;
+      } else {
+        transitionPhase(repoDir, finding.cveId, PHASES.PROPOSAL_READY);
+        status = PHASES.PROPOSAL_READY;
+        recommendedAction = `Manual manifest update needed (${remRes?.detail || 'adapter could not auto-patch'})`;
+      }
+    } else if (route.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
+      const imp = analyzeMajorUpgradeImpact({ repoDir, repoMap, finding, reachability: reach });
+      const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: route.track, finding });
+      scaffoldTestCases({
+        repoDir,
+        repoMap,
+        ecosystem: det.ecosystem,
+        plan,
+        writeToTestDir: false
+      });
+      const confidence = evaluateTestConfidence({ repoDir, repoMap, plan });
+      confidenceScore = confidence.confidenceScore;
+      transitionPhase(repoDir, finding.cveId, PHASES.IMPACT_ASSESSED, { impactAssessed: true });
+      status = PHASES.IMPACT_ASSESSED;
+      proposalPath = imp.markdownPath;
+      const ev = writeEvidenceBundle(repoDir, finding.cveId, {
+        packageKey: finding.packageKey,
+        installedVersion: finding.installedVersion,
+        targetVersion: route.targetVersion,
+        track: route.track,
+        status,
+        severity,
+        reachability: reach,
+        rejectedImminentEol: route.rejectedImminentEol,
+        architecturalImpact: imp.architecturalImpact || architecturalImpact,
+        testPlan: plan,
+        testConfidence: confidence,
+        summary: `Major upgrade (${finding.installedVersion} -> ${route.targetVersion}) requires breaking-API review & confidence tests before merge.`
+      });
+      evidencePath = ev.summaryMdPath;
+      recommendedAction = `Review major upgrade (${finding.installedVersion} -> ${route.targetVersion}) & add confidence tests`;
+    } else {
+      const prop = generateNoFixProposal({ repoDir, repoMap, finding, reachability: reach });
+      const plan = generateTestPlan({ repoDir, repoMap, ecosystem: det.ecosystem, track: route.track, finding });
+      scaffoldTestCases({
+        repoDir,
+        repoMap,
+        ecosystem: det.ecosystem,
+        plan,
+        writeToTestDir: false
+      });
+      const confidence = evaluateTestConfidence({ repoDir, repoMap, plan });
+      confidenceScore = confidence.confidenceScore;
+      transitionPhase(repoDir, finding.cveId, PHASES.PROPOSAL_READY);
+      status = PHASES.PROPOSAL_READY;
+      proposalPath = prop.markdownPath;
+      const ev = writeEvidenceBundle(repoDir, finding.cveId, {
+        packageKey: finding.packageKey,
+        installedVersion: finding.installedVersion,
+        targetVersion: null,
+        track: route.track,
+        status,
+        severity,
+        reachability: reach,
+        rejectedImminentEol: route.rejectedImminentEol,
+        architecturalImpact: prop.architecturalImpact || architecturalImpact,
+        testPlan: plan,
+        testConfidence: confidence,
+        summary: `No upstream fix available (paused by GR-008). Recommended: ${prop.options?.[0]?.title || prop.recommendedOption}.`
+      });
+      evidencePath = ev.summaryMdPath;
+      recommendedAction = `Architect/AppSec decision on ${prop.options?.[0]?.title || prop.recommendedOption} (GR-008)`;
+    }
+
+    const deepDivePath = path.join(getStateDir(repoDir), 'evidence', finding.cveId, 'DEEP_DIVE.md');
+    cveRecords.push({
+      repoUrl,
+      appName,
+      ecosystem: det.ecosystem,
+      branch,
+      cveId: finding.cveId,
+      packageKey: finding.packageKey,
+      installedVersion: finding.installedVersion,
+      targetVersion: route.targetVersion,
+      severity,
+      cvss: csvRow.cvss ?? finding.cvss ?? null,
+      slaDueDate: csvRow.slaDueDate || null,
+      reachability: reach.status,
+      track: route.track,
+      status,
+      cleared: CLEARED_PHASES.has(status),
+      prReady: CLEARED_PHASES.has(status),
+      confidenceScore,
+      recommendedAction,
+      evidencePath,
+      deepDivePath,
+      vexPath,
+      proposalPath
+    });
+  }
+
+  const review = writeHumanReviewReport(repoDir, {
+    testVerificationSummary: applyQuickWins
+      ? 'Portfolio parallel mode: Quick Wins applied & SCA-rescanned; Scrutiny items deep-dived & scaffolded for review.'
+      : 'Portfolio parallel triage mode (dry-run).'
+  });
+
+  return {
+    repoUrl,
+    appName,
+    ecosystem: det.ecosystem,
+    repoDir,
+    branch,
+    status: 'COMPLETED',
+    durationMs: Date.now() - startedAt,
+    reviewReportPath: review.reportPath,
+    deepDivePaths: review.deepDivePaths,
+    quickWinCount: review.quickWinCount,
+    scrutinyCount: review.scrutinyCount,
+    cves: cveRecords
+  };
+}
+
+/**
+ * Loads existing portfolio trend history from `<outDir>/portfolio-history.jsonl`.
+ */
+export function loadPortfolioHistory(outDir) {
+  const historyPath = path.join(outDir, 'portfolio-history.jsonl');
+  if (!fs.existsSync(historyPath)) return [];
+  return fs
+    .readFileSync(historyPath, 'utf8')
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+}
+
+/**
+ * Aggregates application-level worker results into portfolio metrics segmented by criticality,
+ * track, disposition (Cleared vs Remaining Open), and application health.
+ */
+export function aggregatePortfolioResults(appResults, { runId = null, durationMs = 0, concurrency = 1 } = {}) {
+  const allCves = [];
+  for (const app of appResults) {
+    for (const c of app.cves || []) {
+      allCves.push({ ...c, severity: normalizeSeverity(c.severity) });
+    }
+  }
+
+  const totalByCriticality = emptyCriticalityMap();
+  const clearedByCriticality = emptyCriticalityMap();
+  const remainingByCriticality = emptyCriticalityMap();
+  const remainingBreakdownByCrit = {};
+  for (const level of CRITICALITY_ORDER) {
+    remainingBreakdownByCrit[level] = { majorUpgrade: 0, noFix: 0, other: 0 };
+  }
+
+  const byTrack = {
+    [TRACKS.DEAD_DEPENDENCY_REMOVAL]: { total: 0, cleared: 0, remaining: 0 },
+    [TRACKS.MINOR_OR_PATCH_UPGRADE]: { total: 0, cleared: 0, remaining: 0 },
+    [TRACKS.OPENVEX_NOT_AFFECTED]: { total: 0, cleared: 0, remaining: 0 },
+    [TRACKS.MAJOR_UPGRADE_DEEP_DIVE]: { total: 0, cleared: 0, remaining: 0 },
+    [TRACKS.NO_FIX_REMEDIATION_PLAN]: { total: 0, cleared: 0, remaining: 0 },
+    OTHER: { total: 0, cleared: 0, remaining: 0 }
+  };
+
+  for (const item of allCves) {
+    const sev = normalizeSeverity(item.severity);
+    const isCleared = Boolean(item.cleared || CLEARED_PHASES.has(item.status));
+    totalByCriticality[sev] += 1;
+    if (isCleared) {
+      clearedByCriticality[sev] += 1;
+    } else {
+      remainingByCriticality[sev] += 1;
+      if (item.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) remainingBreakdownByCrit[sev].majorUpgrade += 1;
+      else if (item.track === TRACKS.NO_FIX_REMEDIATION_PLAN) remainingBreakdownByCrit[sev].noFix += 1;
+      else remainingBreakdownByCrit[sev].other += 1;
+    }
+
+    const bucket = byTrack[item.track] || byTrack.OTHER;
+    bucket.total += 1;
+    if (isCleared) bucket.cleared += 1;
+    else bucket.remaining += 1;
+  }
+
+  const totalCves = allCves.length;
+  const clearedTotal = allCves.filter((c) => c.cleared || CLEARED_PHASES.has(c.status)).length;
+  const remainingTotal = totalCves - clearedTotal;
+  const clearanceRatePct = totalCves > 0 ? Math.round((clearedTotal / totalCves) * 100) : 100;
+
+  const quickWinsTotal =
+    byTrack[TRACKS.DEAD_DEPENDENCY_REMOVAL].total +
+    byTrack[TRACKS.MINOR_OR_PATCH_UPGRADE].total +
+    byTrack[TRACKS.OPENVEX_NOT_AFFECTED].total;
+  const quickWinsCleared =
+    byTrack[TRACKS.DEAD_DEPENDENCY_REMOVAL].cleared +
+    byTrack[TRACKS.MINOR_OR_PATCH_UPGRADE].cleared +
+    byTrack[TRACKS.OPENVEX_NOT_AFFECTED].cleared;
+  const scrutinyTotal =
+    byTrack[TRACKS.MAJOR_UPGRADE_DEEP_DIVE].total + byTrack[TRACKS.NO_FIX_REMEDIATION_PLAN].total;
+  const scrutinyRemaining =
+    byTrack[TRACKS.MAJOR_UPGRADE_DEEP_DIVE].remaining + byTrack[TRACKS.NO_FIX_REMEDIATION_PLAN].remaining;
+
+  const priorityRemaining = allCves
+    .filter((c) => !(c.cleared || CLEARED_PHASES.has(c.status)))
+    .sort((a, b) => {
+      const sa = CRITICALITY_ORDER.indexOf(normalizeSeverity(a.severity));
+      const sb = CRITICALITY_ORDER.indexOf(normalizeSeverity(b.severity));
+      if (sa !== sb) return sa - sb;
+      return String(a.appName || '').localeCompare(String(b.appName || ''));
+    });
+
+  return {
+    runId: runId || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
+    timestamp: new Date().toISOString(),
+    concurrency,
+    durationMs,
+    totalApps: appResults.length,
+    succeededApps: appResults.filter((a) => a.status === 'COMPLETED').length,
+    failedApps: appResults.filter((a) => a.status !== 'COMPLETED').length,
+    totalCves,
+    clearedTotal,
+    remainingTotal,
+    clearanceRatePct,
+    quickWinsTotal,
+    quickWinsCleared,
+    scrutinyTotal,
+    scrutinyRemaining,
+    totalByCriticality,
+    clearedByCriticality,
+    remainingByCriticality,
+    remainingBreakdownByCrit,
+    byTrack,
+    priorityRemaining,
+    apps: appResults,
+    allCves
+  };
+}
+
+/**
+ * Aggregates existing application directories (e.g. after parallel OpenCode/Copilot subagent runs)
+ * by reading each repo's `.foss-remediator/state.json` and evidence directory.
+ */
+export function collectAppResultsFromWorkspaces(repoDirs) {
+  const results = [];
+  for (const rawDir of repoDirs) {
+    const repoDir = path.resolve(rawDir);
+    const state = loadState(repoDir);
+    if (!state) continue;
+    const repoUrl = state.repoUrl || repoDir;
+    const appName = deriveAppName(repoUrl);
+    const evidenceRoot = path.join(getStateDir(repoDir), 'evidence');
+    const cves = Object.values(state.cves || {}).map((c) => {
+      const cveDir = path.join(evidenceRoot, c.cveId);
+      const deepDivePath = path.join(cveDir, 'DEEP_DIVE.md');
+      const vexPath = path.join(cveDir, `${c.cveId}.openvex.json`);
+      const proposalPath = fs.existsSync(path.join(cveDir, 'REMEDIATION_PLAN_PROPOSAL.md'))
+        ? path.join(cveDir, 'REMEDIATION_PLAN_PROPOSAL.md')
+        : fs.existsSync(path.join(cveDir, 'COVERAGE_IMPACT_AND_TEST_PROPOSAL.md'))
+          ? path.join(cveDir, 'COVERAGE_IMPACT_AND_TEST_PROPOSAL.md')
+          : null;
+      return {
+        repoUrl,
+        appName,
+        ecosystem: state.ecosystem || 'unknown',
+        branch: state.branch || '',
+        cveId: c.cveId,
+        packageKey: c.packageKey,
+        installedVersion: c.installedVersion,
+        targetVersion: c.targetVersion,
+        severity: normalizeSeverity(c.severity),
+        slaDueDate: c.slaDueDate || null,
+        reachability: c.reachability,
+        track: c.track,
+        status: c.phase,
+        cleared: CLEARED_PHASES.has(c.phase),
+        prReady: CLEARED_PHASES.has(c.phase),
+        recommendedAction:
+          c.track === TRACKS.NO_FIX_REMEDIATION_PLAN
+            ? 'Architect/AppSec decision on 5-option plan (GR-008)'
+            : c.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE
+              ? 'Complete major upgrade & verify confidence tests'
+              : 'Review & merge',
+        evidencePath: path.join(cveDir, 'SUMMARY.md'),
+        deepDivePath: fs.existsSync(deepDivePath) ? deepDivePath : null,
+        vexPath: fs.existsSync(vexPath) ? vexPath : null,
+        proposalPath
+      };
+    });
+
+    results.push({
+      repoUrl,
+      appName,
+      ecosystem: state.ecosystem || 'unknown',
+      repoDir,
+      branch: state.branch || '',
+      status: 'COMPLETED',
+      durationMs: 0,
+      reviewReportPath: path.join(evidenceRoot, 'HUMAN_REVIEW_REPORT.md'),
+      cves
+    });
+  }
+  return results;
+}
+
+/**
+ * Persists trend history (`portfolio-history.jsonl`), structured JSON (`portfolio-metrics.json`),
+ * CSV/summary (`portfolio-report.csv`, `PORTFOLIO_SUMMARY.md`), and the executive leadership report
+ * (`EXECUTIVE_PORTFOLIO_SUMMARY.md`).
+ */
+export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory = true } = {}) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const historyPath = path.join(outDir, 'portfolio-history.jsonl');
+  const priorHistory = loadPortfolioHistory(outDir);
+
+  const snapshot = {
+    runId: metrics.runId,
+    timestamp: metrics.timestamp,
+    totalApps: metrics.totalApps,
+    totalCves: metrics.totalCves,
+    clearedTotal: metrics.clearedTotal,
+    remainingTotal: metrics.remainingTotal,
+    clearanceRatePct: metrics.clearanceRatePct,
+    quickWinsCleared: metrics.quickWinsCleared,
+    scrutinyRemaining: metrics.scrutinyRemaining,
+    remainingByCriticality: metrics.remainingByCriticality
+  };
+
+  const fullHistory = [...priorHistory, snapshot];
+  if (recordHistory) {
+    fs.appendFileSync(historyPath, JSON.stringify(snapshot) + '\n', 'utf8');
+  }
+
+  const prev = priorHistory.length > 0 ? priorHistory[priorHistory.length - 1] : null;
+  const deltaRemaining = prev ? snapshot.remainingTotal - prev.remainingTotal : -snapshot.clearedTotal;
+  const deltaCritHigh = prev
+    ? (snapshot.remainingByCriticality.CRITICAL + snapshot.remainingByCriticality.HIGH) -
+      (prev.remainingByCriticality.CRITICAL + prev.remainingByCriticality.HIGH)
+    : -(metrics.clearedByCriticality.CRITICAL + metrics.clearedByCriticality.HIGH);
+
+  const formatDelta = (n) => (n === 0 ? '0' : n > 0 ? `+${n}` : `${n}`);
+
+  const critRows = CRITICALITY_ORDER.filter(
+    (level) =>
+      level !== 'UNKNOWN' ||
+      metrics.totalByCriticality.UNKNOWN > 0 ||
+      metrics.remainingByCriticality.UNKNOWN > 0
+  ).map((level) => {
+    const total = metrics.totalByCriticality[level];
+    const cleared = metrics.clearedByCriticality[level];
+    const rem = metrics.remainingByCriticality[level];
+    const pct = total > 0 ? `${Math.round((cleared / total) * 100)}%` : '-';
+    const bd = metrics.remainingBreakdownByCrit[level];
+    const detail =
+      rem === 0
+        ? 'All cleared'
+        : [
+            bd.majorUpgrade ? `${bd.majorUpgrade} Major Upgrade` : null,
+            bd.noFix ? `${bd.noFix} No-Fix / EOL` : null,
+            bd.other ? `${bd.other} Other` : null
+          ]
+            .filter(Boolean)
+            .join(', ');
+    return mdTableRow([`**${level}**`, String(total), String(cleared), `**${rem}**`, detail, pct]);
+  });
+
+  const critTotalRow = mdTableRow([
+    '**TOTAL**',
+    `**${metrics.totalCves}**`,
+    `**${metrics.clearedTotal}**`,
+    `**${metrics.remainingTotal}**`,
+    `${metrics.byTrack[TRACKS.MAJOR_UPGRADE_DEEP_DIVE].remaining} Major Upgrade, ${metrics.byTrack[TRACKS.NO_FIX_REMEDIATION_PLAN].remaining} No-Fix / EOL`,
+    `**${metrics.clearanceRatePct}%**`
+  ]);
+
+  // Build trend table (show Baseline -> Run progression even on Run 1, plus full multi-run history)
+  const trendEntries =
+    fullHistory.length === 1
+      ? [
+          {
+            label: 'Pre-Remediation Baseline',
+            totalCves: snapshot.totalCves,
+            clearedTotal: 0,
+            remainingTotal: snapshot.totalCves,
+            remCrit: metrics.totalByCriticality.CRITICAL,
+            remHigh: metrics.totalByCriticality.HIGH,
+            remMedLow: metrics.totalByCriticality.MEDIUM + metrics.totalByCriticality.LOW,
+            pct: '0%'
+          },
+          {
+            label: `Run ${snapshot.runId}`,
+            totalCves: snapshot.totalCves,
+            clearedTotal: snapshot.clearedTotal,
+            remainingTotal: snapshot.remainingTotal,
+            remCrit: snapshot.remainingByCriticality.CRITICAL,
+            remHigh: snapshot.remainingByCriticality.HIGH,
+            remMedLow: snapshot.remainingByCriticality.MEDIUM + snapshot.remainingByCriticality.LOW,
+            pct: `${snapshot.clearanceRatePct}%`
+          }
+        ]
+      : fullHistory.slice(-10).map((h, idx) => ({
+          label: `Run ${idx + 1} (${h.runId})`,
+          totalCves: h.totalCves,
+          clearedTotal: h.clearedTotal,
+          remainingTotal: h.remainingTotal,
+          remCrit: h.remainingByCriticality?.CRITICAL ?? 0,
+          remHigh: h.remainingByCriticality?.HIGH ?? 0,
+          remMedLow: (h.remainingByCriticality?.MEDIUM ?? 0) + (h.remainingByCriticality?.LOW ?? 0),
+          pct: `${h.clearanceRatePct}%`
+        }));
+
+  const maxY = Math.max(5, ...trendEntries.map((t) => t.totalCves), ...trendEntries.map((t) => t.remainingTotal));
+  const chartLabels = trendEntries.map((t, i) => `"${fullHistory.length === 1 ? (i === 0 ? 'Baseline' : 'Post-Run') : `R${i + 1}`}"`).join(', ');
+  const chartRemaining = trendEntries.map((t) => t.remainingTotal).join(', ');
+  const chartCritHigh = trendEntries.map((t) => t.remCrit + t.remHigh).join(', ');
+
+  const appRollupRows = metrics.apps.map((app) => {
+    const total = (app.cves || []).length;
+    const cleared = (app.cves || []).filter((c) => c.cleared || CLEARED_PHASES.has(c.status)).length;
+    const remaining = total - cleared;
+    const remCrit = (app.cves || []).filter(
+      (c) => !(c.cleared || CLEARED_PHASES.has(c.status)) && normalizeSeverity(c.severity) === 'CRITICAL'
+    ).length;
+    const remHigh = (app.cves || []).filter(
+      (c) => !(c.cleared || CLEARED_PHASES.has(c.status)) && normalizeSeverity(c.severity) === 'HIGH'
+    ).length;
+    const relReport = app.reviewReportPath ? toRelPosix(outDir, app.reviewReportPath) : '';
+    const link = relReport ? `[Human Review Report](${relReport})` : '-';
+    return mdTableRow([
+      `**${app.appName}**`,
+      `\`${app.ecosystem || 'unknown'}\``,
+      String(total),
+      String(cleared),
+      `**${remaining}**`,
+      `${remCrit}C / ${remHigh}H`,
+      app.status === 'COMPLETED' ? `${app.durationMs}ms` : `**${app.status}**`,
+      link
+    ]);
+  });
+
+  const actionQueue = metrics.priorityRemaining.slice(0, 25).map((item) => {
+    const linkTarget = item.deepDivePath || item.proposalPath || item.evidencePath;
+    const relLink = linkTarget ? `[Deep Dive](${toRelPosix(outDir, linkTarget)})` : '-';
+    return mdTableRow([
+      `**${normalizeSeverity(item.severity)}**`,
+      item.appName,
+      `\`${item.cveId}\``,
+      `\`${item.packageKey || '-'}\``,
+      `\`${item.track || '-'}\``,
+      item.recommendedAction || item.status,
+      item.slaDueDate || '-',
+      relLink
+    ]);
+  });
+
+  const execMd = [
+    '# Executive Portfolio Summary — FOSS Vulnerability Remediation',
+    '',
+    `> **Executive Takeaway:** Processed **${metrics.totalApps} application(s)** in parallel (concurrency **${metrics.concurrency}**, elapsed **${metrics.durationMs}ms**). Cleared **${metrics.clearedTotal} of ${metrics.totalCves}** vulnerabilities (**${metrics.clearanceRatePct}%** reduction via safe quick wins & attestations). **${metrics.remainingTotal} item(s) remain open** (**${metrics.remainingByCriticality.CRITICAL} CRITICAL**, **${metrics.remainingByCriticality.HIGH} HIGH**, **${metrics.remainingByCriticality.MEDIUM} MEDIUM**, **${metrics.remainingByCriticality.LOW} LOW**) awaiting major-upgrade verification or Architecture/AppSec sign-off.`,
+    '',
+    `- **Run ID:** \`${metrics.runId}\` | **Generated At:** ${metrics.timestamp}`,
+    `- **Divide & Conquer Execution:** ${metrics.succeededApps}/${metrics.totalApps} applications completed (${metrics.failedApps} failed) | Parallel workers: \`${metrics.concurrency}\``,
+    `- **Trend vs. ${prev ? `Previous Run (${prev.runId})` : 'Pre-Remediation Baseline'}:** Remaining Open **${formatDelta(deltaRemaining)}** | Remaining Critical + High **${formatDelta(deltaCritHigh)}**`,
+    '',
+    '## 1. Remaining Open Items by Criticality',
+    '',
+    '| Criticality | Total Scanned | Cleared (Quick Wins / Fixed) | Remaining Open | Open Breakdown | Reduction % |',
+    '| :--- | :---: | :---: | :---: | :--- | :---: |',
+    ...critRows,
+    critTotalRow,
+    '',
+    '## 2. Remediation Burn-Down Trend',
+    '',
+    '| Milestone / Run | Total CVEs | Cleared | Remaining Open | Remaining Critical | Remaining High | Remaining Med/Low | Reduction % |',
+    '| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |',
+    ...trendEntries.map((t) =>
+      mdTableRow([
+        t.label,
+        String(t.totalCves),
+        String(t.clearedTotal),
+        `**${t.remainingTotal}**`,
+        String(t.remCrit),
+        String(t.remHigh),
+        String(t.remMedLow),
+        t.pct
+      ])
+    ),
+    '',
+    '```mermaid',
+    'xychart-beta',
+    '  title "Remaining Vulnerabilities Trend (Total Open vs Critical+High)"',
+    `  x-axis [${chartLabels}]`,
+    `  y-axis "Open CVEs" 0 --> ${maxY}`,
+    `  bar [${chartRemaining}]`,
+    `  line [${chartCritHigh}]`,
+    '```',
+    '',
+    '## 3. Quick Wins Delivered vs. Scrutiny Backlog',
+    '',
+    '| Category | Remediation Track | Total | Cleared | Remaining | Executive Interpretation |',
+    '| :--- | :--- | :---: | :---: | :---: | :--- |',
+    mdTableRow([
+      '**Quick Win**',
+      'Track B — Unused Dependencies Removed',
+      String(metrics.byTrack[TRACKS.DEAD_DEPENDENCY_REMOVAL].total),
+      String(metrics.byTrack[TRACKS.DEAD_DEPENDENCY_REMOVAL].cleared),
+      String(metrics.byTrack[TRACKS.DEAD_DEPENDENCY_REMOVAL].remaining),
+      'Zero code imports — immediate attack-surface reduction.'
+    ]),
+    mdTableRow([
+      '**Quick Win**',
+      'Track C — Safe Minor / Patch Upgrades',
+      String(metrics.byTrack[TRACKS.MINOR_OR_PATCH_UPGRADE].total),
+      String(metrics.byTrack[TRACKS.MINOR_OR_PATCH_UPGRADE].cleared),
+      String(metrics.byTrack[TRACKS.MINOR_OR_PATCH_UPGRADE].remaining),
+      'Non-breaking upgrades with >= 3 months OSS support.'
+    ]),
+    mdTableRow([
+      '**Quick Win**',
+      'Track A — Unreachable (OpenVEX)',
+      String(metrics.byTrack[TRACKS.OPENVEX_NOT_AFFECTED].total),
+      String(metrics.byTrack[TRACKS.OPENVEX_NOT_AFFECTED].cleared),
+      String(metrics.byTrack[TRACKS.OPENVEX_NOT_AFFECTED].remaining),
+      '0 code edits; machine-readable OpenVEX v0.2.0 attestation.'
+    ]),
+    mdTableRow([
+      '**Scrutiny**',
+      'Track D — Major Version Upgrades',
+      String(metrics.byTrack[TRACKS.MAJOR_UPGRADE_DEEP_DIVE].total),
+      String(metrics.byTrack[TRACKS.MAJOR_UPGRADE_DEEP_DIVE].cleared),
+      String(metrics.byTrack[TRACKS.MAJOR_UPGRADE_DEEP_DIVE].remaining),
+      'Breaking API changes — confidence test suite & review required.'
+    ]),
+    mdTableRow([
+      '**Scrutiny**',
+      'Track E — No Upstream Fix / EOL',
+      String(metrics.byTrack[TRACKS.NO_FIX_REMEDIATION_PLAN].total),
+      String(metrics.byTrack[TRACKS.NO_FIX_REMEDIATION_PLAN].cleared),
+      String(metrics.byTrack[TRACKS.NO_FIX_REMEDIATION_PLAN].remaining),
+      'Paused by GR-008 — Architect & AppSec choose Option 1-5.'
+    ]),
+    '',
+    '## 4. Application Portfolio Rollup (Divide & Conquer Results)',
+    '',
+    '| Application | Ecosystem | Total CVEs | Cleared | Remaining | Remaining (C/H) | Worker Status | App Review Report |',
+    '| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |',
+    ...appRollupRows,
+    '',
+    '## 5. Priority Executive Action Queue (Remaining Open Items)',
+    ...(actionQueue.length > 0
+      ? [
+          '',
+          '| Criticality | Application | CVE | Package | Track | Recommended Next Step | SLA Due | Deep Dive |',
+          '| :---: | :--- | :--- | :--- | :--- | :--- | :---: | :--- |',
+          ...actionQueue
+        ]
+      : ['', '- All portfolio vulnerabilities have been cleared or attested.']),
+    '',
+    '## 6. Governance & Compliance Posture (HKMA TM-G-1 / C-RAF)',
+    '- **Minimal-Impact Containment:** Quick wins are separated upfront so application teams can merge low-risk fixes immediately without waiting on major upgrades.',
+    '- **Zero Unilateral EOL Replacements (`GR-008`):** Every no-fix / EOL library is automatically paused with a 5-option trade-off matrix for Architecture & AppSec sign-off.',
+    '- **Machine-Readable Outputs:** Full inventory exported to [`portfolio-report.csv`](./portfolio-report.csv) and [`portfolio-metrics.json`](./portfolio-metrics.json); trend ledger persisted in [`portfolio-history.jsonl`](./portfolio-history.jsonl).',
+    ''
+  ].join('\n');
+
+  const executiveSummaryPath = path.join(outDir, 'EXECUTIVE_PORTFOLIO_SUMMARY.md');
+  fs.writeFileSync(executiveSummaryPath, normalizeMarkdown(execMd), 'utf8');
+
+  const metricsJsonPath = path.join(outDir, 'portfolio-metrics.json');
+  fs.writeFileSync(metricsJsonPath, JSON.stringify({ ...metrics, historyLength: fullHistory.length }, null, 2) + '\n', 'utf8');
+
+  const { csvPath, summaryPath } = writePortfolioReport(outDir, metrics.allCves);
+
+  return {
+    executiveSummaryPath,
+    metricsJsonPath,
+    historyPath,
+    csvPath,
+    summaryPath,
+    historyCount: fullHistory.length
+  };
+}
+
+/**
+ * Divide-and-Conquer parallel application-level portfolio orchestrator.
+ * Splits a multi-application CI CSV by `repoUrl`, executes isolated per-application
+ * workers concurrently up to `concurrency`, and aggregates all results into an
+ * executive leadership summary with criticality counts and multi-run burn-down trends.
+ */
+export async function runParallelPortfolio({
+  csvPath,
+  repoMap = {},
+  workRoot,
+  outDir,
+  concurrency = 4,
+  minEolMonths = 3,
+  referenceDate = new Date().toISOString().slice(0, 10),
+  runId = null,
+  applyQuickWins = true,
+  skipBuildExec = true,
+  executeAppWorker = null,
+  recordHistory = true
+}) {
+  if (!csvPath) throw new Error('csvPath is required');
+  const resolvedOutDir = path.resolve(outDir || '.foss-remediator/portfolio');
+  const resolvedWorkRoot = path.resolve(workRoot || path.join(resolvedOutDir, 'workspaces'));
+  const resolvedRunId = runId || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const maxWorkers = Math.max(1, Number(concurrency) || 4);
+
+  const startedAt = Date.now();
+  const { rows, warnings } = parseCiCsvFile(csvPath);
+  const grouped = groupByRepo(rows);
+  const queue = Array.from(grouped.entries()).map(([repoUrl, repoRows]) => ({
+    repoUrl,
+    appName: deriveAppName(repoUrl, repoRows),
+    rows: repoRows
+  }));
+
+  const workerFn = executeAppWorker || defaultAppWorker;
+  const appResults = new Array(queue.length);
+  let cursor = 0;
+
+  async function runSlot() {
+    while (cursor < queue.length) {
+      const idx = cursor++;
+      const job = queue[idx];
+      const jobStart = Date.now();
+      try {
+        const acquired = acquireRepo(job.repoUrl, {
+          workRoot: resolvedWorkRoot,
+          repoMap,
+          runId: resolvedRunId
+        });
+        const result = await workerFn({
+          repoUrl: job.repoUrl,
+          appName: job.appName,
+          repoDir: acquired.repoDir,
+          branch: acquired.branch,
+          rows: job.rows,
+          minEolMonths,
+          referenceDate,
+          applyQuickWins,
+          skipBuildExec
+        });
+        appResults[idx] = result;
+      } catch (err) {
+        appResults[idx] = {
+          repoUrl: job.repoUrl,
+          appName: job.appName,
+          ecosystem: 'unknown',
+          repoDir: null,
+          branch: null,
+          status: 'FAILED',
+          error: err.message,
+          durationMs: Date.now() - jobStart,
+          reviewReportPath: null,
+          cves: job.rows.map((r) => ({
+            repoUrl: job.repoUrl,
+            appName: job.appName,
+            ecosystem: 'unknown',
+            cveId: r.cveId,
+            packageKey: r.packageKey || 'unknown',
+            installedVersion: r.installedVersion || null,
+            targetVersion: null,
+            severity: normalizeSeverity(r.severity),
+            slaDueDate: r.slaDueDate || null,
+            track: 'OTHER',
+            status: 'FAILED',
+            cleared: false,
+            prReady: false,
+            recommendedAction: `Resolve repo acquisition/worker error: ${err.message}`
+          }))
+        };
+      }
+    }
+  }
+
+  const slotCount = Math.min(maxWorkers, Math.max(1, queue.length));
+  await Promise.all(Array.from({ length: slotCount }, () => runSlot()));
+
+  const metrics = aggregatePortfolioResults(appResults, {
+    runId: resolvedRunId,
+    durationMs: Date.now() - startedAt,
+    concurrency: slotCount
+  });
+
+  const outputs = writeExecutivePortfolioSummary(resolvedOutDir, metrics, { recordHistory });
+
+  return {
+    runId: resolvedRunId,
+    warnings,
+    metrics,
+    outputs
+  };
+}

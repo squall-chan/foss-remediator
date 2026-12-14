@@ -14,6 +14,12 @@ import { computeArchitecturalImpact } from './lib/architectural-narrative.mjs';
 import { measureBlastRadius } from './lib/blast-radius.mjs';
 import { runEnvPreflight } from './lib/env-preflight.mjs';
 import {
+  aggregatePortfolioResults,
+  collectAppResultsFromWorkspaces,
+  runParallelPortfolio,
+  writeExecutivePortfolioSummary
+} from './lib/portfolio-orchestrator.mjs';
+import {
   evaluateTestConfidence,
   generateTestPlan,
   scaffoldTestCases
@@ -61,6 +67,8 @@ async function main() {
 Usage:
   node harness/cli.mjs preflight --target <repoDir>
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
+  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--dry-run]
+  node harness/cli.mjs portfolio-aggregate --repos <dir1,dir2,...> --out-dir <dir> [--run-id <id>]
   node harness/cli.mjs repo-map --target <repoDir> [--cve <CVE-ID>] [--max-tokens 1500]
   node harness/cli.mjs triage --target <repoDir> [--sca <sca-report.json>] [--csv <report.csv>] [--repo-url <url>] [--min-eol-months 3]
   node harness/cli.mjs impact --target <repoDir> --cve <CVE-ID> [--skip-maven]
@@ -102,6 +110,67 @@ Usage:
       acquired.push({ ...res, cves: repoRows.map((r) => r.cveId) });
     }
     printJson({ runId, totalRows: rows.length, warnings, repositories: acquired });
+    return;
+  }
+
+  if (cmd === 'portfolio-run') {
+    const csvPath = opts.csv || positional[0];
+    if (!csvPath) throw new Error('--csv <path> is required');
+    const repoMap = opts['repo-map'] ? JSON.parse(fs.readFileSync(opts['repo-map'], 'utf8')) : {};
+    const res = await runParallelPortfolio({
+      csvPath: path.resolve(csvPath),
+      repoMap,
+      workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
+      outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : path.resolve('.foss-remediator/portfolio'),
+      concurrency: Number(opts.concurrency || 4),
+      minEolMonths: Number(opts['min-eol-months'] || 3),
+      referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
+      runId: opts['run-id'] || null,
+      applyQuickWins: !opts['dry-run']
+    });
+    printJson({
+      runId: res.runId,
+      warnings: res.warnings,
+      summary: {
+        totalApps: res.metrics.totalApps,
+        succeededApps: res.metrics.succeededApps,
+        failedApps: res.metrics.failedApps,
+        concurrency: res.metrics.concurrency,
+        durationMs: res.metrics.durationMs,
+        totalCves: res.metrics.totalCves,
+        clearedTotal: res.metrics.clearedTotal,
+        remainingTotal: res.metrics.remainingTotal,
+        clearanceRatePct: res.metrics.clearanceRatePct,
+        remainingByCriticality: res.metrics.remainingByCriticality
+      },
+      outputs: res.outputs
+    });
+    return;
+  }
+
+  if (cmd === 'portfolio-aggregate') {
+    const rawRepos = opts.repos || positional[0];
+    if (!rawRepos) throw new Error('--repos <dir1,dir2,...> is required');
+    const repoDirs = String(rawRepos)
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const outDir = path.resolve(opts['out-dir'] || '.foss-remediator/portfolio');
+    const appResults = collectAppResultsFromWorkspaces(repoDirs);
+    const metrics = aggregatePortfolioResults(appResults, {
+      runId: opts['run-id'] || null,
+      concurrency: appResults.length
+    });
+    const outputs = writeExecutivePortfolioSummary(outDir, metrics);
+    printJson({
+      runId: metrics.runId,
+      totalApps: metrics.totalApps,
+      totalCves: metrics.totalCves,
+      clearedTotal: metrics.clearedTotal,
+      remainingTotal: metrics.remainingTotal,
+      remainingByCriticality: metrics.remainingByCriticality,
+      outputs
+    });
     return;
   }
 
@@ -163,6 +232,8 @@ Usage:
         targetVersion: route.targetVersion,
         track: route.track,
         tier: route.tier,
+        severity: f.severity || null,
+        slaDueDate: f.slaDueDate || null,
         reachability: reach.status,
         rejectedImminentEol: route.rejectedImminentEol
       });

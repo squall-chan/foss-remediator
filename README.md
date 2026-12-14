@@ -65,9 +65,10 @@ Open any target repository in OpenCode v2 and invoke:
 | [`examples/react-remittance-portal/`](examples/react-remittance-portal/) | React 18 / Vite / Vitest (npm) | [`examples/sample-react-ci-scan-report.csv`](examples/sample-react-ci-scan-report.csv) | 5 Tracks A–E, 28/28 Vitest + Vite build, 2 source files |
 | [`examples/python-flask-remittance/`](examples/python-flask-remittance/) | Python 3 / Flask / pytest (pip) | [`examples/sample-python-ci-scan-report.csv`](examples/sample-python-ci-scan-report.csv) | 5 Tracks A–E, 39/40 pytest (1 Track E gate), 2 files / 11 lines |
 
-Run the automated Java E2E demo locally anytime:
+Run the automated Java E2E demo or a parallel multi-app portfolio run locally anytime:
 ```bash
 npm run demo
+node harness/cli.mjs portfolio-run --csv examples/sample-enterprise-portfolio.csv --concurrency 3
 ```
 
 ---
@@ -91,9 +92,9 @@ foss-remediator/
 ├── harness/
 │   ├── cli.mjs                           # Language-agnostic deterministic CLI
 │   ├── data/                             # Air-gapped CVE, EOL, and vulnerable-symbol catalogs (+ FOSS_CATALOG_DIR overlays)
-│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler)
-│   └── tests/                            # 46 automated Node unit & polyglot generalization tests
-├── .opencode/                            # Source definitions for OpenCode v2 plugin, 6 agents, 8 commands, and skills
+│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, markdown-lint, env-preflight)
+│   └── tests/                            # 53 automated Node unit, polyglot & parallel portfolio tests
+├── .opencode/                            # Source definitions for OpenCode v2 plugin, 6 agents, 10 commands, and skills
 ├── scripts/
 │   ├── build-packages.mjs                # Syncs single source of truth into packages/
 │   └── install-global.mjs                # Installs Skill + Global Plugin once (zero target-repo files)

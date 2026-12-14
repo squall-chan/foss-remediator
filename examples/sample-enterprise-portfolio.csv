@@ -1,0 +1,16 @@
+github_url,cve_id,app_name,severity,component,scanner,sla_due_date
+https://github.hkbank.internal/payments/hk-remittance-service,CVE-2022-42889,hk-remittance-service,CRITICAL,org.apache.commons:commons-text,CI-SAST-SCA,2026-12-20
+https://github.hkbank.internal/payments/hk-remittance-service,CVE-2022-1471,hk-remittance-service,CRITICAL,org.yaml:snakeyaml,CI-SAST-SCA,2026-12-20
+https://github.hkbank.internal/payments/hk-remittance-service,CVE-2015-7501,hk-remittance-service,CRITICAL,commons-collections:commons-collections,CI-SAST-SCA,2026-12-20
+https://github.hkbank.internal/payments/hk-remittance-service,CVE-2021-29425,hk-remittance-service,MEDIUM,commons-io:commons-io,CI-SAST-SCA,2027-01-15
+https://github.hkbank.internal/payments/hk-remittance-service,CVE-2014-3577,hk-remittance-service,MEDIUM,commons-httpclient:commons-httpclient,CI-SAST-SCA,2027-01-15
+https://github.hkbank.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-remittance-portal,HIGH,lodash,CI-SAST-SCA,2026-12-28
+https://github.hkbank.internal/digital-channels/hk-remittance-portal,CVE-2022-24999,hk-remittance-portal,HIGH,qs,CI-SAST-SCA,2026-12-28
+https://github.hkbank.internal/digital-channels/hk-remittance-portal,CVE-2023-45857,hk-remittance-portal,MEDIUM,axios,CI-SAST-SCA,2027-01-20
+https://github.hkbank.internal/digital-channels/hk-remittance-portal,CVE-2022-21680,hk-remittance-portal,HIGH,marked,CI-SAST-SCA,2026-12-28
+https://github.hkbank.internal/digital-channels/hk-remittance-portal,CVE-2020-7661,hk-remittance-portal,HIGH,url-regex,CI-SAST-SCA,2026-12-28
+https://github.hkbank.internal/treasury/hk-remittance-flask-api,CVE-2024-34064,hk-remittance-flask-api,MEDIUM,Jinja2,CI-SAST-SCA,2027-01-25
+https://github.hkbank.internal/treasury/hk-remittance-flask-api,CVE-2022-29217,hk-remittance-flask-api,HIGH,PyJWT,CI-SAST-SCA,2026-12-30
+https://github.hkbank.internal/treasury/hk-remittance-flask-api,CVE-2023-32681,hk-remittance-flask-api,MEDIUM,requests,CI-SAST-SCA,2027-01-25
+https://github.hkbank.internal/treasury/hk-remittance-flask-api,CVE-2022-34749,hk-remittance-flask-api,HIGH,mistune,CI-SAST-SCA,2026-12-30
+https://github.hkbank.internal/treasury/hk-remittance-flask-api,CVE-2024-23342,hk-remittance-flask-api,HIGH,ecdsa,CI-SAST-SCA,2026-12-30

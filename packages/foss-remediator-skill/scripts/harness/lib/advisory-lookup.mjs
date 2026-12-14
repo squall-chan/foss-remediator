@@ -286,6 +286,7 @@ export async function lookupReliableCveFix(
   let summary = catalogEntry?.title || null;
   let severity = catalogEntry?.severity || null;
   let cvss = catalogEntry?.cvss ?? null;
+  let resolvedPackageKey = packageKey || catalogEntry?.packageKey || null;
   let status = catalogEntry ? 'CATALOG_VERIFIED' : 'NOT_IN_CATALOG';
 
   if (catalogEntry) sources.push('local-catalog');
@@ -300,6 +301,8 @@ export async function lookupReliableCveFix(
     for (const v of [...(parsedOsv?.fixedVersions || []), ...(parsedNvd?.fixedVersions || []), ...directFixed]) {
       fixedSet.add(v);
     }
+    if (parsedOsv?.packageKey && !resolvedPackageKey) resolvedPackageKey = parsedOsv.packageKey;
+    if (cached.data.packageKey && !resolvedPackageKey) resolvedPackageKey = cached.data.packageKey;
     if (parsedOsv?.summary && !summary) summary = parsedOsv.summary;
     if (parsedNvd?.summary && !summary) summary = parsedNvd.summary;
     if (parsedNvd?.severity && !severity) severity = parsedNvd.severity;
@@ -332,6 +335,7 @@ export async function lookupReliableCveFix(
         const parsed = parseOsvAdvisory(osvJson, { packageKey, ecosystem });
         if (parsed) {
           for (const v of parsed.fixedVersions) fixedSet.add(v);
+          if (parsed.packageKey && !resolvedPackageKey) resolvedPackageKey = parsed.packageKey;
           if (parsed.summary && !summary) summary = parsed.summary;
           references.push(...parsed.references);
           sources.push('osv.dev');
@@ -408,7 +412,7 @@ export async function lookupReliableCveFix(
 
   const result = {
     cveId: upper,
-    packageKey: packageKey || catalogEntry?.packageKey || null,
+    packageKey: resolvedPackageKey,
     status,
     sources: Array.from(new Set(sources)),
     fixedVersions: Array.from(fixedSet).filter(Boolean).sort(compareVersions),

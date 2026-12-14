@@ -22,6 +22,7 @@ import {
   writeExecutivePortfolioSummary
 } from './lib/portfolio-orchestrator.mjs';
 import { buildPortfolioExecutionPlan } from './lib/portfolio-scheduler.mjs';
+import { loadIntelBundle, prefetchIntelBundle } from './lib/intel-prefetch.mjs';
 import {
   buildQuarantineRecoveryPlan,
   detectNexusQuarantine
@@ -138,7 +139,11 @@ Usage:
     const reportRef = opts.report || positional[0];
     if (!reportRef) throw new Error('--report <url-or-json-path> is required');
     const iqReportMap = opts['iq-map'] ? JSON.parse(fs.readFileSync(opts['iq-map'], 'utf8')) : {};
-    const fetched = await fetchSonatypeIqReport(reportRef, { iqReportMap });
+    const fetched = await fetchSonatypeIqReport(reportRef, {
+      iqReportMap,
+      iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
+      offline: Boolean(opts.offline)
+    });
     if (!fetched.loaded) {
       printJson({ loaded: false, reportUrl: reportRef, warning: fetched.warning });
       process.exitCode = 1;
@@ -221,6 +226,20 @@ Usage:
     return;
   }
 
+  if (cmd === 'prefetch-intel') {
+    const csvPath = opts.csv || positional[0];
+    if (!csvPath) throw new Error('--csv <path> is required');
+    const manifest = await prefetchIntelBundle({
+      csvPath: path.resolve(csvPath),
+      outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : undefined,
+      iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
+      nexusUrl: opts['nexus-url'] || process.env.NEXUS_URL || null,
+      allowLiveAdvisory: !opts['no-live-advisory']
+    });
+    printJson(manifest);
+    return;
+  }
+
   if (cmd === 'portfolio-plan') {
     const csvPath = opts.csv || positional[0];
     if (!csvPath) throw new Error('--csv <path> is required');
@@ -256,6 +275,7 @@ Usage:
       csvPath: path.resolve(csvPath),
       repoMap,
       iqReportMap,
+      iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
       confluenceMap,
       advisoryMap,
       allowLiveAdvisory: Boolean(opts['live-advisory']),
@@ -275,6 +295,8 @@ Usage:
       runId: opts['run-id'] || null,
       applyQuickWins: !opts['dry-run'],
       skipAggregate: Boolean(opts['no-aggregate']),
+      offline: Boolean(opts.offline),
+      intelDir: opts['intel-dir'] ? path.resolve(opts['intel-dir']) : null,
       appFilter: opts.apps ? String(opts.apps).split(',').map((s) => s.trim()).filter(Boolean) : null
     });
     if (!res.aggregated) {
@@ -335,6 +357,7 @@ Usage:
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
       repoMap,
       iqReportMap,
+      iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
       confluenceMap,
       concurrency: Number(opts.concurrency || 4),
       minEolMonths: Number(opts['min-eol-months'] || 3),
@@ -455,9 +478,16 @@ Usage:
     if (opts.csv) {
       const parsed = parseCiCsvFile(opts.csv).rows;
       const scoped = filterRepoUrl ? parsed.filter((r) => r.repoUrl === filterRepoUrl) : parsed;
-      const iqReportMap = opts['iq-map'] ? JSON.parse(fs.readFileSync(opts['iq-map'], 'utf8')) : {};
+      const intelBundle = loadIntelBundle(opts['intel-dir'] ? path.resolve(opts['intel-dir']) : null, {
+        baseDir: path.dirname(path.resolve(opts.csv))
+      });
+      const explicitIqMap = opts['iq-map'] ? JSON.parse(fs.readFileSync(opts['iq-map'], 'utf8')) : {};
+      const iqReportMap = { ...intelBundle.iqReportMap, ...explicitIqMap };
       const enriched = await enrichCsvRowsWithSonatypeIq(scoped, {
         iqReportMap,
+        iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
+        intelDir: intelBundle.intelDir,
+        offline: Boolean(opts.offline),
         baseDir: path.dirname(path.resolve(opts.csv))
       });
       rawInput = enriched.rows;

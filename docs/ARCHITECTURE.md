@@ -195,6 +195,13 @@ flowchart LR
 2. **Cross-Wave Outcome Propagation:** Wave `k` synthesizes `{ status, plannedReleaseVersion, fixedChildPackages }` for every produced artifact. Wave `k+1` consumers either adopt the planned parent bump + auto-subsume downstream CVEs (recording explicit **Upstream PR / Release Merge Order** instructions) or dynamically engage compatibility-guarded tactical overrides if Wave `k` was blocked on Major/No-Fix/Failed.
 3. **AIMD Dynamic Concurrency Governor:** Uses TCP-style Additive Increase / Multiplicative Decrease throttling—automatically halving concurrency on Nexus `429`/5xx throttles, quarantine storms, or worker failures, ramping back up (`+1`) after consecutive healthy completions, and capping concurrent Maven builds (`<= 2`) under `--verify-build` to avoid `~/.m2` lock contention.
 
+### 4.10 Fault-Tolerant Vulnerability Intelligence & Sandbox Failover (`sonatype-iq.mjs`, `advisory-lookup.mjs`, `intel-prefetch.mjs`)
+
+- **Zero Hardcoded Internal URLs:** Sonatype IQ URLs are parsed dynamically from CSV links (preserving custom ports and reverse-proxy subpaths like `/nexus-iq`) or provided explicitly via `--iq-url` / `SONATYPE_IQ_URL`.
+- **10-Second Timeout Guard & Portfolio-Wide Circuit Breaker:** If Sonatype IQ does not respond within **10 seconds** (`SONATYPE_IQ_TIMEOUT_MS=10000`) or hits a sandbox network error (`ENOTFOUND`/`ECONNREFUSED`/`ETIMEDOUT`), the origin circuit breaker trips immediately so remaining apps skip dead IQ hosts in `0ms`.
+- **Automatic External Reliable Intel Failover:** Whenever Sonatype IQ is unreachable and strict `--offline` is not set, the engine automatically fails over to PURL-native **OSV.dev** (primary, recovering both `packageKey` and exact per-branch `fixedVersions`), **NVD API v2** (secondary), **CISA KEV**, and **FIRST EPSS**, gracefully falling back to local caches + repo manifests if outbound internet is also blocked.
+- **Host-to-Sandbox Pre-Fetch Bundle (`prefetch-intel` → `--intel-dir --offline`):** For strictly air-gapped sandboxes, one command outside the sandbox snapshots IQ reports, advisories, KEV, and Nexus versions into a portable read-only folder consumed inside the sandbox with zero network calls.
+
 ---
 
 ## 5. Proven Polyglot E2E Benchmarks

@@ -76,6 +76,10 @@ Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill dir
    - **Wave 0** runs upstream Parent POM / BOM repos **and** unrelated independent apps (React/Python/standalone Java) concurrently at full parallelism.
    - **Wave 1+** runs downstream consumer apps **after** Wave 0 finishes, passing Wave 0 outcomes (`UPGRADED` planned version vs `BLOCKED_MAJOR` / `BLOCKED_NO_FIX` / `FAILED`) so consumers either bump `<parent>` & auto-subsume child CVEs (noting the upstream PR merge order) or switch dynamically to compatibility-guarded cohesive family overrides.
    - Reduce concurrency dynamically if workers hit Nexus throttling (429/5xx), quarantine storms, or shared Maven `~/.m2` build contention.
+3. **Sonatype IQ & Restricted-Sandbox Intel Resilience (Zero Hardcoded URLs):**
+   - Pass `--iq-url <url>` (or `SONATYPE_IQ_URL`) whenever internal Sonatype IQ uses a custom host/port/subpath or relative CSV links.
+   - If Sonatype IQ is unreachable within **10 seconds**, the origin circuit breaker trips and automatically fails over to external reliable intel (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) + repo manifests.
+   - For zero-network sandboxes, pre-fetch outside the sandbox (`cli.mjs prefetch-intel --csv <intake.csv> --out-dir .foss-intel [--iq-url <url>] [--nexus-url <url>]`) and run inside the sandbox with `--intel-dir .foss-intel --offline`.
 
 ## Progressive Disclosure References
 

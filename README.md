@@ -54,7 +54,7 @@ flowchart LR
 - **Java Parent POM & BOM Cascade Architecture (`maven-bom-resolver.mjs`):** Parses `<parent>`, `<scope>import</scope>` BOMs, `<properties>`, and `<java.version>`; fail-closed blocks Track A/B on Parent/BOMs; runs **Two-Pass Parent-First remediation** with automatic **`SUBSUMED_BY_PARENT_UPGRADE`** child closure and stale override cleanup; enforces **Cohesive BOM Family Overrides** (`<jackson-bom.version>`, `<netty.version>`, `<tomcat.version>`, etc.) + **Spring Boot/JDK Compatibility-Boundary Gates** (blocking Spring 6 / Tomcat 10 / Logback 1.4 pins on Boot 2.7 / Java 11); and rolls up shared corporate parent escalations (`do NOT detach`) into a single deduplicated **`PLATFORM_PARENT_BOM_ESCALATION`** ticket.
 - **Parallel Portfolio Orchestration, Targeted Retry & Executive Trends:** Runs applications in adaptive waves (`portfolio-run`), isolates failures via `<outDir>/app-results/*.json`, retries only failed apps (`portfolio-retry`), runs aggregation separately anytime (`portfolio-aggregate`), and outputs `EXECUTIVE_PORTFOLIO_SUMMARY.md` with criticality counts, multi-run burn-down trends (`portfolio-history.jsonl` + Mermaid chart), Adaptive DAG flowchart, Corporate Parent rollups, and shared cross-app CVEs.
 - **Enterprise Integrations (Sonatype IQ, Confluence SDLC, Nexus/Artifactory, KEV/EPSS, Quarantine & Pre-Flight — All Fault-Tolerant Offline):**
-  - Auto-queries external reliable sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) and `sonatype_iq_report` CSV columns once per report, reconciling against **Sonatype Nexus, JFrog Artifactory, Maven XML, npm JSON, or PyPI Simple** mirrors with an optional **72h supply-chain release-age cooldown** — gracefully falling back offline whenever corporate firewalls restrict outbound access.
+  - Auto-queries external reliable sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) and `sonatype_iq_report` CSV columns once per report (zero hardcoded URLs: preserves custom internal hosts/ports/subpaths or accepts `--iq-url` / `SONATYPE_IQ_URL`), reconciling against **Sonatype Nexus, JFrog Artifactory, Maven XML, npm JSON, or PyPI Simple** mirrors with an optional **72h supply-chain release-age cooldown**. If Sonatype IQ is unreachable within **10 seconds**, an origin circuit breaker trips and automatically fails over to external reliable intel sources (or pre-fetched `--intel-dir` bundles via `prefetch-intel` + `--offline` in air-gapped sandboxes).
   - **5-Layer Fail-Closed Reachability Engine (`native-reachability.mjs`):** Eliminates false `UNREACHABLE` verdicts via non-code asset scanning (Spring XML/YAML/properties/`META-INF/services`, Jinja2/HTML templates), cross-file `repo-map` wrapper/re-export propagation, universal dynamic-loading/deserialization & framework auto-configuration guards, optional `jdeps`/`govulncheck`/external-tool union, and **Layer 5 runtime telemetry verification** (`--runtime-trace` for JVM `-Xlog:class+load`, JVM agent, eBPF, `sys.modules`) + `--prefer-minor-over-vex` & KEV fail-closed gating.
   - Supports **direct and transitive dependency overrides** (`<dependencyManagement>`, npm/pnpm `overrides`, pip transitive constraints).
   - Discovers `Agent.md` / `AGENTS.md` / `.github/copilot-instructions.md` and connects to internal **Confluence** (PAT, Basic auth, Confluence MCP, or offline cache) to align SDLC gates.
@@ -70,7 +70,7 @@ flowchart LR
 # 1. Build all 4 distribution packages from the single source of truth
 npm run build:packages
 
-# 2. Run all 88 automated unit, polyglot, guardrail, fail-closed reachability, Parent BOM, adaptive DAG wave, advisory/Nexus, KEV/EPSS, transitive, Sonatype IQ, Confluence, quarantine & E2E tests
+# 2. Run all 94 automated unit, polyglot, guardrail, fail-closed reachability, Parent BOM, adaptive DAG wave, IQ sandbox failover, advisory/Nexus, KEV/EPSS, transitive, Sonatype IQ, Confluence, quarantine & E2E tests
 npm test
 
 # 3. Install globally once (choose your platform — ZERO files added to app repos)
@@ -93,6 +93,7 @@ node scripts/install-global.mjs --target all             # OpenCode v2 + VS Code
 | Run executive aggregation separately later | `foss_sca` (`action: "portfolio-aggregate"`) | `cli.mjs portfolio-aggregate --out-dir <dir>` |
 | Query reliable external CVE fix sources | `foss_sca` (`action: "advisory-lookup"`) | `cli.mjs advisory-lookup --cve <CVE> [--live]` |
 | Compare reliable fixes vs. internal Nexus versions | `foss_sca` (`action: "nexus-check"`) | `cli.mjs nexus-check --cve <CVE> --pkg <pkg> --installed <ver>` |
+| Pre-fetch IQ + OSV/NVD/KEV + Nexus intel outside sandbox | `cli.mjs prefetch-intel --csv <inventory.csv>` | `cli.mjs prefetch-intel --csv <inventory.csv> --out-dir .foss-intel [--nexus-url <url>]` |
 | Query a Sonatype IQ report directly | `foss_sca` (`action: "iq-query"`) | `cli.mjs iq-query --report <url-or-json> [--cve <CVE>]` |
 | Record Nexus Firewall baseline quarantine | `foss_state` (`action: "record-quarantine"`) | `cli.mjs record-quarantine --target <repo> --cve <CVE> --log <err>` |
 | Independent read-only 60-sec review brief | `/foss-review-brief` | Run `foss-review-summarizer` agent |
@@ -148,8 +149,8 @@ foss-remediator/
 │   ├── cli.mjs                           # Language-agnostic deterministic CLI
 │   ├── mcp-server.mjs & copilot-hook.mjs # Zero-dep stdio MCP server & VS Code Copilot Pre/Post hooks
 │   ├── data/                             # Air-gapped CVE, EOL, and vulnerable-symbol catalogs (+ FOSS_CATALOG_DIR overlays)
-│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, portfolio-scheduler, maven-bom-resolver, advisory-lookup, nexus-registry, native-reachability, sonatype-iq, sdlc-context, nexus-quarantine, markdown-lint, env-preflight)
-│   └── tests/                            # 88 automated Node unit, polyglot, fail-closed reachability, Parent BOM, adaptive DAG wave, guardrail & enterprise E2E tests
+│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, portfolio-scheduler, maven-bom-resolver, intel-prefetch, advisory-lookup, nexus-registry, native-reachability, sonatype-iq, sdlc-context, nexus-quarantine, markdown-lint, env-preflight)
+│   └── tests/                            # 94 automated Node unit, polyglot, fail-closed reachability, Parent BOM, adaptive DAG wave, IQ sandbox failover, guardrail & enterprise E2E tests
 ├── .opencode/                            # Source definitions for OpenCode v2 plugin, 6 agents, 10 commands, and skills
 ├── scripts/
 │   ├── build-packages.mjs                # Syncs single source of truth into packages/

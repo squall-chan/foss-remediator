@@ -12,6 +12,7 @@ import { acquireRepo, slugifyRepoUrl } from './repo-manager.mjs';
 import { buildRepoMap, queryDependencySlice } from './repo-map.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
 import { enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
+import { loadIntelBundle } from './intel-prefetch.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
 import { lookupReliableCveFix } from './advisory-lookup.mjs';
@@ -106,6 +107,7 @@ export async function defaultAppWorker({
   applyQuickWins = true,
   skipBuildExec = true,
   iqReportMap = {},
+  iqBaseUrl = process.env.SONATYPE_IQ_URL || null,
   iqBaseDir = process.cwd(),
   iqFetchImpl = undefined,
   confluenceMap = {},
@@ -125,7 +127,13 @@ export async function defaultAppWorker({
   baselineProbe = null,
   postBuildProbe = null,
   upstreamOutcomes = {},
-  waveIndex = 0
+  waveIndex = 0,
+  offline = false,
+  intelDir = null,
+  kevFile = null,
+  advisoryCacheDir = null,
+  iqUnreachableOrigins = null,
+  iqTimeoutMs = undefined
 }) {
   const startedAt = Date.now();
   const det = await detectAdapter(repoDir);
@@ -207,10 +215,19 @@ export async function defaultAppWorker({
 
   const iqEnriched = await enrichCsvRowsWithSonatypeIq(rows, {
     iqReportMap,
+    iqBaseUrl,
+    intelDir,
     baseDir: iqBaseDir,
+    offline,
+    unreachableOrigins: iqUnreachableOrigins,
+    ...(iqTimeoutMs != null ? { timeoutMs: iqTimeoutMs } : {}),
     ...(iqFetchImpl ? { fetchImpl: iqFetchImpl } : {})
   });
   const effectiveRows = iqEnriched.rows;
+  // Auto-failover: if Sonatype IQ is unreachable / timed out (>10s) and strict --offline is NOT forced,
+  // automatically search external reliable intel sources (OSV.dev, NVD, CISA KEV, FIRST EPSS)!
+  const autoExternalFallback = !offline && Boolean(iqEnriched.iqSummary?.fallbackActive);
+  const effectiveAllowLiveAdvisory = offline ? false : Boolean(allowLiveAdvisory || autoExternalFallback);
 
   const findings = normalizeScaInput(effectiveRows, {
     format: 'csv',
@@ -232,11 +249,26 @@ export async function defaultAppWorker({
       ecosystem: det.ecosystem,
       overlayDir: getStateDir(repoDir),
       advisoryMap,
+      kevFile: kevFile || process.env.FOSS_KEV_FILE || null,
+      cacheDir: advisoryCacheDir || process.env.FOSS_ADVISORY_CACHE_DIR,
       baseDir: iqBaseDir,
-      allowNetwork: allowLiveAdvisory,
+      allowNetwork: effectiveAllowLiveAdvisory,
       ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {}),
       cache: advisoryCache
     });
+
+    // Degraded-mode backfill: if Sonatype IQ was unreachable in the sandbox and CSV omitted packageKey,
+    // recover packageKey & installedVersion from OSV/NVD/catalog + repository inventory!
+    if (!finding.packageKey && advisoryInfo.packageKey) {
+      finding.packageKey = advisoryInfo.packageKey;
+      const matchedComp = (inv.components || []).find((c) => {
+        const key = c.group ? `${c.group}:${c.name}` : c.name;
+        return key.toLowerCase() === String(finding.packageKey).toLowerCase();
+      });
+      if (matchedComp && !finding.installedVersion) {
+        finding.installedVersion = matchedComp.version;
+      }
+    }
 
     // Merge external reliable fixes with any finding/IQ fixes
     finding.fixedVersions = Array.from(
@@ -341,6 +373,7 @@ export async function defaultAppWorker({
       slaDueDate: effectiveFinding.slaDueDate,
       sonatypeIqReport: csvRow.sonatypeIqReport || effectiveFinding.sonatypeIqReport || null,
       iqDetail: effectiveFinding.iqDetail || csvRow.iqDetail || null,
+      iqFallbackStatus: csvRow.iqFallbackStatus || null,
       advisoryInfo,
       nexusReconciliation,
       reachability: reach.status,
@@ -1103,6 +1136,7 @@ export async function defaultAppWorker({
     buildStatus,
     buildDetail,
     bomSummary,
+    iqSummary: iqEnriched.iqSummary,
     testVerificationSummary: applyQuickWins
       ? `Best-effort non-stop mode (${buildStatus}): Quick Wins applied using reliable source + Nexus comparison; Track D major & Track E no-fix deep-dived with complementary test scaffolds.`
       : `Portfolio triage mode (${buildStatus}).`
@@ -1940,6 +1974,7 @@ export async function runParallelPortfolio({
   csvPath,
   repoMap = {},
   iqReportMap = {},
+  iqBaseUrl = process.env.SONATYPE_IQ_URL || null,
   iqFetchImpl = undefined,
   confluenceMap = {},
   confluenceFetchImpl = undefined,
@@ -1969,7 +2004,10 @@ export async function runParallelPortfolio({
   executeAppWorker = null,
   recordHistory = true,
   skipAggregate = false,
-  appFilter = null
+  appFilter = null,
+  offline = false,
+  intelDir = null,
+  iqTimeoutMs = undefined
 }) {
   if (!csvPath) throw new Error('csvPath is required');
   const resolvedCsvPath = path.resolve(csvPath);
@@ -1977,6 +2015,14 @@ export async function runParallelPortfolio({
   const resolvedWorkRoot = path.resolve(workRoot || path.join(resolvedOutDir, 'workspaces'));
   const resolvedRunId = runId || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const maxWorkers = Math.max(1, Number(concurrency) || 4);
+
+  // Auto-load portable host-to-sandbox intel bundle (--intel-dir, FOSS_INTEL_DIR, or <csv-dir>/.foss-intel)
+  const intelBundle = loadIntelBundle(intelDir, { baseDir: path.dirname(resolvedCsvPath) });
+  const mergedIqMap = { ...intelBundle.iqReportMap, ...iqReportMap };
+  const mergedAdvisoryMap = { ...intelBundle.advisoryMap, ...advisoryMap };
+  const mergedNexusMap = { ...intelBundle.nexusVersionMap, ...nexusVersionMap };
+  const effectiveOffline = Boolean(offline || process.env.FOSS_OFFLINE_MODE === 'true');
+  const iqUnreachableOrigins = new Set();
 
   const startedAt = Date.now();
   const { rows, warnings } = parseCiCsvFile(resolvedCsvPath);
@@ -2041,16 +2087,17 @@ export async function runParallelPortfolio({
             referenceDate,
             applyQuickWins,
             skipBuildExec,
-            iqReportMap,
+            iqReportMap: mergedIqMap,
+            iqBaseUrl,
             iqBaseDir: path.dirname(resolvedCsvPath),
             iqFetchImpl,
             confluenceMap,
             confluenceFetchImpl,
-            advisoryMap,
-            allowLiveAdvisory,
+            advisoryMap: mergedAdvisoryMap,
+            allowLiveAdvisory: effectiveOffline ? false : allowLiveAdvisory,
             advisoryFetchImpl,
-            nexusUrl,
-            nexusVersionMap,
+            nexusUrl: effectiveOffline ? null : nexusUrl,
+            nexusVersionMap: mergedNexusMap,
             nexusFetchImpl,
             enforceCooldown,
             enableNativeReachability,
@@ -2061,7 +2108,13 @@ export async function runParallelPortfolio({
             baselineProbe,
             postBuildProbe,
             upstreamOutcomes: { ...upstreamOutcomes },
-            waveIndex: wave.waveIndex
+            waveIndex: wave.waveIndex,
+            offline: effectiveOffline,
+            intelDir: intelBundle.intelDir,
+            kevFile: intelBundle.kevFile,
+            advisoryCacheDir: intelBundle.advisoryCacheDir,
+            iqUnreachableOrigins,
+            iqTimeoutMs
           });
         } catch (err) {
           res = {

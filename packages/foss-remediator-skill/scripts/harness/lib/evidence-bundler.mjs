@@ -245,7 +245,8 @@ export function writeHumanReviewReport(
     testVerificationSummary = null,
     buildStatus = null,
     buildDetail = null,
-    bomSummary = null
+    bomSummary = null,
+    iqSummary = null
   } = {}
 ) {
   const stateDir = getStateDir(repoDir);
@@ -316,9 +317,10 @@ export function writeHumanReviewReport(
     }
 
     const iqDetail = cve.iqDetail || bundle?.iqDetail || null;
+    const iqFallback = cve.iqFallbackStatus || bundle?.iqFallbackStatus || null;
     const iqUrl = cve.sonatypeIqReport || iqDetail?.reportUrl || bundle?.sonatypeIqReport || null;
     const iqSection =
-      iqDetail || iqUrl
+      iqDetail || iqUrl || iqFallback
         ? [
             '## Sonatype IQ Intelligence',
             ...(iqUrl
@@ -326,6 +328,13 @@ export function writeHumanReviewReport(
                   /^https?:\/\//i.test(iqUrl)
                     ? `- **Sonatype IQ Report:** [Open Sonatype IQ Report](${iqUrl})`
                     : `- **Sonatype IQ Report:** \`${iqUrl}\``
+                ]
+              : []),
+            ...(iqFallback && !iqFallback.available
+              ? [
+                  `- **Sandbox Connectivity Status:** **UNREACHABLE_IN_SANDBOX** (\`${iqFallback.source}\`, 10s timeout guard) — ${iqFallback.reason}`,
+                  '- **Automatic External Intel Failover:** Automatically queried external reliable intel sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) with graceful fallback to local cache + repository manifest if outbound internet is also restricted. Cross-check internal IQ policy waivers once outside the sandbox.',
+                  '- **Pre-Fetch Outside Sandbox (Optional):** Run `cli.mjs prefetch-intel --csv <intake.csv> --out-dir .foss-intel` on a host that can reach Sonatype IQ, then re-run inside the sandbox with `--intel-dir .foss-intel --offline`.'
                 ]
               : []),
             ...(iqDetail?.directDependency !== undefined && iqDetail?.directDependency !== null
@@ -615,6 +624,11 @@ export function writeHumanReviewReport(
     ...((state.quarantineEvents || []).length > 0
       ? [
           `- **Nexus Firewall Quarantine Notice:** **${state.quarantineEvents.length}** baseline quarantine event(s) detected (${state.quarantineEvents.map((q) => `\`${q.cveId}\``).join(', ')}). Quick Wins were unblocked under \`GR-002\` sealed-test protection; Scrutiny items carry explicit quarantine recovery instructions in their \`DEEP_DIVE.md\`.`
+        ]
+      : []),
+    ...(iqSummary?.fallbackActive
+      ? [
+          `- **Sonatype IQ Failover Notice:** **${iqSummary.reportsUnreachable}/${iqSummary.reportsReferenced}** Sonatype IQ report(s) were unreachable within 10s (fast-failed via circuit breaker / offline mode). Automatically fell back to external reliable intel sources (OSV.dev, NVD, CISA KEV, FIRST EPSS) and local cache/manifest. To include internal IQ policy waivers offline, run \`cli.mjs prefetch-intel --csv <intake.csv> --out-dir .foss-intel\` outside the sandbox and pass \`--intel-dir .foss-intel --offline\`.`
         ]
       : []),
     ...(bomSummary &&

@@ -238,13 +238,32 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
 
 ## 4. Handling Special Enterprise Scenarios
 
-### Scenario A — Input CSV Includes a `sonatype_iq_report` Column
-- **How It Works:** When the CSV contains `sonatype_iq_report` (or `sonatypeiq_report`, `iq_report_url`, `nexus_iq_report`), the harness parses UI links (`/ui/links/application/<app>/report/<id>` or `/assets/index.html#/applicationReport/<app>/<id>`), derives Nexus IQ REST API v2 endpoints (`/raw` and `/policy`), and queries **once per unique report**.
-- **Auth & Offline Options:**
-  - Live Nexus IQ Server: export `SONATYPE_IQ_USER` + `SONATYPE_IQ_PASSWORD` (User Token) or `SONATYPE_IQ_TOKEN`.
-  - Offline / Air-Gapped: export `SONATYPE_IQ_CACHE_DIR` or pass `--iq-map <map.json>` pointing to exported IQ JSON files.
+### Scenario A — Input CSV Includes a `sonatype_iq_report` Column (Including Unreachable Sandbox Failover)
+- **How It Works:** When the CSV contains `sonatype_iq_report` (or `sonatypeiq_report`, `iq_report_url`, `nexus_iq_report`), the harness parses UI links (`/ui/links/application/<app>/report/<id>` or `/assets/index.html#/applicationReport/<app>/<id>`), derives Nexus IQ REST API v2 endpoints (`/raw` and `/policy`), and queries **once per unique report** with a **10-second timeout guard** (`SONATYPE_IQ_TIMEOUT_MS=10000`).
+- **Automatic 10-Second Timeout & Sandbox Failover:**
+  - If Sonatype IQ is **not reachable within 10 seconds** (firewall drop, DNS failure, `ECONNREFUSED`, or timeout), an **origin-level circuit breaker** trips immediately so remaining applications skip dead IQ hosts in `0ms` without timeout storms.
+  - Unless strict `--offline` (`FOSS_OFFLINE_MODE=true`) is forced, the harness **automatically falls back to external reliable intel sources** (**OSV.dev** primary → **NVD API v2** secondary → **CISA KEV** + **FIRST EPSS**), recovering `packageKey` and exact `fixedVersions` from OSV + repository manifests, and transparently records `UNREACHABLE_IN_SANDBOX` + the failover path in `HUMAN_REVIEW_REPORT.md` and `DEEP_DIVE.md`.
+- **Host-to-Sandbox Pre-Fetch (Zero-Network Sandbox Parity):**
+  - Outside the sandbox (developer workstation or CI prep stage with IQ + Nexus access):
+    ```bash
+    node ~/.agents/skills/foss-remediator/scripts/cli.mjs prefetch-intel \
+      --csv path/to/enterprise-inventory.csv \
+      --out-dir .foss-intel \
+      [--nexus-url https://nexus.internal]
+    ```
+  - Inside the restricted sandbox (**0 network calls**):
+    ```bash
+    node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-run \
+      --csv path/to/enterprise-inventory.csv \
+      --intel-dir .foss-intel \
+      --offline
+    ```
+- **Auth & Internal URL Configuration (Zero Hardcoded URLs):**
+  - Dynamic internal URL: parsed directly from each CSV `sonatype_iq_report` link (preserving custom ports and reverse-proxy subpaths like `/nexus-iq`), or configured explicitly via `--iq-url <https://your-internal-iq-host:port[/context]>` / `SONATYPE_IQ_URL` (also resolves relative report paths in CSVs).
+  - Live Nexus IQ Server auth: export `SONATYPE_IQ_USER` + `SONATYPE_IQ_PASSWORD` (User Token) or `SONATYPE_IQ_TOKEN`.
+  - Offline / Air-Gapped: `--intel-dir <dir> --offline`, `FOSS_INTEL_DIR`, `SONATYPE_IQ_CACHE_DIR`, or `--iq-map <map.json>`.
   - On-demand query: `cli.mjs iq-query --report <url-or-json> [--cve <CVE-ID>]` or `foss_sca` `action: "iq-query"`.
-- **Where Details Appear:** Embedded in each CVE's `DEEP_DIVE.md` (`## Sonatype IQ Intelligence`: policy name, threat level, waived status, direct vs. transitive dependency, CWE, IQ recommended version) and linked in `HUMAN_REVIEW_REPORT.md`.
+- **Where Details Appear:** Embedded in each CVE's `DEEP_DIVE.md` (`## Sonatype IQ Intelligence`: policy name, threat level, waived status, direct vs. transitive dependency, CWE, IQ recommended version, or sandbox failover status) and linked in `HUMAN_REVIEW_REPORT.md`.
 
 ### Scenario B — Aligning SDLC Processes via `Agent.md` & Internal Confluence
 - **How It Works:** `sdlc-context` automatically discovers `Agent.md`, `AGENTS.md`, `.opencode/AGENTS.md`, `.github/copilot-instructions.md`, and `CLAUDE.md`, extracts SDLC rules and Confluence page URLs (`viewpage.action?pageId=...`, `/wiki/spaces/...`, `/display/...`), and persists `.foss-remediator/sdlc-context.json`.

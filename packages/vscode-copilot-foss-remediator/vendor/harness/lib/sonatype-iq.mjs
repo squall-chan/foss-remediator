@@ -11,10 +11,12 @@ function slugifyRef(ref) {
 }
 
 /**
- * Parses a Sonatype IQ report reference (UI link, REST API v2 URL, or local JSON file path)
- * and derives candidate REST API endpoints (`/raw` and `/policy`) when given a Nexus IQ UI URL.
+ * Parses a Sonatype IQ report reference (UI link, REST API v2 URL, relative path with user-supplied
+ * `iqBaseUrl` / `SONATYPE_IQ_URL`, or local JSON file path) and derives candidate REST API endpoints
+ * (`/raw` and `/policy`) while preserving any custom port or reverse-proxy context subpath (e.g. `/nexus-iq`).
+ * Never hardcodes any Sonatype IQ host or URL.
  */
-export function parseSonatypeIqRef(rawRef) {
+export function parseSonatypeIqRef(rawRef, { iqBaseUrl = process.env.SONATYPE_IQ_URL || null } = {}) {
   const ref = String(rawRef || '').trim();
   if (!ref) return null;
 
@@ -29,7 +31,21 @@ export function parseSonatypeIqRef(rawRef) {
     };
   }
 
-  if (!/^https?:\/\//i.test(ref)) {
+  const cleanBaseUrl = iqBaseUrl ? String(iqBaseUrl).trim().replace(/\/+$/, '') : null;
+
+  // If the CSV supplies a relative IQ UI/API path (e.g. `/ui/links/application/...` or `applicationReport/...`)
+  // and the user provided `--iq-url` / `SONATYPE_IQ_URL`, resolve it dynamically against their internal IQ base URL.
+  let effectiveRef = ref;
+  if (
+    !/^https?:\/\//i.test(ref) &&
+    cleanBaseUrl &&
+    /(?:^\/?(?:ui\/links\/application|assets\/index\.html|applicationReport|api\/v2\/applications)\b)/i.test(ref)
+  ) {
+    const relPath = ref.startsWith('/') ? ref : `/${ref}`;
+    effectiveRef = `${cleanBaseUrl}${relPath}`;
+  }
+
+  if (!/^https?:\/\//i.test(effectiveRef)) {
     return {
       kind: 'local-file',
       originalRef: ref,
@@ -42,7 +58,7 @@ export function parseSonatypeIqRef(rawRef) {
 
   let parsed;
   try {
-    parsed = new URL(ref);
+    parsed = new URL(effectiveRef);
   } catch {
     return {
       kind: 'unknown',
@@ -54,8 +70,14 @@ export function parseSonatypeIqRef(rawRef) {
     };
   }
 
-  const origin = parsed.origin;
   const fullPathAndHash = `${parsed.pathname}${parsed.hash || ''}`;
+
+  // Detect any reverse-proxy subpath prefix before `/ui/links/`, `/assets/`, or `/api/v2/` (e.g. `/nexus-iq`)
+  const prefixMatch = parsed.pathname.match(/^(.*?)(?:\/ui\/links\/|\/assets\/|\/api\/v2\/)/i);
+  const contextPrefix = prefixMatch ? prefixMatch[1].replace(/\/+$/, '') : '';
+  const derivedBase = cleanBaseUrl && !/^https?:\/\//i.test(ref)
+    ? cleanBaseUrl
+    : `${parsed.origin}${contextPrefix}`;
 
   // Pattern 1: /ui/links/application/<publicId>/report/<reportId>
   let m = fullPathAndHash.match(/\/ui\/links\/application\/([^/#?]+)\/report\/([^/#?]+)/i);
@@ -71,14 +93,18 @@ export function parseSonatypeIqRef(rawRef) {
   if (m) {
     const appPublicId = decodeURIComponent(m[1]);
     const reportId = decodeURIComponent(m[2]);
-    const rawUrl = `${origin}/api/v2/applications/${encodeURIComponent(appPublicId)}/reports/${encodeURIComponent(reportId)}/raw`;
-    const policyUrl = `${origin}/api/v2/applications/${encodeURIComponent(appPublicId)}/reports/${encodeURIComponent(reportId)}/policy`;
-    const candidates = ref.endsWith('/raw') || ref.endsWith('/policy')
-      ? Array.from(new Set([ref, rawUrl, policyUrl]))
-      : [rawUrl, policyUrl, ref];
+    // If user explicitly provided `--iq-url` / `SONATYPE_IQ_URL` with a different internal host/port,
+    // prefer their configured internal base URL first, then fall back to the URL parsed from the CSV.
+    const apiBase = cleanBaseUrl || derivedBase;
+    const rawUrl = `${apiBase}/api/v2/applications/${encodeURIComponent(appPublicId)}/reports/${encodeURIComponent(reportId)}/raw`;
+    const policyUrl = `${apiBase}/api/v2/applications/${encodeURIComponent(appPublicId)}/reports/${encodeURIComponent(reportId)}/policy`;
+    const candidates = effectiveRef.endsWith('/raw') || effectiveRef.endsWith('/policy')
+      ? Array.from(new Set([rawUrl, policyUrl, effectiveRef]))
+      : Array.from(new Set([rawUrl, policyUrl, effectiveRef]));
     return {
       kind: 'http-iq',
       originalRef: ref,
+      resolvedBaseUrl: apiBase,
       filePath: null,
       appPublicId,
       reportId,
@@ -89,10 +115,11 @@ export function parseSonatypeIqRef(rawRef) {
   return {
     kind: 'http-generic',
     originalRef: ref,
+    resolvedBaseUrl: derivedBase,
     filePath: null,
     appPublicId: null,
     reportId: null,
-    candidateUrls: [ref]
+    candidateUrls: [effectiveRef]
   };
 }
 
@@ -108,7 +135,10 @@ function buildAuthHeaders(env = process.env) {
   return headers;
 }
 
-function resolveCachedFile(parsed, { iqReportMap = {}, cacheDir = process.env.SONATYPE_IQ_CACHE_DIR, baseDir = process.cwd() } = {}) {
+function resolveCachedFile(
+  parsed,
+  { iqReportMap = {}, cacheDir = process.env.SONATYPE_IQ_CACHE_DIR, intelDir = process.env.FOSS_INTEL_DIR, baseDir = process.cwd() } = {}
+) {
   const mapped = iqReportMap?.[parsed.originalRef];
   if (mapped) {
     const abs = path.resolve(baseDir, mapped);
@@ -120,13 +150,19 @@ function resolveCachedFile(parsed, { iqReportMap = {}, cacheDir = process.env.SO
       : path.resolve(baseDir, parsed.originalRef);
     if (abs && fs.existsSync(abs)) return abs;
   }
-  if (cacheDir && fs.existsSync(cacheDir)) {
+  const searchDirs = [
+    cacheDir,
+    intelDir ? path.join(intelDir, 'iq') : null,
+    path.join(baseDir, '.foss-intel', 'iq')
+  ].filter(Boolean);
+  for (const dir of searchDirs) {
+    if (!fs.existsSync(dir)) continue;
     const candidates = [
-      parsed.reportId ? path.join(cacheDir, `${parsed.reportId}.json`) : null,
+      parsed.reportId ? path.join(dir, `${parsed.reportId}.json`) : null,
       parsed.appPublicId && parsed.reportId
-        ? path.join(cacheDir, `${parsed.appPublicId}-${parsed.reportId}.json`)
+        ? path.join(dir, `${parsed.appPublicId}-${parsed.reportId}.json`)
         : null,
-      path.join(cacheDir, `${slugifyRef(parsed.originalRef)}.json`)
+      path.join(dir, `${slugifyRef(parsed.originalRef)}.json`)
     ].filter(Boolean);
     for (const c of candidates) {
       if (fs.existsSync(c)) return c;
@@ -135,8 +171,19 @@ function resolveCachedFile(parsed, { iqReportMap = {}, cacheDir = process.env.SO
   return null;
 }
 
+function isNetworkOrSandboxError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  const code = String(err?.code || err?.cause?.code || '').toUpperCase();
+  if (err?.name === 'AbortError') return true;
+  if (['ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EACCES', 'EPERM', 'EAI_AGAIN'].includes(code)) {
+    return true;
+  }
+  return /enotfound|econnrefused|etimedout|ehostunreach|enetunreach|eai_again|fetch failed|network|sandbox|timed? ?out|abort/i.test(msg);
+}
+
 /**
- * Fetches or loads a Sonatype IQ report JSON with deduplication, offline/cache support,
+ * Fetches or loads a Sonatype IQ report JSON with deduplication, offline/sandbox cache support,
+ * origin-level circuit breaking (prevents timeout storms in restricted sandboxes),
  * corporate auth env vars (SONATYPE_IQ_USER/SONATYPE_IQ_PASSWORD or SONATYPE_IQ_TOKEN),
  * and graceful fallback when unreachable or unauthenticated.
  */
@@ -144,15 +191,20 @@ export async function fetchSonatypeIqReport(
   rawRef,
   {
     iqReportMap = {},
+    iqBaseUrl = process.env.SONATYPE_IQ_URL || null,
     cacheDir = process.env.SONATYPE_IQ_CACHE_DIR,
+    intelDir = process.env.FOSS_INTEL_DIR,
     baseDir = process.cwd(),
     fetchImpl = globalThis.fetch,
-    timeoutMs = 15000,
+    timeoutMs = Number(process.env.SONATYPE_IQ_TIMEOUT_MS || 10000),
+    offline = false,
+    unreachableOrigins = null,
     env = process.env,
     cache = null
   } = {}
 ) {
-  const parsed = parseSonatypeIqRef(rawRef);
+  const effectiveIqBaseUrl = iqBaseUrl || env.SONATYPE_IQ_URL || null;
+  const parsed = parseSonatypeIqRef(rawRef, { iqBaseUrl: effectiveIqBaseUrl });
   if (!parsed) {
     return { loaded: false, source: 'invalid', reportUrl: rawRef || null, data: null, warning: 'Empty Sonatype IQ reference' };
   }
@@ -161,7 +213,7 @@ export async function fetchSonatypeIqReport(
     return cache.get(parsed.originalRef);
   }
 
-  const localPath = resolveCachedFile(parsed, { iqReportMap, cacheDir, baseDir });
+  const localPath = resolveCachedFile(parsed, { iqReportMap, cacheDir, intelDir, baseDir });
   if (localPath) {
     try {
       const data = JSON.parse(fs.readFileSync(localPath, 'utf8'));
@@ -203,13 +255,52 @@ export async function fetchSonatypeIqReport(
     return res;
   }
 
+  const isOffline = Boolean(
+    offline ||
+      env.FOSS_OFFLINE_MODE === 'true' ||
+      env.SONATYPE_IQ_OFFLINE === 'true'
+  );
+  if (isOffline) {
+    const res = {
+      loaded: false,
+      source: 'offline-sandbox',
+      reportUrl: parsed.originalRef,
+      appPublicId: parsed.appPublicId,
+      reportId: parsed.reportId,
+      data: null,
+      warning: `Offline/sandbox mode active — skipped live HTTP to Sonatype IQ (${parsed.originalRef}); falling back to OSV/NVD/catalog/manifest intel. Pre-fetch outside sandbox via 'cli.mjs prefetch-intel'.`
+    };
+    if (cache) cache.set(parsed.originalRef, res);
+    return res;
+  }
+
+  let originKey = null;
+  try {
+    originKey = new URL(parsed.candidateUrls?.[0] || parsed.originalRef).origin;
+  } catch {
+    originKey = null;
+  }
+  if (originKey && unreachableOrigins?.has(originKey)) {
+    const res = {
+      loaded: false,
+      source: 'circuit-breaker-unreachable',
+      reportUrl: parsed.originalRef,
+      appPublicId: parsed.appPublicId,
+      reportId: parsed.reportId,
+      data: null,
+      warning: `Sonatype IQ host (${originKey}) already marked unreachable in this sandbox (circuit breaker open — skipped in 0ms); using fallback intel.`
+    };
+    if (cache) cache.set(parsed.originalRef, res);
+    return res;
+  }
+
   if (typeof fetchImpl !== 'function') {
     const res = {
       loaded: false,
       source: 'no-fetch',
       reportUrl: parsed.originalRef,
       data: null,
-      warning: 'HTTP fetch unavailable; provide a local Sonatype IQ JSON export or SONATYPE_IQ_CACHE_DIR.'
+      warning: 'HTTP fetch unavailable; provide a local Sonatype IQ JSON export, --intel-dir, or SONATYPE_IQ_CACHE_DIR.'
     };
     if (cache) cache.set(parsed.originalRef, res);
     return res;
@@ -219,6 +310,7 @@ export async function fetchSonatypeIqReport(
   const errors = [];
   let mergedRaw = null;
   let mergedPolicy = null;
+  let trippedNetworkError = false;
 
   for (const url of parsed.candidateUrls) {
     try {
@@ -254,6 +346,14 @@ export async function fetchSonatypeIqReport(
       if (mergedRaw && (mergedPolicy || parsed.candidateUrls.length === 1)) break;
     } catch (err) {
       errors.push(`${url}: ${err.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : err.message}`);
+      if (isNetworkOrSandboxError(err)) {
+        trippedNetworkError = true;
+        if (originKey && unreachableOrigins) {
+          unreachableOrigins.add(originKey);
+        }
+        // Fail fast: do not burn 3x timeouts on the same unreachable sandbox origin!
+        break;
+      }
     }
   }
 
@@ -274,12 +374,12 @@ export async function fetchSonatypeIqReport(
 
   const res = {
     loaded: false,
-    source: 'http-error',
+    source: trippedNetworkError ? 'sandbox-unreachable' : 'http-error',
     reportUrl: parsed.originalRef,
     appPublicId: parsed.appPublicId,
     reportId: parsed.reportId,
     data: null,
-    warning: `Could not fetch Sonatype IQ report (${parsed.originalRef}): ${errors.join(' | ')}`
+    warning: `Could not reach Sonatype IQ (${parsed.originalRef}): ${errors.join(' | ')}`
   };
   if (cache) cache.set(parsed.originalRef, res);
   return res;
@@ -505,10 +605,15 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
   );
 
   let reportsLoaded = 0;
+  let reportsUnreachable = 0;
   for (const ref of uniqueRefs) {
     const res = await fetchSonatypeIqReport(ref, { ...options, cache });
-    if (res.loaded) reportsLoaded += 1;
-    else if (res.warning) warnings.push(res.warning);
+    if (res.loaded) {
+      reportsLoaded += 1;
+    } else {
+      reportsUnreachable += 1;
+      if (res.warning) warnings.push(res.warning);
+    }
   }
 
   let cvesEnriched = 0;
@@ -516,7 +621,15 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
     if (!row.sonatypeIqReport) return row;
     const fetched = cache.get(row.sonatypeIqReport);
     if (!fetched?.loaded || !fetched.data) {
-      return row;
+      return {
+        ...row,
+        iqFallbackStatus: {
+          available: false,
+          source: fetched?.source || 'unreachable',
+          reportUrl: row.sonatypeIqReport,
+          reason: fetched?.warning || 'Sonatype IQ unreachable from sandbox; using fallback vulnerability intel.'
+        }
+      };
     }
     const detail = extractCveDetailsFromIqReport(fetched.data, {
       cveId: row.cveId,
@@ -541,7 +654,8 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
       fixedVersions: mergedFixed.length > 0 ? mergedFixed : row.fixedVersions,
       severity: row.severity || detail.severity,
       cvss: row.cvss ?? detail.cvss,
-      iqDetail: detail
+      iqDetail: detail,
+      iqFallbackStatus: { available: true, source: fetched.source, reportUrl: row.sonatypeIqReport, reason: null }
     };
   });
 
@@ -550,7 +664,9 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
     iqSummary: {
       reportsReferenced: uniqueRefs.length,
       reportsLoaded,
+      reportsUnreachable,
       cvesEnriched,
+      fallbackActive: reportsUnreachable > 0,
       warnings
     }
   };

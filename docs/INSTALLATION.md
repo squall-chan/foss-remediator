@@ -67,6 +67,32 @@ node harness/cli.mjs preflight --target /path/to/target-repo
 ```
 This inspects runtimes, lockfiles, local dependency caches, and `FOSS_CATALOG_DIR`, and writes a tailored **`.foss-remediator/ENV_PREPARATION_GUIDE.md`** confirming whether the environment is **`READY`** or listing the exact setup commands needed.
 
+### Step 0.5 — Configure Internal Sonatype IQ & Sandbox Intel Pre-Fetching (Optional)
+No Sonatype IQ URL is hardcoded anywhere in the framework—internal URLs are parsed dynamically from your CSV (preserving custom ports and reverse-proxy subpaths like `/nexus-iq`) or supplied explicitly via `--iq-url` / `SONATYPE_IQ_URL`:
+
+| Variable / Flag | Purpose |
+| :--- | :--- |
+| `SONATYPE_IQ_URL` / `--iq-url <url>` | Your internal Sonatype IQ base URL (e.g., `https://iq.yourbank.internal:8070` or `https://tools.yourbank.internal/nexus-iq`). Resolves relative CSV report paths or overrides host/port. |
+| `SONATYPE_IQ_USER` + `SONATYPE_IQ_PASSWORD` (or `SONATYPE_IQ_TOKEN`) | Credentials for live Sonatype IQ REST API v2 (`/raw` & `/policy`). |
+| `SONATYPE_IQ_TIMEOUT_MS` | Timeout guard before tripping the origin circuit breaker and auto-failing over to external reliable intel (**OSV.dev / NVD / KEV / EPSS**). Default: **`10000`** (10 seconds). |
+| `FOSS_INTEL_DIR` / `--intel-dir <dir>` + `--offline` | Mount a pre-fetched offline intel bundle inside a restricted zero-network agent sandbox. |
+
+**Host-to-Sandbox Pre-Fetch (when your agent sandbox cannot reach Sonatype IQ or Nexus):**
+```bash
+# 1. Run OUTSIDE the sandbox (workstation or CI prep stage with internal IQ/Nexus access)
+node harness/cli.mjs prefetch-intel \
+  --csv path/to/enterprise-inventory.csv \
+  --out-dir .foss-intel \
+  --iq-url https://your-internal-iq-host:8070 \
+  --nexus-url https://your-internal-nexus-host
+
+# 2. Run INSIDE the restricted sandbox (0 network calls)
+node harness/cli.mjs portfolio-run \
+  --csv path/to/enterprise-inventory.csv \
+  --intel-dir .foss-intel \
+  --offline
+```
+
 ---
 
 ## Supported Coding Agents & Platforms (One Shared Core Engine)
@@ -90,7 +116,7 @@ git clone <your-internal-git-url>/foss-remediator.git
 cd foss-remediator
 npm run build:packages
 ```
-*(Optional: run `npm test` to verify all 46 unit & zero-code polyglot tests pass locally.)*
+*(Optional: run `npm test` to verify all 94 automated unit, polyglot, reachability, Parent BOM, adaptive DAG wave, and IQ sandbox failover tests pass locally.)*
 
 ### Step 2 — Install Globally (Zero Target-Repo Pollution)
 ```bash

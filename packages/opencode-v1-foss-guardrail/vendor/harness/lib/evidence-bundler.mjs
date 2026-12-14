@@ -286,6 +286,50 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
       relatedLinks.push('[PR Description](./PR_DESCRIPTION.md)');
     }
 
+    const iqDetail = cve.iqDetail || bundle?.iqDetail || null;
+    const iqUrl = cve.sonatypeIqReport || iqDetail?.reportUrl || bundle?.sonatypeIqReport || null;
+    const iqSection =
+      iqDetail || iqUrl
+        ? [
+            '## Sonatype IQ Intelligence',
+            ...(iqUrl
+              ? [
+                  /^https?:\/\//i.test(iqUrl)
+                    ? `- **Sonatype IQ Report:** [Open Sonatype IQ Report](${iqUrl})`
+                    : `- **Sonatype IQ Report:** \`${iqUrl}\``
+                ]
+              : []),
+            ...(iqDetail?.directDependency !== undefined && iqDetail?.directDependency !== null
+              ? [`- **Dependency Relation:** ${iqDetail.directDependency ? 'Direct dependency' : 'Transitive dependency'}`]
+              : []),
+            ...(iqDetail?.cwe ? [`- **CWE:** \`${iqDetail.cwe}\``] : []),
+            ...(iqDetail?.cvss != null ? [`- **IQ CVSS Score:** **${iqDetail.cvss}**${iqDetail.cvssVector ? ` (\`${iqDetail.cvssVector}\`)` : ''}`] : []),
+            ...(iqDetail?.recommendedVersions?.nextNoViolations
+              ? [`- **Sonatype IQ Recommended Safe Version (next-no-violations):** \`${iqDetail.recommendedVersions.nextNoViolations}\` *(still gated by SemVer minor-first & >= 3-month EOL policy \`GR-009\`)*`]
+              : []),
+            ...(iqDetail?.pathnames?.length
+              ? [`- **Artifact Path(s):** ${iqDetail.pathnames.slice(0, 3).map((p) => `\`${p}\``).join(', ')}`]
+              : []),
+            ...(iqDetail?.policyViolations?.length
+              ? [
+                  '',
+                  '| Policy Name | Threat Level | Category | Waived | Condition Summary |',
+                  '| :--- | :---: | :---: | :---: | :--- |',
+                  ...iqDetail.policyViolations.map((pv) =>
+                    mdTableRow([
+                      pv.policyName,
+                      pv.threatLevel != null ? String(pv.threatLevel) : '-',
+                      pv.threatCategory || 'SECURITY',
+                      pv.waived ? 'Yes' : 'No',
+                      (pv.reasons || []).slice(0, 2).join('; ') || '-'
+                    ])
+                  )
+                ]
+              : []),
+            ''
+          ]
+        : [];
+
     const deepDiveMd = [
       `# Deep-Dive Technical Report — ${cve.cveId}`,
       '',
@@ -297,6 +341,7 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
       ...(relatedLinks.length > 0 ? [`- **Related Artifacts:** ${relatedLinks.join(' · ')}`] : []),
       ...(bundle?.summary ? [`- **Summary:** ${bundle.summary}`] : []),
       '',
+      ...iqSection,
       ...(impact ? renderArchitecturalImpactMarkdown(impact) : []),
       ...(narrative ? renderTestConfidenceMarkdown(narrative) : []),
       ...(remPlan
@@ -334,6 +379,9 @@ export function writeHumanReviewReport(repoDir, { blastRadius = null, testVerifi
     }
     if (fs.existsSync(path.join(cveDir, 'TEST_GENERATION_PLAN.md'))) {
       links.push(`[Test Plan](./${cve.cveId}/TEST_GENERATION_PLAN.md)`);
+    }
+    if (iqUrl && /^https?:\/\//i.test(iqUrl)) {
+      links.push(`[Sonatype IQ](${iqUrl})`);
     }
 
     const item = {

@@ -48,13 +48,15 @@ Before launching remediation in a restricted or corporate workstation environmen
   4. See [docs/INSTALLATION.md — Environment Preparation Phase](../INSTALLATION.md#environment-preparation-phase-restricted-workstations--corporate-sandboxes) for full copy-paste commands.
 
 ### Phase 0B — Enterprise Portfolio CSV Intake & Divide-and-Conquer Parallel Execution
-Prepare your CI SAST/SCA CSV export with at least `github_url, cve_id` (plus optional `app_name`, `severity`, `component`, `sla_due_date` — see [`examples/sample-enterprise-portfolio.csv`](../../examples/sample-enterprise-portfolio.csv)):
+Prepare your CI SAST/SCA CSV export with at least `github_url, cve_id` (plus optional `app_name`, `severity`, `component`, `sla_due_date`, and `sonatype_iq_report` — see [`examples/sample-enterprise-portfolio.csv`](../../examples/sample-enterprise-portfolio.csv)):
 
 ```csv
-github_url,cve_id,app_name,severity,component,sla_due_date
-https://github.internal/payments/hk-remittance-service,CVE-2022-1471,hk-remittance-service,CRITICAL,org.yaml:snakeyaml,2026-12-20
-https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-remittance-portal,HIGH,lodash,2026-12-28
+github_url,cve_id,app_name,severity,component,sla_due_date,sonatype_iq_report
+https://github.internal/payments/hk-remittance-service,CVE-2022-1471,hk-remittance-service,CRITICAL,org.yaml:snakeyaml,2026-12-20,https://iq.internal/ui/links/application/hk-remittance-service/report/abc123
+https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-remittance-portal,HIGH,lodash,2026-12-28,https://iq.internal/ui/links/application/hk-remittance-portal/report/def456
 ```
+
+- **Sonatype IQ Report Enrichment (Automatic):** When a `sonatype_iq_report` column is present (UI link, Nexus IQ REST API v2 URL, or local JSON export), the harness automatically queries `/api/v2/applications/{publicId}/reports/{reportId}/raw` + `/policy` **once per unique report**, enriching each CVE with direct vs. transitive dependency info, CWE, CVSS, policy threat levels, waived status, and IQ `next-no-violations` versions (still strictly gated by SemVer minor-first and >= 3-month EOL `GR-009`). Set `SONATYPE_IQ_USER` + `SONATYPE_IQ_PASSWORD` (or `SONATYPE_IQ_TOKEN`) for live querying, or use `SONATYPE_IQ_CACHE_DIR` / `--iq-map` offline. You can also query any report directly via `cli.mjs iq-query --report <url-or-json> [--cve <CVE-ID>]` or `foss_sca` `action: "iq-query"`.
 
 - **Divide & Conquer Parallel Run (Recommended for Full Inventory CSV):**
   - **In OpenCode / VS Code Copilot:** `/foss-portfolio path/to/enterprise-inventory.csv` (calls `foss_sca` `action: "portfolio-run"`, `concurrency: 4`)

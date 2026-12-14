@@ -11,6 +11,7 @@ import { createOpenVexDocument, writeOpenVexFile } from './openvex.mjs';
 import { acquireRepo, slugifyRepoUrl } from './repo-manager.mjs';
 import { buildRepoMap, queryDependencySlice } from './repo-map.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
+import { enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
 import {
   PHASES,
   TRACKS,
@@ -86,7 +87,10 @@ export async function defaultAppWorker({
   minEolMonths = 3,
   referenceDate = new Date().toISOString().slice(0, 10),
   applyQuickWins = true,
-  skipBuildExec = true
+  skipBuildExec = true,
+  iqReportMap = {},
+  iqBaseDir = process.cwd(),
+  iqFetchImpl = undefined
 }) {
   const startedAt = Date.now();
   const det = await detectAdapter(repoDir);
@@ -102,13 +106,20 @@ export async function defaultAppWorker({
     });
   }
 
-  const findings = normalizeScaInput(rows, {
+  const iqEnriched = await enrichCsvRowsWithSonatypeIq(rows, {
+    iqReportMap,
+    baseDir: iqBaseDir,
+    ...(iqFetchImpl ? { fetchImpl: iqFetchImpl } : {})
+  });
+  const effectiveRows = iqEnriched.rows;
+
+  const findings = normalizeScaInput(effectiveRows, {
     format: 'csv',
     repoInventory: inv,
     overlayDir: getStateDir(repoDir)
   });
 
-  const rowByCve = new Map(rows.map((r) => [r.cveId, r]));
+  const rowByCve = new Map(effectiveRows.map((r) => [r.cveId, r]));
   const cveRecords = [];
 
   // Process Quick Wins first (Track B, Track C, Track A), then Scrutiny (Track D, Track E)
@@ -132,6 +143,8 @@ export async function defaultAppWorker({
       severity,
       cvss: csvRow.cvss ?? finding.cvss ?? null,
       slaDueDate: finding.slaDueDate,
+      sonatypeIqReport: csvRow.sonatypeIqReport || finding.sonatypeIqReport || null,
+      iqDetail: finding.iqDetail || csvRow.iqDetail || null,
       reachability: reach.status,
       rejectedImminentEol: route.rejectedImminentEol
     });
@@ -342,6 +355,8 @@ export async function defaultAppWorker({
       severity,
       cvss: csvRow.cvss ?? finding.cvss ?? null,
       slaDueDate: csvRow.slaDueDate || null,
+      sonatypeIqReport: csvRow.sonatypeIqReport || finding.sonatypeIqReport || null,
+      iqDetail: finding.iqDetail || csvRow.iqDetail || null,
       reachability: reach.status,
       track: route.track,
       status,
@@ -374,6 +389,7 @@ export async function defaultAppWorker({
     deepDivePaths: review.deepDivePaths,
     quickWinCount: review.quickWinCount,
     scrutinyCount: review.scrutinyCount,
+    iqSummary: iqEnriched.iqSummary,
     cves: cveRecords
   };
 }
@@ -853,6 +869,8 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
 export async function runParallelPortfolio({
   csvPath,
   repoMap = {},
+  iqReportMap = {},
+  iqFetchImpl = undefined,
   workRoot,
   outDir,
   concurrency = 4,
@@ -865,13 +883,14 @@ export async function runParallelPortfolio({
   recordHistory = true
 }) {
   if (!csvPath) throw new Error('csvPath is required');
+  const resolvedCsvPath = path.resolve(csvPath);
   const resolvedOutDir = path.resolve(outDir || '.foss-remediator/portfolio');
   const resolvedWorkRoot = path.resolve(workRoot || path.join(resolvedOutDir, 'workspaces'));
   const resolvedRunId = runId || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const maxWorkers = Math.max(1, Number(concurrency) || 4);
 
   const startedAt = Date.now();
-  const { rows, warnings } = parseCiCsvFile(csvPath);
+  const { rows, warnings } = parseCiCsvFile(resolvedCsvPath);
   const grouped = groupByRepo(rows);
   const queue = Array.from(grouped.entries()).map(([repoUrl, repoRows]) => ({
     repoUrl,
@@ -903,7 +922,10 @@ export async function runParallelPortfolio({
           minEolMonths,
           referenceDate,
           applyQuickWins,
-          skipBuildExec
+          skipBuildExec,
+          iqReportMap,
+          iqBaseDir: path.dirname(resolvedCsvPath),
+          iqFetchImpl
         });
         appResults[idx] = result;
       } catch (err) {

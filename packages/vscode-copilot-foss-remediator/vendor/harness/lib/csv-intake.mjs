@@ -15,6 +15,18 @@ const HEADER_ALIASES = {
   scanner: ['scanner', 'tool', 'source'],
   filePath: ['file_path', 'file', 'manifest'],
   slaDueDate: ['sla_due_date', 'due_date', 'sla'],
+  sonatypeIqReport: [
+    'sonatype_iq_report',
+    'sonatypeiq_report',
+    'sonatype_iq_url',
+    'sonatypeiq_url',
+    'iq_report',
+    'iq_report_url',
+    'nexus_iq_report',
+    'nexus_iq_url',
+    'sonatype_report',
+    'sonatype_report_url'
+  ],
   notes: ['notes', 'description', 'remarks']
 };
 
@@ -135,6 +147,7 @@ export function parseCiCsv(csvText) {
       scanner: obj.scanner || 'CI-SAST-CSV',
       filePath: obj.filePath || null,
       slaDueDate: obj.slaDueDate || null,
+      sonatypeIqReport: obj.sonatypeIqReport || null,
       notes: obj.notes || ''
     });
   }
@@ -182,7 +195,8 @@ export function writePortfolioReport(outDir, records) {
     'pr_ready',
     'evidence_path',
     'vex_path',
-    'proposal_path'
+    'proposal_path',
+    'sonatype_iq_report'
   ];
 
   const lines = [columns.join(',')];
@@ -202,7 +216,8 @@ export function writePortfolioReport(outDir, records) {
         r.prReady ? 'YES' : 'NO',
         r.evidencePath || '',
         r.vexPath || '',
-        r.proposalPath || ''
+        r.proposalPath || '',
+        r.sonatypeIqReport || ''
       ]
         .map(escapeCsvCell)
         .join(',')

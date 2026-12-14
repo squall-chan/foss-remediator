@@ -214,6 +214,7 @@ export async function runEnvPreflight(repoDir, { writeGuide = true } = {}) {
       '- **Internal Package Mirrors:** Point Maven (`~/.m2/settings.xml`), npm (`.npmrc`), pip (`pip.conf`/`pip.ini`), Go (`GOPROXY`), or NuGet (`NuGet.Config`) to your approved Nexus/Artifactory mirror.',
       '- **Pre-Download Target Upgrade Versions:** When upgrading a library (Tracks C/D) in a sandboxed agent session without outbound internet, pre-fetch or ensure the approved target version is reachable in your local cache or corporate mirror.',
       '- **Air-Gapped CVE / EOL Metadata:** Point `FOSS_CATALOG_DIR` (or `.foss-remediator/`) to internal CVE/EOL JSON overlays, or feed CI-exported CSV / Trivy / OSV / CycloneDX / SARIF reports directly.',
+      '- **Sonatype IQ Report Querying (Optional):** When the input CSV contains a `sonatype_iq_report` column, set `SONATYPE_IQ_USER` + `SONATYPE_IQ_PASSWORD` (Nexus IQ User Token) or `SONATYPE_IQ_TOKEN` for live REST API querying, or set `SONATYPE_IQ_CACHE_DIR` / `--iq-map` to query pre-downloaded IQ JSON exports offline.',
       ''
     ].join('\n');
 

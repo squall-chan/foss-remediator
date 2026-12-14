@@ -20,6 +20,12 @@ import {
   writeExecutivePortfolioSummary
 } from './lib/portfolio-orchestrator.mjs';
 import {
+  enrichCsvRowsWithSonatypeIq,
+  extractCveDetailsFromIqReport,
+  fetchSonatypeIqReport,
+  summarizeSonatypeIqReport
+} from './lib/sonatype-iq.mjs';
+import {
   evaluateTestConfidence,
   generateTestPlan,
   scaffoldTestCases
@@ -66,8 +72,9 @@ async function main() {
 
 Usage:
   node harness/cli.mjs preflight --target <repoDir>
+  node harness/cli.mjs iq-query --report <sonatype-iq-url-or-json> [--cve <CVE-ID>] [--iq-map <map.json>]
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
-  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--dry-run]
+  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--dry-run]
   node harness/cli.mjs portfolio-aggregate --repos <dir1,dir2,...> --out-dir <dir> [--run-id <id>]
   node harness/cli.mjs repo-map --target <repoDir> [--cve <CVE-ID>] [--max-tokens 1500]
   node harness/cli.mjs triage --target <repoDir> [--sca <sca-report.json>] [--csv <report.csv>] [--repo-url <url>] [--min-eol-months 3]
@@ -90,6 +97,30 @@ Usage:
     const target = path.resolve(opts.target || positional[0] || '.');
     const res = await runEnvPreflight(target, { writeGuide: !opts['no-write'] });
     printJson(res);
+    return;
+  }
+
+  if (cmd === 'iq-query') {
+    const reportRef = opts.report || positional[0];
+    if (!reportRef) throw new Error('--report <url-or-json-path> is required');
+    const iqReportMap = opts['iq-map'] ? JSON.parse(fs.readFileSync(opts['iq-map'], 'utf8')) : {};
+    const fetched = await fetchSonatypeIqReport(reportRef, { iqReportMap });
+    if (!fetched.loaded) {
+      printJson({ loaded: false, reportUrl: reportRef, warning: fetched.warning });
+      process.exitCode = 1;
+      return;
+    }
+    if (opts.cve) {
+      const detail = extractCveDetailsFromIqReport(fetched.data, {
+        cveId: opts.cve,
+        packageKey: opts.pkg || null,
+        reportUrl: reportRef
+      });
+      printJson({ loaded: true, source: fetched.source, ...detail });
+    } else {
+      const summary = summarizeSonatypeIqReport(fetched.data, { reportUrl: reportRef });
+      printJson({ loaded: true, source: fetched.source, ...summary });
+    }
     return;
   }
 
@@ -117,9 +148,11 @@ Usage:
     const csvPath = opts.csv || positional[0];
     if (!csvPath) throw new Error('--csv <path> is required');
     const repoMap = opts['repo-map'] ? JSON.parse(fs.readFileSync(opts['repo-map'], 'utf8')) : {};
+    const iqReportMap = opts['iq-map'] ? JSON.parse(fs.readFileSync(opts['iq-map'], 'utf8')) : {};
     const res = await runParallelPortfolio({
       csvPath: path.resolve(csvPath),
       repoMap,
+      iqReportMap,
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
       outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : path.resolve('.foss-remediator/portfolio'),
       concurrency: Number(opts.concurrency || 4),
@@ -206,9 +239,17 @@ Usage:
 
     let rawInput;
     let format = 'auto';
+    let iqSummary = null;
     if (opts.csv) {
       const parsed = parseCiCsvFile(opts.csv).rows;
-      rawInput = filterRepoUrl ? parsed.filter((r) => r.repoUrl === filterRepoUrl) : parsed;
+      const scoped = filterRepoUrl ? parsed.filter((r) => r.repoUrl === filterRepoUrl) : parsed;
+      const iqReportMap = opts['iq-map'] ? JSON.parse(fs.readFileSync(opts['iq-map'], 'utf8')) : {};
+      const enriched = await enrichCsvRowsWithSonatypeIq(scoped, {
+        iqReportMap,
+        baseDir: path.dirname(path.resolve(opts.csv))
+      });
+      rawInput = enriched.rows;
+      iqSummary = enriched.iqSummary;
       format = 'csv';
     } else {
       const scaPath = opts.sca || path.join(target, 'sca-report.json');
@@ -234,6 +275,8 @@ Usage:
         tier: route.tier,
         severity: f.severity || null,
         slaDueDate: f.slaDueDate || null,
+        sonatypeIqReport: f.sonatypeIqReport || null,
+        iqDetail: f.iqDetail || null,
         reachability: reach.status,
         rejectedImminentEol: route.rejectedImminentEol
       });
@@ -250,7 +293,7 @@ Usage:
       });
     }
 
-    printJson({ ecosystem: det.ecosystem, repoUrl: filterRepoUrl, repoSummary: repoMap.summary, triaged });
+    printJson({ ecosystem: det.ecosystem, repoUrl: filterRepoUrl, repoSummary: repoMap.summary, ...(iqSummary ? { iqSummary } : {}), triaged });
     return;
   }
 

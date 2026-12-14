@@ -21,6 +21,12 @@ import {
   writeExecutivePortfolioSummary
 } from './portfolio-orchestrator.mjs';
 import {
+  enrichCsvRowsWithSonatypeIq,
+  extractCveDetailsFromIqReport,
+  fetchSonatypeIqReport,
+  summarizeSonatypeIqReport
+} from './sonatype-iq.mjs';
+import {
   PHASES,
   TRACKS,
   getStateDir,
@@ -72,13 +78,15 @@ export const FOSS_TOOL_SCHEMAS = [
   {
     name: 'foss_sca',
     description:
-      'Polyglot CI CSV/SCA/SBOM intake, parallel divide-and-conquer portfolio remediation & executive summary aggregation, reachability triage, SemVer minor-first + >=3-month EOL track routing, and read-only Oracle 4 rescan.',
+      'Polyglot CI CSV/SCA/SBOM intake, Sonatype IQ report querying & enrichment, parallel divide-and-conquer portfolio remediation & executive summary aggregation, reachability triage, SemVer minor-first + >=3-month EOL track routing, and read-only Oracle 4 rescan.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['batch-csv', 'portfolio-run', 'portfolio-aggregate', 'triage-repo', 'rescan'] },
+        action: { type: 'string', enum: ['batch-csv', 'portfolio-run', 'portfolio-aggregate', 'iq-query', 'triage-repo', 'rescan'] },
         csvPath: { type: 'string' },
         repoMapPath: { type: 'string' },
+        iqReport: { type: 'string', description: 'Sonatype IQ report URL or local JSON path (for iq-query)' },
+        iqReportMapPath: { type: 'string', description: 'Optional JSON map from Sonatype IQ report URL to local JSON fixture' },
         outDir: { type: 'string' },
         workRoot: { type: 'string' },
         concurrency: { type: 'number' },
@@ -266,14 +274,39 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       return { runId, totalRows: rows.length, warnings, repositories: repos };
     }
 
+    if (input.action === 'iq-query') {
+      if (!input.iqReport) throw new Error('iqReport is required for iq-query');
+      const iqReportMap = input.iqReportMapPath
+        ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.iqReportMapPath), 'utf8'))
+        : {};
+      const fetched = await fetchSonatypeIqReport(input.iqReport, { iqReportMap, baseDir: workspaceDir });
+      if (!fetched.loaded) return { loaded: false, reportUrl: input.iqReport, warning: fetched.warning };
+      if (input.cveId) {
+        return {
+          loaded: true,
+          source: fetched.source,
+          ...extractCveDetailsFromIqReport(fetched.data, { cveId: input.cveId, reportUrl: input.iqReport })
+        };
+      }
+      return {
+        loaded: true,
+        source: fetched.source,
+        ...summarizeSonatypeIqReport(fetched.data, { reportUrl: input.iqReport })
+      };
+    }
+
     if (input.action === 'portfolio-run') {
       if (!input.csvPath) throw new Error('csvPath is required for portfolio-run');
       const repoMap = input.repoMapPath
         ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.repoMapPath), 'utf8'))
         : {};
+      const iqReportMap = input.iqReportMapPath
+        ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.iqReportMapPath), 'utf8'))
+        : {};
       const res = await runParallelPortfolio({
         csvPath: path.resolve(workspaceDir, input.csvPath),
         repoMap,
+        iqReportMap,
         workRoot: input.workRoot ? path.resolve(workspaceDir, input.workRoot) : undefined,
         outDir: path.resolve(workspaceDir, input.outDir || '.foss-remediator/portfolio'),
         concurrency: Number(input.concurrency || 4),
@@ -350,9 +383,20 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     const filterRepoUrl = input.repoUrl || existingState?.repoUrl || null;
     let rawInput;
     let format = 'auto';
+    let iqSummary = null;
     if (input.csvPath) {
-      const parsed = parseCiCsvFile(path.resolve(workspaceDir, input.csvPath)).rows;
-      rawInput = filterRepoUrl ? parsed.filter((r) => r.repoUrl === filterRepoUrl) : parsed;
+      const resolvedCsv = path.resolve(workspaceDir, input.csvPath);
+      const parsed = parseCiCsvFile(resolvedCsv).rows;
+      const scoped = filterRepoUrl ? parsed.filter((r) => r.repoUrl === filterRepoUrl) : parsed;
+      const iqReportMap = input.iqReportMapPath
+        ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.iqReportMapPath), 'utf8'))
+        : {};
+      const enriched = await enrichCsvRowsWithSonatypeIq(scoped, {
+        iqReportMap,
+        baseDir: path.dirname(resolvedCsv)
+      });
+      rawInput = enriched.rows;
+      iqSummary = enriched.iqSummary;
       format = 'csv';
     } else {
       const reportFile = path.resolve(dir, input.scaReportPath || 'sca-report.json');
@@ -376,6 +420,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         tier: route.tier,
         severity: f.severity || null,
         slaDueDate: f.slaDueDate || null,
+        sonatypeIqReport: f.sonatypeIqReport || null,
+        iqDetail: f.iqDetail || null,
         reachability: reach.status,
         rejectedImminentEol: route.rejectedImminentEol
       });
@@ -389,7 +435,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         ...route
       });
     }
-    return { ecosystem: det.ecosystem, repoUrl: filterRepoUrl, resolutionSource: inv.resolutionSource, triaged };
+    return { ecosystem: det.ecosystem, repoUrl: filterRepoUrl, resolutionSource: inv.resolutionSource, ...(iqSummary ? { iqSummary } : {}), triaged };
   }
 
   if (name === 'foss_impact') {

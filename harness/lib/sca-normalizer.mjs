@@ -329,17 +329,21 @@ export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = n
     const cveId = String(item.cveId || '').toUpperCase();
     const cat = cveCatalog.cves?.[cveId] || {};
     const sym = vulnerableSymbols.symbols?.[cveId] || {};
-    const packageKey = item.packageKey || cat.packageKey || null;
+    const iq = item.iqDetail || null;
+    const packageKey = item.packageKey || iq?.packageKey || cat.packageKey || null;
     const inv = matchInventoryComponent(packageKey, cat.purlPrefix, repoInventory);
 
-    const fixedVersions =
+    const baseFixed =
       item.fixedVersions?.length > 0
         ? item.fixedVersions
         : item.fixedVersion
           ? [item.fixedVersion]
           : cat.fixedVersions || [];
+    const fixedVersions = Array.from(
+      new Set([...baseFixed, ...(iq?.recommendedVersions?.allCandidates || [])].filter(Boolean))
+    );
 
-    const cvss = item.cvss ?? cat.cvss ?? 0;
+    const cvss = item.cvss ?? iq?.cvss ?? cat.cvss ?? 0;
     const kev = item.kev ?? cat.kev ?? false;
     const epss = item.epss ?? cat.epss ?? 0;
 
@@ -348,12 +352,17 @@ export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = n
       title: cat.title || item.title || cveId,
       ecosystem: cat.ecosystem || null,
       packageKey,
-      purl: inv?.purl || (cat.purlPrefix && (item.installedVersion || inv?.version) ? `${cat.purlPrefix}@${item.installedVersion || inv?.version}` : cat.purlPrefix || null),
-      installedVersion: item.installedVersion || inv?.version || null,
+      purl:
+        inv?.purl ||
+        iq?.purl ||
+        (cat.purlPrefix && (item.installedVersion || inv?.version)
+          ? `${cat.purlPrefix}@${item.installedVersion || inv?.version}`
+          : cat.purlPrefix || null),
+      installedVersion: item.installedVersion || iq?.installedVersion || inv?.version || null,
       fixedVersions,
       latestOverallVersion: cat.latestOverallVersion || null,
       eol: cat.eol ?? false,
-      severity: (item.severity || cat.severity || 'UNKNOWN').toUpperCase(),
+      severity: (item.severity || iq?.severity || cat.severity || 'UNKNOWN').toUpperCase(),
       cvss,
       kev,
       epss,
@@ -364,7 +373,9 @@ export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = n
       importPrefixes: sym.importPrefixes || [],
       vulnerableSymbols: item.vulnerableSymbols || sym.vulnerableSymbols || [],
       reflectionSinks: sym.reflectionSinks || [],
-      repoUrl: item.repoUrl || null
+      repoUrl: item.repoUrl || null,
+      sonatypeIqReport: item.sonatypeIqReport || iq?.reportUrl || null,
+      iqDetail: iq
     };
   });
 

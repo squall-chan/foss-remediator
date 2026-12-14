@@ -130,6 +130,129 @@ function loadCachedAdvisory(cveId, { advisoryMap = {}, cacheDir = process.env.FO
  * local air-gapped catalog & Sonatype IQ recommendations, and gracefully falls back offline
  * without blocking remediation.
  */
+/**
+ * Fault-tolerant CISA KEV + FIRST EPSS threat-intelligence enrichment.
+ * Honors corporate air-gapped environments: uses offline cache/files first, only calls external APIs
+ * when `allowNetwork` is enabled, uses short timeouts, and NEVER throws on network failure.
+ */
+export async function lookupKevAndEpss(
+  cveId,
+  {
+    catalogEntry = null,
+    kevFile = process.env.FOSS_KEV_FILE || null,
+    kevSet = null,
+    cacheDir = process.env.FOSS_ADVISORY_CACHE_DIR,
+    allowNetwork = false,
+    fetchImpl = globalThis.fetch,
+    timeoutMs = 5000,
+    env = process.env,
+    cache = null
+  } = {}
+) {
+  const upper = String(cveId || '').trim().toUpperCase();
+  const warnings = [];
+  let kev = Boolean(catalogEntry?.kev);
+  let kevSource = catalogEntry?.kev ? 'local-catalog' : 'default';
+  let epss = catalogEntry?.epss ?? null;
+  let epssPercentile = null;
+  let epssSource = catalogEntry?.epss != null ? 'local-catalog' : 'unavailable';
+
+  // 1. Offline CISA KEV check (explicit set, FOSS_KEV_FILE, or cacheDir/kev.json)
+  if (kevSet && typeof kevSet.has === 'function') {
+    if (kevSet.has(upper)) {
+      kev = true;
+      kevSource = 'kev-set';
+    }
+  } else {
+    const kevPath = kevFile || (cacheDir ? path.join(cacheDir, 'kev.json') : null);
+    if (kevPath && fs.existsSync(kevPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(kevPath, 'utf8'));
+        const list = Array.isArray(parsed?.vulnerabilities)
+          ? parsed.vulnerabilities.map((v) => String(v.cveID || v.cveId || '').toUpperCase())
+          : Array.isArray(parsed)
+            ? parsed.map((v) => String(v).toUpperCase())
+            : [];
+        if (list.includes(upper)) {
+          kev = true;
+          kevSource = 'cisa-kev-local';
+        }
+      } catch (err) {
+        warnings.push(`Failed to read local KEV file (${kevPath}): ${err.message}`);
+      }
+    }
+  }
+
+  const liveEnabled = Boolean(allowNetwork || env.FOSS_ENABLE_LIVE_ADVISORY === 'true');
+  if (liveEnabled && typeof fetchImpl === 'function') {
+    // 2. Live FIRST EPSS API (fault-tolerant)
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let resp;
+      try {
+        resp = await fetchImpl(`https://api.first.org/data/v1/epss?cve=${encodeURIComponent(upper)}`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (resp.ok) {
+        const json = JSON.parse(await resp.text());
+        const entry = json?.data?.[0];
+        if (entry && entry.epss != null) {
+          epss = Number(entry.epss);
+          epssPercentile = entry.percentile != null ? Number(entry.percentile) : null;
+          epssSource = 'first.org-epss';
+        }
+      } else {
+        warnings.push(`FIRST EPSS returned HTTP ${resp.status} for ${upper}`);
+      }
+    } catch (err) {
+      warnings.push(`FIRST EPSS unavailable (${err.name === 'AbortError' ? 'timeout' : err.message}); using catalog fallback`);
+    }
+
+    // 3. Live CISA KEV catalog (fetched at most once per cache instance, fault-tolerant)
+    if (!kev && kevSource === 'default') {
+      try {
+        let liveKevSet = cache?.get('__cisa_kev_set__') || null;
+        if (!liveKevSet) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          let resp;
+          try {
+            resp = await fetchImpl(
+              'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json',
+              { method: 'GET', headers: { Accept: 'application/json' }, signal: controller.signal }
+            );
+          } finally {
+            clearTimeout(timer);
+          }
+          if (resp.ok) {
+            const json = JSON.parse(await resp.text());
+            liveKevSet = new Set(
+              (json?.vulnerabilities || []).map((v) => String(v.cveID || '').toUpperCase()).filter(Boolean)
+            );
+            if (cache) cache.set('__cisa_kev_set__', liveKevSet);
+          } else {
+            warnings.push(`CISA KEV feed returned HTTP ${resp.status}`);
+          }
+        }
+        if (liveKevSet?.has(upper)) {
+          kev = true;
+          kevSource = 'cisa-kev-live';
+        }
+      } catch (err) {
+        warnings.push(`CISA KEV unavailable (${err.name === 'AbortError' ? 'timeout' : err.message}); using catalog fallback`);
+      }
+    }
+  }
+
+  return { kev, kevSource, epss, epssPercentile, epssSource, warnings };
+}
+
 export async function lookupReliableCveFix(
   cveId,
   {
@@ -137,6 +260,8 @@ export async function lookupReliableCveFix(
     ecosystem = null,
     overlayDir = null,
     advisoryMap = {},
+    kevFile = process.env.FOSS_KEV_FILE || null,
+    kevSet = null,
     cacheDir = process.env.FOSS_ADVISORY_CACHE_DIR,
     baseDir = process.cwd(),
     allowNetwork = false,
@@ -265,6 +390,22 @@ export async function lookupReliableCveFix(
     }
   }
 
+  // 3. Fault-tolerant CISA KEV + FIRST EPSS threat intelligence enrichment
+  const threatIntel = await lookupKevAndEpss(upper, {
+    catalogEntry,
+    kevFile,
+    kevSet,
+    cacheDir,
+    allowNetwork,
+    fetchImpl,
+    timeoutMs: Math.min(timeoutMs, 5000),
+    env,
+    cache
+  });
+  warnings.push(...threatIntel.warnings);
+  if (threatIntel.epssSource === 'first.org-epss') sources.push('first.org-epss');
+  if (threatIntel.kevSource.startsWith('cisa-kev')) sources.push(threatIntel.kevSource);
+
   const result = {
     cveId: upper,
     packageKey: packageKey || catalogEntry?.packageKey || null,
@@ -274,6 +415,11 @@ export async function lookupReliableCveFix(
     summary,
     severity,
     cvss,
+    kev: threatIntel.kev,
+    kevSource: threatIntel.kevSource,
+    epss: threatIntel.epss,
+    epssPercentile: threatIntel.epssPercentile,
+    epssSource: threatIntel.epssSource,
     references: Array.from(new Set(references)).slice(0, 6),
     warnings
   };

@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin";
 import fs from "node:fs";
 import path from "node:path";
 
-import { evaluateAfterTool, evaluateBeforeTool } from "../vendor/harness/lib/policy-engine.mjs";
+import { evaluateAfterTool, evaluateBeforeTool, evaluateSessionCompletion } from "../vendor/harness/lib/policy-engine.mjs";
 import { detectAdapter } from "../vendor/harness/lib/adapter-loader.mjs";
 import { groupByRepo, parseCiCsvFile } from "../vendor/harness/lib/csv-intake.mjs";
 import { acquireRepo } from "../vendor/harness/lib/repo-manager.mjs";
@@ -391,6 +391,10 @@ export default Plugin.define({
               allowLiveAdvisory: Boolean(input.allowLiveAdvisory),
               nexusUrl: input.nexusUrl || null,
               nexusVersionMap,
+              verifyBuild: Boolean(input.verifyBuild),
+              useWorktree: Boolean(input.useWorktree),
+              enforceCooldown: Boolean(input.enforceCooldown),
+              enableNativeReachability: Boolean(input.enableNativeReachability),
               workRoot: input.workRoot ? path.resolve(workspaceDir, input.workRoot) : undefined,
               outDir: path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio"),
               concurrency: Number(input.concurrency || 4),
@@ -734,7 +738,7 @@ export default Plugin.define({
           properties: {
             action: {
               type: "string",
-              enum: ["preflight", "sdlc-context", "checkpoint", "rollback", "blast-radius", "bundle-evidence", "session-summary", "human-review-report"]
+              enum: ["preflight", "sdlc-context", "check-completion", "checkpoint", "rollback", "blast-radius", "bundle-evidence", "session-summary", "human-review-report"]
             },
             targetDir: { type: "string" },
             cveId: { type: "string" },
@@ -762,6 +766,9 @@ export default Plugin.define({
               fetchConfluence: Boolean(input.fetchConfluence)
             });
             return { content: JSON.stringify(ctx, null, 2) };
+          }
+          if (input.action === "check-completion") {
+            return { content: JSON.stringify(evaluateSessionCompletion(dir), null, 2) };
           }
           if (input.action === "checkpoint") {
             if (!input.cveId) throw new Error("cveId is required");

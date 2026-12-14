@@ -149,9 +149,29 @@ export async function remediate(repoDir, plan) {
     return { applied: true, tier: 1, changedFiles: ['requirements.txt'], summary: `Removed ${plan.packageKey}` };
   }
   if (plan.action === 'UPDATE_VERSION' && plan.targetVersion) {
-    text = text.replace(new RegExp(`^(${escaped}\\s*==\\s*)([^\\s#]+)`, 'mi'), `$1${plan.targetVersion}`);
+    const lineRe = new RegExp(`^(${escaped}\\s*(?:==|>=|~=)\\s*)([^\\s#]+)`, 'mi');
+    if (lineRe.test(text)) {
+      text = text.replace(lineRe, `$1${plan.targetVersion}`);
+      fs.writeFileSync(reqPath, text, 'utf8');
+      return {
+        applied: true,
+        tier: 2,
+        remediationMode: 'DIRECT_VERSION_UPDATE',
+        changedFiles: ['requirements.txt'],
+        summary: `Pinned ${plan.packageKey}==${plan.targetVersion}`
+      };
+    }
+    // Transitive dependency not explicitly listed in requirements.txt: add minimal constraint pin
+    const suffix = text.endsWith('\n') || text.length === 0 ? '' : '\n';
+    text = `${text}${suffix}# Transitive CVE constraint (foss-remediator)\n${plan.packageKey}>=${plan.targetVersion}\n`;
     fs.writeFileSync(reqPath, text, 'utf8');
-    return { applied: true, tier: 2, changedFiles: ['requirements.txt'], summary: `Pinned ${plan.packageKey}==${plan.targetVersion}` };
+    return {
+      applied: true,
+      tier: 2,
+      remediationMode: 'TRANSITIVE_PIP_CONSTRAINT',
+      changedFiles: ['requirements.txt'],
+      summary: `Pinned transitive dependency ${plan.packageKey}>=${plan.targetVersion} in requirements.txt`
+    };
   }
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }

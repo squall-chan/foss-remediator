@@ -66,12 +66,23 @@ export async function inventory(repoDir) {
 
   for (const [scope, deps] of [
     ['runtime', pkg.dependencies || {}],
-    ['dev', pkg.devDependencies || {}]
+    ['dev', pkg.devDependencies || {}],
+    ['override', pkg.overrides || {}],
+    ['override', pkg.pnpm?.overrides || {}]
   ]) {
     for (const [name, rawVer] of Object.entries(deps)) {
-      const lockedVer = lockPackages[`node_modules/${name}`]?.version;
+      const lockedVer = scope === 'override' ? null : lockPackages[`node_modules/${name}`]?.version;
       const version = lockedVer || String(rawVer).replace(/^[\^~>=<\s]+/, '');
-      components.push({ group: null, name, version, scope, direct: true, purl: `pkg:npm/${name}@${version}` });
+      if (!components.some((c) => c.name === name)) {
+        components.push({
+          group: null,
+          name,
+          version,
+          scope,
+          direct: scope !== 'override',
+          purl: `pkg:npm/${name}@${version}`
+        });
+      }
     }
   }
 
@@ -173,14 +184,32 @@ export async function remediate(repoDir, plan) {
     return { applied: true, tier: 1, changedFiles: ['package.json'], summary: `Removed ${plan.packageKey}` };
   }
   if (plan.action === 'UPDATE_VERSION' && plan.targetVersion) {
-    if (pkg.dependencies?.[plan.packageKey]) pkg.dependencies[plan.packageKey] = plan.targetVersion;
-    else if (pkg.devDependencies?.[plan.packageKey]) pkg.devDependencies[plan.packageKey] = plan.targetVersion;
-    else {
+    let remediationMode = 'DIRECT_VERSION_UPDATE';
+    if (pkg.dependencies?.[plan.packageKey]) {
+      pkg.dependencies[plan.packageKey] = plan.targetVersion;
+    } else if (pkg.devDependencies?.[plan.packageKey]) {
+      pkg.devDependencies[plan.packageKey] = plan.targetVersion;
+    } else {
+      remediationMode = 'TRANSITIVE_NPM_OVERRIDE';
       pkg.overrides = pkg.overrides || {};
       pkg.overrides[plan.packageKey] = plan.targetVersion;
+      if (fs.existsSync(path.join(repoDir, 'pnpm-lock.yaml'))) {
+        pkg.pnpm = pkg.pnpm || {};
+        pkg.pnpm.overrides = pkg.pnpm.overrides || {};
+        pkg.pnpm.overrides[plan.packageKey] = plan.targetVersion;
+      }
     }
     fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
-    return { applied: true, tier: 2, changedFiles: ['package.json'], summary: `Updated ${plan.packageKey} to ${plan.targetVersion}` };
+    return {
+      applied: true,
+      tier: 2,
+      remediationMode,
+      changedFiles: ['package.json'],
+      summary:
+        remediationMode === 'TRANSITIVE_NPM_OVERRIDE'
+          ? `Pinned transitive dependency ${plan.packageKey} to ${plan.targetVersion} via package.json overrides`
+          : `Updated ${plan.packageKey} to ${plan.targetVersion}`
+    };
   }
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }

@@ -378,9 +378,15 @@ export function writeHumanReviewReport(
             ...(advisoryInfo
               ? [
                   `- **Reliable External Advisory Status:** \`${advisoryInfo.status}\` (Sources: ${(advisoryInfo.sources || []).map((s) => `\`${s}\``).join(', ') || 'none'})`,
-                  `- **Known Reliable Fix Versions:** ${(advisoryInfo.fixedVersions || []).length > 0 ? advisoryInfo.fixedVersions.map((v) => `\`${v}\``).join(', ') : 'None published upstream'}`
+                  `- **Known Reliable Fix Versions:** ${(advisoryInfo.fixedVersions || []).length > 0 ? advisoryInfo.fixedVersions.map((v) => `\`${v}\``).join(', ') : 'None published upstream'}`,
+                  ...(advisoryInfo.kev || advisoryInfo.epss != null
+                    ? [
+                        `- **Threat Intelligence (CISA KEV / FIRST EPSS):** KEV: **${advisoryInfo.kev ? 'YES (Actively Exploited)' : 'No'}**${advisoryInfo.epss != null ? ` | EPSS 30-day Exploit Probability: **${Math.round(Number(advisoryInfo.epss) * 100)}%**` : ''}`
+                      ]
+                    : [])
                 ]
               : []),
+            ...(bundle?.remediationMode ? [`- **Manifest Remediation Mode:** \`${bundle.remediationMode}\``] : []),
             ...(nexusRecon
               ? [
                   `- **Nexus Comparison Result:** \`${nexusRecon.status}\` — ${nexusRecon.note}`,
@@ -395,6 +401,13 @@ export function writeHumanReviewReport(
                         `- **Reliable Fixes Blocked / Missing in Nexus:** ${nexusRecon.unavailableOrQuarantinedInNexus
                           .map((u) => `\`${u.version}\` (${u.reason})`)
                           .join(', ')}`
+                      ]
+                    : []),
+                  ...(nexusRecon.supplyChainWarnings?.length > 0
+                    ? [
+                        `- **Supply-Chain Cooldown Warnings:** ${nexusRecon.supplyChainWarnings
+                          .map((w) => w.warning)
+                          .join(' | ')}`
                       ]
                     : [])
                 ]
@@ -484,7 +497,7 @@ export function writeHumanReviewReport(
     '| :--- | :--- | :---: | :---: | :---: | :--- | :--- |',
     ...items.map((x) =>
       mdTableRow([
-        `\`${x.cve.cveId}\`${x.cve.severity ? ` (${x.cve.severity})` : ''}`,
+        `\`${x.cve.cveId}\`${x.cve.severity ? ` (${x.cve.severity}${x.cve.kev || x.cve.advisoryInfo?.kev ? ' · KEV' : ''})` : ''}`,
         `\`${x.cve.packageKey || '-'}\` (\`${x.cve.installedVersion || '-'} -> ${x.cve.targetVersion || 'N/A'}\`)`,
         `**${x.cve.phase || '-'}**`,
         x.riskCell,

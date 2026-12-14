@@ -4,10 +4,12 @@ import {
   PHASES,
   TRACKS,
   appendAuditLog,
+  getStateDir,
   getStatePath,
   loadState,
   normalizeRelPath,
-  saveState
+  saveState,
+  sha256File
 } from './state-machine.mjs';
 import { evaluateEolHorizon } from './sca-normalizer.mjs';
 
@@ -370,4 +372,70 @@ export function evaluateAfterTool({ tool, args = {}, cwd = process.cwd(), agent 
 
   appendAuditLog(targetRoot, { ...auditEntry, activeCveId: state.activeCveId, phase: activeCve?.phase || null });
   return result;
+}
+
+/**
+ * Anthropic-style deterministic Stop-Hook / Completion Gate:
+ * Verifies before an interactive agent finishes a session that:
+ *  1. HUMAN_REVIEW_REPORT.md was generated (guaranteed Markdown reporting regardless of build outcome)
+ *  2. Zero sealed baseline test files were tampered with or deleted (GR-002 SHA-256 verification)
+ *  3. No CVE is left stranded in REMEDIATED without a bundle/report
+ */
+export function evaluateSessionCompletion(repoDir) {
+  const absRoot = path.resolve(repoDir);
+  const state = loadState(absRoot);
+  if (!state) {
+    return { readyToComplete: true, activeSession: false, issues: [] };
+  }
+
+  const issues = [];
+  const evidenceRoot = path.join(getStateDir(absRoot), 'evidence');
+  const reviewReportPath = path.join(evidenceRoot, 'HUMAN_REVIEW_REPORT.md');
+  const cves = Object.values(state.cves || {});
+
+  if (cves.length > 0 && !fs.existsSync(reviewReportPath)) {
+    issues.push({
+      ruleId: 'STOP-001',
+      severity: 'BLOCK',
+      message: 'Missing .foss-remediator/evidence/HUMAN_REVIEW_REPORT.md — Markdown reports must be generated regardless of build success or failure.'
+    });
+  }
+
+  // Re-verify SHA-256 hashes of all sealed baseline test files (GR-002)
+  for (const [rel, expectedHash] of Object.entries(state.sealedBaselineHashes || {})) {
+    const absFile = path.resolve(absRoot, rel);
+    if (!fs.existsSync(absFile)) {
+      issues.push({
+        ruleId: 'GR-002',
+        severity: 'BLOCK',
+        message: `Sealed baseline test file was deleted: ${rel}`
+      });
+    } else if (sha256File(absFile) !== expectedHash) {
+      issues.push({
+        ruleId: 'GR-002',
+        severity: 'BLOCK',
+        message: `Sealed baseline test file hash mismatch (modified after sealing): ${rel}`
+      });
+    }
+  }
+
+  for (const c of cves) {
+    const deepDive = path.join(evidenceRoot, c.cveId, 'DEEP_DIVE.md');
+    if (fs.existsSync(reviewReportPath) && !fs.existsSync(deepDive)) {
+      issues.push({
+        ruleId: 'STOP-002',
+        severity: 'WARN',
+        message: `Missing linked deep-dive report for ${c.cveId} (.foss-remediator/evidence/${c.cveId}/DEEP_DIVE.md).`
+      });
+    }
+  }
+
+  const blockers = issues.filter((i) => i.severity === 'BLOCK');
+  return {
+    readyToComplete: blockers.length === 0,
+    activeSession: true,
+    cveCount: cves.length,
+    reviewReportExists: fs.existsSync(reviewReportPath),
+    issues
+  };
 }

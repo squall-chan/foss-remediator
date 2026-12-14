@@ -24,6 +24,7 @@ function lookupOfflineNexusEntry(packageKey, { nexusVersionMap = {}, cacheDir = 
       return {
         availableVersions: direct.availableVersions || direct.versions || [],
         quarantinedVersions: direct.quarantinedVersions || direct.quarantined || [],
+        versionTimestamps: direct.versionTimestamps || direct.timestamps || {},
         source: direct.source || 'nexus-map'
       };
     }
@@ -36,11 +37,50 @@ function lookupOfflineNexusEntry(packageKey, { nexusVersionMap = {}, cacheDir = 
       return {
         availableVersions: parsed.availableVersions || parsed.versions || [],
         quarantinedVersions: parsed.quarantinedVersions || parsed.quarantined || [],
+        versionTimestamps: parsed.versionTimestamps || parsed.timestamps || {},
         source: 'nexus-cache'
       };
     }
   }
   return null;
+}
+
+export function parseMavenMetadataXml(xmlText) {
+  const versions = [];
+  for (const m of String(xmlText || '').matchAll(/<version>\s*([^<\s]+)\s*<\/version>/gi)) {
+    versions.push(m[1].trim());
+  }
+  return Array.from(new Set(versions)).sort(compareVersions);
+}
+
+export function parseNpmRegistryMetadata(json) {
+  const versions = Object.keys(json?.versions || {}).sort(compareVersions);
+  const versionTimestamps = {};
+  for (const [ver, iso] of Object.entries(json?.time || {})) {
+    if (ver !== 'created' && ver !== 'modified' && typeof iso === 'string') {
+      versionTimestamps[ver] = iso;
+    }
+  }
+  return { versions, versionTimestamps };
+}
+
+export function parsePypiRegistryMetadata(textOrJson) {
+  const versionTimestamps = {};
+  if (typeof textOrJson === 'object' && textOrJson?.releases) {
+    const versions = [];
+    for (const [ver, files] of Object.entries(textOrJson.releases)) {
+      versions.push(ver);
+      const firstUpload = Array.isArray(files) ? files.find((f) => f.upload_time_iso_8601)?.upload_time_iso_8601 : null;
+      if (firstUpload) versionTimestamps[ver] = firstUpload;
+    }
+    return { versions: Array.from(new Set(versions)).sort(compareVersions), versionTimestamps };
+  }
+  // PEP 503 Simple HTML index fallback
+  const versions = new Set();
+  for (const m of String(textOrJson || '').matchAll(/-([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[a-z0-9._-]*)?)\.(?:whl|tar\.gz|zip)/gi)) {
+    versions.add(m[1].replace(/-(?:py[23]|none|any|cp\d+).*$/i, ''));
+  }
+  return { versions: Array.from(versions).sort(compareVersions), versionTimestamps };
 }
 
 /**
@@ -78,6 +118,7 @@ export async function queryNexusAvailableVersions({
       packageKey: pkg,
       availableVersions: avail,
       quarantinedVersions: Array.from(qSet).sort(compareVersions),
+      versionTimestamps: offline.versionTimestamps || {},
       warning: null
     };
     if (cache) cache.set(cacheKey, res);
@@ -140,6 +181,7 @@ export async function queryNexusAvailableVersions({
         packageKey: pkg,
         availableVersions: Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions),
         quarantinedVersions: Array.from(quarSet).sort(compareVersions),
+        versionTimestamps: {},
         warning: null
       };
       if (cache) cache.set(cacheKey, res);
@@ -150,13 +192,71 @@ export async function queryNexusAvailableVersions({
     errors.push(`${err.name === 'AbortError' ? 'timeout' : err.message}`);
   }
 
+  // Fallback 2: Standard registry protocols (Artifactory, Azure Artifacts, GitHub Packages, Maven/npm/PyPI mirrors)
+  const fallbackTargets = [];
+  if ((ecosystem === 'java-maven' || ecosystem === 'java-gradle') && pkg.includes(':')) {
+    const [g, a] = pkg.split(':');
+    fallbackTargets.push({
+      kind: 'maven-xml',
+      url: `${resolvedNexusUrl}/${g.replace(/\./g, '/')}/${a}/maven-metadata.xml`
+    });
+  } else if (ecosystem === 'node-npm') {
+    fallbackTargets.push({ kind: 'npm-json', url: `${resolvedNexusUrl}/${encodeURIComponent(pkg)}` });
+  } else if (ecosystem === 'python-pip') {
+    fallbackTargets.push({ kind: 'pypi-json', url: `${resolvedNexusUrl}/pypi/${encodeURIComponent(pkg)}/json` });
+    fallbackTargets.push({ kind: 'pypi-simple', url: `${resolvedNexusUrl}/simple/${encodeURIComponent(pkg.toLowerCase())}/` });
+  }
+
+  for (const target of fallbackTargets) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let resp;
+      try {
+        resp = await fetchImpl(target.url, { method: 'GET', headers, signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!resp.ok) {
+        errors.push(`HTTP ${resp.status} from ${target.url}`);
+        continue;
+      }
+      const text = await resp.text();
+      if (target.kind === 'maven-xml') {
+        const versions = parseMavenMetadataXml(text);
+        if (versions.length > 0) {
+          const res = { queried: true, source: 'maven-metadata-xml', packageKey: pkg, availableVersions: versions, quarantinedVersions: [], versionTimestamps: {}, warning: null };
+          if (cache) cache.set(cacheKey, res);
+          return res;
+        }
+      } else if (target.kind === 'npm-json') {
+        const parsed = parseNpmRegistryMetadata(JSON.parse(text));
+        if (parsed.versions.length > 0) {
+          const res = { queried: true, source: 'npm-registry-json', packageKey: pkg, availableVersions: parsed.versions, quarantinedVersions: [], versionTimestamps: parsed.versionTimestamps, warning: null };
+          if (cache) cache.set(cacheKey, res);
+          return res;
+        }
+      } else if (target.kind === 'pypi-json' || target.kind === 'pypi-simple') {
+        const parsed = parsePypiRegistryMetadata(target.kind === 'pypi-json' ? JSON.parse(text) : text);
+        if (parsed.versions.length > 0) {
+          const res = { queried: true, source: target.kind, packageKey: pkg, availableVersions: parsed.versions, quarantinedVersions: [], versionTimestamps: parsed.versionTimestamps, warning: null };
+          if (cache) cache.set(cacheKey, res);
+          return res;
+        }
+      }
+    } catch (err) {
+      errors.push(`${target.kind}: ${err.name === 'AbortError' ? 'timeout' : err.message}`);
+    }
+  }
+
   const res = {
     queried: false,
     source: 'nexus-error',
     packageKey: pkg,
     availableVersions: [],
     quarantinedVersions: [],
-    warning: `Best-effort Nexus version query failed for ${pkg}: ${errors.join('; ')}`
+    versionTimestamps: {},
+    warning: `Best-effort registry query failed for ${pkg}: ${errors.join('; ')}`
   };
   if (cache) cache.set(cacheKey, res);
   return res;
@@ -176,6 +276,8 @@ export function reconcileFixWithNexus({
   nexusInfo = null,
   quarantinedVersions = [],
   minEolMonths = 3,
+  minReleaseAgeHours = 72,
+  enforceCooldown = false,
   referenceDate = null,
   eolCatalog = null
 }) {
@@ -187,6 +289,17 @@ export function reconcileFixWithNexus({
     ...(nexusInfo?.quarantinedVersions || []).map(String),
     ...(quarantinedVersions || []).map(String)
   ]);
+  const versionTimestamps = nexusInfo?.versionTimestamps || {};
+  const nowMs = referenceDate ? new Date(`${referenceDate}T23:59:59Z`).getTime() : Date.now();
+
+  const checkReleaseAge = (ver) => {
+    const iso = versionTimestamps[ver];
+    if (!iso) return { known: false, mature: true, ageHours: null, publishedAt: null };
+    const pubMs = Date.parse(iso);
+    if (Number.isNaN(pubMs)) return { known: false, mature: true, ageHours: null, publishedAt: iso };
+    const ageHours = Math.max(0, Math.round((nowMs - pubMs) / (1000 * 60 * 60)));
+    return { known: true, mature: ageHours >= minReleaseAgeHours, ageHours, publishedAt: iso };
+  };
 
   const eolSafeReliable = [];
   const rejectedImminentEol = [];
@@ -200,19 +313,35 @@ export function reconcileFixWithNexus({
     }
   }
 
-  // Filter against Nexus availability/quarantine when Nexus was queried or explicit quarantines are known
+  // Filter against Nexus availability/quarantine & optional supply-chain release-age cooldown
   const nexusMatched = [];
   const unavailableOrQuarantinedInNexus = [];
+  const supplyChainWarnings = [];
   for (const cand of eolSafeReliable) {
     const isQuarantined = nexusQuarSet.has(cand.version);
     const isAvailable = !nexusQueried || nexusAvailSet.has(cand.version);
+    const ageCheck = checkReleaseAge(cand.version);
+    if (ageCheck.known && !ageCheck.mature) {
+      supplyChainWarnings.push({
+        version: cand.version,
+        ageHours: ageCheck.ageHours,
+        minReleaseAgeHours,
+        publishedAt: ageCheck.publishedAt,
+        warning: `Supply-chain cooldown: ${packageKey}@${cand.version} was published ${ageCheck.ageHours}h ago (< ${minReleaseAgeHours}h policy).`
+      });
+    }
     if (isQuarantined || !isAvailable) {
       unavailableOrQuarantinedInNexus.push({
         version: cand.version,
         reason: isQuarantined ? 'quarantined-in-nexus' : 'not-found-in-nexus'
       });
+    } else if (enforceCooldown && ageCheck.known && !ageCheck.mature) {
+      unavailableOrQuarantinedInNexus.push({
+        version: cand.version,
+        reason: `cooldown-lt-${minReleaseAgeHours}h`
+      });
     } else {
-      nexusMatched.push(cand);
+      nexusMatched.push({ ...cand, releaseAgeHours: ageCheck.ageHours });
     }
   }
 
@@ -249,6 +378,7 @@ export function reconcileFixWithNexus({
       nexusAvailableVersions: nexusInfo?.availableVersions || [],
       nexusQuarantinedVersions: Array.from(nexusQuarSet),
       unavailableOrQuarantinedInNexus,
+      supplyChainWarnings,
       rejectedImminentEol,
       note: downgradedForNexus
         ? `Reliable source recommends ${highestReliable}, which is unavailable/quarantined in internal Nexus; selected best available non-quarantined Nexus fix ${matchedPick.chosen.version}.`

@@ -27,6 +27,7 @@ import {
 } from './lib/nexus-quarantine.mjs';
 import { lookupReliableCveFix } from './lib/advisory-lookup.mjs';
 import { queryNexusAvailableVersions, reconcileFixWithNexus } from './lib/nexus-registry.mjs';
+import { evaluateSessionCompletion } from './lib/policy-engine.mjs';
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
@@ -87,10 +88,11 @@ Usage:
   node harness/cli.mjs advisory-lookup --cve <CVE-ID> [--pkg <pkgKey>] [--ecosystem <eco>] [--live] [--advisory-map <map.json>]
   node harness/cli.mjs nexus-check --cve <CVE-ID> --pkg <pkgKey> --installed <ver> [--ecosystem <eco>] [--nexus-url <url>] [--nexus-map <map.json>] [--live]
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
-  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--live-advisory] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
-  node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--concurrency 4] [--no-aggregate]
+  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
+  node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--verify-build] [--concurrency 4] [--no-aggregate]
   node harness/cli.mjs portfolio-aggregate --out-dir <dir> [--repos <dir1,dir2,...>] [--run-id <id>]
   node harness/cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <build-error-log-or-text> [--seal <file1,file2>]
+  node harness/cli.mjs check-completion --target <repoDir>
   node harness/cli.mjs repo-map --target <repoDir> [--cve <CVE-ID>] [--max-tokens 1500]
   node harness/cli.mjs triage --target <repoDir> [--sca <sca-report.json>] [--csv <report.csv>] [--repo-url <url>] [--min-eol-months 3]
   node harness/cli.mjs impact --target <repoDir> --cve <CVE-ID> [--skip-maven]
@@ -236,6 +238,10 @@ Usage:
       allowLiveAdvisory: Boolean(opts['live-advisory']),
       nexusUrl: opts['nexus-url'] || null,
       nexusVersionMap,
+      enforceCooldown: Boolean(opts['enforce-cooldown']),
+      enableNativeReachability: Boolean(opts['native-reachability']),
+      verifyBuild: Boolean(opts['verify-build']),
+      useWorktree: Boolean(opts['use-worktree']),
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
       outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : path.resolve('.foss-remediator/portfolio'),
       concurrency: Number(opts.concurrency || 4),
@@ -694,6 +700,14 @@ Usage:
     const diff = diffGoldenMaster(opts.baseline, opts.candidate);
     printJson(diff);
     if (!diff.matched) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'check-completion') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    const res = evaluateSessionCompletion(target);
+    printJson(res);
+    if (!res.readyToComplete) process.exitCode = 1;
     return;
   }
 

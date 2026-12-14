@@ -311,12 +311,47 @@ export async function remediate(repoDir, plan) {
       }
     }
     if (!matchedBlock) {
-      return { applied: false, tier: 2, changedFiles: [], summary: `Dependency ${plan.packageKey} not found in pom.xml` };
+      // Transitive dependency: pin minimally inside <dependencyManagement> (Google OSV-Scanner in-place style)
+      const depEntry = `      <dependency>\n        <groupId>${groupId}</groupId>\n        <artifactId>${artifactId}</artifactId>\n        <version>${plan.targetVersion}</version>\n      </dependency>`;
+      if (/<dependencyManagement>[\s\S]*?<dependencies>/.test(pom)) {
+        pom = pom.replace(
+          /(<dependencyManagement>[\s\S]*?<dependencies>)/,
+          `$1\n${depEntry}`
+        );
+      } else if (/<dependencies>/.test(pom)) {
+        pom = pom.replace(
+          /<dependencies>/,
+          `<dependencyManagement>\n    <dependencies>\n${depEntry}\n    </dependencies>\n  </dependencyManagement>\n  <dependencies>`
+        );
+      } else {
+        pom = pom.replace(
+          /<\/project>/,
+          `  <dependencyManagement>\n    <dependencies>\n${depEntry}\n    </dependencies>\n  </dependencyManagement>\n</project>`
+        );
+      }
+      fs.writeFileSync(pomPath, pom, 'utf8');
+      return {
+        applied: true,
+        tier: 2,
+        remediationMode: 'TRANSITIVE_DEPENDENCY_MANAGEMENT',
+        changedFiles: ['pom.xml'],
+        summary: `Pinned transitive dependency ${plan.packageKey} to ${plan.targetVersion} via <dependencyManagement> in pom.xml`
+      };
     }
     const block = matchedBlock.text;
     const verMatch = block.match(/<version>([^<]+)<\/version>/);
     if (!verMatch) {
-      return { applied: false, tier: 2, changedFiles: [], summary: `Dependency ${plan.packageKey} has no explicit <version> tag` };
+      // BOM-managed dependency without explicit <version>: insert explicit <version> tag cleanly
+      const updatedBlock = block.replace(/<\/artifactId>/, `</artifactId>\n      <version>${plan.targetVersion}</version>`);
+      pom = pom.slice(0, matchedBlock.start) + updatedBlock + pom.slice(matchedBlock.end);
+      fs.writeFileSync(pomPath, pom, 'utf8');
+      return {
+        applied: true,
+        tier: 2,
+        remediationMode: 'BOM_EXPLICIT_VERSION_PIN',
+        changedFiles: ['pom.xml'],
+        summary: `Pinned BOM-managed ${plan.packageKey} to ${plan.targetVersion} in pom.xml`
+      };
     }
     const currentExpr = verMatch[1].trim();
     const propMatch = currentExpr.match(/^\$\{([^}]+)\}$/);
@@ -338,6 +373,7 @@ export async function remediate(repoDir, plan) {
     return {
       applied: true,
       tier: 2,
+      remediationMode: 'DIRECT_VERSION_UPDATE',
       changedFiles: ['pom.xml'],
       summary: `Updated ${plan.packageKey} to ${plan.targetVersion} in pom.xml`
     };

@@ -40,7 +40,8 @@ export function acquireRepo(
     repoMap = {},
     runId = new Date().toISOString().slice(0, 10),
     branchPrefix = 'foss-remediate',
-    initGitForCopy = false
+    initGitForCopy = false,
+    useWorktree = false
   }
 ) {
   const slug = slugifyRepoUrl(repoUrl);
@@ -49,8 +50,31 @@ export function acquireRepo(
 
   const mappedLocal = repoMap[repoUrl] || (fs.existsSync(repoUrl) ? repoUrl : null);
   if (mappedLocal) {
+    const absMapped = path.resolve(mappedLocal);
     fs.rmSync(repoDir, { recursive: true, force: true });
-    copyDirRecursive(path.resolve(mappedLocal), repoDir);
+
+    // Optional fast Git worktree isolation for large monorepos (with fault-tolerant fallback to clean copy)
+    if (useWorktree && fs.existsSync(path.join(absMapped, '.git'))) {
+      try {
+        fs.mkdirSync(path.dirname(repoDir), { recursive: true });
+        const wtBranch = `${branch}-${Math.random().toString(36).slice(2, 6)}`;
+        execFileSync('git', ['worktree', 'add', '-b', wtBranch, repoDir], {
+          cwd: absMapped,
+          stdio: 'pipe'
+        });
+        return {
+          repoUrl,
+          repoDir,
+          branch: wtBranch,
+          sourceMode: 'git-worktree'
+        };
+      } catch {
+        // Fault-tolerant fallback to isolated directory copy if worktree fails (e.g., locked or non-bare edge case)
+        fs.rmSync(repoDir, { recursive: true, force: true });
+      }
+    }
+
+    copyDirRecursive(absMapped, repoDir);
     if (initGitForCopy) {
       execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'pipe' });
       execFileSync('git', ['config', 'user.name', 'FOSS Remediator'], { cwd: repoDir, stdio: 'pipe' });

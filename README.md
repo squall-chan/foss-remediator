@@ -53,11 +53,12 @@ flowchart LR
   - **Track E (Scrutiny):** No upstream fix / all fixes `< 90` days EOL -> 5-option architectural proposal pausing cleanly at `PROPOSAL_READY` (`GR-008`).
 - **Concise Reports + Linked Deep Dives (Strict GFM Validated):** Every app emits an ~80-line, junior-friendly `HUMAN_REVIEW_REPORT.md` (Quick Wins upfront, Scrutiny later) with clickable links to per-CVE `DEEP_DIVE.md` files (blast radius score, concrete execution code paths, Mermaid diagrams, FMEA tables, 6 testing principles, and `PASS/GAP` confidence breakdown).
 - **Parallel Portfolio Orchestration, Targeted Retry & Executive Trends:** Runs applications concurrently (`portfolio-run`), isolates failures via `<outDir>/app-results/*.json`, retries only failed apps (`portfolio-retry`), runs aggregation separately anytime (`portfolio-aggregate`), and outputs `EXECUTIVE_PORTFOLIO_SUMMARY.md` with criticality counts, multi-run burn-down trends (`portfolio-history.jsonl` + Mermaid chart), and shared cross-app CVEs.
-- **Enterprise Integrations (Sonatype IQ, Confluence SDLC, Nexus Quarantine & Restricted Pre-Flight):**
-  - Auto-queries `sonatype_iq_report` CSV columns once per report (`/raw` + `/policy`) for direct/transitive chains, CWE, CVSS, policy threat levels, and IQ safe versions.
+- **Enterprise Integrations (Sonatype IQ, Confluence SDLC, Nexus/Artifactory, KEV/EPSS, Quarantine & Pre-Flight — All Fault-Tolerant Offline):**
+  - Auto-queries external reliable sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) and `sonatype_iq_report` CSV columns once per report, reconciling against **Sonatype Nexus, JFrog Artifactory, Maven XML, npm JSON, or PyPI Simple** mirrors with an optional **72h supply-chain release-age cooldown** — gracefully falling back offline whenever corporate firewalls restrict outbound access.
+  - Supports **direct and transitive dependency overrides** (`<dependencyManagement>`, npm/pnpm `overrides`, pip transitive constraints) plus **framework auto-configuration reachability safety** (Spring Boot, Flask, Express) and optional `govulncheck`/`jdeps` enhancers.
   - Discovers `Agent.md` / `AGENTS.md` / `.github/copilot-instructions.md` and connects to internal **Confluence** (PAT, Basic auth, Confluence MCP, or offline cache) to align SDLC gates.
   - Detects internal **Nexus Firewall / JFrog Xray `403` Quarantined Baselines** (`record-quarantine`), unblocking Quick Wins safely under sealed tests (`GR-002`) while keeping `GR-007`/`GR-008` strictly enforced on Tracks D/E.
-  - Guides restricted-workstation runtime & mirror preparation via `preflight` / `/foss-preflight`.
+  - Archives immutable point-in-time executive reports (`<outDir>/runs/<runId>/EXECUTIVE_PORTFOLIO_SUMMARY.md`), exports ready-to-import **Jira/ServiceNow tickets** (`tickets-export.json`/`.csv`), supports `--verify-build` & `--use-worktree`, and provides a deterministic completion Stop-Hook (`check-completion`).
 - **Deterministic Guardrails (`GR-001`–`GR-009`) + Independent Review Agent:** Enforces hard pre/post tool blocks outside the LLM loop, writes tamper-evident `.foss-remediator/audit-log.jsonl`, and includes `/foss-review-brief` (`foss-review-summarizer`) for a fresh read-only 60-second audit brief.
 
 ---
@@ -68,7 +69,7 @@ flowchart LR
 # 1. Build all 4 distribution packages from the single source of truth
 npm run build:packages
 
-# 2. Run all 66 automated unit, polyglot, guardrail, advisory/Nexus, Sonatype IQ, Confluence, quarantine & E2E tests
+# 2. Run all 71 automated unit, polyglot, guardrail, advisory/Nexus, KEV/EPSS, transitive, Sonatype IQ, Confluence, quarantine & E2E tests
 npm test
 
 # 3. Install globally once (choose your platform — ZERO files added to app repos)
@@ -101,7 +102,7 @@ node scripts/install-global.mjs --target all             # OpenCode v2 + VS Code
 | Audience / Scope | File Location | What It Contains |
 | :--- | :--- | :--- |
 | **Senior Leadership / CISO** | `<outDir>/EXECUTIVE_PORTFOLIO_SUMMARY.md` | Remaining open items by criticality (`CRITICAL`/`HIGH`/`MEDIUM`/`LOW`), multi-run burn-down trend + Mermaid chart, Shared Cross-App CVEs, Nexus quarantine blockers, and clickable links to every app report. |
-| **BI / InfoSec Exports** | `<outDir>/portfolio-report.csv`, `portfolio-metrics.json`, `portfolio-history.jsonl` | Machine-readable CVE ledger (with `sonatype_iq_report`), dashboard JSON, and append-only historical trend snapshots. |
+| **BI / InfoSec / Ticketing Exports** | `<outDir>/portfolio-report.csv`, `portfolio-metrics.json`, `portfolio-history.jsonl`, `tickets-export.json`/`.csv`, `runs/<runId>/` | Machine-readable CVE ledger, dashboard JSON, append-only trend snapshots, Jira/ServiceNow tickets, and immutable per-run executive archives. |
 | **App Developers (Quick Wins + Scrutiny)** | `<repo>/.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md` | 60-second review report: **Section 1 Quick Wins** upfront, **Section 2 Scrutiny** later, SDLC/Confluence alignment, confidence guide, and links to every deep dive. |
 | **Architects / QA / AppSec Deep Dive** | `<repo>/.foss-remediator/evidence/<CVE-ID>/DEEP_DIVE.md` | Full blast radius, concrete code paths, Mermaid call graph, FMEA, Sonatype IQ intelligence, Nexus quarantine recovery plan, 6 testing principles, and `PASS/GAP` confidence dimensions. |
 | **Track-Specific Artifacts** | `<repo>/.foss-remediator/evidence/<CVE-ID>/` | `COVERAGE_IMPACT_AND_TEST_PROPOSAL.md` (Track D), `REMEDIATION_PLAN_PROPOSAL.md` (Track E), `TEST_GENERATION_PLAN.md`, `<CVE>.openvex.json` (Track A), `PR_DESCRIPTION.md`, `SUMMARY.md`, `bundle.json`. |
@@ -145,8 +146,8 @@ foss-remediator/
 │   ├── cli.mjs                           # Language-agnostic deterministic CLI
 │   ├── mcp-server.mjs & copilot-hook.mjs # Zero-dep stdio MCP server & VS Code Copilot Pre/Post hooks
 │   ├── data/                             # Air-gapped CVE, EOL, and vulnerable-symbol catalogs (+ FOSS_CATALOG_DIR overlays)
-│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, advisory-lookup, nexus-registry, sonatype-iq, sdlc-context, nexus-quarantine, markdown-lint, env-preflight)
-│   └── tests/                            # 66 automated Node unit, polyglot, guardrail & enterprise E2E tests
+│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, advisory-lookup, nexus-registry, native-reachability, sonatype-iq, sdlc-context, nexus-quarantine, markdown-lint, env-preflight)
+│   └── tests/                            # 71 automated Node unit, polyglot, guardrail & enterprise E2E tests
 ├── .opencode/                            # Source definitions for OpenCode v2 plugin, 6 agents, 10 commands, and skills
 ├── scripts/
 │   ├── build-packages.mjs                # Syncs single source of truth into packages/

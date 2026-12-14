@@ -16,6 +16,7 @@ import { loadSdlcContext } from './sdlc-context.mjs';
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
 import { lookupReliableCveFix } from './advisory-lookup.mjs';
 import { queryNexusAvailableVersions, reconcileFixWithNexus } from './nexus-registry.mjs';
+import { enhanceReachability } from './native-reachability.mjs';
 import {
   PHASES,
   TRACKS,
@@ -104,6 +105,9 @@ export async function defaultAppWorker({
   nexusUrl = null,
   nexusVersionMap = {},
   nexusFetchImpl = undefined,
+  enforceCooldown = false,
+  enableNativeReachability = false,
+  verifyBuild = false,
   baselineProbe = null,
   postBuildProbe = null
 }) {
@@ -111,6 +115,36 @@ export async function defaultAppWorker({
   const det = await detectAdapter(repoDir);
   const repoMap = buildRepoMap(repoDir, { ecosystem: det.ecosystem, profile: det.profile });
   const inv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
+
+  // When --verify-build is enabled and no custom probes are supplied, wire real adapter characterize/verify fault-tolerantly
+  const effectiveBaselineProbe =
+    baselineProbe ||
+    (verifyBuild
+      ? async () => {
+          try {
+            const c = await det.adapter.characterize(repoDir);
+            return { passed: Boolean(c?.passed), output: c?.digest?.compact || c?.message || '' };
+          } catch (err) {
+            return { passed: false, error: err.message, output: '' };
+          }
+        }
+      : null);
+
+  const effectivePostBuildProbe =
+    postBuildProbe ||
+    (verifyBuild
+      ? async () => {
+          try {
+            const v = await det.adapter.verify(repoDir, { verifyExploits: true });
+            return {
+              passed: Boolean(v?.compiled !== false && v?.testsPassed),
+              output: v?.digest?.compact || (v?.testsPassed ? 'Build & tests passed' : 'Verification tests failed')
+            };
+          } catch (err) {
+            return { passed: false, error: err.message, output: '' };
+          }
+        }
+      : null);
 
   if (!loadState(repoDir)) {
     initSession(repoDir, {
@@ -130,9 +164,9 @@ export async function defaultAppWorker({
   let detectedQuarantine = null;
   let baselineBuildFailed = false;
   let baselineBuildDetail = null;
-  if (typeof baselineProbe === 'function') {
+  if (typeof effectiveBaselineProbe === 'function') {
     try {
-      const probeRes = await baselineProbe({ repoUrl, appName, repoDir, ecosystem: det.ecosystem });
+      const probeRes = await effectiveBaselineProbe({ repoUrl, appName, repoDir, ecosystem: det.ecosystem });
       if (probeRes && !probeRes.passed) {
         baselineBuildFailed = true;
         baselineBuildDetail = String(probeRes.error || probeRes.output || 'Baseline build failed').slice(0, 300);
@@ -193,7 +227,15 @@ export async function defaultAppWorker({
       new Set([...(finding.fixedVersions || []), ...(advisoryInfo.fixedVersions || [])].filter(Boolean))
     );
 
-    const reach = await det.adapter.reachability(repoDir, finding, { coConsumers: inv.coConsumers });
+    const baseReach = await det.adapter.reachability(repoDir, finding, { coConsumers: inv.coConsumers });
+    const reach = enhanceReachability({
+      repoDir,
+      ecosystem: det.ecosystem,
+      finding,
+      baseReachability: baseReach,
+      inventory: inv,
+      enableNativeTools: enableNativeReachability
+    });
 
     // Best-effort internal Nexus lookup & comparison against external reliable fixes
     const nexusInfo = await queryNexusAvailableVersions({
@@ -212,6 +254,7 @@ export async function defaultAppWorker({
       reliableFixedVersions: finding.fixedVersions,
       nexusInfo,
       minEolMonths,
+      enforceCooldown,
       referenceDate
     });
 
@@ -247,6 +290,8 @@ export async function defaultAppWorker({
       tier: route.tier,
       severity,
       cvss: csvRow.cvss ?? advisoryInfo.cvss ?? effectiveFinding.cvss ?? null,
+      kev: Boolean(advisoryInfo.kev ?? effectiveFinding.kev),
+      epss: advisoryInfo.epss ?? effectiveFinding.epss ?? null,
       slaDueDate: effectiveFinding.slaDueDate,
       sonatypeIqReport: csvRow.sonatypeIqReport || effectiveFinding.sonatypeIqReport || null,
       iqDetail: effectiveFinding.iqDetail || csvRow.iqDetail || null,
@@ -412,6 +457,7 @@ export async function defaultAppWorker({
             reachability: reach,
             advisoryInfo,
             nexusReconciliation,
+            remediationMode: remRes.remediationMode || 'DIRECT_VERSION_UPDATE',
             rejectedImminentEol: route.rejectedImminentEol,
             architecturalImpact,
             oracles: {
@@ -528,7 +574,9 @@ export async function defaultAppWorker({
       installedVersion: finding.installedVersion,
       targetVersion: route.targetVersion,
       severity,
-      cvss: csvRow.cvss ?? finding.cvss ?? null,
+      cvss: csvRow.cvss ?? advisoryInfo?.cvss ?? finding.cvss ?? null,
+      kev: Boolean(advisoryInfo?.kev ?? finding.kev),
+      epss: advisoryInfo?.epss ?? finding.epss ?? null,
       slaDueDate: csvRow.slaDueDate || null,
       sonatypeIqReport: csvRow.sonatypeIqReport || finding.sonatypeIqReport || null,
       iqDetail: finding.iqDetail || csvRow.iqDetail || null,
@@ -554,9 +602,9 @@ export async function defaultAppWorker({
   // Post-remediation build verification probe (optional — NEVER blocks report generation!)
   let buildStatus = 'STATIC_VERIFIED_NO_BUILD';
   let buildDetail = 'Manifest & SCA verified offline; run native build/test in target CI or with --verify-build.';
-  if (typeof postBuildProbe === 'function') {
+  if (typeof effectivePostBuildProbe === 'function') {
     try {
-      const postRes = await postBuildProbe({
+      const postRes = await effectivePostBuildProbe({
         repoUrl,
         appName,
         repoDir,
@@ -750,6 +798,7 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
   const priorityRemaining = allCves
     .filter((c) => !(c.cleared || CLEARED_PHASES.has(c.status)))
     .sort((a, b) => {
+      if (Boolean(a.kev) !== Boolean(b.kev)) return a.kev ? -1 : 1;
       if (Boolean(a.baselineQuarantined) !== Boolean(b.baselineQuarantined)) {
         return a.baselineQuarantined ? -1 : 1;
       }
@@ -1046,7 +1095,7 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
     const linkTarget = item.deepDivePath || item.proposalPath || item.evidencePath;
     const relLink = linkTarget ? `[Deep Dive](${toRelPosix(outDir, linkTarget)})` : '-';
     return mdTableRow([
-      `**${normalizeSeverity(item.severity)}**`,
+      `**${normalizeSeverity(item.severity)}**${item.kev ? ' (KEV)' : ''}`,
       item.appName,
       `\`${item.cveId}\``,
       `\`${item.packageKey || '-'}\``,
@@ -1203,21 +1252,99 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
   ].join('\n');
 
   const executiveSummaryPath = path.join(outDir, 'EXECUTIVE_PORTFOLIO_SUMMARY.md');
-  fs.writeFileSync(executiveSummaryPath, normalizeMarkdown(execMd), 'utf8');
+  const normalizedExecMd = normalizeMarkdown(execMd);
+  fs.writeFileSync(executiveSummaryPath, normalizedExecMd, 'utf8');
 
   const metricsJsonPath = path.join(outDir, 'portfolio-metrics.json');
-  fs.writeFileSync(metricsJsonPath, JSON.stringify({ ...metrics, historyLength: fullHistory.length }, null, 2) + '\n', 'utf8');
+  const metricsJsonText = JSON.stringify({ ...metrics, historyLength: fullHistory.length }, null, 2) + '\n';
+  fs.writeFileSync(metricsJsonPath, metricsJsonText, 'utf8');
+
+  // Immutable per-run executive archive for CAB / HKMA point-in-time auditability
+  const safeRunSlug = String(metrics.runId || 'run').replace(/[^a-zA-Z0-9._-]+/g, '-');
+  const runArchiveDir = path.join(outDir, 'runs', safeRunSlug);
+  fs.mkdirSync(runArchiveDir, { recursive: true });
+  const archivedExecutiveSummaryPath = path.join(runArchiveDir, 'EXECUTIVE_PORTFOLIO_SUMMARY.md');
+  fs.writeFileSync(archivedExecutiveSummaryPath, normalizedExecMd, 'utf8');
+  fs.writeFileSync(path.join(runArchiveDir, 'portfolio-metrics.json'), metricsJsonText, 'utf8');
+
+  // Ready-to-import Jira / ServiceNow ticket export (1 Quick-Win bundle per app + 1 Scrutiny ticket per Track D/E or KEV/Quarantine blocker)
+  const tickets = buildChangeTickets(metrics, outDir);
+  const ticketsJsonPath = path.join(outDir, 'tickets-export.json');
+  fs.writeFileSync(ticketsJsonPath, JSON.stringify({ runId: metrics.runId, generatedAt: metrics.timestamp, tickets }, null, 2) + '\n', 'utf8');
+  const ticketsCsvPath = path.join(outDir, 'tickets-export.csv');
+  const ticketCsvLines = [
+    'ticket_type,priority,application,ecosystem,cves,summary,sla_due_date,report_path',
+    ...tickets.map((t) =>
+      [
+        t.ticketType,
+        t.priority,
+        t.application,
+        t.ecosystem,
+        t.cves.join(';'),
+        t.summary,
+        t.slaDueDate || '',
+        t.reportPath || ''
+      ]
+        .map((v) => {
+          const s = String(v ?? '');
+          return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+        })
+        .join(',')
+    )
+  ];
+  fs.writeFileSync(ticketsCsvPath, ticketCsvLines.join('\n') + '\n', 'utf8');
 
   const { csvPath, summaryPath } = writePortfolioReport(outDir, metrics.allCves);
 
   return {
     executiveSummaryPath,
+    archivedExecutiveSummaryPath,
     metricsJsonPath,
+    ticketsJsonPath,
+    ticketsCsvPath,
     historyPath,
     csvPath,
     summaryPath,
     historyCount: fullHistory.length
   };
+}
+
+function buildChangeTickets(metrics, outDir) {
+  const tickets = [];
+  for (const app of metrics.apps || []) {
+    const quickWins = (app.cves || []).filter((c) => c.cleared || CLEARED_PHASES.has(c.status));
+    if (quickWins.length > 0) {
+      tickets.push({
+        ticketType: 'QUICK_WIN_BATCH',
+        priority: quickWins.some((c) => c.kev || c.severity === 'CRITICAL') ? 'HIGH' : 'MEDIUM',
+        application: app.appName,
+        ecosystem: app.ecosystem || 'unknown',
+        cves: quickWins.map((c) => c.cveId),
+        summary: `[FOSS Quick Wins] Merge ${quickWins.length} low-risk remediation(s) in ${app.appName}`,
+        slaDueDate: quickWins.map((c) => c.slaDueDate).filter(Boolean).sort()[0] || null,
+        reportPath: app.reviewReportPath ? toRelPosix(outDir, app.reviewReportPath) : null
+      });
+    }
+    const openItems = (app.cves || []).filter((c) => !(c.cleared || CLEARED_PHASES.has(c.status)));
+    for (const item of openItems) {
+      const urgent = Boolean(item.kev || item.baselineQuarantined || item.severity === 'CRITICAL');
+      tickets.push({
+        ticketType: item.baselineQuarantined
+          ? 'URGENT_QUARANTINE_BLOCKER'
+          : item.track === TRACKS.NO_FIX_REMEDIATION_PLAN
+            ? 'ARCHITECT_DECISION_NO_FIX'
+            : 'MAJOR_UPGRADE_SCRUTINY',
+        priority: urgent ? 'URGENT' : item.severity === 'HIGH' ? 'HIGH' : 'MEDIUM',
+        application: app.appName,
+        ecosystem: app.ecosystem || 'unknown',
+        cves: [item.cveId],
+        summary: `[FOSS ${item.track}] ${item.cveId} (${item.packageKey}) in ${app.appName} — ${item.recommendedAction}`,
+        slaDueDate: item.slaDueDate || null,
+        reportPath: item.deepDivePath ? toRelPosix(outDir, item.deepDivePath) : null
+      });
+    }
+  }
+  return tickets;
 }
 
 /**
@@ -1239,6 +1366,10 @@ export async function runParallelPortfolio({
   nexusUrl = null,
   nexusVersionMap = {},
   nexusFetchImpl = undefined,
+  enforceCooldown = false,
+  enableNativeReachability = false,
+  verifyBuild = false,
+  useWorktree = false,
   baselineProbe = null,
   postBuildProbe = null,
   workRoot,
@@ -1289,7 +1420,8 @@ export async function runParallelPortfolio({
         const acquired = acquireRepo(job.repoUrl, {
           workRoot: resolvedWorkRoot,
           repoMap,
-          runId: resolvedRunId
+          runId: resolvedRunId,
+          useWorktree
         });
         const result = await workerFn({
           repoUrl: job.repoUrl,
@@ -1312,6 +1444,9 @@ export async function runParallelPortfolio({
           nexusUrl,
           nexusVersionMap,
           nexusFetchImpl,
+          enforceCooldown,
+          enableNativeReachability,
+          verifyBuild,
           baselineProbe,
           postBuildProbe
         });

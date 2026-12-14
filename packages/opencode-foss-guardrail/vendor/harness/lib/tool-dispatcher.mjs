@@ -25,6 +25,7 @@ import {
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
 import { lookupReliableCveFix } from './advisory-lookup.mjs';
 import { queryNexusAvailableVersions, reconcileFixWithNexus } from './nexus-registry.mjs';
+import { evaluateSessionCompletion } from './policy-engine.mjs';
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
@@ -178,7 +179,7 @@ export const FOSS_TOOL_SCHEMAS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['preflight', 'sdlc-context', 'checkpoint', 'rollback', 'blast-radius', 'bundle-evidence', 'session-summary', 'human-review-report']
+          enum: ['preflight', 'sdlc-context', 'check-completion', 'checkpoint', 'rollback', 'blast-radius', 'bundle-evidence', 'session-summary', 'human-review-report']
         },
         targetDir: { type: 'string' },
         cveId: { type: 'string' },
@@ -410,6 +411,10 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         allowLiveAdvisory: Boolean(input.allowLiveAdvisory),
         nexusUrl: input.nexusUrl || null,
         nexusVersionMap,
+        verifyBuild: Boolean(input.verifyBuild),
+        useWorktree: Boolean(input.useWorktree),
+        enforceCooldown: Boolean(input.enforceCooldown),
+        enableNativeReachability: Boolean(input.enableNativeReachability),
         workRoot: input.workRoot ? path.resolve(workspaceDir, input.workRoot) : undefined,
         outDir: path.resolve(workspaceDir, input.outDir || '.foss-remediator/portfolio'),
         concurrency: Number(input.concurrency || 4),
@@ -651,6 +656,9 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         confluenceMap,
         fetchConfluence: Boolean(input.fetchConfluence)
       });
+    }
+    if (input.action === 'check-completion') {
+      return evaluateSessionCompletion(dir);
     }
     if (input.action === 'checkpoint') {
       if (!input.cveId) throw new Error('cveId is required');

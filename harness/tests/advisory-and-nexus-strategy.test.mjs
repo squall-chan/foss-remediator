@@ -47,6 +47,7 @@ test('lookupReliableCveFix queries OSV.dev and NVD APIs, deduplicates via cache,
     fetchImpl: mockFetch,
     cache
   });
+  const callsAfterR1 = calls.length;
   const r2 = await lookupReliableCveFix('CVE-2022-42889', {
     packageKey: 'org.apache.commons:commons-text',
     ecosystem: 'java-maven',
@@ -55,7 +56,8 @@ test('lookupReliableCveFix queries OSV.dev and NVD APIs, deduplicates via cache,
     cache
   });
 
-  assert.equal(calls.length, 1, 'Repeated lookup for same CVE must be served from cache');
+  assert.equal(calls.length, callsAfterR1, 'Repeated lookup for same CVE must be served from cache (0 extra HTTP calls)');
+  assert.equal(calls.filter((u) => u.includes('api.osv.dev')).length, 1, 'OSV must only be queried once');
   assert.equal(r1.status, 'EXTERNAL_SOURCE_VERIFIED');
   assert.ok(r1.sources.includes('osv.dev'));
   assert.ok(r1.fixedVersions.includes('1.10.0'));

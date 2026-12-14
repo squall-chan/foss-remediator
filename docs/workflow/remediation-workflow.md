@@ -1,6 +1,6 @@
 # End-to-End Operational Workflow (SOP)
 
-This guide walks developers, architects, QA leads, and AppSec reviewers step-by-step through the auditable, **HKMA-aligned (SPM TM-G-1 & TM-C-1 / C-RAF)** FOSS remediation workflow. Every step works identically across **Java, React/Node, Python, Go, Rust, .NET, Ruby, PHP, or custom ecosystems** using either **OpenCode v2** or the **standalone portable Skill CLI**.
+This guide walks developers, architects, QA leads, AppSec reviewers, and engineering leadership step-by-step through the auditable, **HKMA-aligned (SPM TM-G-1 & TM-C-1 / C-RAF)** FOSS remediation workflow. Every step works identically across **Java, React/Node, Python, Go, Rust, .NET, Ruby, PHP, or custom ecosystems** using **OpenCode v2.5+**, **OpenCode v1.19.x**, **VS Code GitHub Copilot**, or the **standalone portable Agent Skill CLI**.
 
 ---
 
@@ -8,51 +8,93 @@ This guide walks developers, architects, QA leads, and AppSec reviewers step-by-
 
 ```mermaid
 flowchart TD
-    PREP["Phase 0A: Restricted Environment Preparation<br/>/foss-preflight (cli.mjs preflight)<br/>Verify runtime, proxy/CA, warm caches & baseline test"] --> P0
-    P0["Phase 0B: CI CSV / SCA Intake<br/>/foss-batch report.csv<br/>Group CVEs by repo, isolate branch"] --> P1
+    PREP["Phase 0A: Restricted Env Pre-Flight & SDLC Alignment<br/>/foss-preflight + sdlc-context (Agent.md & Confluence)<br/>Verify runtime, proxy/CA, caches & bank SDLC rules"] --> P0
+    P0["Phase 0B: Enterprise CSV Intake (Optional sonatype_iq_report)<br/>/foss-portfolio inventory.csv (Divide & Conquer Parallel Runs)<br/>Group by app, enrich via Sonatype IQ, isolate branches"] --> P1
     P1["Phase 1: Source Map, Reachability & 5-Track Triage<br/>/foss-triage (repo-map <=1,500 tokens)<br/>SemVer Minor-First + >=3m EOL (GR-009)"]
 
-    P1 -->|"Track A: Unreachable"| TA["OpenVEX v0.2.0 not_affected<br/>(0 code edits)"]
-    P1 -->|"Track E: No Fix / EOL"| TE["Phase 1.5: 5-Option Proposal + Seam Tests<br/>Pause cleanly at PROPOSAL_READY (GR-008)"]
-    P1 -->|"Track D: Major Jump"| P15["Phase 1.5: Coverage & Impact Deep-Dive<br/>+ 6-Dimension Confidence Test Gen (GR-007)"]
-    P1 -->|"Track B Dead / Track C Minor"| P2
+    P1 -->|"Quick Win — Track A: Unreachable"| TA["OpenVEX v0.2.0 not_affected<br/>(0 code edits)"]
+    P1 -->|"Scrutiny — Track E: No Fix / EOL"| TE["Phase 1.5: 5-Option Proposal + Seam Tests<br/>Pause cleanly at PROPOSAL_READY (GR-008)"]
+    P1 -->|"Scrutiny — Track D: Major Jump"| P15["Phase 1.5: Coverage & Impact Deep-Dive<br/>+ 6-Dimension Confidence Test Gen (GR-007)"]
+    P1 -->|"Quick Win — Track B Dead / Track C Minor"| P2
 
-    P15 --> P2["Phase 2: Baseline Behavior Lock<br/>/foss-gen-tests + /foss-characterize<br/>Run on unmodified baseline & Seal (GR-001 / GR-002)"]
-    P2 --> P3["Phase 3: Checkpointed Minimal-Impact Patch<br/>/foss-remediate<br/>Budget: <=5 non-test files, <=150 lines (GR-005)"]
+    P15 --> P2["Phase 2: Baseline Behavior Lock<br/>/foss-gen-tests + /foss-characterize<br/>Seal baseline tests (GR-001 / GR-002)"]
+    P2 -->|"Nexus 403 Quarantine"| QREC["Quarantine Recovery (record-quarantine)<br/>Seal existing tests (GR-002); Quick Wins unblock,<br/>Track D/E escalate as Urgent Build Blocker"]
+    QREC -->|"Track B/C"| P3
+    QREC -->|"Track D/E"| P5
+    P2 -->|"Baseline Green"| P3["Phase 3: Checkpointed Minimal-Impact Patch<br/>/foss-remediate<br/>Budget: <=5 non-test files, <=150 lines (GR-005)"]
     P3 --> P4["Phase 4: 4 Deterministic Verification Oracles<br/>/foss-verify<br/>Build/Tests, Golden Master=0, Exploit/Removal, Rescan"]
     P4 -->|"Fail & Attempt < 3"| P3
     P4 -->|"Attempt 3 Exhausted"| RB["Auto-Rollback to Checkpoint<br/>Escalate to Track E Proposal"]
-    P4 -->|"All Oracles Pass"| P5["Phase 5: Compliance Evidence & Human Review Report<br/>bundle.json, SUMMARY.md, HUMAN_REVIEW_REPORT.md"]
+    P4 -->|"All Oracles Pass"| P5["Phase 5: App Evidence & Quick-Wins-First Report<br/>HUMAN_REVIEW_REPORT.md + per-CVE DEEP_DIVE.md<br/>+ app-results/<app>.json"]
     TA --> P5
     TE --> P5
     RB --> P5
-    P5 --> P6["Phase 6: Independent Review Brief & HITL Sign-Off<br/>/foss-review-brief (read-only 3-lens audit)<br/>60-sec EXECUTIVE_REVIEW_BRIEF + PR / CAB Sign-Off"]
+    P5 -->|"Retry failed apps only (portfolio-retry)<br/>Aggregate separately (portfolio-aggregate)"| AGG["Portfolio Aggregation & Executive Trends<br/>EXECUTIVE_PORTFOLIO_SUMMARY.md<br/>Criticality · Burn-Down Trend · Shared CVEs"]
+    AGG --> P6["Phase 6: Independent Review Brief & HITL Sign-Off<br/>/foss-review-brief (read-only 3-lens audit)<br/>60-sec Review Brief + PR / CAB Sign-Off"]
 ```
 
 ---
 
-## 2. Step-by-Step User Playbook
+## 2. Where to Access Every Report
 
-### Phase 0A — Restricted Environment Preparation & Pre-Flight Check
-Before launching remediation in a restricted or corporate workstation environment, ensure your application runtime is installed and libraries can be fetched via permitted internet, corporate proxy, or internal Nexus/Artifactory mirrors:
+Whether you run a single repository or a 50-application enterprise portfolio, reports always follow the exact same predictable structure:
 
-- **In OpenCode / VS Code Copilot:** `/foss-preflight` (calls `foss_audit` `action: "preflight"`) and `foss_audit` (`action: "sdlc-context"`)
+```text
+<OUT_DIR>/                                  # Default: .foss-remediator/portfolio
+├── EXECUTIVE_PORTFOLIO_SUMMARY.md          # Start here for leadership: criticality counts, trend chart, shared CVEs, links to every app
+├── PORTFOLIO_SUMMARY.md                    # Flat table of all CVEs across all apps
+├── portfolio-report.csv                    # Round-trip CSV export (preserves sonatype_iq_report)
+├── portfolio-metrics.json                  # Structured JSON metrics for dashboards / BI
+├── portfolio-history.jsonl                 # Append-only snapshot ledger across runs (burn-down trend source)
+├── app-results/                            # One JSON manifest per app (enables targeted retry & separate aggregation)
+│   └── <app-slug>.json
+└── workspaces/<app-slug>-<runId>/          # (Or <targetRepo>/ for single-repo runs)
+    └── .foss-remediator/
+        ├── ENV_PREPARATION_GUIDE.md        # Phase 0A restricted-env checklist
+        ├── sdlc-context.json               # Discovered Agent.md + Confluence SDLC directives
+        ├── audit-log.jsonl                 # Immutable tool, guardrail & quarantine audit trail
+        └── evidence/
+            ├── HUMAN_REVIEW_REPORT.md      # Start here for app devs: Section 1 Quick Wins -> Section 2 Scrutiny
+            └── <CVE-ID>/
+                ├── DEEP_DIVE.md                        # Full technical analysis (blast radius, code paths, Mermaid, FMEA, IQ, quarantine, confidence)
+                ├── COVERAGE_IMPACT_AND_TEST_PROPOSAL.md # Track D breaking-API & coverage gap analysis
+                ├── REMEDIATION_PLAN_PROPOSAL.md        # Track E 5-option trade-off matrix (GR-008)
+                ├── TEST_GENERATION_PLAN.md             # 6-dimension confidence test plan & traceability
+                ├── <CVE-ID>.openvex.json               # Track A OpenVEX v0.2.0 attestation
+                ├── PR_DESCRIPTION.md                   # Ready-to-paste PR description with HITL checklist
+                └── SUMMARY.md & bundle.json            # HKMA TM-G-1 / C-RAF compliance bundle
+```
+
+- **For Senior Leadership / CISO:** Open `<OUT_DIR>/EXECUTIVE_PORTFOLIO_SUMMARY.md`. Click any application link to drill down into that app's `HUMAN_REVIEW_REPORT.md`, or click any item in the Priority Action Queue to jump straight to its `DEEP_DIVE.md`.
+- **For Developers (Junior & Senior):** Open `<repo>/.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md`. Approve **Section 1 (Quick Wins)** first, then inspect **Section 2 (Scrutiny)** using the linked `DEEP_DIVE.md`, `Impact`, `5-Option Plan`, and `Test Plan` files.
+
+---
+
+## 3. Step-by-Step Operational Playbook
+
+### Phase 0A — Restricted Environment Pre-Flight & SDLC / Confluence Alignment
+
+Before remediating in a restricted corporate workstation or sandbox, verify the runtime/caches and load team SDLC rules from `Agent.md` / Confluence:
+
+- **In OpenCode / VS Code Copilot:**
+  - Run `/foss-preflight` (calls `foss_audit` `action: "preflight"`)
+  - Run `foss_audit` with `action: "sdlc-context"`
 - **Standalone Skill CLI:**
   ```bash
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs preflight --target /path/to/target-repo
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs sdlc-context --target /path/to/target-repo [--fetch-confluence]
   ```
-- **SDLC & Internal Confluence Alignment (`Agent.md` / `AGENTS.md`):**
-  - Automatically discovers `Agent.md`, `AGENTS.md`, `.opencode/AGENTS.md`, `.github/copilot-instructions.md`, and `CLAUDE.md` in the target repo (plus optional `--agent-md` / `FOSS_AGENT_MD`).
-  - Extracts SDLC directives and internal **Confluence** URLs, fetching Confluence pages via `CONFLUENCE_PAT` / `CONFLUENCE_USER`+`CONFLUENCE_API_TOKEN` (REST API), an installed Confluence MCP server, or offline `CONFLUENCE_CACHE_DIR` / `--confluence-map` so branch naming, Jira/CAB tickets, and merge gates align with bank SDLC processes and appear in `HUMAN_REVIEW_REPORT.md`.
 - **Checklist Before Phase 1:**
-  1. Confirm the detected runtime (`java`/`JAVA_HOME`, `node`/`npm`, `python`/`.venv`, `go`, `cargo`, `dotnet`) shows **`PASS`** in `.foss-remediator/ENV_PREPARATION_GUIDE.md`.
-  2. Configure corporate TLS Root CA certificates (`NODE_EXTRA_CA_CERTS`, `PIP_CERT`, `SSL_CERT_FILE`, or JDK `cacerts`) and internal mirrors (`~/.m2/settings.xml`, `.npmrc`, `pip.conf`) if operating behind a corporate proxy.
-  3. Pre-warm baseline dependencies and verify the untouched repo passes its existing smoke tests (`mvnw dependency:go-offline test`, `npm install && npm test`, or `python -m venv .venv && pip install -r requirements.txt && pytest`).
-  4. See [docs/INSTALLATION.md — Environment Preparation Phase](../INSTALLATION.md#environment-preparation-phase-restricted-workstations--corporate-sandboxes) for full copy-paste commands.
+  1. Confirm the detected runtime (`java`, `node`/`npm`, `python`/`.venv`, `go`, `cargo`, `dotnet`) shows **`PASS`** in `.foss-remediator/ENV_PREPARATION_GUIDE.md`.
+  2. Configure corporate TLS Root CA certificates (`NODE_EXTRA_CA_CERTS`, `PIP_CERT`, `SSL_CERT_FILE`, or JDK `cacerts`) and internal Nexus/Artifactory mirrors (`~/.m2/settings.xml`, `.npmrc`, `pip.conf`).
+  3. Pre-warm baseline dependencies and verify the untouched repo passes existing smoke tests while mirror/internet access is available.
+  4. Review discovered `Agent.md` / `AGENTS.md` / Confluence SDLC directives (branch naming, Jira/CAB ticket IDs, release windows). See [docs/INSTALLATION.md](../INSTALLATION.md) for copy-paste setup commands.
 
-### Phase 0B — Enterprise Portfolio CSV Intake & Divide-and-Conquer Parallel Execution
-Prepare your CI SAST/SCA CSV export with at least `github_url, cve_id` (plus optional `app_name`, `severity`, `component`, `sla_due_date`, and `sonatype_iq_report` — see [`examples/sample-enterprise-portfolio.csv`](../../examples/sample-enterprise-portfolio.csv)):
+---
+
+### Phase 0B — Enterprise CSV Intake & Divide-and-Conquer Parallel Execution
+
+Prepare your CI SAST/SCA CSV export with at least `github_url, cve_id` (plus optional `app_name`, `severity`, `component`, `sla_due_date`, and `sonatype_iq_report` — see [`examples/enterprise-portfolio-e2e/enterprise-intake.csv`](../../examples/enterprise-portfolio-e2e/enterprise-intake.csv)):
 
 ```csv
 github_url,cve_id,app_name,severity,component,sla_due_date,sonatype_iq_report
@@ -60,25 +102,42 @@ https://github.internal/payments/hk-remittance-service,CVE-2022-1471,hk-remittan
 https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-remittance-portal,HIGH,lodash,2026-12-28,https://iq.internal/ui/links/application/hk-remittance-portal/report/def456
 ```
 
-- **Sonatype IQ Report Enrichment (Automatic):** When a `sonatype_iq_report` column is present (UI link, Nexus IQ REST API v2 URL, or local JSON export), the harness automatically queries `/api/v2/applications/{publicId}/reports/{reportId}/raw` + `/policy` **once per unique report**, enriching each CVE with direct vs. transitive dependency info, CWE, CVSS, policy threat levels, waived status, and IQ `next-no-violations` versions (still strictly gated by SemVer minor-first and >= 3-month EOL `GR-009`). Set `SONATYPE_IQ_USER` + `SONATYPE_IQ_PASSWORD` (or `SONATYPE_IQ_TOKEN`) for live querying, or use `SONATYPE_IQ_CACHE_DIR` / `--iq-map` offline. You can also query any report directly via `cli.mjs iq-query --report <url-or-json> [--cve <CVE-ID>]` or `foss_sca` `action: "iq-query"`.
-
-- **Divide & Conquer Parallel Run (Recommended for Full Inventory CSV):**
-  - **In OpenCode / VS Code Copilot:** `/foss-portfolio path/to/enterprise-inventory.csv` (calls `foss_sca` `action: "portfolio-run"`, `concurrency: 4`)
+- **Option 1 — Full Parallel Portfolio Run (Recommended):**
+  - **In OpenCode / VS Code Copilot:** `/foss-portfolio path/to/enterprise-inventory.csv`
   - **Standalone Skill CLI:**
     ```bash
+    # Run all applications in parallel (persists <outDir>/app-results/<app>.json as each finishes)
     node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-run \
       --csv path/to/enterprise-inventory.csv \
       --out-dir .foss-remediator/portfolio \
       --concurrency 4
     ```
-  - **What It Produces:** Runs each application in parallel inside an isolated workspace, applies safe Quick Wins upfront, deep-dives Scrutiny items, emits per-app `HUMAN_REVIEW_REPORT.md` + linked per-CVE `DEEP_DIVE.md`, and aggregates everything into **`EXECUTIVE_PORTFOLIO_SUMMARY.md`** (remaining items categorized by criticality `CRITICAL` / `HIGH` / `MEDIUM` / `LOW`, multi-run burn-down trend in `portfolio-history.jsonl` + Mermaid chart, and priority action queue).
-  - **Re-Aggregating External / Subagent Workspaces:** Run `cli.mjs portfolio-aggregate --repos app1,app2,app3 --out-dir .foss-remediator/portfolio` (or `foss_sca` `action: "portfolio-aggregate"`) anytime to refresh the executive summary and append the next trend point.
-- **Intake Only (Manual per-repo follow-up):** `/foss-batch path/to/ci-scan-report.csv` or `cli.mjs batch-intake --csv path/to/ci-scan-report.csv`.
+- **Option 2 — Decoupled Execution, Failure Retry & Separate Aggregation:**
+  ```bash
+  # Step 1: Run parallel app workers without aggregating yet
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-run \
+    --csv path/to/enterprise-inventory.csv \
+    --out-dir .foss-remediator/portfolio \
+    --concurrency 4 \
+    --no-aggregate
+
+  # Step 2 (if any app failed transiently): Retry ONLY failed app(s) without re-running completed apps
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-retry \
+    --csv path/to/enterprise-inventory.csv \
+    --out-dir .foss-remediator/portfolio \
+    --concurrency 4
+
+  # Step 3: Run executive aggregation separately anytime (reads <outDir>/app-results/*.json and/or --repos)
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-aggregate \
+    --out-dir .foss-remediator/portfolio
+  ```
+- **Option 3 — Intake Only (Manual single-repo follow-up):** `/foss-batch path/to/report.csv` or `cli.mjs batch-intake --csv path/to/report.csv`.
 
 ---
 
 ### Phase 1 — Source Map Indexing, Reachability & 5-Track Routing
-- **In OpenCode:** `/foss-triage .` *(or run the full workflow via `/foss-run .`)*
+
+- **In OpenCode / Copilot:** `/foss-triage .` *(or full repo workflow `/foss-run .`)*
 - **Standalone Skill CLI:**
   ```bash
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs triage \
@@ -86,26 +145,21 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
     --csv path/to/ci-scan-report.csv \
     --min-eol-months 3
   ```
-- **What Happens Automatically:**
-  1. Detects the ecosystem from `adapters/registry.json` (or `.foss-remediator/ecosystem.json`).
-  2. Builds `.foss-remediator/repo-map.json` (routes/endpoints, imports, centrality ranking, existing test coverage).
-  3. Runs comment-stripped static reachability analysis and checks every candidate fix against the **>= 3-month (`90`-day) OSS EOL horizon (`GR-009`)**.
-  4. Routes every CVE into one of **5 deterministic tracks**:
+- **5 Deterministic Tracks:**
 
-| Track | Meaning | Next Step |
-| :--- | :--- | :--- |
-| **Track A (`OPENVEX_NOT_AFFECTED`)** | Vulnerable symbol has 0 reachable call paths | Emit OpenVEX v0.2.0 (`foss_vex` / `cli.mjs vex`) → skip to Phase 5 (**0 code edits**). |
-| **Track B (`DEAD_DEPENDENCY_REMOVAL`)** | 0 imports & 0 transitive dependents | Proceed to Phase 2 (seal smoke test) → remove dependency. |
-| **Track C (`MINOR_OR_PATCH_UPGRADE`)** | EOL-safe same-major fix exists (**tried first**) | Proceed to Phase 2 (seal baseline + exploit check) → minor bump. |
-| **Track D (`MAJOR_UPGRADE_DEEP_DIVE`)** | Only EOL-safe fix is a major jump | **Must run Phase 1.5** (`GR-007`) before any edit. |
-| **Track E (`NO_FIX_REMEDIATION_PLAN`)** | No upstream fix / all fixes `< 3m` EOL | **Must run Phase 1.5** → pause at `PROPOSAL_READY` (`GR-008`) for Architect/AppSec sign-off. |
+| Priority | Track | Meaning | Next Step |
+| :--- | :--- | :--- | :--- |
+| **Quick Win** | **Track B (`DEAD_DEPENDENCY_REMOVAL`)** | 0 imports & 0 transitive dependents | Lock smoke test -> remove dependency immediately. |
+| **Quick Win** | **Track C (`MINOR_OR_PATCH_UPGRADE`)** | EOL-safe (`>= 3m`) same-major fix exists (**tried first**) | Lock baseline + exploit test -> non-breaking minor/patch bump. |
+| **Quick Win** | **Track A (`OPENVEX_NOT_AFFECTED`)** | Vulnerable symbol has 0 reachable call paths | Emit OpenVEX v0.2.0 (`foss_vex`) -> **0 code edits**. |
+| **Scrutiny** | **Track D (`MAJOR_UPGRADE_DEEP_DIVE`)** | Only EOL-safe fix is a major jump | **Mandatory Phase 1.5** (`GR-007`) + confidence test suite before editing. |
+| **Scrutiny** | **Track E (`NO_FIX_REMEDIATION_PLAN`)** | No upstream fix or all fixes `< 3m` EOL | **Mandatory Phase 1.5** -> pause at `PROPOSAL_READY` (`GR-008`) for Architect/AppSec sign-off. |
 
 ---
 
-### Phase 1.5 — Impact Deep-Dive & Confidence Test Generation (Tracks D & E)
-- **In OpenCode:**
-  - `foss_impact` (generates `COVERAGE_IMPACT_AND_TEST_PROPOSAL.md` for Track D or 5-option `REMEDIATION_PLAN_PROPOSAL.md` for Track E)
-  - `/foss-gen-tests . <CVE-ID>` (runs `foss_test_gen` `plan` → `scaffold` → `confidence`)
+### Phase 1.5 — Deep Impact Analysis & Confidence Test Generation (Tracks D & E)
+
+- **In OpenCode / Copilot:** `foss_impact` + `/foss-gen-tests . <CVE-ID>`
 - **Standalone Skill CLI:**
   ```bash
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs impact --target . --cve CVE-2022-1471
@@ -113,93 +167,99 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
   ```
 - **What Gets Generated:**
   - Quantitative **Structural Blast Score & Risk Tier**, concrete **Execution Code Paths (`Entry Point -> Hops -> Sink @ file:line`)**, Mermaid call-graph slice, and **FMEA** table.
-  - `TEST_GENERATION_PLAN.md` + `test-plan.json` explaining the **6 industry testing principles** (Characterization/Golden Master, Wire-Contract Seams, Risk-Based Testing, Equivalence Partitioning & BVA, Negative Security/Removal Proof, Anti-Tautology `GR-002`) and exact **Confidence Score Calculation**:
+  - `TEST_GENERATION_PLAN.md` explaining the **6 industry testing principles** (Characterization/Golden Master, Wire-Contract Seams, Risk-Based Testing, Equivalence Partitioning & BVA, Negative Security/Removal Proof, Anti-Tautology `GR-002`) and exact **Confidence Score Formula** (`>= 80%` gate):
     $$\text{Confidence Score (\%)} = \text{round}\left(\frac{\text{Satisfied Required Dimensions}}{\text{Total Required Dimensions}} \times 100\right)$$
   - Runnable native test scaffold (JUnit 5, Vitest/Jest, pytest, Go `testing`, Rust, RSpec, PHPUnit, xUnit, or language-neutral `TEST_SPEC_<CVE>.md`).
 
 ---
 
 ### Phase 2 — Baseline Characterization Lock (`GR-001` & `GR-002`)
-- **In OpenCode:** `/foss-characterize . <CVE-ID>`
-- **Standalone Skill CLI:**
-  ```bash
-  node ~/.agents/skills/foss-remediator/scripts/cli.mjs characterize --target .
-  ```
+
+- **In OpenCode / Copilot:** `/foss-characterize . <CVE-ID>`
+- **Standalone Skill CLI:** `node ~/.agents/skills/foss-remediator/scripts/cli.mjs characterize --target .`
 - **Mandatory Gate:**
-  1. Refine generated tests so they assert real observable outputs (happy path, blank/error boundaries, wire seams, and gated exploit/removal checks).
-  2. Run the full test suite against the **unmodified vulnerable baseline** until 100% green and verify confidence readiness (`>= 80%`).
-  3. Seal all baseline test files (`foss_state` `seal-baseline`) and transition to `BASELINE_LOCKED`. From this moment onward, **`GR-002` blocks any modification to sealed tests**.
+  1. Run existing + generated characterization tests against the **unmodified vulnerable baseline** until 100% green (`>= 80%` confidence readiness).
+  2. Seal baseline test files (`foss_state` `seal-baseline`) and transition to `BASELINE_LOCKED`. From this moment onward, **`GR-002` blocks any modification to sealed tests**.
+  3. *(If the baseline build is blocked by an internal Nexus Firewall `403` Quarantine, follow Scenario D below.)*
 
 ---
 
-### Phase 3 — Checkpointed Minimal-Impact Remediation (`GR-005` & `GR-009`)
-- **In OpenCode:** `/foss-remediate . <CVE-ID>`
+### Phase 3 & Phase 4 — Minimal-Impact Remediation & 4 Verification Oracles
+
+- **In OpenCode / Copilot:** `/foss-remediate . <CVE-ID>` followed by `/foss-verify . <CVE-ID>`
 - **Standalone Skill CLI:**
   ```bash
-  node ~/.agents/skills/foss-remediator/scripts/cli.mjs remediate \
-    --target . --action UPDATE_VERSION --pkg <packageKey> --version <targetVersion>
-  ```
-- **Rules Enforced Automatically:**
-  - Saves a clean baseline checkpoint before editing.
-  - Applies **only** the manifest bump/removal and minimal local call-site adaptation (zero MVC refactoring).
-  - Enforces blast-radius budget (`<= 5` non-test files, `<= 150` net changed lines) and rejects imminent-EOL versions (`< 3` months remaining).
-  - **Track E stays untouched (`PROPOSAL_READY`)** unless an Architect/AppSec explicitly records `humanApprovedPlan: true` via `foss_state`.
-
----
-
-### Phase 4 — 4 Deterministic Verification Oracles
-- **In OpenCode:** `/foss-verify . <CVE-ID>`
-- **Standalone Skill CLI:**
-  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs remediate --target . --action UPDATE_VERSION --pkg <pkg> --version <ver>
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs verify --target .
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs rescan --target . --cve <CVE-ID>
   ```
-- **All 4 Oracles Must Pass:**
-  1. **Clean Build & Regression Tests:** 100% of existing + sealed characterization tests pass (`GR-003` forbids `-DskipTests` / `--no-verify`).
-  2. **Behavioral Parity (Golden Master Diff = 0):** Byte-identical normalized responses before and after the change.
-  3. **Security / Clean-Removal Proof:** Offline exploit PoC neutralized (`FOSS_VERIFY_EXPLOITS=true`) or removed package absent at runtime (`FOSS_VERIFY_REMOVED=true`).
-  4. **Post-Fix SCA Rescan & Blast Radius:** Package cleared above fixed floor (or removed) with zero `GR-002` / `GR-005` violations.
-- **Bounded Repair Loop:** If verification fails, at most **3 bounded repair attempts** are permitted before automatic rollback to the Phase 3 checkpoint and escalation to a Track E proposal.
+- **Minimal-Impact & 4-Oracle Rules:**
+  - Saves a clean baseline checkpoint before editing; enforces diff budget (`<= 5` non-test files, `<= 150` net lines, `GR-005`) and `>= 3`-month EOL (`GR-009`).
+  - **All 4 Oracles Must Pass:** (1) Clean Build & Regression Tests (no `-DskipTests`/`--no-verify`, `GR-003`), (2) Golden Master Behavioral Parity (`diff = 0`), (3) Offline Exploit/Clean-Removal Proof, (4) Read-Only Post-Fix SCA Rescan.
+  - **Bounded Repair Loop:** At most **3 bounded repair attempts** before automatic checkpoint rollback and escalation to a Track E proposal.
 
 ---
 
-### Phase 5 — Compliance Evidence Bundles & Consolidated Human Review Report
-- **In OpenCode:** `foss_audit` (`bundle-evidence` per CVE, then `human-review-report`)
-- **Standalone Skill CLI:**
+### Phase 5 & Phase 6 — Quick-Wins-First Reports, Independent Review Brief & HITL Sign-Off
+
+- **Generate App Reports:** `foss_audit` (`bundle-evidence` per CVE, then `human-review-report`) or:
   ```bash
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs evidence --target . --cve <CVE-ID> --summary "<concise rationale>"
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs review-report --target . --test-summary "<test oracle summary>"
   ```
-- **Artifacts Generated under `.foss-remediator/evidence/` (strict GFM Markdown validated):**
-  - `HUMAN_REVIEW_REPORT.md` — Concise, junior-developer-friendly review report putting **Section 1: Quick Wins** (`1A` unused dependencies removed, `1B` safe minor/patch upgrades, `1C` unreachable OpenVEX) upfront and **Section 2: Scrutiny Required** (`2A` major upgrades, `2B` no-fix / EOL paused by `GR-008`) below, with plain-English summaries, quick confidence-formula guide, and direct relative links to every deep-dive file.
-  - `<CVE-ID>/DEEP_DIVE.md` — Dedicated per-CVE technical deep-dive (blast radius score, concrete execution code paths, Mermaid call-graph slice, FMEA table, 6 testing principles, `PASS/GAP` confidence dimension breakdown, and traceability matrix).
-  - `<CVE-ID>/bundle.json`, `SUMMARY.md`, `PR_DESCRIPTION.md`, `*.openvex.json`, `COVERAGE_IMPACT_AND_TEST_PROPOSAL.md`, `TEST_GENERATION_PLAN.md`, `REMEDIATION_PLAN_PROPOSAL.md`.
-  - `.foss-remediator/audit-log.jsonl` — Immutable tool & guardrail audit trail.
+- **Independent Read-Only Review Brief (Phase 6):** Run `/foss-review-brief` (`foss-review-summarizer`) in a fresh, read-only context to verify `git diff`, test assertions, and `HUMAN_REVIEW_REPORT.md` into a 1-page review brief.
+- **Human Sign-Off (Never Auto-Pushed / Never Auto-Merged):**
+  - **Developer / Peer Reviewer:** Fast-tracks **Section 1 Quick Wins** (`HUMAN_REVIEW_REPORT.md`).
+  - **Tech Lead / QA Lead:** Reviews **Section 2A Major Upgrades** + linked `DEEP_DIVE.md` + confidence score (`>= 80%`) + staging checks.
+  - **Application Architect / AppSec:** Signs off **Section 2B No-Fix / EOL Options 1–5** (`REMEDIATION_PLAN_PROPOSAL.md`) and OpenVEX attestations. Once Option 1 is approved, record `humanApprovedPlan: true` via `foss_state` to execute under sealed seam tests.
 
 ---
 
-### Phase 6 — Independent Review Brief & Mandatory Human Sign-Off (HITL)
-1. **Run the Independent Read-Only Reviewer:**
-   - **In OpenCode:** `/foss-review-brief`
-   - Runs `foss-review-summarizer` in a **fresh, read-only context** directly against `git diff`, actual generated test files, and `HUMAN_REVIEW_REPORT.md` to emit a **60-second Executive Review Brief** (verdict, real production diff excluding lockfile churn, skeptical QA/AppSec audit findings, exact decisions required, and top UAT checks).
-2. **Human Review & Merge Gates (Never Auto-Pushed or Auto-Merged):**
-   - **Application Architect / Tech Lead:** Confirms minimal diff, blast radius, and code-path impact.
-   - **QA / Engineering Lead:** Reviews confidence score breakdown, real assertions, and staging UAT checks (live TLS/PKI, timeouts, concurrency).
-   - **AppSec / InfoSec:** Approves Track A OpenVEX attestations, verifies Track B–D clearance, and signs off Track E Option 1–5.
-   - **Authorizing Track E Execution (Optional):** Once Option 1 (Micro-Seam Replacement) is approved, record `humanApprovedPlan: true` via `foss_state` and run `/foss-remediate . <CVE-ID>` under the exact same sealed seam tests and blast-radius guardrails.
+## 4. Handling Special Enterprise Scenarios
+
+### Scenario A — Input CSV Includes a `sonatype_iq_report` Column
+- **How It Works:** When the CSV contains `sonatype_iq_report` (or `sonatypeiq_report`, `iq_report_url`, `nexus_iq_report`), the harness parses UI links (`/ui/links/application/<app>/report/<id>` or `/assets/index.html#/applicationReport/<app>/<id>`), derives Nexus IQ REST API v2 endpoints (`/raw` and `/policy`), and queries **once per unique report**.
+- **Auth & Offline Options:**
+  - Live Nexus IQ Server: export `SONATYPE_IQ_USER` + `SONATYPE_IQ_PASSWORD` (User Token) or `SONATYPE_IQ_TOKEN`.
+  - Offline / Air-Gapped: export `SONATYPE_IQ_CACHE_DIR` or pass `--iq-map <map.json>` pointing to exported IQ JSON files.
+  - On-demand query: `cli.mjs iq-query --report <url-or-json> [--cve <CVE-ID>]` or `foss_sca` `action: "iq-query"`.
+- **Where Details Appear:** Embedded in each CVE's `DEEP_DIVE.md` (`## Sonatype IQ Intelligence`: policy name, threat level, waived status, direct vs. transitive dependency, CWE, IQ recommended version) and linked in `HUMAN_REVIEW_REPORT.md`.
+
+### Scenario B — Aligning SDLC Processes via `Agent.md` & Internal Confluence
+- **How It Works:** `sdlc-context` automatically discovers `Agent.md`, `AGENTS.md`, `.opencode/AGENTS.md`, `.github/copilot-instructions.md`, and `CLAUDE.md`, extracts SDLC rules and Confluence page URLs (`viewpage.action?pageId=...`, `/wiki/spaces/...`, `/display/...`), and persists `.foss-remediator/sdlc-context.json`.
+- **Auth, MCP & Offline Options:**
+  - Live Confluence Data Center / Cloud: export `CONFLUENCE_PAT` (or `CONFLUENCE_USER` + `CONFLUENCE_API_TOKEN`).
+  - MCP Server: if OpenCode / VS Code Copilot has a Confluence MCP server configured, the orchestrator agent queries the extracted Confluence URLs through MCP.
+  - Offline: export `CONFLUENCE_CACHE_DIR` or pass `--confluence-map <map.json>`.
+- **Where Details Appear:** Summarized in `HUMAN_REVIEW_REPORT.md` under `## 5. SDLC & Internal Confluence Alignment`.
+
+### Scenario C — Mid-Run Failure & Separate Aggregation
+- Every application worker writes `<outDir>/app-results/<app-slug>.json` as soon as it finishes or fails.
+- If 1 application out of 20 fails due to a transient Git/network issue, the other 19 apps finish unaffected.
+- Fix the transient issue, run `cli.mjs portfolio-retry --csv ... --out-dir ...` to re-run **only** the failed app, and run `cli.mjs portfolio-aggregate --out-dir ...` separately to regenerate `EXECUTIVE_PORTFOLIO_SUMMARY.md` and record the next burn-down snapshot in `portfolio-history.jsonl`.
+
+### Scenario D — Internal Nexus Firewall Already Quarantined a Baseline Library
+- **The Problem:** Raising the internal security baseline causes Nexus Firewall / JFrog Xray to return `403 Forbidden (Quarantined)` on an already-deployed library, blocking Phase 2 baseline builds before edits can begin.
+- **How the Harness Handles It Safely:**
+  ```bash
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs record-quarantine \
+    --target <repoDir> --cve <CVE-ID> --log <build-error-log> --seal <existing-test-files>
+  ```
+  - **Quick Wins (Track B unused / Track C minor):** Seals existing tests (`GR-002` stays active!), records `BASELINE_QUARANTINED` in `audit-log.jsonl`, unblocks via the minimal non-breaking bump/removal, runs full post-unblock verification, and discloses `[Nexus Quarantined Baseline]` in reports.
+  - **Scrutiny Items (Track D major / Track E no-fix):** `GR-007` and `GR-008` remain strictly enforced. Static impact analysis & 6-dimension confidence test plans still complete, and the item is flagged as an **Urgent Build Blocker** in `EXECUTIVE_PORTFOLIO_SUMMARY.md` and `DEEP_DIVE.md` with 3 concrete unblock paths (offline cache characterization, time-boxed Nexus staging waiver, or sealed post-upgrade verification with Senior + QA sign-off).
 
 ---
 
-## 3. Enforced Guardrail Reference (`GR-001`–`GR-009`)
+## 5. Enforced Guardrail Reference (`GR-001`–`GR-009`)
 
-| Rule | Scope | Deterministic Enforcement (`@hkbank/opencode-foss-guardrail`) |
+| Rule | Scope | Deterministic Enforcement (`@hkbank/opencode-foss-guardrail` & Copilot Hook) |
 | :--- | :--- | :--- |
-| `GR-001` | Session | Blocks manifest/source edits before `BASELINE_LOCKED` |
-| `GR-002` | Session | Test-Integrity Lock — blocks modifying or deleting sealed baseline test files |
+| `GR-001` | Session | Blocks manifest/source edits before `BASELINE_LOCKED` (except audited Quick-Win quarantine recovery after sealing existing tests) |
+| `GR-002` | Session | Test-Integrity Lock — blocks modifying or deleting sealed baseline test files (even during quarantine recovery) |
 | `GR-003` | Global | Blocks `-DskipTests`, `-Dmaven.test.skip`, `--no-verify`, `git push --force`, deleting `.foss-remediator` |
 | `GR-004` | Global | Blocks reading/leaking secrets, keystores, and prod configs (`.env`, `*.jks`, `*.p12`, `*.key`, `application-prod*`) |
 | `GR-005` | Session | Enforces minimal-impact diff budget (`maxNonTestFiles <= 5`, `maxNetLines <= 150`) |
-| `GR-006` | Session | Appends every tool call and guardrail verdict to `.foss-remediator/audit-log.jsonl` |
+| `GR-006` | Session | Appends every tool call, guardrail block, and quarantine event to `.foss-remediator/audit-log.jsonl` |
 | `GR-007` | Session | Blocks Track D major-upgrade edits until `impactAssessed` is recorded |
 | `GR-008` | Session | Blocks Track E no-fix code edits until `humanApprovedPlan: true` is explicitly recorded |
 | `GR-009` | Session | Blocks manifest upgrades targeting release lines with `< 3` months (`90` days) remaining OSS EOL |

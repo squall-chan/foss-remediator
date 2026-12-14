@@ -2,7 +2,30 @@
 
 **Author:** Squall Chen
 
-A banking-grade, **zero-code polyglot** FOSS vulnerability remediation framework, **portable Agent Skill (`agentskills.io`)**, and **global OpenCode v2 Guardrail Plugin (`@hkbank/opencode-foss-guardrail`)**. Built for regulated enterprise teams (HKMA SPM **TM-G-1** / **C-RAF**, OWASP A03, NIST SSDF) who need to remediate CVEs in low-test, naive-MVC applications **with minimal impact, high test confidence, zero big-bang refactoring, and zero files copied into target application repos**.
+A banking-grade, **zero-code polyglot** FOSS vulnerability remediation framework, **portable Agent Skill (`agentskills.io`)**, and **global Guardrail Plugin / MCP Server** for **OpenCode v2.5+**, **OpenCode v1.19.x**, and **VS Code GitHub Copilot**.
+
+Built for regulated enterprise teams (HKMA SPM **TM-G-1** / **C-RAF**, OWASP A03, NIST SSDF) who need to remediate CVEs in low-test, naive-MVC applications **with minimal impact, high test confidence, zero big-bang refactoring, and zero files copied into target application repos**.
+
+---
+
+## How It Works (60-Second Overview)
+
+```mermaid
+flowchart LR
+    CSV["Enterprise CI CSV<br/>(github_url, cve_id,<br/>sonatype_iq_report)"] --> SPLIT["Divide & Conquer<br/>Parallel App Workers<br/>(portfolio-run)"]
+    SPLIT --> APP1["App 1 (Java Spring Boot)<br/>Agent.md + Confluence SDLC<br/>Quick Wins -> Scrutiny"]
+    SPLIT --> APP2["App 2 (React.js)<br/>Source Map + Reachability<br/>Quick Wins -> Scrutiny"]
+    SPLIT --> APP3["App N (Python / Go / .NET)<br/>Nexus Quarantine Recovery<br/>Quick Wins -> Scrutiny"]
+    APP1 --> MAN["Per-App Reports &<br/>app-results/*.json"]
+    APP2 --> MAN
+    APP3 --> MAN
+    MAN -->|"Retry failed apps only<br/>(portfolio-retry)"| AGG["Standalone Aggregation<br/>(portfolio-aggregate)"]
+    AGG --> EXEC["EXECUTIVE_PORTFOLIO_SUMMARY.md<br/>Criticality · Trend · Shared CVEs"]
+```
+
+1. **Quick Wins First, Scrutiny Second:** Every application's `HUMAN_REVIEW_REPORT.md` puts safe, non-breaking wins upfront (**unused dependency removals**, **same-major minor/patch bumps with `>= 3` months OSS support**, and **unreachable OpenVEX attestations**) so junior and senior developers can merge low-risk fixes immediately, while **major upgrades** and **no-fix / EOL libraries** appear in a dedicated scrutiny section linked to per-CVE `DEEP_DIVE.md` reports.
+2. **Divide & Conquer at Portfolio Scale:** Feed a full-inventory CSV across dozens of applications. The harness runs applications **in parallel**, persists per-app results under `<outDir>/app-results/`, lets you **retry only failed apps** (`portfolio-retry`), and lets you run **aggregation separately** (`portfolio-aggregate`) to produce an executive summary with remaining items by criticality, multi-run burn-down trends, and shared cross-app CVEs.
+3. **Enterprise-Ready Integrations:** Automatically queries a CSV's **`sonatype_iq_report`** column for policy/CWE/dependency details, discovers repo **`Agent.md` / `AGENTS.md`** to align with internal **Confluence** SDLC processes, and handles **Nexus Firewall quarantined baselines** without weakening tests (`GR-002`) or bypassing major/EOL gates (`GR-007`/`GR-008`).
 
 ---
 
@@ -10,36 +33,42 @@ A banking-grade, **zero-code polyglot** FOSS vulnerability remediation framework
 
 | Guide | What You Will Learn |
 | :--- | :--- |
-| **[Background & Architecture Design](docs/ARCHITECTURE.md)** | Why naive upgrades/refactoring fail, 2-part global packaging (Portable Skill vs. Deterministic Plugin), zero-code polyglot registry, structural blast-radius scoring, 6-dimension confidence test math, and the independent adversarial review agent. |
-| **[Installation & Configuration Guide](docs/INSTALLATION.md)** | 3-step global OpenCode v2 install (zero repo pollution), Skill-only portable mode, Nexus/Artifactory rollout, adding any new language via 15-line JSON, and connecting custom CVE/EOL feeds. |
-| **[End-to-End Operational Workflow (SOP)](docs/workflow/remediation-workflow.md)** | Step-by-step Phase 0–6 playbook with exact OpenCode slash commands and standalone CLI commands, 5-track routing, guardrail reference (`GR-001`–`GR-009`), and HITL sign-off checklist. |
-| **[Industry Research Foundation](docs/research/2026-12-11-foss-remediation-industry-research.md)** | Deep-dive industry benchmarks (OpenVEX, Reachability, Feathers Characterization & Seams, Pact, ISTQB RBT/EP/BVA, SWE-agent ACI). |
+| **[End-to-End Operational Workflow (SOP)](docs/workflow/remediation-workflow.md)** | Step-by-step Phase 0–6 playbook, where to find every report, Sonatype IQ + Confluence SDLC + Nexus Quarantine playbooks, exact commands, and guardrail table (`GR-001`–`GR-009`). |
+| **[Installation & Configuration Guide](docs/INSTALLATION.md)** | Global install for OpenCode v2.5+, OpenCode v1.19.x, VS Code Copilot, and portable Skill CLI; restricted-environment setup (proxy, CA certs, Nexus/Artifactory mirrors); zero-code custom language setup. |
+| **[Background & Architecture Design](docs/ARCHITECTURE.md)** | Why naive upgrades/refactoring fail, 2-part global packaging (Portable Skill vs. Deterministic Guardrails), zero-code polyglot registry, structural blast-radius scoring, 6-dimension confidence math, and the independent review agent. |
+| **[6-App Polyglot Enterprise E2E Case](examples/enterprise-portfolio-e2e/README.md)** | Full multi-app intake CSV mixing Java Spring Boot, React.js, and Python Flask with shared + unique CVEs, Sonatype IQ, Confluence SDLC, partial failure retry, and Nexus quarantine recovery. |
+| **[Industry Research Foundation](docs/research/2026-12-11-foss-remediation-industry-research.md)** | Industry benchmarks (OpenVEX, Reachability, Feathers Characterization & Seams, Pact, ISTQB RBT/EP/BVA, SWE-agent ACI). |
 
 ---
 
 ## Key Capabilities
 
-- **Zero-Code Polyglot Support:** Ships **9 built-in declarative ecosystems** (`java-maven`, `java-gradle`, `node-npm`, `python-pip`, `go-mod`, `rust-cargo`, `dotnet-nuget`, `ruby-bundler`, `php-composer`) in [`adapters/registry.json`](adapters/registry.json) + CycloneDX/SPDX SBOM fallback + `<repo>/.foss-remediator/ecosystem.json` for any custom language or framework without writing JavaScript code.
-- **Multi-Platform Native Support (Zero Repo Pollution):** One zero-dependency core engine powers **OpenCode v2.5+** (`@opencode/plugin`), **OpenCode v1.19.x** (`@opencode-ai/plugin`), **VS Code GitHub Copilot** (zero-dep stdio MCP server + deterministic `PreToolUse`/`PostToolUse` hooks + custom `.agent.md`/`.prompt.md`/skills), and any `agentskills.io` agent or CI pipeline.
+- **Zero-Code Polyglot Support:** Ships **9 built-in declarative ecosystems** (`java-maven`, `java-gradle`, `node-npm`, `python-pip`, `go-mod`, `rust-cargo`, `dotnet-nuget`, `ruby-bundler`, `php-composer`) in [`adapters/registry.json`](adapters/registry.json) + CycloneDX/SPDX SBOM fallback + `<repo>/.foss-remediator/ecosystem.json` for any custom language without writing JavaScript code.
+- **Multi-Platform Native Support (Zero Repo Pollution):** One zero-dependency core engine powers **OpenCode v2.5+** (`@opencode/plugin`), **OpenCode v1.19.x** (`@opencode-ai/plugin`), **VS Code GitHub Copilot** (stdio MCP server + deterministic `PreToolUse`/`PostToolUse` hooks + `.agent.md`/`.prompt.md`), and any `agentskills.io` agent or CI pipeline.
 - **5-Track SemVer Minor-First + `>= 3`-Month EOL Routing:**
-  - **Track A:** Unreachable symbol → OpenVEX v0.2.0 `not_affected` (**0 edits**).
-  - **Track B:** Dead unused dependency → baseline lock & safe removal.
-  - **Track C (Try First):** Latest EOL-safe (`>= 90` days) same-major minor/patch upgrade.
-  - **Track D:** Major version jump → mandatory coverage/impact deep-dive (`GR-007`) + 6-dimension confidence test suite before editing.
-  - **Track E:** No upstream fix / all fixes `< 90` days EOL → 5-option architectural proposal pausing cleanly at `PROPOSAL_READY` (`GR-008`).
-- **Context-Efficient Structural Source Map & Blast-Radius Analysis:** Caches `.foss-remediator/repo-map.json`, serves token-bounded dependency slices (`<= 1,500` tokens), traces exact `Entry Point -> Hops -> Sink (file:line)` code paths with Mermaid diagrams, and generates ecosystem-neutral FMEA tables.
-- **6-Dimension Confidence Test Generation & Formula (`>= 80%` Gate):** Generates characterization, wire-contract seam, breaking-API delta, and offline exploit/clean-removal tests grounded in Michael Feathers, Pact, ISTQB, and OWASP ASVS, sealed by `GR-002`.
-- **Deterministic OpenCode v2 Guardrails (`GR-001`–`GR-009`) + Independent Review Agent:** Enforces hard pre/post tool blocks outside the LLM loop, writes tamper-evident `.foss-remediator/audit-log.jsonl`, and includes `/foss-review-brief` (`foss-review-summarizer`) to audit diffs + test files into a crisp **60-second Executive Review Brief**.
+  - **Track A (Quick Win):** Unreachable symbol -> OpenVEX v0.2.0 `not_affected` (**0 code edits**).
+  - **Track B (Quick Win):** Unused dead dependency -> baseline lock & safe removal.
+  - **Track C (Quick Win — Try First):** Latest EOL-safe (`>= 90` days) same-major minor/patch upgrade.
+  - **Track D (Scrutiny):** Major version jump -> mandatory coverage/impact deep-dive (`GR-007`) + 6-dimension confidence test suite (`>= 80%`) before editing.
+  - **Track E (Scrutiny):** No upstream fix / all fixes `< 90` days EOL -> 5-option architectural proposal pausing cleanly at `PROPOSAL_READY` (`GR-008`).
+- **Concise Reports + Linked Deep Dives (Strict GFM Validated):** Every app emits an ~80-line, junior-friendly `HUMAN_REVIEW_REPORT.md` (Quick Wins upfront, Scrutiny later) with clickable links to per-CVE `DEEP_DIVE.md` files (blast radius score, concrete execution code paths, Mermaid diagrams, FMEA tables, 6 testing principles, and `PASS/GAP` confidence breakdown).
+- **Parallel Portfolio Orchestration, Targeted Retry & Executive Trends:** Runs applications concurrently (`portfolio-run`), isolates failures via `<outDir>/app-results/*.json`, retries only failed apps (`portfolio-retry`), runs aggregation separately anytime (`portfolio-aggregate`), and outputs `EXECUTIVE_PORTFOLIO_SUMMARY.md` with criticality counts, multi-run burn-down trends (`portfolio-history.jsonl` + Mermaid chart), and shared cross-app CVEs.
+- **Enterprise Integrations (Sonatype IQ, Confluence SDLC, Nexus Quarantine & Restricted Pre-Flight):**
+  - Auto-queries `sonatype_iq_report` CSV columns once per report (`/raw` + `/policy`) for direct/transitive chains, CWE, CVSS, policy threat levels, and IQ safe versions.
+  - Discovers `Agent.md` / `AGENTS.md` / `.github/copilot-instructions.md` and connects to internal **Confluence** (PAT, Basic auth, Confluence MCP, or offline cache) to align SDLC gates.
+  - Detects internal **Nexus Firewall / JFrog Xray `403` Quarantined Baselines** (`record-quarantine`), unblocking Quick Wins safely under sealed tests (`GR-002`) while keeping `GR-007`/`GR-008` strictly enforced on Tracks D/E.
+  - Guides restricted-workstation runtime & mirror preparation via `preflight` / `/foss-preflight`.
+- **Deterministic Guardrails (`GR-001`–`GR-009`) + Independent Review Agent:** Enforces hard pre/post tool blocks outside the LLM loop, writes tamper-evident `.foss-remediator/audit-log.jsonl`, and includes `/foss-review-brief` (`foss-review-summarizer`) for a fresh read-only 60-second audit brief.
 
 ---
 
 ## 3-Step Quickstart
 
 ```bash
-# 1. Build the portable Skill and global OpenCode v2 Plugin packages
+# 1. Build all 4 distribution packages from the single source of truth
 npm run build:packages
 
-# 2. Verify all 46 polyglot, guardrail, packaging, and zero-code generalization tests
+# 2. Run all 62 automated unit, polyglot, guardrail, Sonatype IQ, Confluence, quarantine & E2E tests
 npm test
 
 # 3. Install globally once (choose your platform — ZERO files added to app repos)
@@ -49,26 +78,47 @@ node scripts/install-global.mjs --target vscode-copilot  # VS Code GitHub Copilo
 node scripts/install-global.mjs --target all             # OpenCode v2 + VS Code Copilot together
 ```
 
-Open any target repository in OpenCode v2 and invoke:
-- `/foss-run .` — Full Phase 1–5 end-to-end remediation on the current repo
-- `/foss-batch <ci-scan-report.csv>` — Multi-repo CI CSV portfolio intake & remediation
-- `/foss-gen-tests . <CVE-ID>` — Generate 6-dimension confidence test plan, native scaffold, and readiness score
-- `/foss-review-brief` — Run the independent read-only review agent to generate a 1-page Executive Review Brief
+### Common Commands (OpenCode / VS Code Copilot / Standalone Skill CLI)
+
+| Goal | OpenCode / Copilot Command | Standalone Skill CLI (`cli.mjs`) |
+| :--- | :--- | :--- |
+| Pre-flight restricted environment check | `/foss-preflight` | `cli.mjs preflight --target <repo>` |
+| Load `Agent.md` & Confluence SDLC context | `foss_audit` (`action: "sdlc-context"`) | `cli.mjs sdlc-context --target <repo>` |
+| Single-app full remediation (Phases 1–5) | `/foss-run .` | `cli.mjs triage` -> `impact` -> `gen-tests` -> `remediate` -> `verify` -> `review-report` |
+| Parallel multi-app portfolio run | `/foss-portfolio <inventory.csv>` | `cli.mjs portfolio-run --csv <inventory.csv> --out-dir <dir> --concurrency 4` |
+| Retry only failed app(s) after a partial run | `foss_sca` (`action: "portfolio-retry"`) | `cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir>` |
+| Run executive aggregation separately later | `foss_sca` (`action: "portfolio-aggregate"`) | `cli.mjs portfolio-aggregate --out-dir <dir>` |
+| Query a Sonatype IQ report directly | `foss_sca` (`action: "iq-query"`) | `cli.mjs iq-query --report <url-or-json> [--cve <CVE>]` |
+| Record Nexus Firewall baseline quarantine | `foss_state` (`action: "record-quarantine"`) | `cli.mjs record-quarantine --target <repo> --cve <CVE> --log <err>` |
+| Independent read-only 60-sec review brief | `/foss-review-brief` | Run `foss-review-summarizer` agent |
+
+---
+
+## Where to Find Your Reports
+
+| Audience / Scope | File Location | What It Contains |
+| :--- | :--- | :--- |
+| **Senior Leadership / CISO** | `<outDir>/EXECUTIVE_PORTFOLIO_SUMMARY.md` | Remaining open items by criticality (`CRITICAL`/`HIGH`/`MEDIUM`/`LOW`), multi-run burn-down trend + Mermaid chart, Shared Cross-App CVEs, Nexus quarantine blockers, and clickable links to every app report. |
+| **BI / InfoSec Exports** | `<outDir>/portfolio-report.csv`, `portfolio-metrics.json`, `portfolio-history.jsonl` | Machine-readable CVE ledger (with `sonatype_iq_report`), dashboard JSON, and append-only historical trend snapshots. |
+| **App Developers (Quick Wins + Scrutiny)** | `<repo>/.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md` | 60-second review report: **Section 1 Quick Wins** upfront, **Section 2 Scrutiny** later, SDLC/Confluence alignment, confidence guide, and links to every deep dive. |
+| **Architects / QA / AppSec Deep Dive** | `<repo>/.foss-remediator/evidence/<CVE-ID>/DEEP_DIVE.md` | Full blast radius, concrete code paths, Mermaid call graph, FMEA, Sonatype IQ intelligence, Nexus quarantine recovery plan, 6 testing principles, and `PASS/GAP` confidence dimensions. |
+| **Track-Specific Artifacts** | `<repo>/.foss-remediator/evidence/<CVE-ID>/` | `COVERAGE_IMPACT_AND_TEST_PROPOSAL.md` (Track D), `REMEDIATION_PLAN_PROPOSAL.md` (Track E), `TEST_GENERATION_PLAN.md`, `<CVE>.openvex.json` (Track A), `PR_DESCRIPTION.md`, `SUMMARY.md`, `bundle.json`. |
 
 ---
 
 ## Runnable Polyglot Examples Included
 
-| Example Application | Ecosystem | CI CSV Input | Live OpenCode v2 E2E Verified |
+| Example | Ecosystem | CI CSV Input | Highlights |
 | :--- | :--- | :--- | :--- |
-| [`examples/java-springboot-remittance/`](examples/java-springboot-remittance/) | Java 17 / Spring Boot 3.2 (Maven) | [`examples/sample-ci-scan-report.csv`](examples/sample-ci-scan-report.csv) | 5 Tracks A–E, 25/25 Maven tests, 2 files / 23 lines |
-| [`examples/react-remittance-portal/`](examples/react-remittance-portal/) | React 18 / Vite / Vitest (npm) | [`examples/sample-react-ci-scan-report.csv`](examples/sample-react-ci-scan-report.csv) | 5 Tracks A–E, 28/28 Vitest + Vite build, 2 source files |
-| [`examples/python-flask-remittance/`](examples/python-flask-remittance/) | Python 3 / Flask / pytest (pip) | [`examples/sample-python-ci-scan-report.csv`](examples/sample-python-ci-scan-report.csv) | 5 Tracks A–E, 39/40 pytest (1 Track E gate), 2 files / 11 lines |
+| [`examples/enterprise-portfolio-e2e/`](examples/enterprise-portfolio-e2e/README.md) | **6 Apps:** Java Spring Boot (×2) + React.js (×2) + Python Flask (×2) | [`enterprise-intake.csv`](examples/enterprise-portfolio-e2e/enterprise-intake.csv) | 24 findings (6 Shared + 12 Unique CVEs), Sonatype IQ, `Agent.md` + Confluence SDLC, partial failure retry, standalone aggregation & Nexus quarantine scenario |
+| [`examples/java-springboot-remittance/`](examples/java-springboot-remittance/) | Java 17 / Spring Boot 3.2 (Maven) | [`sample-ci-scan-report.csv`](examples/sample-ci-scan-report.csv) | Live OpenCode v2 E2E verified: 5 Tracks A–E, 33/33 Maven tests, 2 files / 28 lines |
+| [`examples/react-remittance-portal/`](examples/react-remittance-portal/) | React 18 / Vite / Vitest (npm) | [`sample-react-ci-scan-report.csv`](examples/sample-react-ci-scan-report.csv) | Live OpenCode v2 E2E verified: 5 Tracks A–E, 28/28 Vitest + Vite build |
+| [`examples/python-flask-remittance/`](examples/python-flask-remittance/) | Python 3 / Flask / pytest (pip) | [`sample-python-ci-scan-report.csv`](examples/sample-python-ci-scan-report.csv) | Live OpenCode v2 E2E verified: 5 Tracks A–E, 39/40 pytest (1 Track E gate) |
 
-Run the automated Java E2E demo or a parallel multi-app portfolio run locally anytime:
+Run the automated Java E2E demo locally anytime:
+
 ```bash
 npm run demo
-node harness/cli.mjs portfolio-run --csv examples/sample-enterprise-portfolio.csv --concurrency 3
 ```
 
 ---
@@ -91,16 +141,17 @@ foss-remediator/
 │   └── dotnet-nuget/                     # .NET/NuGet adapter
 ├── harness/
 │   ├── cli.mjs                           # Language-agnostic deterministic CLI
+│   ├── mcp-server.mjs & copilot-hook.mjs # Zero-dep stdio MCP server & VS Code Copilot Pre/Post hooks
 │   ├── data/                             # Air-gapped CVE, EOL, and vulnerable-symbol catalogs (+ FOSS_CATALOG_DIR overlays)
-│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, markdown-lint, env-preflight)
-│   └── tests/                            # 53 automated Node unit, polyglot & parallel portfolio tests
+│   ├── lib/                              # Core engine (generic-adapter, repo-map, sca-normalizer, test-generator, architectural-narrative, policy-engine, evidence-bundler, portfolio-orchestrator, sonatype-iq, sdlc-context, nexus-quarantine, markdown-lint, env-preflight)
+│   └── tests/                            # 62 automated Node unit, polyglot, guardrail & enterprise E2E tests
 ├── .opencode/                            # Source definitions for OpenCode v2 plugin, 6 agents, 10 commands, and skills
 ├── scripts/
 │   ├── build-packages.mjs                # Syncs single source of truth into packages/
-│   └── install-global.mjs                # Installs Skill + Global Plugin once (zero target-repo files)
-├── examples/                             # Runnable Java Spring Boot, React.js, and Python Flask examples
+│   └── install-global.mjs                # Installs globally once (zero files added to target repos)
+├── examples/                             # Standalone Java, React, Python apps + 6-app enterprise E2E case
 └── docs/
     ├── ARCHITECTURE.md                   # Background & full architecture design
-    ├── INSTALLATION.md                   # Step-by-step installation & zero-code customization guide
+    ├── INSTALLATION.md                   # Step-by-step installation & restricted-environment guide
     └── workflow/remediation-workflow.md  # Phase 0–6 operational workflow SOP
 ```

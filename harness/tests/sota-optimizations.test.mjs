@@ -20,7 +20,8 @@ import { queryNexusAvailableVersions } from '../lib/nexus-registry.mjs';
 import { runParallelPortfolio } from '../lib/portfolio-orchestrator.mjs';
 import { validateMarkdownFormat } from '../lib/markdown-lint.mjs';
 import { executeFossTool, filterToolsForRole, FOSS_TOOL_SCHEMAS } from '../lib/tool-dispatcher.mjs';
-import { PHASES, TRACKS, initSession, registerCve } from '../lib/state-machine.mjs';
+import { PHASES, TRACKS, initSession, loadState, registerCve } from '../lib/state-machine.mjs';
+import { evaluateSessionCompletion } from '../lib/policy-engine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
@@ -516,4 +517,226 @@ test('SOTA-7: acquireRepoAsync supports local bare Git mirror pool with worktree
   });
   assert.equal(localAcq.sourceMode, 'local-copy');
   assert.ok(fs.existsSync(path.join(localAcq.repoDir, 'README.md')));
+});
+
+test('SOTA-8: Mandatory best-effort build verification (NEVER static-only) records real build evidence and enforces STOP-003 when skipped', async () => {
+  const tmp = mkTmp('foss-sota-build-verify-');
+  const outDir = path.join(tmp, 'portfolio-out');
+  const workRoot = path.join(tmp, 'workspaces');
+
+  // App 1: Real runnable build & test via zero-code ecosystem.json (exits 0 -> BUILD_PASSED with real log evidence)
+  const passApp = path.join(tmp, 'pass-service');
+  fs.mkdirSync(path.join(passApp, '.foss-remediator'), { recursive: true });
+  fs.mkdirSync(path.join(passApp, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(passApp, '.foss-remediator', 'ecosystem.json'),
+    JSON.stringify({
+      id: 'custom-node-pass',
+      manifests: ['deps.txt'],
+      manifestParser: 'python-req',
+      extensions: ['.js'],
+      commands: {
+        test: 'node -e "console.log(123)"',
+        build: 'node -e "console.log(123)"'
+      }
+    }),
+    'utf8'
+  );
+  fs.writeFileSync(path.join(passApp, 'deps.txt'), 'requests==2.30.0\n', 'utf8');
+  fs.writeFileSync(path.join(passApp, 'src', 'client.js'), 'import requests from "requests";\nrequests.get("https://bank.local");\n', 'utf8');
+
+  // App 2: Real failing build (exits 1 -> BUILD_FAILED, prReady=false, report still guaranteed!)
+  const failApp = path.join(tmp, 'fail-service');
+  fs.mkdirSync(path.join(failApp, '.foss-remediator'), { recursive: true });
+  fs.mkdirSync(path.join(failApp, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(failApp, '.foss-remediator', 'ecosystem.json'),
+    JSON.stringify({
+      id: 'custom-node-fail',
+      manifests: ['deps.txt'],
+      manifestParser: 'python-req',
+      extensions: ['.js'],
+      commands: {
+        test: 'node -e "console.error(1); process.exit(1)"',
+        build: 'node -e "console.error(1); process.exit(1)"'
+      }
+    }),
+    'utf8'
+  );
+  fs.writeFileSync(path.join(failApp, 'deps.txt'), 'requests==2.30.0\n', 'utf8');
+  fs.writeFileSync(path.join(failApp, 'src', 'client.js'), 'import requests from "requests";\nrequests.get("https://bank.local");\n', 'utf8');
+
+  const csvPath = path.join(tmp, 'intake.csv');
+  fs.writeFileSync(
+    csvPath,
+    [
+      'app_name,github_url,cve_id,package,installed_version,severity',
+      'pass-service,https://github.internal/pass-service.git,CVE-2023-32681,requests,2.30.0,MEDIUM',
+      'fail-service,https://github.internal/fail-service.git,CVE-2023-32681,requests,2.30.0,MEDIUM'
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  // Run with DEFAULT verifyBuild (must default to true!)
+  const res = await runParallelPortfolio({
+    csvPath,
+    repoMap: {
+      'https://github.internal/pass-service.git': passApp,
+      'https://github.internal/fail-service.git': failApp
+    },
+    workRoot,
+    outDir,
+    offline: true,
+    runId: 'mandatory-build-e2e'
+  });
+
+  const pApp = res.metrics.apps.find((a) => a.appName === 'pass-service');
+  const fApp = res.metrics.apps.find((a) => a.appName === 'fail-service');
+
+  // Passing app: real build executed, exitCode 0, log evidence saved, STOP-003 clean
+  assert.equal(pApp.buildStatus, 'BUILD_PASSED');
+  assert.equal(pApp.buildVerified, true);
+  assert.equal(pApp.buildEvidence.exitCode, 0);
+  assert.ok(pApp.buildEvidence.logPath, 'Real build verification must record log file evidence');
+  assert.ok(fs.existsSync(path.join(pApp.repoDir, pApp.buildEvidence.logPath)));
+  const passState = loadState(pApp.repoDir);
+  assert.equal(passState.buildVerification.verified, true);
+  const passCompletion = evaluateSessionCompletion(pApp.repoDir);
+  assert.equal(passCompletion.buildVerified, true);
+  assert.ok(!passCompletion.issues.some((i) => i.ruleId === 'STOP-003'));
+
+  // Failing app: never stops midway, reports generated with Mandatory Build Verification Gate warning, prReady=false
+  assert.equal(fApp.buildStatus, 'BUILD_FAILED');
+  assert.equal(fApp.buildVerified, false);
+  assert.equal(fApp.cves[0].prReady, false, 'Unverified/failed build must NEVER mark remediated CVE as prReady');
+  const failReport = fs.readFileSync(fApp.reviewReportPath, 'utf8');
+  assert.match(failReport, /Mandatory Build Verification Gate/);
+  assert.doesNotMatch(failReport, /STATIC_VERIFIED_NO_BUILD/);
+
+  // Explicit unsafe skip (verifyBuild: false) must stamp BUILD_NOT_EXECUTED_UNVERIFIED and trigger STOP-003
+  const skipRes = await runParallelPortfolio({
+    csvPath,
+    repoMap: {
+      'https://github.internal/pass-service.git': passApp,
+      'https://github.internal/fail-service.git': failApp
+    },
+    workRoot: path.join(tmp, 'workspaces-skip'),
+    outDir: path.join(tmp, 'out-skip'),
+    verifyBuild: false,
+    offline: true,
+    runId: 'skip-build-check'
+  });
+  const skippedApp = skipRes.metrics.apps.find((a) => a.appName === 'pass-service');
+  assert.equal(skippedApp.buildStatus, 'BUILD_NOT_EXECUTED_UNVERIFIED');
+  assert.equal(skippedApp.buildVerified, false);
+  const skipCompletion = evaluateSessionCompletion(skippedApp.repoDir);
+  assert.ok(skipCompletion.issues.some((i) => i.ruleId === 'STOP-003'), 'STOP-003 must flag static-only runs without build evidence');
+});
+
+test('SOTA-9: Live parallel progress logs and periodic [ALIVE] liveness heartbeat stream to stderr and persist to portfolio-run.log', async () => {
+  const tmp = mkTmp('foss-sota-progress-');
+  const outDir = path.join(tmp, 'portfolio-out');
+  const workRoot = path.join(tmp, 'workspaces');
+
+  const slowAppA = path.join(tmp, 'slow-app-a');
+  const slowAppB = path.join(tmp, 'slow-app-b');
+  for (const dir of [slowAppA, slowAppB]) {
+    fs.mkdirSync(path.join(dir, '.foss-remediator'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'run-build.mjs'), 'setTimeout(() => console.log("ok"), 180);\n', 'utf8');
+    fs.writeFileSync(
+      path.join(dir, '.foss-remediator', 'ecosystem.json'),
+      JSON.stringify({
+        id: 'custom-slow-node',
+        manifests: ['deps.txt'],
+        manifestParser: 'python-req',
+        extensions: ['.js'],
+        commands: {
+          test: 'node run-build.mjs',
+          build: 'node run-build.mjs'
+        }
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(dir, 'deps.txt'), 'requests==2.30.0\n', 'utf8');
+  }
+
+  const csvPath = path.join(tmp, 'intake.csv');
+  fs.writeFileSync(
+    csvPath,
+    [
+      'app_name,github_url,cve_id,package,installed_version,severity',
+      'slow-app-a,https://github.internal/slow-app-a.git,CVE-2023-32681,requests,2.30.0,MEDIUM',
+      'slow-app-b,https://github.internal/slow-app-b.git,CVE-2023-32681,requests,2.30.0,MEDIUM'
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  let streamed = '';
+  const fakeStderr = { write(chunk) { streamed += String(chunk); } };
+  const receivedEvents = [];
+
+  const res = await runParallelPortfolio({
+    csvPath,
+    repoMap: {
+      'https://github.internal/slow-app-a.git': slowAppA,
+      'https://github.internal/slow-app-b.git': slowAppB
+    },
+    workRoot,
+    outDir,
+    offline: true,
+    showProgress: true,
+    heartbeatIntervalMs: 70,
+    progressStream: fakeStderr,
+    onProgress: (ev) => receivedEvents.push(ev),
+    runId: 'progress-heartbeat-e2e'
+  });
+
+  // Verify live progress lines + [ALIVE] heartbeat streamed cleanly
+  assert.match(streamed, /\[FOSS-PORTFOLIO\] START/);
+  assert.match(streamed, /START slow-app-a/);
+  assert.match(streamed, /BASELINE_BUILD/);
+  assert.match(streamed, /POST_REMEDIATION_BUILD/);
+  assert.match(streamed, /BUILD_RESULT/);
+  assert.match(streamed, /\[ALIVE\]/, 'Periodic [ALIVE] heartbeat must prove the parallel run is alive during long builds');
+  assert.match(streamed, /\[FOSS-PORTFOLIO\] COMPLETE/);
+
+  assert.ok(receivedEvents.some((e) => e.type === 'HEARTBEAT' && e.activeCount >= 1));
+  assert.ok(res.runLogPath && fs.existsSync(res.runLogPath), 'Persistent portfolio-run.log must be written');
+  const logText = fs.readFileSync(res.runLogPath, 'utf8');
+  assert.match(logText, /\[ALIVE\]/);
+  assert.match(logText, /BUILD_PASSED/);
+
+  // Also verify CLI keeps stdout pure JSON while streaming live progress to stderr!
+  const repoMapPath = path.join(tmp, 'repo-map.json');
+  fs.writeFileSync(
+    repoMapPath,
+    JSON.stringify({
+      'https://github.internal/slow-app-a.git': slowAppA,
+      'https://github.internal/slow-app-b.git': slowAppB
+    }),
+    'utf8'
+  );
+  const cliOut = spawnSync(
+    process.execPath,
+    [
+      path.join(ROOT, 'harness', 'cli.mjs'),
+      'portfolio-run',
+      '--csv',
+      csvPath,
+      '--repo-map',
+      repoMapPath,
+      '--out-dir',
+      path.join(tmp, 'cli-out'),
+      '--offline',
+      '--heartbeat-ms',
+      '80'
+    ],
+    { encoding: 'utf8', timeout: 20000 }
+  );
+  assert.equal(cliOut.status, 0, cliOut.stderr);
+  const parsedStdout = JSON.parse(cliOut.stdout);
+  assert.equal(parsedStdout.summary.buildVerifiedApps, 2);
+  assert.match(cliOut.stderr, /\[FOSS-PORTFOLIO\] START/);
+  assert.match(cliOut.stderr, /\[ALIVE\]/);
+  assert.match(cliOut.stderr, /\[FOSS-PORTFOLIO\] COMPLETE/);
 });

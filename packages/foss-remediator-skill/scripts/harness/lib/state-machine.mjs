@@ -263,6 +263,56 @@ export function recordBaselineQuarantine(
   return loadState(targetDir);
 }
 
+/**
+ * Persists concrete native build & test verification evidence in `.foss-remediator/state.json`
+ * and appends a tamper-evident audit log record.
+ * Enforces the architecture principle: NEVER rely on static verification alone — every application
+ * must attempt a real build with best-effort and record concrete pass/fail evidence.
+ */
+export function recordBuildVerification(
+  targetDir,
+  {
+    verified = false,
+    attempted = true,
+    status = 'BUILD_NOT_EXECUTED_UNVERIFIED',
+    command = null,
+    exitCode = null,
+    durationMs = 0,
+    baselinePassed = null,
+    logPath = null,
+    buildLogPath = null,
+    excerpt = ''
+  } = {}
+) {
+  const state = loadState(targetDir);
+  if (!state) return null;
+  const record = {
+    verified: Boolean(verified),
+    attempted: Boolean(attempted),
+    status,
+    command: command || null,
+    exitCode: exitCode ?? null,
+    durationMs: Number(durationMs) || 0,
+    baselinePassed: baselinePassed ?? null,
+    logPath: logPath || null,
+    buildLogPath: buildLogPath || null,
+    excerpt: String(excerpt || '').slice(0, 400),
+    recordedAt: new Date().toISOString()
+  };
+  state.buildVerification = record;
+  saveState(targetDir, state);
+  appendAuditLog(targetDir, {
+    event: 'BUILD_VERIFICATION_RECORDED',
+    verified: record.verified,
+    attempted: record.attempted,
+    status: record.status,
+    exitCode: record.exitCode,
+    durationMs: record.durationMs,
+    logPath: record.logPath
+  });
+  return record;
+}
+
 export function appendAuditLog(targetDir, entry) {
   const dir = getStateDir(targetDir);
   fs.mkdirSync(dir, { recursive: true });

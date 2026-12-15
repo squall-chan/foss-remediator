@@ -400,7 +400,7 @@ export default Plugin.define({
               allowLiveAdvisory: Boolean(input.allowLiveAdvisory),
               nexusUrl: input.nexusUrl || null,
               nexusVersionMap,
-              verifyBuild: Boolean(input.verifyBuild),
+              verifyBuild: input.verifyBuild !== false,
               useWorktree: Boolean(input.useWorktree),
               enforceCooldown: Boolean(input.enforceCooldown),
               enableNativeReachability: Boolean(input.enableNativeReachability),
@@ -408,14 +408,16 @@ export default Plugin.define({
               runtimeTrace,
               workRoot: input.workRoot ? path.resolve(workspaceDir, input.workRoot) : undefined,
               outDir: path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio"),
-              concurrency: Number(input.concurrency || 4),
+              concurrency: input.concurrency && input.concurrency !== "auto" ? Number(input.concurrency) : "auto",
+              baseBranch: input.baseBranch || "main",
+              showProgress: input.showProgress !== false,
               minEolMonths: Number(input.minEolMonths ?? 3),
               runId: input.runId || null,
               applyQuickWins: input.applyQuickWins !== false,
               skipAggregate: Boolean(input.skipAggregate)
             });
             if (!res.aggregated) {
-              return { content: compactJson({ runId: res.runId, aggregated: false, appResultsDir: res.appResultsDir, warnings: res.warnings }) };
+              return { content: compactJson({ runId: res.runId, aggregated: false, appResultsDir: res.appResultsDir, runLogPath: res.runLogPath || null, warnings: res.warnings }) };
             }
             return {
               content: compactJson(
@@ -424,6 +426,7 @@ export default Plugin.define({
                   aggregated: true,
                   warnings: res.warnings,
                   appResultsDir: res.appResultsDir,
+                  runLogPath: res.runLogPath || null,
                   summary: {
                     totalApps: res.metrics.totalApps,
                     succeededApps: res.metrics.succeededApps,

@@ -245,6 +245,7 @@ export function writeHumanReviewReport(
     testVerificationSummary = null,
     buildStatus = null,
     buildDetail = null,
+    buildEvidence = null,
     bomSummary = null,
     iqSummary = null
   } = {}
@@ -617,7 +618,13 @@ export function writeHumanReviewReport(
     `- **Guardrails & Audit:** **${auditLines.length}** recorded events, **${blockedEvents.length}** guardrail block(s) enforced, **${(state.sealedBaselineFiles || []).length}** sealed baseline test file(s)`,
     ...(buildStatus
       ? [
-          `- **Build Status:** **${buildStatus}**${buildDetail ? ` — ${String(buildDetail).replace(/\r?\n/g, ' ').slice(0, 260)}` : ''}`
+          `- **Build Status:** **${buildStatus}**${buildEvidence ? ` (Build Verified: **${buildEvidence.verified ? 'YES' : 'NO'}**${buildEvidence.exitCode != null ? ` · exit=${buildEvidence.exitCode}` : ''}${buildEvidence.durationMs ? ` · ${buildEvidence.durationMs}ms` : ''}${buildEvidence.logPath ? ` · log=\`${buildEvidence.logPath}\`` : ''})` : ''}${buildDetail ? ` — ${String(buildDetail).replace(/\r?\n/g, ' ').slice(0, 260)}` : ''}`
+        ]
+      : []),
+    ...(buildEvidence && !buildEvidence.verified
+      ? [
+          '',
+          `> **Mandatory Build Verification Gate:** Real native build verification did NOT pass (\`${buildEvidence.status}\`). Static verification alone is **NEVER** sufficient for merge approval — resolve the build/quarantine issue and confirm exit code \`0\` with test evidence before merging.`
         ]
       : []),
     ...(testVerificationSummary ? [`- **Build & Test Verification:** ${testVerificationSummary}`] : []),

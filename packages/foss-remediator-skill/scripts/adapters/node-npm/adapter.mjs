@@ -229,24 +229,39 @@ export async function remediate(repoDir, plan) {
 
 export async function verify(repoDir, { verifyExploits = true } = {}) {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
-  if (!pkg.scripts?.test) {
-    return { compiled: true, testsPassed: true, exploitBlocked: true, blueprint: true };
-  }
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
-  const testRun = await runNpm(repoDir, ['test', '--', '--run'], { phase: 'verify-test', env });
+  if (!pkg.scripts?.test && !pkg.scripts?.build) {
+    return {
+      compiled: false,
+      testsPassed: false,
+      exploitBlocked: false,
+      exitCode: 1,
+      digest: 'No npm test or build script defined in package.json — static verification alone is NOT allowed.'
+    };
+  }
+  let testRun = null;
+  if (pkg.scripts?.test) {
+    testRun = await runNpm(repoDir, ['test', '--', '--run'], { phase: 'verify-test', env });
+  }
   let buildOk = true;
   let buildLog = null;
+  let buildDigest = null;
+  let buildExit = 0;
   if (pkg.scripts?.build) {
     const buildRun = await runNpm(repoDir, ['run', 'build'], { phase: 'verify-build', env });
     buildOk = buildRun.exitCode === 0;
     buildLog = buildRun.digest.logPath;
+    buildDigest = buildRun.digest.compact;
+    buildExit = buildRun.exitCode;
   }
+  const testsPassed = testRun ? testRun.exitCode === 0 : buildOk;
   return {
     compiled: buildOk,
-    testsPassed: testRun.exitCode === 0,
-    exploitBlocked: testRun.exitCode === 0 && verifyExploits,
-    logPath: testRun.digest.logPath,
+    testsPassed,
+    exploitBlocked: testsPassed && buildOk && verifyExploits,
+    exitCode: testRun && testRun.exitCode !== 0 ? testRun.exitCode : buildExit,
+    logPath: testRun?.digest?.logPath || buildLog,
     buildLogPath: buildLog,
-    digest: testRun.digest.compact
+    digest: testRun?.digest?.compact || buildDigest || ''
   };
 }

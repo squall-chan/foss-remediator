@@ -20,6 +20,14 @@ export function slugifyRepoUrl(repoUrl) {
 function copyDirRecursive(src, dst) {
   fs.mkdirSync(dst, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (entry.name === '.foss-remediator') {
+      const ecoSrc = path.join(src, '.foss-remediator', 'ecosystem.json');
+      if (fs.existsSync(ecoSrc)) {
+        fs.mkdirSync(path.join(dst, '.foss-remediator'), { recursive: true });
+        fs.copyFileSync(ecoSrc, path.join(dst, '.foss-remediator', 'ecosystem.json'));
+      }
+      continue;
+    }
     if (IGNORE_COPY_NAMES.has(entry.name)) {
       continue;
     }
@@ -38,6 +46,14 @@ async function copyDirRecursiveAsync(src, dst) {
   const entries = await fsp.readdir(src, { withFileTypes: true });
   await Promise.all(
     entries.map(async (entry) => {
+      if (entry.name === '.foss-remediator') {
+        const ecoSrc = path.join(src, '.foss-remediator', 'ecosystem.json');
+        if (fs.existsSync(ecoSrc)) {
+          await fsp.mkdir(path.join(dst, '.foss-remediator'), { recursive: true });
+          await fsp.copyFile(ecoSrc, path.join(dst, '.foss-remediator', 'ecosystem.json'));
+        }
+        return;
+      }
       if (IGNORE_COPY_NAMES.has(entry.name)) return;
       const srcPath = path.join(src, entry.name);
       const dstPath = path.join(dst, entry.name);

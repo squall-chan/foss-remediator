@@ -211,15 +211,38 @@ export async function remediate(repoDir, plan) {
 
 export async function verify(repoDir, { verifyExploits = true } = {}) {
   const testsDir = path.join(repoDir, 'tests');
-  if (!fs.existsSync(testsDir)) {
-    return { compiled: true, testsPassed: true, exploitBlocked: true, blueprint: true };
-  }
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
+  if (!fs.existsSync(testsDir)) {
+    // Best-effort compile check when no tests/ directory exists (NEVER fake a pass without executing Python!)
+    const py = resolvePythonExecutable(repoDir);
+    const compileRes = await spawnAsync(py, ['-m', 'compileall', '-q', '.'], {
+      cwd: repoDir,
+      env: { ...process.env, ...env },
+      maxBuffer: 15 * 1024 * 1024
+    });
+    const digest = compactToolOutput({
+      logDir: path.join(getStateDir(repoDir), 'logs'),
+      phase: 'verify-compileall',
+      stdout: compileRes.stdout || '',
+      stderr: compileRes.stderr || '',
+      exitCode: compileRes.status ?? 1
+    });
+    const ok = (compileRes.status ?? 1) === 0;
+    return {
+      compiled: ok,
+      testsPassed: ok,
+      exploitBlocked: false,
+      exitCode: compileRes.status ?? 1,
+      logPath: digest.logPath,
+      digest: digest.compact
+    };
+  }
   const run = await runPytest(repoDir, ['-q'], { phase: 'verify', env });
   return {
     compiled: run.exitCode === 0,
     testsPassed: run.exitCode === 0,
     exploitBlocked: run.exitCode === 0 && verifyExploits,
+    exitCode: run.exitCode,
     logPath: run.digest.logPath,
     digest: run.digest.compact
   };

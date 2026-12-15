@@ -257,7 +257,7 @@ Usage:
     const plan = buildPortfolioExecutionPlan(entries, {
       repoMap,
       maxConcurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
-      verifyBuild: Boolean(opts['verify-build'])
+      verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build'])
     });
     printJson({ warnings, ...plan });
     return;
@@ -289,16 +289,21 @@ Usage:
       enableNativeReachability: Boolean(opts['native-reachability']),
       preferMinorOverVex: Boolean(opts['prefer-minor-over-vex']),
       runtimeTrace,
-      verifyBuild: Boolean(opts['verify-build']),
+      verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
       useWorktree: Boolean(opts['use-worktree']),
       mirrorDir: opts['mirror-dir'] ? path.resolve(opts['mirror-dir']) : process.env.FOSS_GIT_MIRROR_DIR || null,
       diskCacheDir: opts['disk-cache-dir'] ? path.resolve(opts['disk-cache-dir']) : process.env.FOSS_DISK_CACHE_DIR || null,
       enableCasCache: Boolean(opts['cas-cache']) || process.env.FOSS_ENABLE_CAS_CACHE === 'true',
       speculativePrefetch: !opts['no-speculative-prefetch'],
+      showProgress: !opts.quiet,
+      heartbeatIntervalMs: opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
       outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : path.resolve('.foss-remediator/portfolio'),
       concurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
       baseBranch: opts['base-branch'] || 'main',
+      verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
+      showProgress: !opts.quiet,
+      heartbeatIntervalMs: opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
       minEolMonths: Number(opts['min-eol-months'] || 3),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
@@ -333,6 +338,9 @@ Usage:
         totalApps: res.metrics.totalApps,
         succeededApps: res.metrics.succeededApps,
         failedApps: res.metrics.failedApps,
+        buildVerifiedApps: (res.metrics.apps || []).filter(
+          (a) => a.buildVerified === true || a.buildStatus === 'BUILD_PASSED' || a.buildStatus === 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK'
+        ).length,
         concurrency: res.metrics.concurrency,
         schedulingStrategy: res.executionPlan?.strategy || 'PARALLEL_SINGLE_WAVE',
         schedulingMode: res.executionPlan?.schedulingMode || 'EVENT_DRIVEN_DAG',
@@ -352,6 +360,7 @@ Usage:
         clearanceRatePct: res.metrics.clearanceRatePct,
         remainingByCriticality: res.metrics.remainingByCriticality
       },
+      runLogPath: res.runLogPath || null,
       outputs: res.outputs
     });
     return;
@@ -376,6 +385,9 @@ Usage:
       confluenceMap,
       concurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
       baseBranch: opts['base-branch'] || 'main',
+      verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
+      showProgress: !opts.quiet,
+      heartbeatIntervalMs: opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
       minEolMonths: Number(opts['min-eol-months'] || 3),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
@@ -426,6 +438,7 @@ Usage:
       clearedTotal: res.metrics.clearedTotal,
       remainingTotal: res.metrics.remainingTotal,
       remainingByCriticality: res.metrics.remainingByCriticality,
+      runLogPath: res.runLogPath || null,
       outputs: res.outputs
     });
     return;

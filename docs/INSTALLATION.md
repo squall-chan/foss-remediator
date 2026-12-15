@@ -117,7 +117,7 @@ git clone <your-internal-git-url>/foss-remediator.git
 cd foss-remediator
 npm run build:packages
 ```
-*(Optional: run `npm test` to verify all 105 automated unit, polyglot, reachability, Parent BOM, event-driven DAG, CPU/RAM headroom, SOTA speed/token optimization, multi-Nexus, and IQ sandbox failover tests pass locally.)*
+*(Optional: run `npm test` to verify all 107 automated unit, polyglot, reachability, Parent BOM, event-driven DAG, CPU/RAM headroom, mandatory build verification, live progress/heartbeat, SOTA speed/token optimization, multi-Nexus, and IQ sandbox failover tests pass locally.)*
 
 ### Step 2 — Install Globally (Zero Target-Repo Pollution)
 ```bash

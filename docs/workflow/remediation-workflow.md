@@ -44,6 +44,7 @@ Whether you run a single repository or a 50-application enterprise portfolio, re
 ├── EXECUTIVE_PORTFOLIO_SUMMARY.md          # Start here for leadership: criticality counts, trend chart, Adaptive DAG waves, Corporate Parent rollup, shared CVEs
 ├── PORTFOLIO_SUMMARY.md                    # Flat table of all CVEs across all apps
 ├── execution-plan.json                     # Event-driven DAG schedule, critical-path priorities, headroom & CAS telemetry
+├── portfolio-run.log                       # Live timestamped progress log & [ALIVE] liveness heartbeats across all parallel workers
 ├── playbooks/                              # Shared-CVE migration recipes (.json + .md) & zero-token AST codemod hints reused across apps
 ├── cas-cache/                              # Content-addressable app result cache (--cas-cache) for <5ms unchanged-repo skips
 ├── tickets-export.json & tickets-export.csv # Ready-to-import Jira/ServiceNow tickets (including deduplicated PLATFORM_PARENT_BOM_ESCALATION)
@@ -124,15 +125,15 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
   - **In OpenCode / VS Code Copilot:** `/foss-portfolio path/to/enterprise-inventory.csv`
   - **Standalone Skill CLI:**
     ```bash
-    # Checks out & builds from `main` by default, maximizes concurrency from CPU/memory headroom (`--concurrency auto`),
-    # uses the zero-barrier Event-Driven DAG scheduler with speculative pre-acquisition, single-flight batch intel,
-    # optional bare Git mirror pool (`--mirror-dir`), TTL disk cache (`--disk-cache-dir`), and CAS unchanged-app skipping (`--cas-cache`)
+    # Checks out & builds from `main` by default, enforces mandatory best-effort real build verification (NEVER static-only),
+    # streams live progress + 5s [ALIVE] heartbeats to stderr (and <outDir>/portfolio-run.log) while keeping stdout pure JSON,
+    # maximizes concurrency from CPU/memory headroom (`--concurrency auto`), and uses zero-barrier Event-Driven DAG + caching
     node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-run \
       --csv path/to/enterprise-inventory.csv \
       --out-dir .foss-remediator/portfolio \
-      [--base-branch main] [--concurrency auto] \
+      [--base-branch main] [--concurrency auto] [--heartbeat-ms 5000] \
       [--cas-cache] [--mirror-dir ~/.foss-mirrors] [--disk-cache-dir ~/.foss-cache] \
-      [--nexus-urls https://nexus-hk.internal,https://nexus-sg.internal] [--runtime-trace jvm-classload.log] [--verify-build] [--use-worktree]
+      [--nexus-urls https://nexus-hk.internal,https://nexus-sg.internal] [--runtime-trace jvm-classload.log] [--use-worktree]
     ```
 - **Option 2 — Decoupled Execution, Failure Retry & Separate Aggregation:**
   ```bash

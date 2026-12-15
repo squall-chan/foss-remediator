@@ -363,7 +363,15 @@ export function createGenericAdapter(ecosystemId, profile) {
 
     async characterize(repoDir) {
       const cmd = profile.commands?.test;
-      if (!cmd) return { passed: true, declarative: true, message: 'No test command configured in ecosystem profile.' };
+      if (!cmd) {
+        return {
+          passed: false,
+          exitCode: 1,
+          declarative: true,
+          noBuildCommand: true,
+          message: 'No test command configured in ecosystem profile — static verification alone is not allowed.'
+        };
+      }
       const res = await runShellCommand(repoDir, cmd, { phase: 'characterize' });
       return { passed: res.exitCode === 0, exitCode: res.exitCode, logPath: res.digest.logPath, digest: res.digest.compact };
     },
@@ -417,13 +425,24 @@ export function createGenericAdapter(ecosystemId, profile) {
 
     async verify(repoDir, { verifyExploits = true } = {}) {
       const cmd = profile.commands?.build || profile.commands?.test;
-      if (!cmd) return { compiled: true, testsPassed: true, exploitBlocked: true, declarative: true };
+      if (!cmd) {
+        return {
+          compiled: false,
+          testsPassed: false,
+          exploitBlocked: false,
+          exitCode: 1,
+          declarative: true,
+          noBuildCommand: true,
+          digest: 'No build/test command configured in ecosystem profile — static verification alone is NOT allowed.'
+        };
+      }
       const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
       const res = await runShellCommand(repoDir, cmd, { phase: 'verify', env });
       return {
         compiled: res.exitCode === 0,
         testsPassed: res.exitCode === 0,
         exploitBlocked: res.exitCode === 0 && verifyExploits,
+        exitCode: res.exitCode,
         logPath: res.digest.logPath,
         digest: res.digest.compact
       };

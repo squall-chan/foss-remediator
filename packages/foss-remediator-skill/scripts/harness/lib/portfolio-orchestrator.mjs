@@ -48,9 +48,11 @@ import {
   initSession,
   loadState,
   recordBaselineQuarantine,
+  recordBuildVerification,
   registerCve,
   transitionPhase
 } from './state-machine.mjs';
+import { createPortfolioProgressTracker } from './progress-logger.mjs';
 import { evaluateTestConfidence, generateTestPlan, scaffoldTestCases } from './test-generator.mjs';
 
 export const CRITICALITY_ORDER = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN'];
@@ -138,7 +140,7 @@ export async function defaultAppWorker({
   preferMinorOverVex = false,
   runtimeTrace = null,
   externalReachabilityByCve = {},
-  verifyBuild = false,
+  verifyBuild = true,
   baselineProbe = null,
   postBuildProbe = null,
   upstreamOutcomes = {},
@@ -150,24 +152,36 @@ export async function defaultAppWorker({
   nexusCacheDir = null,
   playbookDir = null,
   iqUnreachableOrigins = null,
-  iqTimeoutMs = undefined
+  iqTimeoutMs = undefined,
+  progress = null
 }) {
   const startedAt = Date.now();
+  progress?.appStage({ appName, stage: 'INDEX_MAP', detail: 'Detecting adapter & indexing repo-map' });
   const det = await detectAdapter(repoDir);
   const repoMap = buildRepoMap(repoDir, { ecosystem: det.ecosystem, profile: det.profile });
   const scanContext = createRepoScanContext(repoDir, repoMap);
   const inv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
 
-  // When --verify-build is enabled and no custom probes are supplied, wire real adapter characterize/verify fault-tolerantly
+  // Principle: NEVER rely on static verification alone — default verifyBuild=true attempts real native build & tests
   const effectiveBaselineProbe =
     baselineProbe ||
     (verifyBuild
       ? async () => {
+          const t0 = Date.now();
           try {
             const c = await det.adapter.characterize(repoDir);
-            return { passed: Boolean(c?.passed), output: c?.digest?.compact || c?.message || '' };
+            return {
+              passed: Boolean(c?.passed),
+              exitCode: c?.exitCode ?? (c?.passed ? 0 : 1),
+              durationMs: Date.now() - t0,
+              logPath: c?.logPath || c?.digest?.logPath || null,
+              output:
+                typeof c?.digest === 'string'
+                  ? c.digest
+                  : c?.digest?.compact || c?.message || ''
+            };
           } catch (err) {
-            return { passed: false, error: err.message, output: '' };
+            return { passed: false, exitCode: 1, durationMs: Date.now() - t0, error: err.message, output: '' };
           }
         }
       : null);
@@ -176,14 +190,25 @@ export async function defaultAppWorker({
     postBuildProbe ||
     (verifyBuild
       ? async () => {
+          const t0 = Date.now();
           try {
             const v = await det.adapter.verify(repoDir, { verifyExploits: true });
+            const passed = Boolean(v?.compiled !== false && v?.testsPassed);
             return {
-              passed: Boolean(v?.compiled !== false && v?.testsPassed),
-              output: v?.digest?.compact || (v?.testsPassed ? 'Build & tests passed' : 'Verification tests failed')
+              passed,
+              compiled: v?.compiled !== false,
+              testsPassed: Boolean(v?.testsPassed),
+              exitCode: v?.exitCode ?? (passed ? 0 : 1),
+              durationMs: Date.now() - t0,
+              logPath: v?.logPath || v?.digest?.logPath || null,
+              buildLogPath: v?.buildLogPath || null,
+              output:
+                typeof v?.digest === 'string'
+                  ? v.digest
+                  : v?.digest?.compact || (passed ? 'Native build & regression tests passed' : 'Native build/verification tests failed')
             };
           } catch (err) {
-            return { passed: false, error: err.message, output: '' };
+            return { passed: false, exitCode: 1, durationMs: Date.now() - t0, error: err.message, output: '' };
           }
         }
       : null);
@@ -202,15 +227,20 @@ export async function defaultAppWorker({
     ...(confluenceFetchImpl ? { fetchImpl: confluenceFetchImpl, fetchConfluence: true } : {})
   });
 
-  // Optional baseline build probe (detects internal Nexus Firewall 403 / Quarantine or baseline build failure)
+  // Mandatory best-effort baseline build probe (detects internal Nexus Firewall 403 / Quarantine or baseline build failure)
   let detectedQuarantine = null;
   let baselineBuildFailed = false;
+  let baselineBuildPassed = null;
   let baselineBuildDetail = null;
+  let baselineLogPath = null;
   if (typeof effectiveBaselineProbe === 'function') {
+    progress?.appStage({ appName, stage: 'BASELINE_BUILD', detail: `${det.ecosystem} baseline check` });
     try {
       const probeRes = await effectiveBaselineProbe({ repoUrl, appName, repoDir, ecosystem: det.ecosystem });
+      baselineLogPath = probeRes?.logPath || null;
       if (probeRes && !probeRes.passed) {
         baselineBuildFailed = true;
+        baselineBuildPassed = false;
         baselineBuildDetail = String(probeRes.error || probeRes.output || 'Baseline build failed').slice(0, 300);
         const q = detectNexusQuarantine({
           output: probeRes.output || '',
@@ -220,12 +250,17 @@ export async function defaultAppWorker({
         if (q.quarantined) {
           detectedQuarantine = q;
         }
+      } else if (probeRes?.passed) {
+        baselineBuildPassed = true;
       }
     } catch (err) {
       baselineBuildFailed = true;
+      baselineBuildPassed = false;
       baselineBuildDetail = err.message;
     }
   }
+
+  progress?.appStage({ appName, stage: 'INTEL_TRIAGE', detail: `${rows.length} CVE(s)` });
 
   const existingTestFiles = (repoMap.files || [])
     .filter((f) => f.role === 'TEST')
@@ -1169,10 +1204,20 @@ export async function defaultAppWorker({
     });
   }
 
-  // Post-remediation build verification probe (optional — NEVER blocks report generation!)
-  let buildStatus = 'STATIC_VERIFIED_NO_BUILD';
-  let buildDetail = 'Manifest & SCA verified offline; run native build/test in target CI or with --verify-build.';
+  // Mandatory best-effort post-remediation build & test verification (NEVER just static verification — NEVER blocks report generation!)
+  let buildStatus = 'BUILD_NOT_EXECUTED_UNVERIFIED';
+  let buildDetail = 'Build verification was explicitly skipped (verifyBuild=false); static checks alone are NEVER sufficient for merge approval.';
+  let buildVerified = false;
+  let buildAttempted = false;
+  let buildExitCode = null;
+  let buildDurationMs = 0;
+  let buildLogPath = baselineLogPath;
+  let postCompileLogPath = null;
+
   if (typeof effectivePostBuildProbe === 'function') {
+    buildAttempted = true;
+    progress?.appStage({ appName, stage: 'POST_REMEDIATION_BUILD', detail: `${det.ecosystem} native build & tests` });
+    const postStart = Date.now();
     try {
       const postRes = await effectivePostBuildProbe({
         repoUrl,
@@ -1181,12 +1226,19 @@ export async function defaultAppWorker({
         ecosystem: det.ecosystem,
         cves: cveRecords
       });
+      buildDurationMs = postRes?.durationMs ?? Date.now() - postStart;
+      buildExitCode = postRes?.exitCode ?? (postRes?.passed ? 0 : 1);
+      buildLogPath = postRes?.logPath || buildLogPath;
+      postCompileLogPath = postRes?.buildLogPath || null;
+
       if (postRes?.passed) {
+        buildVerified = true;
         buildStatus = detectedQuarantine?.quarantined
           ? 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK'
           : 'BUILD_PASSED';
-        buildDetail = String(postRes.output || 'Build and regression tests passed.').slice(0, 300);
+        buildDetail = String(postRes.output || 'Native build and regression tests passed.').slice(0, 300);
       } else {
+        buildVerified = false;
         const postQ = detectNexusQuarantine({
           output: postRes?.output || '',
           errorMessage: postRes?.error || '',
@@ -1196,19 +1248,55 @@ export async function defaultAppWorker({
         buildDetail = String(postRes?.error || postRes?.output || 'Build failed after best-effort Quick Wins.').slice(0, 300);
       }
     } catch (err) {
+      buildDurationMs = Date.now() - postStart;
+      buildExitCode = 1;
+      buildVerified = false;
       buildStatus = 'BUILD_FAILED';
       buildDetail = err.message;
     }
+    progress?.appStage({
+      appName,
+      stage: 'BUILD_RESULT',
+      detail: `${buildStatus} (exit=${buildExitCode ?? '?'}, ${buildDurationMs}ms)`
+    });
   } else if (detectedQuarantine?.quarantined) {
+    buildAttempted = true;
     const stillQuarantined = cveRecords.some((c) => c.baselineQuarantined && !c.cleared);
     buildStatus = stillQuarantined ? 'BUILD_BLOCKED_QUARANTINE' : 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK';
+    buildVerified = !stillQuarantined;
     buildDetail = stillQuarantined
       ? `Baseline quarantined by ${detectedQuarantine.vendor}; Quick Wins unblocked, remaining Track D/E item(s) still need Nexus unblock or waiver.`
       : `Baseline quarantined by ${detectedQuarantine.vendor}; unblocked via Quick Wins under GR-002 sealed tests.`;
   } else if (baselineBuildFailed) {
+    buildAttempted = true;
+    buildVerified = false;
     buildStatus = 'BUILD_FAILED';
     buildDetail = baselineBuildDetail || 'Baseline build failed; best-effort fixes, impact analysis, and test proposals still generated.';
   }
+
+  // Enforce principle: non-OpenVEX remediations are NOT prReady unless native build verification succeeded
+  if (!buildVerified) {
+    for (const rec of cveRecords) {
+      if (rec.track !== TRACKS.OPENVEX_NOT_AFFECTED) {
+        rec.prReady = false;
+      }
+    }
+  }
+
+  const buildEvidence = {
+    verified: buildVerified,
+    attempted: buildAttempted,
+    status: buildStatus,
+    exitCode: buildExitCode,
+    durationMs: buildDurationMs,
+    baselinePassed: baselineBuildPassed,
+    logPath: buildLogPath ? toRelPosix(repoDir, buildLogPath) : null,
+    buildLogPath: postCompileLogPath ? toRelPosix(repoDir, postCompileLogPath) : null,
+    excerpt: buildDetail
+  };
+  recordBuildVerification(repoDir, buildEvidence);
+
+  progress?.appStage({ appName, stage: 'WRITE_REPORTS', detail: 'Generating HUMAN_REVIEW_REPORT.md & DEEP_DIVE.md' });
 
   const bomSummary = inv.bomGraph
     ? {
@@ -1231,11 +1319,12 @@ export async function defaultAppWorker({
   const review = writeHumanReviewReport(repoDir, {
     buildStatus,
     buildDetail,
+    buildEvidence,
     bomSummary,
     iqSummary: iqEnriched.iqSummary,
     testVerificationSummary: applyQuickWins
-      ? `Best-effort non-stop mode (${buildStatus}): Quick Wins applied using reliable source + Nexus comparison; Track D major & Track E no-fix deep-dived with complementary test scaffolds.`
-      : `Portfolio triage mode (${buildStatus}).`
+      ? `Best-effort non-stop mode (${buildStatus}, buildVerified=${buildVerified}): Quick Wins applied using reliable source + Nexus comparison; Track D major & Track E no-fix deep-dived with complementary mock-isolated test scaffolds.`
+      : `Portfolio triage mode (${buildStatus}, buildVerified=${buildVerified}).`
   });
 
   return {
@@ -1247,7 +1336,9 @@ export async function defaultAppWorker({
     waveIndex,
     status: 'COMPLETED',
     buildStatus,
+    buildVerified,
     buildDetail,
+    buildEvidence,
     durationMs: Date.now() - startedAt,
     reviewReportPath: review.reportPath,
     deepDivePaths: review.deepDivePaths,
@@ -1700,7 +1791,7 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
     const buildBadge = app.buildStatus
       ? `\`${app.buildStatus}\``
       : app.status === 'COMPLETED'
-        ? '`STATIC_VERIFIED_NO_BUILD`'
+        ? '`BUILD_NOT_EXECUTED_UNVERIFIED`'
         : `**${app.status}**`;
     return mdTableRow([
       `**${app.appName}**`,
@@ -1730,13 +1821,19 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
     ]);
   });
 
+  const buildVerifiedApps = (metrics.apps || []).filter(
+    (a) =>
+      a.buildVerified === true ||
+      a.buildStatus === 'BUILD_PASSED' ||
+      a.buildStatus === 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK'
+  ).length;
   const execMd = [
     '# Executive Portfolio Summary — FOSS Vulnerability Remediation',
     '',
-    `> **Executive Takeaway:** Processed **${metrics.totalApps} application(s)** in parallel (concurrency **${metrics.concurrency}**, elapsed **${metrics.durationMs}ms**). Cleared **${metrics.clearedTotal} of ${metrics.totalCves}** vulnerabilities (**${metrics.clearanceRatePct}%** reduction via safe quick wins & attestations). **${metrics.remainingTotal} item(s) remain open** (**${metrics.remainingByCriticality.CRITICAL} CRITICAL**, **${metrics.remainingByCriticality.HIGH} HIGH**, **${metrics.remainingByCriticality.MEDIUM} MEDIUM**, **${metrics.remainingByCriticality.LOW} LOW**) awaiting major-upgrade verification or Architecture/AppSec sign-off.`,
+    `> **Executive Takeaway:** Processed **${metrics.totalApps} application(s)** in parallel (concurrency **${metrics.concurrency}**, elapsed **${metrics.durationMs}ms**). **${buildVerifiedApps}/${metrics.totalApps} app(s)** passed real native build verification with evidence. Cleared **${metrics.clearedTotal} of ${metrics.totalCves}** vulnerabilities (**${metrics.clearanceRatePct}%** reduction via safe quick wins & attestations). **${metrics.remainingTotal} item(s) remain open** (**${metrics.remainingByCriticality.CRITICAL} CRITICAL**, **${metrics.remainingByCriticality.HIGH} HIGH**, **${metrics.remainingByCriticality.MEDIUM} MEDIUM**, **${metrics.remainingByCriticality.LOW} LOW**) awaiting major-upgrade verification or Architecture/AppSec sign-off.`,
     '',
     `- **Run ID:** \`${metrics.runId}\` | **Generated At:** ${metrics.timestamp}`,
-    `- **Divide & Conquer Execution:** ${metrics.succeededApps}/${metrics.totalApps} applications completed (${metrics.failedApps} failed) | Parallel workers: \`${metrics.concurrency}\``,
+    `- **Divide & Conquer Execution:** ${metrics.succeededApps}/${metrics.totalApps} applications completed (${metrics.failedApps} failed) | **Build-Verified:** ${buildVerifiedApps}/${metrics.totalApps} | Parallel workers: \`${metrics.concurrency}\``,
     `- **CVE Distribution:** **${metrics.uniqueDistinctCves ?? 0}** distinct CVEs across **${metrics.totalCves}** findings (**${(metrics.sharedCves || []).length}** shared cross-app CVEs · **${metrics.uniqueOnlyCveCount ?? 0}** app-specific unique CVEs)`,
     ...((metrics.quarantinedTotal || 0) > 0
       ? [
@@ -2110,12 +2207,16 @@ export async function runParallelPortfolio({
   preferMinorOverVex = false,
   runtimeTrace = null,
   externalReachabilityByCve = {},
-  verifyBuild = false,
+  verifyBuild = true,
   useWorktree = false,
   mirrorDir = process.env.FOSS_GIT_MIRROR_DIR || null,
   diskCacheDir = process.env.FOSS_DISK_CACHE_DIR || null,
   enableCasCache = process.env.FOSS_ENABLE_CAS_CACHE === 'true',
   speculativePrefetch = true,
+  showProgress = false,
+  heartbeatIntervalMs = 5000,
+  onProgress = null,
+  progressStream = process.stderr,
   baselineProbe = null,
   postBuildProbe = null,
   workRoot,
@@ -2177,9 +2278,54 @@ export async function runParallelPortfolio({
 
   const workerFn = executeAppWorker || defaultAppWorker;
 
+  // Phase 0.5: Pre-scan manifests to build an intra-portfolio Producer -> Consumer DAG
+  // and compute critical-path priorities + CPU/memory headroom concurrency!
+  const executionPlan = buildPortfolioExecutionPlan(queue, {
+    repoMap,
+    maxConcurrency: requestedConcurrency,
+    verifyBuild,
+    systemProbe
+  });
+  const jobByRepoUrl = new Map(queue.map((j) => [j.repoUrl, j]));
+  const hasAnyJvm = executionPlan.waves.some((w) => w.repos.some((r) => r.ecosystem === 'java-maven' || r.ecosystem === 'java-gradle'));
+
+  // Real-time parallel progress logger & periodic [ALIVE] liveness heartbeat (stderr + <outDir>/portfolio-run.log)
+  const progress = createPortfolioProgressTracker({
+    runId: resolvedRunId,
+    totalApps: queue.length,
+    outDir: resolvedOutDir,
+    enabled: Boolean(showProgress),
+    stream: progressStream,
+    heartbeatIntervalMs,
+    onProgress
+  });
+
+  const controller = new AdaptiveConcurrencyController({
+    maxConcurrency: requestedConcurrency,
+    verifyBuild,
+    hasJvmRepos: hasAnyJvm,
+    systemProbe,
+    onEvent: (ev) => progress.concurrencyAdjusted(ev)
+  });
+
+  progress.start({
+    totalCves: queue.reduce((acc, j) => acc + (j.rows || []).length, 0),
+    baseBranch: effectiveBaseBranch,
+    verifyBuild,
+    schedulingStrategy: executionPlan.strategy,
+    totalWaves: executionPlan.totalWaves,
+    dependencyEdges: executionPlan.totalDependencyEdges,
+    headroom: executionPlan.headroom,
+    maxConcurrency: controller.maxConcurrency
+  });
+
   // Phase 0.25: Portfolio-Wide Overlapped Advisory + Batch EPSS Prefetch
   // Deduplicates CVEs across the ENTIRE CSV and populates single-flight sharedAdvisoryCache
-  // concurrently with DAG planning & repo acquisition (zero thundering herd!)
+  // concurrently with repo acquisition (zero thundering herd!)
+  const uniquePrefetchCves = new Set(queue.flatMap((j) => (j.rows || []).map((r) => r.cveId)).filter(Boolean));
+  if (!effectiveOffline && (allowLiveAdvisory || Object.keys(mergedAdvisoryMap).length > 0)) {
+    progress.prefetchStart(uniquePrefetchCves.size);
+  }
   const portfolioPrefetchPromise =
     !effectiveOffline && (allowLiveAdvisory || Object.keys(mergedAdvisoryMap).length > 0)
       ? lookupReliableCveFixesBatch(
@@ -2196,23 +2342,6 @@ export async function runParallelPortfolio({
           }
         ).catch(() => null)
       : Promise.resolve(null);
-
-  // Phase 0.5: Pre-scan manifests to build an intra-portfolio Producer -> Consumer DAG
-  // and compute critical-path priorities + CPU/memory headroom concurrency!
-  const executionPlan = buildPortfolioExecutionPlan(queue, {
-    repoMap,
-    maxConcurrency: requestedConcurrency,
-    verifyBuild,
-    systemProbe
-  });
-  const jobByRepoUrl = new Map(queue.map((j) => [j.repoUrl, j]));
-  const hasAnyJvm = executionPlan.waves.some((w) => w.repos.some((r) => r.ecosystem === 'java-maven' || r.ecosystem === 'java-gradle'));
-  const controller = new AdaptiveConcurrencyController({
-    maxConcurrency: requestedConcurrency,
-    verifyBuild,
-    hasJvmRepos: hasAnyJvm,
-    systemProbe
-  });
 
   const nexusSignature = [nexusUrl, ...(Array.isArray(nexusUrls) ? nexusUrls : nexusUrls ? [nexusUrls] : [])]
     .filter(Boolean)
@@ -2231,97 +2360,36 @@ export async function runParallelPortfolio({
     });
   };
 
-  // Phase 1: Event-Driven Ready-Queue DAG Execution (zero wave-barrier straggler stalls + speculative I/O prefetch!)
-  const dagExec = await executeDagWithAdaptiveConcurrency({
-    executionPlan,
-    itemsByRepoUrl: jobByRepoUrl,
-    controller,
-    verifyBuild,
-    speculativeAcquireFn:
-      speculativePrefetch && !executeAppWorker
-        ? ({ job }) => acquireForJob(job)
-        : null,
-    workerFn: async ({ job, waveIndex, upstreamOutcomes: liveUpstreamOutcomes, preAcquired }) => {
-      const jobStart = Date.now();
-      let res;
-      try {
-        // CAS Unchanged-App Fast-Skip (when enabled and repo has no upstream wave changes)
-        let casKey = null;
-        if (enableCasCache && Object.keys(liveUpstreamOutcomes || {}).length === 0) {
-          const localSrc = repoMap[job.repoUrl] || (fs.existsSync(job.repoUrl) ? job.repoUrl : null);
-          const fp = await computeRepoFingerprintAsync(localSrc);
-          if (fp) {
-            casKey = computeAppCasKey({
-              repoUrl: job.repoUrl,
-              commitSha: fp,
-              rows: job.rows,
-              minEolMonths,
-              applyQuickWins,
-              verifyBuild,
-              preferMinorOverVex,
-              nexusSignature
-            });
-            const casHit = loadCasAppResult(resolvedOutDir, casKey);
-            if (casHit) {
-              casCacheHits += 1;
-              res = { ...casHit, waveIndex, durationMs: Date.now() - jobStart };
-              saveAppResultManifest(resolvedOutDir, res);
-              return res;
-            }
-          }
-        }
-
-        const acquired = preAcquired || (await acquireForJob(job));
-        await portfolioPrefetchPromise;
-
-        res = await workerFn({
-          repoUrl: job.repoUrl,
+  let dagExec;
+  try {
+    // Phase 1: Event-Driven Ready-Queue DAG Execution (zero wave-barrier straggler stalls + speculative I/O prefetch!)
+    dagExec = await executeDagWithAdaptiveConcurrency({
+      executionPlan,
+      itemsByRepoUrl: jobByRepoUrl,
+      controller,
+      verifyBuild,
+      progress,
+      speculativeAcquireFn:
+        speculativePrefetch && !executeAppWorker
+          ? ({ job }) => acquireForJob(job)
+          : null,
+      workerFn: async ({ job, planNode, waveIndex, upstreamOutcomes: liveUpstreamOutcomes, preAcquired }) => {
+        const jobStart = Date.now();
+        const jobBaseBranch = job.rows.find((r) => r.branch)?.branch || effectiveBaseBranch;
+        progress.appStart({
           appName: job.appName,
-          repoDir: acquired.repoDir,
-          branch: acquired.branch,
-          rows: job.rows,
-          minEolMonths,
-          referenceDate,
-          applyQuickWins,
-          skipBuildExec,
-          iqReportMap: mergedIqMap,
-          iqBaseUrl,
-          iqBaseDir: path.dirname(resolvedCsvPath),
-          iqFetchImpl,
-          confluenceMap,
-          confluenceFetchImpl,
-          advisoryMap: mergedAdvisoryMap,
-          allowLiveAdvisory: effectiveOffline ? false : allowLiveAdvisory,
-          advisoryFetchImpl,
-          nexusUrl: effectiveOffline ? null : nexusUrl,
-          nexusUrls: effectiveOffline ? null : nexusUrls,
-          nexusVersionMap: mergedNexusMap,
-          nexusFetchImpl,
-          sharedAdvisoryCache,
-          sharedNexusCache,
-          enforceCooldown,
-          enableNativeReachability,
-          preferMinorOverVex,
-          runtimeTrace,
-          externalReachabilityByCve,
-          verifyBuild,
-          baselineProbe,
-          postBuildProbe,
-          upstreamOutcomes: { ...liveUpstreamOutcomes },
+          ecosystem: planNode?.ecosystem || 'unknown',
           waveIndex,
-          offline: effectiveOffline,
-          intelDir: intelBundle.intelDir,
-          kevFile: intelBundle.kevFile,
-          advisoryCacheDir: effectiveAdvisoryCacheDir,
-          nexusCacheDir: effectiveNexusCacheDir,
-          playbookDir: resolvedPlaybookDir,
-          iqUnreachableOrigins,
-          iqTimeoutMs
+          baseBranch: jobBaseBranch,
+          cveCount: (job.rows || []).length
         });
-
-        if (enableCasCache && res?.status === 'COMPLETED') {
-          if (!casKey) {
-            const fp = await computeRepoFingerprintAsync(acquired.repoDir);
+        let res;
+        try {
+          // CAS Unchanged-App Fast-Skip (when enabled and repo has no upstream wave changes)
+          let casKey = null;
+          if (enableCasCache && Object.keys(liveUpstreamOutcomes || {}).length === 0) {
+            const localSrc = repoMap[job.repoUrl] || (fs.existsSync(job.repoUrl) ? job.repoUrl : null);
+            const fp = await computeRepoFingerprintAsync(localSrc);
             if (fp) {
               casKey = computeAppCasKey({
                 repoUrl: job.repoUrl,
@@ -2333,46 +2401,136 @@ export async function runParallelPortfolio({
                 preferMinorOverVex,
                 nexusSignature
               });
+              const casHit = loadCasAppResult(resolvedOutDir, casKey);
+              if (casHit) {
+                casCacheHits += 1;
+                res = { ...casHit, waveIndex, durationMs: Date.now() - jobStart };
+                saveAppResultManifest(resolvedOutDir, res);
+                progress.appCasHit({ appName: job.appName, durationMs: res.durationMs });
+                return res;
+              }
             }
           }
-          if (casKey) saveCasAppResult(resolvedOutDir, casKey, res);
-        }
-      } catch (err) {
-        res = {
-          repoUrl: job.repoUrl,
-          appName: job.appName,
-          ecosystem: 'unknown',
-          repoDir: null,
-          branch: null,
-          waveIndex,
-          status: 'FAILED',
-          error: err.message,
-          durationMs: Date.now() - jobStart,
-          reviewReportPath: null,
-          cves: job.rows.map((r) => ({
+
+          const acquired = preAcquired || (await acquireForJob(job));
+          await portfolioPrefetchPromise;
+
+          res = await workerFn({
+            repoUrl: job.repoUrl,
+            appName: job.appName,
+            repoDir: acquired.repoDir,
+            branch: acquired.branch,
+            rows: job.rows,
+            minEolMonths,
+            referenceDate,
+            applyQuickWins,
+            skipBuildExec,
+            iqReportMap: mergedIqMap,
+            iqBaseUrl,
+            iqBaseDir: path.dirname(resolvedCsvPath),
+            iqFetchImpl,
+            confluenceMap,
+            confluenceFetchImpl,
+            advisoryMap: mergedAdvisoryMap,
+            allowLiveAdvisory: effectiveOffline ? false : allowLiveAdvisory,
+            advisoryFetchImpl,
+            nexusUrl: effectiveOffline ? null : nexusUrl,
+            nexusUrls: effectiveOffline ? null : nexusUrls,
+            nexusVersionMap: mergedNexusMap,
+            nexusFetchImpl,
+            sharedAdvisoryCache,
+            sharedNexusCache,
+            enforceCooldown,
+            enableNativeReachability,
+            preferMinorOverVex,
+            runtimeTrace,
+            externalReachabilityByCve,
+            verifyBuild,
+            baselineProbe,
+            postBuildProbe,
+            upstreamOutcomes: { ...liveUpstreamOutcomes },
+            waveIndex,
+            offline: effectiveOffline,
+            intelDir: intelBundle.intelDir,
+            kevFile: intelBundle.kevFile,
+            advisoryCacheDir: effectiveAdvisoryCacheDir,
+            nexusCacheDir: effectiveNexusCacheDir,
+            playbookDir: resolvedPlaybookDir,
+            iqUnreachableOrigins,
+            iqTimeoutMs,
+            progress
+          });
+
+          if (enableCasCache && res?.status === 'COMPLETED') {
+            if (!casKey) {
+              const fp = await computeRepoFingerprintAsync(acquired.repoDir);
+              if (fp) {
+                casKey = computeAppCasKey({
+                  repoUrl: job.repoUrl,
+                  commitSha: fp,
+                  rows: job.rows,
+                  minEolMonths,
+                  applyQuickWins,
+                  verifyBuild,
+                  preferMinorOverVex,
+                  nexusSignature
+                });
+              }
+            }
+            if (casKey) saveCasAppResult(resolvedOutDir, casKey, res);
+          }
+        } catch (err) {
+          res = {
             repoUrl: job.repoUrl,
             appName: job.appName,
             ecosystem: 'unknown',
-            cveId: r.cveId,
-            packageKey: r.packageKey || 'unknown',
-            installedVersion: r.installedVersion || null,
-            targetVersion: null,
-            severity: normalizeSeverity(r.severity),
-            slaDueDate: r.slaDueDate || null,
-            track: 'OTHER',
+            repoDir: null,
+            branch: null,
+            waveIndex,
             status: 'FAILED',
-            cleared: false,
-            prReady: false,
-            recommendedAction: `Resolve repo acquisition/worker error: ${err.message}`
-          }))
-        };
+            buildStatus: 'BUILD_FAILED',
+            buildVerified: false,
+            error: err.message,
+            durationMs: Date.now() - jobStart,
+            reviewReportPath: null,
+            cves: job.rows.map((r) => ({
+              repoUrl: job.repoUrl,
+              appName: job.appName,
+              ecosystem: 'unknown',
+              cveId: r.cveId,
+              packageKey: r.packageKey || 'unknown',
+              installedVersion: r.installedVersion || null,
+              targetVersion: null,
+              severity: normalizeSeverity(r.severity),
+              slaDueDate: r.slaDueDate || null,
+              track: 'OTHER',
+              status: 'FAILED',
+              cleared: false,
+              prReady: false,
+              recommendedAction: `Resolve repo acquisition/worker error: ${err.message}`
+            }))
+          };
+        }
+        res.waveIndex = waveIndex;
+        // Persist each application's result immediately so partial failures never lose completed apps
+        saveAppResultManifest(resolvedOutDir, res);
+        progress.appDone({
+          appName: job.appName,
+          status: res.status,
+          clearedCount: (res.cves || []).filter((c) => c.cleared).length,
+          totalCves: (res.cves || []).length,
+          buildStatus: res.buildStatus,
+          buildVerified: Boolean(res.buildVerified),
+          durationMs: res.durationMs ?? Date.now() - jobStart,
+          error: res.error || null
+        });
+        return res;
       }
-      res.waveIndex = waveIndex;
-      // Persist each application's result immediately so partial failures never lose completed apps
-      saveAppResultManifest(resolvedOutDir, res);
-      return res;
-    }
-  });
+    });
+  } catch (err) {
+    progress.stop();
+    throw err;
+  }
 
   const appResults = dagExec.results;
   const waveTelemetry = dagExec.waveTelemetry;
@@ -2404,11 +2562,18 @@ export async function runParallelPortfolio({
   );
 
   if (skipAggregate) {
+    progress.finish({
+      clearedTotal: appResults.reduce((acc, a) => acc + (a.cves || []).filter((c) => c.cleared).length, 0),
+      totalCves: appResults.reduce((acc, a) => acc + (a.cves || []).length, 0),
+      playbooksCreated,
+      playbooksReused
+    });
     return {
       runId: resolvedRunId,
       warnings,
       aggregated: false,
       appResultsDir: getAppResultsDir(resolvedOutDir),
+      runLogPath: progress.logPath,
       executionPlan: enrichedExecutionPlan,
       apps: appResults
     };
@@ -2426,12 +2591,20 @@ export async function runParallelPortfolio({
   });
 
   const outputs = writeExecutivePortfolioSummary(resolvedOutDir, metrics, { recordHistory });
+  progress.finish({
+    clearedTotal: metrics.clearedTotal,
+    totalCves: metrics.totalCves,
+    executiveSummaryPath: outputs.executiveSummaryPath,
+    playbooksCreated,
+    playbooksReused
+  });
 
   return {
     runId: resolvedRunId,
     warnings,
     aggregated: true,
     appResultsDir: getAppResultsDir(resolvedOutDir),
+    runLogPath: progress.logPath,
     executionPlan: enrichedExecutionPlan,
     metrics,
     outputs

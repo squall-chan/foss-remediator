@@ -430,12 +430,29 @@ export function evaluateSessionCompletion(repoDir) {
     }
   }
 
+  // STOP-003: Principle — NEVER just do static verification; remediated apps must have real build attempt evidence
+  const hasCodeOrManifestRemediation = cves.some((c) =>
+    [TRACKS.DEAD_DEPENDENCY_REMOVAL, TRACKS.MINOR_OR_PATCH_UPGRADE, TRACKS.MAJOR_UPGRADE_DEEP_DIVE].includes(c.track) &&
+    [PHASES.REMEDIATED, PHASES.VERIFIED, PHASES.EVIDENCE_READY].includes(c.phase)
+  );
+  const bv = state.buildVerification || null;
+  if (hasCodeOrManifestRemediation && (!bv || !bv.attempted || bv.status === 'BUILD_NOT_EXECUTED_UNVERIFIED')) {
+    issues.push({
+      ruleId: 'STOP-003',
+      severity: 'WARN',
+      message:
+        'Missing real native build verification evidence (static verification alone is NOT allowed). Run native build/tests (e.g., mvnw clean test / npm test && npm run build / pytest) and record build evidence before merging.'
+    });
+  }
+
   const blockers = issues.filter((i) => i.severity === 'BLOCK');
   return {
     readyToComplete: blockers.length === 0,
     activeSession: true,
     cveCount: cves.length,
     reviewReportExists: fs.existsSync(reviewReportPath),
+    buildVerified: Boolean(bv?.verified),
+    buildAttempted: Boolean(bv?.attempted),
     issues
   };
 }

@@ -493,11 +493,13 @@ export class AdaptiveConcurrencyController {
     minConcurrency = 1,
     verifyBuild = false,
     hasJvmRepos = false,
-    systemProbe = null
+    systemProbe = null,
+    onEvent = null
   } = {}) {
     this.verifyBuild = Boolean(verifyBuild);
     this.hasJvmRepos = Boolean(hasJvmRepos);
     this.systemProbe = systemProbe;
+    this.onEvent = typeof onEvent === 'function' ? onEvent : null;
     this.requestedConcurrency = maxConcurrency;
     this.initialHeadroom = computeAdaptiveConcurrencyFromHeadroom({
       verifyBuild: this.verifyBuild,
@@ -531,12 +533,14 @@ export class AdaptiveConcurrencyController {
     if (this.currentLimit > sample.computedConcurrency) {
       const prev = this.currentLimit;
       this.currentLimit = Math.max(this.minConcurrency, sample.computedConcurrency);
-      this.events.push({
+      const ev = {
         type: 'HEADROOM_THROTTLE_DOWN',
         from: prev,
         to: this.currentLimit,
         reason: `CPU/memory headroom pressure (freeMem=${sample.freeMemMb}MB, memBound=${sample.memBound}, cpuBound=${sample.cpuBound})`
-      });
+      };
+      this.events.push(ev);
+      if (this.onEvent) this.onEvent(ev);
     }
     return sample;
   }
@@ -549,12 +553,14 @@ export class AdaptiveConcurrencyController {
       const prev = this.currentLimit;
       this.currentLimit = Math.min(sample.computedConcurrency, this.currentLimit + 1);
       this.consecutiveSuccesses = 0;
-      this.events.push({
+      const ev = {
         type: 'RAMP_UP',
         from: prev,
         to: this.currentLimit,
         reason: `Healthy completions (${appName || 'worker'}, ${durationMs}ms) with headroom (freeMem=${sample.freeMemMb}MB); increasing concurrency`
-      });
+      };
+      this.events.push(ev);
+      if (this.onEvent) this.onEvent(ev);
     }
   }
 
@@ -563,12 +569,14 @@ export class AdaptiveConcurrencyController {
     if (this.currentLimit > this.minConcurrency) {
       const prev = this.currentLimit;
       this.currentLimit = Math.max(this.minConcurrency, Math.floor(this.currentLimit / 2));
-      this.events.push({
+      const ev = {
         type: 'THROTTLE_DOWN',
         from: prev,
         to: this.currentLimit,
         reason: `Backoff triggered by ${appName || 'worker'}: ${reason}`
-      });
+      };
+      this.events.push(ev);
+      if (this.onEvent) this.onEvent(ev);
     }
   }
 
@@ -729,9 +737,10 @@ export async function executeDagWithAdaptiveConcurrency({
   itemsByRepoUrl,
   workerFn,
   controller,
-  verifyBuild = false,
+  verifyBuild = true,
   speculativeAcquireFn = null,
-  maxSpeculativeIo = 2
+  maxSpeculativeIo = 2,
+  progress = null
 }) {
   const allNodes = [];
   const nodeByRepoUrl = new Map();
@@ -950,15 +959,31 @@ export async function executeDagWithAdaptiveConcurrency({
             completedCount += 1;
 
             let unblockedAny = false;
+            const unblockedApps = [];
             for (const dsUrl of downstreamAdj.get(entry.planNode.repoUrl) || []) {
               const nextDeg = Math.max(0, (inDegree.get(dsUrl) || 1) - 1);
               inDegree.set(dsUrl, nextDeg);
               if (nextDeg === 0) {
-                readyQueue.push(nodeByRepoUrl.get(dsUrl));
+                const dsEntry = nodeByRepoUrl.get(dsUrl);
+                readyQueue.push(dsEntry);
+                unblockedApps.push(dsEntry.job.appName);
                 unblockedAny = true;
               }
             }
-            if (unblockedAny) sortReady();
+            if (unblockedAny) {
+              sortReady();
+              if (progress && unblockedApps.length > 0) {
+                const firstArtifact = (entry.planNode.produces || [])[0] || entry.job.appName;
+                const upOut = upstreamOutcomes[String(firstArtifact).toLowerCase()];
+                progress.dagUnblocked({
+                  upstreamAppName: entry.job.appName,
+                  artifactKey: firstArtifact,
+                  status: upOut?.status || 'COMPLETED',
+                  plannedReleaseVersion: upOut?.plannedReleaseVersion || null,
+                  unblockedApps
+                });
+              }
+            }
 
             if (completedCount >= allNodes.length && active === 0) {
               const orderedResults = allNodes.map((n) => resultsByRepoUrl.get(n.planNode.repoUrl));

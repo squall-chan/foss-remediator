@@ -714,7 +714,7 @@ export function writeHumanReviewReport(
     '',
     '## 4. How Test Confidence Is Calculated (Quick Guide)',
     '- **Formula:** `Confidence Score (%) = round((Satisfied Required Dimensions / Total Required Dimensions) * 100)` — passes readiness gate at **`>= 80%`**.',
-    '- **Engineering Principles Used:** Characterization & Golden Master locking (*Michael Feathers*), Boundary/Wire-Contract Seams (*Pact*), Risk-Based Testing & Equivalence Partitioning (*ISTQB*), Negative Security/Removal Proofs (*OWASP ASVS*), and Test-Integrity Locking (`GR-002`).',
+    '- **Engineering Principles Used:** Characterization & Golden Master locking (*Michael Feathers*), **Mock Object Isolation & Interaction Verification** (simulated stand-ins for DB/network/file-system dependencies returning predictable data & verifying call contracts while running the real target library), Boundary/Wire-Contract Seams (*Pact*), Risk-Based Testing & Equivalence Partitioning (*ISTQB*), Negative Security/Removal Proofs (*OWASP ASVS*), and Test-Integrity Locking (`GR-002`).',
     '- **Dimensions Checked (see each CVE\'s `DEEP_DIVE.md` for `PASS`/`GAP` breakdown):**',
     ...Object.entries(CONFIDENCE_DIMENSION_GUIDE).map(
       ([dim, meta]) => `  - \`${dim}\` (*${meta.label}*): ${meta.proves}`

@@ -388,9 +388,9 @@ export const CONFIDENCE_DIMENSION_GUIDE = Object.freeze({
     howSatisfied: 'Test suite explicitly anchors assertions to the tracked CVE ID and breaking major-version behavior.'
   },
   WIRE_CONTRACT_SEAM: {
-    label: 'Wire / Protocol Seam (Track E)',
-    proves: 'Outbound wire or boundary contract (method, path, payload, error status) is locked behind an offline stub/seam so swapping an EOL library requires 0 architecture refactoring.',
-    howSatisfied: 'Test suite exercises an isolated local stub/seam boundary (e.g., loopback HTTP stub, mock/spy seam).'
+    label: 'Wire / Protocol Seam & Mock Object Isolation (Track E)',
+    proves: 'External dependencies (databases, network APIs, file systems) are isolated via mock objects or offline stubs that return predictable data and verify call interactions, so swapping an EOL library requires 0 architecture refactoring.',
+    howSatisfied: 'Test suite uses mock objects (e.g., Mockito `@Mock`/`@MockBean` + `verify`, `vi.fn()`/`vi.mock()`, `unittest.mock.MagicMock`/`@patch`) or an isolated local loopback HTTP stub.'
   },
   EXPLOIT_OR_REMOVAL_PROOF: {
     label: 'Exploit / Clean-Removal Proof',
@@ -418,11 +418,16 @@ export function buildTestConfidenceNarrative({ plan, architecturalImpact, confid
       whyApplied: `Naive-MVC enterprise applications rarely have complete specification unit tests. Instead of guessing intended behavior, we capture and lock *actual observable outputs* before modifying \`${pkg}\`, proving zero unintended regression.`
     },
     {
+      name: 'Mock Object Isolation & Interaction Verification',
+      reference: 'Mock Objects Pattern (Freeman, Mackinnon, Pryce, Walnes — Agile Alliance / OOPSLA)',
+      whyApplied: `Use **mock objects** as simulated stand-ins for external dependencies (databases, network APIs, file systems, message brokers) via framework-native test hooks (e.g., Spring \`@MockBean\` / Mockito \`@Mock\` + \`verify(...)\`, Vitest/Jest \`vi.fn()\`/\`vi.mock()\`, Python \`unittest.mock.MagicMock\`/\`@patch\`, Go \`gomock\`, .NET \`Moq\`). Mocks isolate the code under test without hitting live infrastructure, return predictable data, and verify *how* your code invoked downstream collaborators—while keeping \`${plan.packageKey}\` itself **real** so breaking API or runtime regressions are caught deterministically.`
+    },
+    {
       name: 'Boundary & Wire-Contract Seams',
       reference: 'Michael Feathers (Object/Protocol Seams) & Consumer-Driven Contract Testing (Pact)',
       whyApplied: isRemoval
-        ? `An offline stub/seam isolates the boundary contract (inputs, outputs, protocol/error behavior). Because tests assert at the boundary seam rather than mocking \`${plan.packageKey}\` internals, the exact same test suite validates both the legacy library and its replacement without refactoring surrounding architecture.`
-        : `Tests assert at the stable API/UI/service boundary rather than mocking internal library classes, ensuring the suite survives the major API change (${plan.installedVersion} -> ${plan.targetVersion}).`
+        ? `Mock objects and offline loopback stubs isolate external boundaries (DBs, outbound HTTP/network APIs, file systems) without refactoring surrounding MVC layers. Because tests assert at the boundary seam rather than mocking \`${plan.packageKey}\` internals, the exact same test suite validates both the legacy library and its replacement.`
+        : `Tests isolate surrounding external dependencies with mock objects while exercising the real upgraded library at the stable API/UI/service boundary, ensuring the suite catches breaking changes across the major upgrade (${plan.installedVersion} -> ${plan.targetVersion}).`
     },
     {
       name: 'Risk-Based Testing (RBT) Driven by Call-Graph Centrality',
@@ -451,10 +456,10 @@ export function buildTestConfidenceNarrative({ plan, architecturalImpact, confid
   ];
 
   const dimToPrinciple = {
-    BOUNDARY_HAPPY_PATH: 'Characterization / Golden Master Testing',
-    EDGE_AND_ERROR_CONTRACT: 'Equivalence Partitioning & Boundary Value Analysis',
-    BREAKING_API_DELTA: 'Boundary Seam + Major API Delta Verification',
-    WIRE_CONTRACT_SEAM: 'Protocol / Wire-Contract Seam Testing',
+    BOUNDARY_HAPPY_PATH: 'Characterization / Golden Master + Mock Object Isolation',
+    EDGE_AND_ERROR_CONTRACT: 'Equivalence Partitioning, BVA & Mock Failure Injection',
+    BREAKING_API_DELTA: 'Boundary Seam + Major API Delta Verification (Real Target Lib, Mocked External Deps)',
+    WIRE_CONTRACT_SEAM: 'Mock Object Isolation & Protocol / Wire-Contract Seam Testing',
     EXPLOIT_OR_REMOVAL_PROOF: 'Negative Security & Clean-Classpath Proof',
     FRAMEWORK_BOOTSTRAP: 'Integration / Framework Wiring Verification'
   };

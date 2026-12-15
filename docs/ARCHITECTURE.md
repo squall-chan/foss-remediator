@@ -31,7 +31,7 @@ Global banks and regulated enterprises operate hundreds to thousands of internal
 3. **Fail-Closed Reachability Before Patching (5-Layer Engine + OpenVEX v0.2.0):** Static analysis alone can miss Spring XML/YAML/SPI wiring, Jinja2 templates, cross-file wrappers, or reflection sinks. The 5-layer fail-closed engine only permits Track A (`OPENVEX_NOT_AFFECTED`) or Track B (`DEAD_DEPENDENCY_REMOVAL`) when all layers clear; any ambiguity or KEV/deserialization risk without runtime telemetry proof fails closed to `POTENTIALLY_REACHABLE` so production is never exposed by a false `UNREACHABLE` verdict.
 4. **Parallel When No Parent BOM Dependencies, Adaptive DAG Waves When Present:** Within a Maven repo, Parent POMs and `<scope>import</scope>` BOMs are always evaluated before child dependencies so same-major parent bumps subsume child CVEs and strip stale pins cleanly. Across a multi-repo portfolio, a pre-scan DAG scheduler **runs all applications in full parallel (`PARALLEL_SINGLE_WAVE`) whenever there are no Parent BOM dependencies**, and automatically switches to **Adaptive DAG Waves (`ADAPTIVE_DAG_WAVES`)** when Parent BOM / shared library edges exist (Wave 0 Parents + independent apps → Wave `k+1` consumers under AIMD concurrency control).
 5. **Context-Efficient Structural Source Mapping:** Index the repository once into `.foss-remediator/repo-map.json` outside the LLM and query centrality-ranked dependency slices strictly bounded to `<= 1,500` tokens. Compact build/test logs to `<= 80` lines (SWE-agent ACI discipline).
-6. **Test-First Confidence & Test-Integrity Locking (`GR-001`, `GR-002`):** Generate and execute characterization / Golden Master / wire-seam tests against the *unmodified baseline* first, seal them, and deterministically block any subsequent modification to sealed tests.
+6. **Test-First Confidence, Mock Object Isolation & Test-Integrity Locking (`GR-001`, `GR-002`):** Generate and execute characterization / Golden Master / wire-seam tests against the *unmodified baseline* first, using **mock objects** as simulated stand-ins for external dependencies (databases, network APIs, file systems) so tests run deterministically offline, return predictable data, and verify how the code called those dependencies—while keeping the upgraded/replaced FOSS library itself real. Seal baseline tests and deterministically block any subsequent modification (`GR-002`).
 7. **Zero-Code Polyglot Extensibility:** Drive language detection, manifest parsing, comment-stripped reachability, route extraction, and confidence scoring from a declarative JSON registry (`adapters/registry.json` + repo-local `.foss-remediator/ecosystem.json`), plus standard SCA formats (CSV, Trivy, OSV-Scanner, CycloneDX, SARIF).
 
 ---
@@ -127,14 +127,17 @@ Every generated report separates **Structural Blast Radius** from **Diff Blast R
 
 ### 4.5 Confidence Test Generation & Score Calculation
 
-To give engineering and QA teams objective confidence before major upgrades (Track D) or EOL library removals (Track E), `harness/lib/test-generator.mjs` applies **6 industry-standard testing principles**:
+To give engineering and QA teams objective confidence before major upgrades (Track D) or EOL library removals (Track E), `harness/lib/test-generator.mjs` applies **7 industry-standard testing principles**:
 
 1. **Characterization & Golden Master Testing** (*Michael Feathers, Working Effectively with Legacy Code*)
-2. **Boundary & Wire-Contract Seams** (*Feathers' Object/Protocol Seams* & *Consumer-Driven Contract Testing / Pact*)
-3. **Risk-Based Testing (RBT)** (*ISTQB* & *NIST SSDF RV.1/RV.2*)
-4. **Equivalence Partitioning & Boundary Value Analysis (EP/BVA)** (*ISTQB*)
-5. **Negative Security & Clean-Removal Verification** (*OWASP ASVS* & *NIST SSDF PW.4*)
-6. **Anti-Tautology & Test-Integrity Locking (`GR-002`)**
+2. **Mock Object Isolation & Interaction Verification** (*Freeman, Mackinnon, Pryce, Walnes — Agile Alliance / OOPSLA*)
+   - A **mock object** is a simulated stand-in for a real dependency (database, network API, file system, or message broker) used to isolate the code under test, return predictable data, and verify *how* your code called it (method, arguments, call count, and error handling).
+   - **Rule for FOSS Remediation:** Mock **surrounding external dependencies** using framework-native test hooks (without refactoring naive MVC)—e.g., Spring `@MockBean` / Mockito `@Mock` + `verify(...)`, Vitest/Jest `vi.fn()`/`vi.mock()`, Python `unittest.mock.MagicMock`/`@patch` + `assert_called_once_with`, Go `gomock`, .NET `Moq`, PHPUnit `createMock()`, RSpec `double`—while keeping the **target FOSS library being upgraded or replaced real** so real API/runtime breaking changes are caught immediately.
+3. **Boundary & Wire-Contract Seams** (*Feathers' Object/Protocol Seams* & *Consumer-Driven Contract Testing / Pact*)
+4. **Risk-Based Testing (RBT)** (*ISTQB* & *NIST SSDF RV.1/RV.2*)
+5. **Equivalence Partitioning & Boundary Value Analysis (EP/BVA)** (*ISTQB*)
+6. **Negative Security & Clean-Removal Verification** (*OWASP ASVS* & *NIST SSDF PW.4*)
+7. **Anti-Tautology & Test-Integrity Locking (`GR-002`)**
 
 #### Confidence Score Formula
 

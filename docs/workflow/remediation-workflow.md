@@ -188,7 +188,7 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
   ```
 - **What Gets Generated:**
   - Quantitative **Structural Blast Score & Risk Tier**, concrete **Execution Code Paths (`Entry Point -> Hops -> Sink @ file:line`)**, Mermaid call-graph slice, and **FMEA** table.
-  - `TEST_GENERATION_PLAN.md` explaining the **6 industry testing principles** (Characterization/Golden Master, Wire-Contract Seams, Risk-Based Testing, Equivalence Partitioning & BVA, Negative Security/Removal Proof, Anti-Tautology `GR-002`) and exact **Confidence Score Formula** (`>= 80%` gate):
+  - `TEST_GENERATION_PLAN.md` explaining the **7 industry testing principles** (Characterization/Golden Master, **Mock Object Isolation & Interaction Verification** for databases/network APIs/file systems returning predictable data & verifying call contracts, Wire-Contract Seams, Risk-Based Testing, Equivalence Partitioning & BVA, Negative Security/Removal Proof, Anti-Tautology `GR-002`) and exact **Confidence Score Formula** (`>= 80%` gate):
     $$\text{Confidence Score (\%)} = \text{round}\left(\frac{\text{Satisfied Required Dimensions}}{\text{Total Required Dimensions}} \times 100\right)$$
   - Runnable native test scaffold (JUnit 5, Vitest/Jest, pytest, Go `testing`, Rust, RSpec, PHPUnit, xUnit, or language-neutral `TEST_SPEC_<CVE>.md`).
 

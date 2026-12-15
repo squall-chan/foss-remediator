@@ -107,8 +107,8 @@ export function generateTestPlan({
         priority: 'P0',
         target: ep.endpoint,
         sourceFile: ep.file,
-        objective: `Lock HTTP status, JSON schema, and domain values for ${ep.endpoint} via Golden Master snapshot.`,
-        verificationOracle: 'Zero diff against sealed baseline Golden Master snapshot.'
+        objective: `Lock HTTP status, JSON schema, and domain values for ${ep.endpoint} via Golden Master snapshot (isolating external DB/network/file-system dependencies with mock objects returning predictable data and verifying call interactions).`,
+        verificationOracle: 'Zero diff against sealed baseline Golden Master snapshot and verified mock interaction contracts.'
       });
     }
   } else {
@@ -119,8 +119,8 @@ export function generateTestPlan({
         priority: 'P0',
         target: f,
         sourceFile: f,
-        objective: `Lock direct public method return values on ${f} before touching ${finding.packageKey}.`,
-        verificationOracle: 'Exact return payload parity before and after change.'
+        objective: `Lock direct public method return values on ${f} before touching ${finding.packageKey}, using mock objects for external DB/network/file-system collaborators while running real ${finding.packageKey}.`,
+        verificationOracle: 'Exact return payload parity and verified mock collaborator interactions before and after change.'
       });
     }
   }
@@ -165,8 +165,8 @@ export function generateTestPlan({
       priority: 'P0',
       target: targetFiles[0] || finding.packageKey,
       sourceFile: targetFiles[0] || null,
-      objective: `Lock outbound protocol/wire contract (HTTP 200 success body, request path/method, and non-200 IOException/error handling) with an offline loopback stub so ${finding.packageKey} can be safely removed and replaced by ${(finding.recommendedAlternatives || ['standard library'])[0]}.`,
-      verificationOracle: 'Identical request path, response parsing, and error handling before & after library swap.'
+      objective: `Isolate external dependencies (DB, network API, file system) using mock objects and/or an offline loopback stub to lock outbound protocol/wire contracts (HTTP 200 body, call arguments/path/method, and non-200 error handling) so ${finding.packageKey} can be safely removed and replaced by ${(finding.recommendedAlternatives || ['standard library'])[0]}.`,
+      verificationOracle: 'Identical request path, mock interaction assertions, response parsing, and error handling before & after library swap.'
     });
   }
 
@@ -780,7 +780,7 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
     } else if (dim === TEST_DIMENSIONS.WIRE_CONTRACT_SEAM) {
       satisfied = matchesAny(
         tf.seamSignals,
-        /HttpServer\.create|http\.createServer|HTTPServer|httptest\.NewServer|WireMock|MockWebServer|nock|msw|responses|monkeypatch|unittest\.mock|WebMock|Http::fake|vi\.fn|vi\.spyOn|wire|seam|contract/i
+        /HttpServer\.create|http\.createServer|HTTPServer|httptest\.NewServer|WireMock|MockWebServer|Mockito|@Mock\b|@MockBean\b|Mockito\.mock|Mockito\.verify|MagicMock|mocker\.patch|unittest\.mock|nock|msw|responses|monkeypatch|WebMock|Http::fake|vi\.fn|vi\.mock|vi\.spyOn|jest\.fn|jest\.mock|createMock|gomock|new\s+Mock<|double\(|wire|seam|contract/i
       );
     } else if (dim === TEST_DIMENSIONS.EXPLOIT_OR_REMOVAL_PROOF) {
       satisfied = matchesAny(

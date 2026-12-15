@@ -5,8 +5,10 @@ description: Author black-box Golden Master characterization tests, supplemented
 
 # Black-Box Characterization & Supplemented Test Authoring
 
-## Rule: Lock Behavior From Outside — Never Refactor To Test
-Legacy naive-MVC apps have fat controllers and coupled FOSS calls. Do NOT refactor production classes to inject mocks. Instead, test at external boundaries (HTTP endpoints, CLI I/O, in-memory DB state).
+## Rule: Isolate External Dependencies with Mock Objects — Never Refactor Naive MVC
+Legacy naive-MVC apps have fat controllers and coupled FOSS calls. Do NOT refactor production classes into Hexagonal/DDD just to test. Instead:
+- **Use Mock Objects for External / Heavy Dependencies:** Replace real databases, network APIs, file systems, and message brokers with simulated stand-in **mock objects** via framework-native test hooks (e.g., Spring `@MockBean` / Mockito `@Mock` + `verify(...)`, Vitest/Jest `vi.fn()`/`vi.mock()`, Python `unittest.mock.MagicMock`/`@patch` + `assert_called_once_with`, Go `gomock`, .NET `Moq`) so tests return predictable data, run 100% offline, and verify *how* your code called its dependencies.
+- **Keep the Target FOSS Library Real:** Never mock away the vulnerable library itself that is being upgraded or replaced—run the real target library inside the isolated test boundary so breaking API changes and exploit regressions are caught deterministically.
 
 ## Procedure
 1. **Query the Compact Slice & Generate Confidence Test Matrix:**

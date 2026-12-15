@@ -1,6 +1,84 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parsePomHierarchy } from './maven-bom-resolver.mjs';
+
+/**
+ * Estimates per-worker RAM footprint based on repo ecosystem and whether native builds run.
+ * Enables heterogeneous memory accounting so lightweight JS/Python workers are not penalized
+ * by JVM/Maven memory budgets inside mixed portfolios.
+ */
+export function estimateWorkerMemoryMb(ecosystem, verifyBuild = false) {
+  if (!verifyBuild) return 256;
+  return ecosystem === 'java-maven' || ecosystem === 'java-gradle' ? 1536 : 768;
+}
+
+/**
+ * Samples host CPU & memory headroom and computes the maximum safe parallel worker count
+ * to maximize throughput without starving the workstation or triggering OOM kills.
+ *
+ * Accepts an optional `systemProbe` callback for deterministic testing.
+ */
+export function computeAdaptiveConcurrencyFromHeadroom({
+  verifyBuild = false,
+  hasJvmRepos = false,
+  requestedConcurrency = 'auto',
+  hardCeiling = 16,
+  systemProbe = null
+} = {}) {
+  const sample =
+    typeof systemProbe === 'function'
+      ? systemProbe()
+      : {
+          cpuCount: typeof os.availableParallelism === 'function' ? os.availableParallelism() : (os.cpus()?.length || 2),
+          totalMemMb: Math.round(os.totalmem() / (1024 * 1024)),
+          freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
+          loadAvg1m: os.loadavg?.()?.[0] || 0
+        };
+
+  const cpuCount = Math.max(1, Number(sample.cpuCount) || 2);
+  const totalMemMb = Math.max(512, Number(sample.totalMemMb) || 4096);
+  const freeMemMb = Math.max(0, Number(sample.freeMemMb) || Math.round(totalMemMb * 0.5));
+  const loadAvg1m = Math.max(0, Number(sample.loadAvg1m) || 0);
+
+  // Reserve >= 15% of total RAM (min 1024 MB, capped at 40% of total RAM on tiny VMs) for OS/IDE stability
+  const reserveMemMb = Math.min(Math.round(totalMemMb * 0.4), Math.max(1024, Math.round(totalMemMb * 0.15)));
+  const availableForWorkersMb = Math.max(0, freeMemMb - reserveMemMb);
+
+  // Per-worker memory footprint depends on whether native builds (especially JVM/Maven) are executing
+  const perWorkerMb = !verifyBuild ? 256 : hasJvmRepos ? 1536 : 768;
+
+  // CPU headroom: keep 1 core free for OS/coordinator; for I/O-bound static triage allow 2x oversubscription
+  const idleCores = loadAvg1m > 0 ? Math.max(1, Math.floor(cpuCount - Math.min(loadAvg1m, cpuCount - 1))) : Math.max(1, cpuCount - 1);
+  const cpuBound = !verifyBuild ? Math.max(2, idleCores * 2) : idleCores;
+  const memBound = Math.max(1, Math.floor(availableForWorkersMb / perWorkerMb));
+
+  const headroomMax = Math.max(1, Math.min(cpuBound, memBound, Math.max(1, Number(hardCeiling) || 16)));
+  const isAuto =
+    requestedConcurrency === 'auto' ||
+    requestedConcurrency === null ||
+    requestedConcurrency === undefined ||
+    requestedConcurrency === '';
+  const explicitCap = isAuto ? null : Math.max(1, Number(requestedConcurrency) || 1);
+  // If user requested an explicit cap, respect it as an upper ceiling while still honoring memory safety if RAM is critically low
+  const computedConcurrency = explicitCap != null ? Math.max(1, Math.min(explicitCap, Math.max(1, memBound))) : headroomMax;
+
+  return {
+    mode: isAuto ? 'AUTO_HEADROOM' : 'USER_CAPPED_WITH_HEADROOM_GUARD',
+    cpuCount,
+    loadAvg1m: Number(loadAvg1m.toFixed(2)),
+    totalMemMb,
+    freeMemMb,
+    reserveMemMb,
+    availableForWorkersMb,
+    perWorkerMb,
+    cpuBound,
+    memBound,
+    headroomMax,
+    requestedConcurrency: explicitCap,
+    computedConcurrency
+  };
+}
 
 function stripXmlComments(xml) {
   return String(xml || '').replace(/<!--[\s\S]*?-->/g, '');
@@ -159,8 +237,9 @@ export function buildPortfolioExecutionPlan(
   repoEntries,
   {
     repoMap = {},
-    maxConcurrency = 4,
-    verifyBuild = false
+    maxConcurrency = 'auto',
+    verifyBuild = false,
+    systemProbe = null
   } = {}
 ) {
   const nodes = new Map();
@@ -240,6 +319,26 @@ export function buildPortfolioExecutionPlan(
     remainingInDegree.set(e.downstreamRepoUrl, (remainingInDegree.get(e.downstreamRepoUrl) || 0) + 1);
   }
 
+  // Compute critical-path depth (longest downstream chain, HEFT / Coffman-Graham priority)
+  // so high-depth parent BOM chains always launch first and minimize portfolio makespan.
+  const criticalPathMemo = new Map();
+  const visiting = new Set();
+  const computeCriticalPath = (repoUrl) => {
+    if (criticalPathMemo.has(repoUrl)) return criticalPathMemo.get(repoUrl);
+    if (visiting.has(repoUrl)) return 0; // cycle safety
+    visiting.add(repoUrl);
+    let maxChild = 0;
+    for (const e of adj.get(repoUrl) || []) {
+      maxChild = Math.max(maxChild, 1 + computeCriticalPath(e.downstreamRepoUrl));
+    }
+    visiting.delete(repoUrl);
+    criticalPathMemo.set(repoUrl, maxChild);
+    return maxChild;
+  };
+  for (const repoUrl of nodes.keys()) {
+    computeCriticalPath(repoUrl);
+  }
+
   const waves = [];
   const scheduled = new Set();
   const cycleWarnings = [];
@@ -282,9 +381,11 @@ export function buildPortfolioExecutionPlan(
       }
     }
 
-    // Within a wave, prioritize Parent/BOM producer repos first so if concurrency < wave size,
-    // high-fanout parents finish earliest!
+    // Within a wave, prioritize critical-path length first (HEFT), then fan-out (downstreamConsumers),
+    // so multi-tier Parent/BOM chains launch earliest and finish fastest!
     ready.sort((a, b) => {
+      const cpDiff = (criticalPathMemo.get(b) || 0) - (criticalPathMemo.get(a) || 0);
+      if (cpDiff !== 0) return cpDiff;
       const na = nodes.get(a);
       const nb = nodes.get(b);
       if (nb.downstreamConsumers.length !== na.downstreamConsumers.length) {
@@ -295,12 +396,14 @@ export function buildPortfolioExecutionPlan(
 
     const waveIndex = waves.length;
     const waveNodes = ready.map((r) => nodes.get(r));
-    const mavenCount = waveNodes.filter((n) => n.ecosystem === 'java-maven').length;
-    // Adaptive wave concurrency: cap concurrent real Maven builds to avoid ~/.m2 lock contention
-    const recommendedConcurrency =
-      verifyBuild && mavenCount >= 2
-        ? Math.max(1, Math.min(maxConcurrency, 2))
-        : Math.max(1, Math.min(maxConcurrency, ready.length));
+    const hasJvmInWave = waveNodes.some((n) => n.ecosystem === 'java-maven' || n.ecosystem === 'java-gradle');
+    const waveHeadroom = computeAdaptiveConcurrencyFromHeadroom({
+      verifyBuild,
+      hasJvmRepos: hasJvmInWave,
+      requestedConcurrency: maxConcurrency,
+      systemProbe
+    });
+    const recommendedConcurrency = Math.max(1, Math.min(waveHeadroom.computedConcurrency, ready.length));
 
     const hasParents = waveNodes.some((n) => n.downstreamConsumers.length > 0);
     const hasConsumers = waveNodes.some((n) => n.upstreamDeps.length > 0);
@@ -330,7 +433,9 @@ export function buildPortfolioExecutionPlan(
           edgeType: u.edgeType,
           version: u.version
         })),
-        downstreamCount: n.downstreamConsumers.length
+        downstreamCount: n.downstreamConsumers.length,
+        criticalPathDepth: criticalPathMemo.get(n.repoUrl) || 0,
+        estimatedMemoryMb: estimateWorkerMemoryMb(n.ecosystem, verifyBuild)
       }))
     });
 
@@ -345,12 +450,21 @@ export function buildPortfolioExecutionPlan(
     }
   }
 
+  const hasAnyJvm = Array.from(nodes.values()).some((n) => n.ecosystem === 'java-maven' || n.ecosystem === 'java-gradle');
+  const headroom = computeAdaptiveConcurrencyFromHeadroom({
+    verifyBuild,
+    hasJvmRepos: hasAnyJvm,
+    requestedConcurrency: maxConcurrency,
+    systemProbe
+  });
+
   return {
     strategy: waves.length > 1 ? 'ADAPTIVE_DAG_WAVES' : 'PARALLEL_SINGLE_WAVE',
     totalRepos: nodes.size,
     totalWaves: waves.length,
     totalDependencyEdges: edges.length,
-    maxConcurrency,
+    maxConcurrency: headroom.computedConcurrency,
+    headroom,
     edges: edges.map((e) => ({
       upstreamAppName: nodes.get(e.upstreamRepoUrl)?.appName || e.upstreamRepoUrl,
       upstreamRepoUrl: e.upstreamRepoUrl,
@@ -367,13 +481,31 @@ export function buildPortfolioExecutionPlan(
 }
 
 /**
- * AIMD (Additive Increase / Multiplicative Decrease) Dynamic Concurrency Controller.
- * Adapts live parallelism within and across waves when workers encounter Nexus throttling,
- * quarantine storms, timeouts, or build failures.
+ * CPU & Memory Headroom + AIMD (Additive Increase / Multiplicative Decrease) Dynamic Concurrency Controller.
+ * Maximizes concurrency up to live CPU & memory headroom for speed, throttles down immediately
+ * under memory pressure, Nexus throttling, quarantine storms, or build failures, and ramps back up
+ * when headroom and worker health recover.
  */
 export class AdaptiveConcurrencyController {
-  constructor({ maxConcurrency = 4, initialConcurrency = null, minConcurrency = 1 } = {}) {
-    this.maxConcurrency = Math.max(1, Number(maxConcurrency) || 4);
+  constructor({
+    maxConcurrency = 'auto',
+    initialConcurrency = null,
+    minConcurrency = 1,
+    verifyBuild = false,
+    hasJvmRepos = false,
+    systemProbe = null
+  } = {}) {
+    this.verifyBuild = Boolean(verifyBuild);
+    this.hasJvmRepos = Boolean(hasJvmRepos);
+    this.systemProbe = systemProbe;
+    this.requestedConcurrency = maxConcurrency;
+    this.initialHeadroom = computeAdaptiveConcurrencyFromHeadroom({
+      verifyBuild: this.verifyBuild,
+      hasJvmRepos: this.hasJvmRepos,
+      requestedConcurrency: maxConcurrency,
+      systemProbe: this.systemProbe
+    });
+    this.maxConcurrency = this.initialHeadroom.computedConcurrency;
     this.minConcurrency = Math.max(1, Number(minConcurrency) || 1);
     this.currentLimit = Math.max(
       this.minConcurrency,
@@ -383,18 +515,45 @@ export class AdaptiveConcurrencyController {
     this.events = [];
   }
 
+  /**
+   * Re-samples live CPU & memory headroom mid-wave:
+   * - Scales down immediately if free RAM drops below headroom budget (prevents OOM).
+   * - Allows scaling ceiling back up when RAM/CPU frees up so waves finish at maximum safe speed.
+   */
+  refreshFromHeadroom() {
+    const sample = computeAdaptiveConcurrencyFromHeadroom({
+      verifyBuild: this.verifyBuild,
+      hasJvmRepos: this.hasJvmRepos,
+      requestedConcurrency: this.requestedConcurrency,
+      systemProbe: this.systemProbe
+    });
+    this.maxConcurrency = sample.computedConcurrency;
+    if (this.currentLimit > sample.computedConcurrency) {
+      const prev = this.currentLimit;
+      this.currentLimit = Math.max(this.minConcurrency, sample.computedConcurrency);
+      this.events.push({
+        type: 'HEADROOM_THROTTLE_DOWN',
+        from: prev,
+        to: this.currentLimit,
+        reason: `CPU/memory headroom pressure (freeMem=${sample.freeMemMb}MB, memBound=${sample.memBound}, cpuBound=${sample.cpuBound})`
+      });
+    }
+    return sample;
+  }
+
   recordSuccess({ appName, durationMs = 0 } = {}) {
     this.consecutiveSuccesses += 1;
-    // Additive increase after 2 consecutive healthy completions if previously throttled
-    if (this.consecutiveSuccesses >= 2 && this.currentLimit < this.maxConcurrency) {
+    const sample = this.refreshFromHeadroom();
+    // Additive increase after 2 consecutive healthy completions if below live headroom ceiling
+    if (this.consecutiveSuccesses >= 2 && this.currentLimit < sample.computedConcurrency) {
       const prev = this.currentLimit;
-      this.currentLimit = Math.min(this.maxConcurrency, this.currentLimit + 1);
+      this.currentLimit = Math.min(sample.computedConcurrency, this.currentLimit + 1);
       this.consecutiveSuccesses = 0;
       this.events.push({
         type: 'RAMP_UP',
         from: prev,
         to: this.currentLimit,
-        reason: `Healthy completions (${appName || 'worker'}, ${durationMs}ms); increasing concurrency`
+        reason: `Healthy completions (${appName || 'worker'}, ${durationMs}ms) with headroom (freeMem=${sample.freeMemMb}MB); increasing concurrency`
       });
     }
   }
@@ -415,9 +574,12 @@ export class AdaptiveConcurrencyController {
 
   getSummary() {
     return {
+      mode: this.initialHeadroom.mode,
       maxConcurrency: this.maxConcurrency,
       finalConcurrency: this.currentLimit,
-      throttleDownCount: this.events.filter((e) => e.type === 'THROTTLE_DOWN').length,
+      headroom: this.initialHeadroom,
+      throttleDownCount: this.events.filter((e) => e.type === 'THROTTLE_DOWN' || e.type === 'HEADROOM_THROTTLE_DOWN').length,
+      headroomThrottleCount: this.events.filter((e) => e.type === 'HEADROOM_THROTTLE_DOWN').length,
       rampUpCount: this.events.filter((e) => e.type === 'RAMP_UP').length,
       events: this.events
     };
@@ -504,6 +666,9 @@ export async function executeWaveWithAdaptiveConcurrency(items, workerFn, contro
 
   return new Promise((resolve) => {
     const launch = () => {
+      if (typeof controller.refreshFromHeadroom === 'function') {
+        controller.refreshFromHeadroom();
+      }
       while (active < controller.currentLimit && nextIdx < items.length) {
         const idx = nextIdx++;
         const item = items[idx];
@@ -544,6 +709,285 @@ export async function executeWaveWithAdaptiveConcurrency(items, workerFn, contro
           });
       }
       if (items.length === 0) resolve([]);
+    };
+    launch();
+  });
+}
+
+/**
+ * SOTA Event-Driven Ready-Queue DAG Scheduler (Bazel / Tokio work-stealing pattern):
+ * - Eliminates coarse wave-barrier straggler stalls: the instant ANY upstream Parent BOM / library
+ *   finishes, its outcome is synthesized and newly unblocked consumers (`inDegree === 0`) are
+ *   immediately dispatched into the active ready queue even while unrelated Wave 0 monoliths still run.
+ * - Uses Critical-Path priority (HEFT) + per-repo heterogeneous memory accounting (non-JVM repos
+ *   consume 768 MB / 256 MB instead of 1,536 MB) + live CPU/RAM headroom & AIMD concurrency control.
+ * - Optionally overlaps speculative background pre-acquisition (`speculativeAcquireFn`) for
+ *   blocked downstream repos so they launch with 0ms checkout latency once unblocked.
+ */
+export async function executeDagWithAdaptiveConcurrency({
+  executionPlan,
+  itemsByRepoUrl,
+  workerFn,
+  controller,
+  verifyBuild = false,
+  speculativeAcquireFn = null,
+  maxSpeculativeIo = 2
+}) {
+  const allNodes = [];
+  const nodeByRepoUrl = new Map();
+  for (const w of executionPlan.waves || []) {
+    for (const r of w.repos || []) {
+      const job = itemsByRepoUrl.get(r.repoUrl);
+      if (!job) continue;
+      const entry = { planNode: r, job, waveIndex: w.waveIndex };
+      allNodes.push(entry);
+      nodeByRepoUrl.set(r.repoUrl, entry);
+    }
+  }
+  if (allNodes.length === 0) {
+    return {
+      results: [],
+      upstreamOutcomes: {},
+      waveTelemetry: [],
+      schedulingMode: 'EVENT_DRIVEN_DAG',
+      barrierStallsAvoided: 0,
+      speculativePrefetchedCount: 0
+    };
+  }
+
+  const brokenSet = new Set(
+    (executionPlan.brokenCycleEdges || []).map((e) => `${e.upstreamRepoUrl}=>${e.downstreamRepoUrl}`)
+  );
+  const inDegree = new Map();
+  const downstreamAdj = new Map();
+  for (const entry of allNodes) {
+    inDegree.set(entry.planNode.repoUrl, 0);
+    downstreamAdj.set(entry.planNode.repoUrl, []);
+  }
+  for (const e of executionPlan.edges || []) {
+    if (brokenSet.has(`${e.upstreamRepoUrl}=>${e.downstreamRepoUrl}`)) continue;
+    if (!nodeByRepoUrl.has(e.upstreamRepoUrl) || !nodeByRepoUrl.has(e.downstreamRepoUrl)) continue;
+    downstreamAdj.get(e.upstreamRepoUrl).push(e.downstreamRepoUrl);
+    inDegree.set(e.downstreamRepoUrl, (inDegree.get(e.downstreamRepoUrl) || 0) + 1);
+  }
+
+  const readyQueue = [];
+  const blockedDownstream = [];
+  for (const entry of allNodes) {
+    if ((inDegree.get(entry.planNode.repoUrl) || 0) === 0) {
+      readyQueue.push(entry);
+    } else {
+      blockedDownstream.push(entry);
+    }
+  }
+
+  const sortReady = () => {
+    readyQueue.sort((a, b) => {
+      const cpDiff = (b.planNode.criticalPathDepth || 0) - (a.planNode.criticalPathDepth || 0);
+      if (cpDiff !== 0) return cpDiff;
+      const dsDiff = (b.planNode.downstreamCount || 0) - (a.planNode.downstreamCount || 0);
+      if (dsDiff !== 0) return dsDiff;
+      return a.planNode.appName.localeCompare(b.planNode.appName);
+    });
+  };
+  sortReady();
+
+  // Optional Speculative I/O Pre-Acquisition for downstream repos while Wave 0 runs on CPU
+  const speculativePromises = new Map();
+  let speculativePrefetchedCount = 0;
+  if (typeof speculativeAcquireFn === 'function' && blockedDownstream.length > 0) {
+    let specIdx = 0;
+    const specWorker = async () => {
+      while (specIdx < blockedDownstream.length) {
+        const target = blockedDownstream[specIdx++];
+        const url = target.planNode.repoUrl;
+        if (speculativePromises.has(url)) continue;
+        const p = Promise.resolve()
+          .then(() => speculativeAcquireFn(target))
+          .then((acq) => {
+            if (acq) speculativePrefetchedCount++;
+            return acq;
+          })
+          .catch(() => null);
+        speculativePromises.set(url, p);
+        await p;
+      }
+    };
+    const specSlots = Math.min(Math.max(1, maxSpeculativeIo), blockedDownstream.length);
+    for (let i = 0; i < specSlots; i++) {
+      void specWorker();
+    }
+  }
+
+  const resultsByRepoUrl = new Map();
+  const upstreamOutcomes = {};
+  const waveStats = new Map();
+  for (const w of executionPlan.waves || []) {
+    waveStats.set(w.waveIndex, {
+      waveIndex: w.waveIndex,
+      label: w.label,
+      repoCount: 0,
+      apps: [],
+      effectiveConcurrency: w.recommendedConcurrency,
+      startTime: null,
+      endTime: null,
+      succeeded: 0,
+      failed: 0,
+      propagatedArtifacts: []
+    });
+  }
+
+  let active = 0;
+  let activeMemMb = 0;
+  let completedCount = 0;
+  let activeWave0Count = 0;
+  let barrierStallsAvoided = 0;
+
+  return new Promise((resolve) => {
+    const launch = () => {
+      const sample =
+        typeof controller.refreshFromHeadroom === 'function' ? controller.refreshFromHeadroom() : null;
+      const availMemMb = sample?.availableForWorkersMb ?? Infinity;
+
+      while (active < controller.currentLimit && readyQueue.length > 0) {
+        // Pick the highest-priority ready item that fits in remaining RAM headroom (always allow at least 1 active worker)
+        let pickIdx = 0;
+        if (active > 0 && Number.isFinite(availMemMb)) {
+          pickIdx = readyQueue.findIndex((cand) => {
+            const need = cand.planNode.estimatedMemoryMb || estimateWorkerMemoryMb(cand.planNode.ecosystem, verifyBuild);
+            return activeMemMb + need <= availMemMb;
+          });
+          if (pickIdx === -1) break;
+        }
+
+        const entry = readyQueue.splice(pickIdx, 1)[0];
+        const needMemMb = entry.planNode.estimatedMemoryMb || estimateWorkerMemoryMb(entry.planNode.ecosystem, verifyBuild);
+        const ws = waveStats.get(entry.waveIndex);
+        if (ws) {
+          if (ws.startTime == null) ws.startTime = Date.now();
+          ws.repoCount += 1;
+          ws.apps.push(entry.job.appName);
+        }
+        if (entry.waveIndex === 0) {
+          activeWave0Count += 1;
+        } else if (activeWave0Count > 0) {
+          // A downstream wave consumer started BEFORE slow unrelated Wave 0 jobs finished!
+          barrierStallsAvoided += 1;
+        }
+
+        active += 1;
+        activeMemMb += needMemMb;
+
+        const preAcquiredPromise = speculativePromises.get(entry.planNode.repoUrl) || null;
+        Promise.resolve()
+          .then(async () => {
+            const preAcquired = preAcquiredPromise ? await preAcquiredPromise : null;
+            return workerFn({
+              ...entry,
+              upstreamOutcomes: { ...upstreamOutcomes },
+              preAcquired
+            });
+          })
+          .then((res) => {
+            resultsByRepoUrl.set(entry.planNode.repoUrl, res);
+            if (ws) {
+              ws.endTime = Date.now();
+              if (res?.status === 'COMPLETED') ws.succeeded += 1;
+              else ws.failed += 1;
+            }
+            if (res?.status === 'COMPLETED' && res?.buildStatus !== 'BUILD_BLOCKED_QUARANTINE') {
+              controller.recordSuccess({ appName: res.appName, durationMs: res.durationMs });
+            } else if (
+              res?.status !== 'COMPLETED' ||
+              /429|throttle|timeout|quarantine/i.test(String(res?.error || res?.buildDetail || ''))
+            ) {
+              controller.recordFailureOrThrottle({
+                appName: res?.appName || entry.job.appName,
+                reason: res?.error || res?.buildStatus || 'worker error'
+              });
+            }
+
+            // Synthesize outcome immediately and unblock ready downstream consumers without waiting for wave barriers!
+            if (entry.planNode.downstreamCount > 0) {
+              const synthesized = synthesizeUpstreamOutcome(res, entry.planNode);
+              for (const out of synthesized) {
+                upstreamOutcomes[out.artifactKey.toLowerCase()] = out;
+                if (ws) {
+                  ws.propagatedArtifacts.push(
+                    `${out.artifactKey}:${out.status}${out.plannedReleaseVersion ? `->${out.plannedReleaseVersion}` : ''}`
+                  );
+                }
+              }
+            }
+          })
+          .catch((err) => {
+            controller.recordFailureOrThrottle({
+              appName: entry.job.appName,
+              reason: err.message
+            });
+            const failRes = {
+              repoUrl: entry.planNode.repoUrl,
+              appName: entry.job.appName,
+              status: 'FAILED',
+              error: err.message,
+              cves: []
+            };
+            resultsByRepoUrl.set(entry.planNode.repoUrl, failRes);
+            if (ws) {
+              ws.endTime = Date.now();
+              ws.failed += 1;
+            }
+            if (entry.planNode.downstreamCount > 0) {
+              for (const out of synthesizeUpstreamOutcome(failRes, entry.planNode)) {
+                upstreamOutcomes[out.artifactKey.toLowerCase()] = out;
+              }
+            }
+          })
+          .finally(() => {
+            active -= 1;
+            activeMemMb = Math.max(0, activeMemMb - needMemMb);
+            if (entry.waveIndex === 0) activeWave0Count = Math.max(0, activeWave0Count - 1);
+            completedCount += 1;
+
+            let unblockedAny = false;
+            for (const dsUrl of downstreamAdj.get(entry.planNode.repoUrl) || []) {
+              const nextDeg = Math.max(0, (inDegree.get(dsUrl) || 1) - 1);
+              inDegree.set(dsUrl, nextDeg);
+              if (nextDeg === 0) {
+                readyQueue.push(nodeByRepoUrl.get(dsUrl));
+                unblockedAny = true;
+              }
+            }
+            if (unblockedAny) sortReady();
+
+            if (completedCount >= allNodes.length && active === 0) {
+              const orderedResults = allNodes.map((n) => resultsByRepoUrl.get(n.planNode.repoUrl));
+              const waveTelemetry = Array.from(waveStats.values())
+                .filter((w) => w.repoCount > 0)
+                .map((w) => ({
+                  waveIndex: w.waveIndex,
+                  label: w.label,
+                  repoCount: w.repoCount,
+                  apps: w.apps,
+                  effectiveConcurrency: w.effectiveConcurrency,
+                  durationMs: w.startTime != null && w.endTime != null ? Math.max(0, w.endTime - w.startTime) : 0,
+                  succeeded: w.succeeded,
+                  failed: w.failed,
+                  propagatedArtifacts: w.propagatedArtifacts
+                }));
+              resolve({
+                results: orderedResults,
+                upstreamOutcomes,
+                waveTelemetry,
+                schedulingMode: 'EVENT_DRIVEN_DAG',
+                barrierStallsAvoided,
+                speculativePrefetchedCount
+              });
+            } else {
+              launch();
+            }
+          });
+      }
     };
     launch();
   });

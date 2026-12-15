@@ -10,8 +10,10 @@ import { runParallelPortfolio } from '../lib/portfolio-orchestrator.mjs';
 import {
   AdaptiveConcurrencyController,
   buildPortfolioExecutionPlan,
+  computeAdaptiveConcurrencyFromHeadroom,
   executeWaveWithAdaptiveConcurrency
 } from '../lib/portfolio-scheduler.mjs';
+import { acquireRepo } from '../lib/repo-manager.mjs';
 
 function makeTmpDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -421,4 +423,86 @@ public class App { ObjectMapper m = new ObjectMapper(); RestTemplate rt = new Re
   assert.match(consumerPom, /<parent>[\s\S]*?<version>2\.7\.1<\/version>[\s\S]*?<\/parent>/);
   assert.match(consumerPom, /<jackson-bom\.version>2\.15\.4<\/jackson-bom\.version>/);
   assert.ok(!consumerPom.includes('6.1.6'));
+});
+
+test('computeAdaptiveConcurrencyFromHeadroom maximizes concurrency from CPU & RAM headroom and scales down live under memory pressure', () => {
+  // High-spec workstation (16 cores, 64 GB total, 48 GB free)
+  const highStatic = computeAdaptiveConcurrencyFromHeadroom({
+    verifyBuild: false,
+    hasJvmRepos: false,
+    requestedConcurrency: 'auto',
+    systemProbe: () => ({ cpuCount: 16, totalMemMb: 65536, freeMemMb: 49152, loadAvg1m: 1.0 })
+  });
+  assert.equal(highStatic.mode, 'AUTO_HEADROOM');
+  assert.equal(highStatic.computedConcurrency, 16);
+
+  const highJvmBuild = computeAdaptiveConcurrencyFromHeadroom({
+    verifyBuild: true,
+    hasJvmRepos: true,
+    requestedConcurrency: 'auto',
+    systemProbe: () => ({ cpuCount: 16, totalMemMb: 65536, freeMemMb: 49152, loadAvg1m: 1.0 })
+  });
+  assert.equal(highJvmBuild.perWorkerMb, 1536);
+  assert.equal(highJvmBuild.computedConcurrency, 15);
+
+  // Constrained VM (8 cores, 8 GB total, 2.8 GB free) -> memory-bounded for JVM builds to prevent OOM
+  const tightJvm = computeAdaptiveConcurrencyFromHeadroom({
+    verifyBuild: true,
+    hasJvmRepos: true,
+    requestedConcurrency: 'auto',
+    systemProbe: () => ({ cpuCount: 8, totalMemMb: 8192, freeMemMb: 2800, loadAvg1m: 0 })
+  });
+  assert.equal(tightJvm.computedConcurrency, 1);
+
+  // Live mid-wave headroom pressure triggers HEADROOM_THROTTLE_DOWN immediately
+  let simulatedFreeMb = 32768;
+  const controller = new AdaptiveConcurrencyController({
+    maxConcurrency: 'auto',
+    verifyBuild: true,
+    hasJvmRepos: true,
+    systemProbe: () => ({ cpuCount: 8, totalMemMb: 32768, freeMemMb: simulatedFreeMb, loadAvg1m: 0 })
+  });
+  assert.equal(controller.currentLimit, 7);
+
+  simulatedFreeMb = 6500; // Drops so only ~1 JVM worker fits above 15% reserve (~4915 MB)
+  controller.refreshFromHeadroom();
+  assert.equal(controller.currentLimit, 1);
+  assert.equal(controller.getSummary().headroomThrottleCount, 1);
+});
+
+test('acquireRepo defaults to main branch for checkout and isolated worktree even if source repo has another branch checked out', () => {
+  const base = makeTmpDir('foss-main-default-');
+  const srcRepo = path.join(base, 'src-repo');
+  const workRoot = path.join(base, 'work');
+  fs.mkdirSync(srcRepo, { recursive: true });
+  fs.writeFileSync(path.join(srcRepo, 'README.md'), 'main-content\n', 'utf8');
+
+  // Initialize a real local git repo with `main` and switch HEAD to a separate `feature/wip` branch
+  execFileSync('git', ['init', '-b', 'main'], { cwd: srcRepo, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: srcRepo, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: srcRepo, stdio: 'pipe' });
+  execFileSync('git', ['add', '.'], { cwd: srcRepo, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init main'], { cwd: srcRepo, stdio: 'pipe' });
+  execFileSync('git', ['checkout', '-b', 'feature/wip'], { cwd: srcRepo, stdio: 'pipe' });
+  fs.writeFileSync(path.join(srcRepo, 'README.md'), 'feature-wip-content\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: srcRepo, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'wip commit'], { cwd: srcRepo, stdio: 'pipe' });
+
+  // Acquire with useWorktree: true — must check out from `main` by default, NOT `feature/wip`!
+  const acquired = acquireRepo('https://git/src-repo', {
+    workRoot,
+    repoMap: { 'https://git/src-repo': srcRepo },
+    runId: 'main-check',
+    useWorktree: true
+  });
+  assert.equal(acquired.baseBranch, 'main');
+  assert.equal(acquired.sourceMode, 'git-worktree');
+  assert.equal(fs.readFileSync(path.join(acquired.repoDir, 'README.md'), 'utf8').trim(), 'main-content');
+
+  // Clean up worktree
+  try {
+    execFileSync('git', ['worktree', 'remove', '--force', acquired.repoDir], { cwd: srcRepo, stdio: 'pipe' });
+  } catch {
+    // Ignore cleanup errors on temp dir
+  }
 });

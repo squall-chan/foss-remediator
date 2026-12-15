@@ -1,7 +1,7 @@
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import { spawnAsync } from '../../harness/lib/exec-async.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
 
 function walkCode(dir, acc = []) {
@@ -19,19 +19,17 @@ function stripJsComments(source) {
   return noBlocks.replace(/(["'`])(?:\\.|(?!\1).)*\1|\/\/[^\r\n]*/g, (m, q) => (q ? m : ''));
 }
 
-function runNpm(repoDir, args, { phase = 'npm', env = {} } = {}) {
+async function runNpm(repoDir, args, { phase = 'npm', env = {} } = {}) {
   const isWin = process.platform === 'win32';
   const mergedEnv = { ...process.env, ...env };
   const res = isWin
-    ? spawnSync('cmd.exe', ['/d', '/c', 'npm.cmd', ...args], {
+    ? await spawnAsync('cmd.exe', ['/d', '/c', 'npm.cmd', ...args], {
         cwd: repoDir,
-        encoding: 'utf8',
         env: mergedEnv,
         maxBuffer: 15 * 1024 * 1024
       })
-    : spawnSync('npm', args, {
+    : await spawnAsync('npm', args, {
         cwd: repoDir,
-        encoding: 'utf8',
         env: mergedEnv,
         maxBuffer: 15 * 1024 * 1024
       });
@@ -185,7 +183,7 @@ export async function characterize(repoDir) {
   if (!pkg.scripts?.test) {
     return { passed: true, blueprint: true, message: 'No npm test script defined; add Vitest/Jest characterization tests.' };
   }
-  const run = runNpm(repoDir, ['test', '--', '--run'], { phase: 'characterize' });
+  const run = await runNpm(repoDir, ['test', '--', '--run'], { phase: 'characterize' });
   return { passed: run.exitCode === 0, exitCode: run.exitCode, logPath: run.digest.logPath, digest: run.digest.compact };
 }
 
@@ -235,11 +233,11 @@ export async function verify(repoDir, { verifyExploits = true } = {}) {
     return { compiled: true, testsPassed: true, exploitBlocked: true, blueprint: true };
   }
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
-  const testRun = runNpm(repoDir, ['test', '--', '--run'], { phase: 'verify-test', env });
+  const testRun = await runNpm(repoDir, ['test', '--', '--run'], { phase: 'verify-test', env });
   let buildOk = true;
   let buildLog = null;
   if (pkg.scripts?.build) {
-    const buildRun = runNpm(repoDir, ['run', 'build'], { phase: 'verify-build', env });
+    const buildRun = await runNpm(repoDir, ['run', 'build'], { phase: 'verify-build', env });
     buildOk = buildRun.exitCode === 0;
     buildLog = buildRun.digest.logPath;
   }

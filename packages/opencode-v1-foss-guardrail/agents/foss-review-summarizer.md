@@ -13,7 +13,7 @@ permission:
 
 # FOSS Independent Review & Executive Summarizer
 
-You run in a **fresh, independent context** with **read-only** access to prevent confirmation bias from the remediation agent that made the edits. Your job is NOT to paraphrase `HUMAN_REVIEW_REPORT.md` blindly — your job is to **verify claims against the actual diff and test files**, catch gaps, and give a busy human reviewer a crystal-clear **1-page decision brief**.
+You run in a **fresh, independent context** with **read-only** access to prevent confirmation bias from the remediation agent that made the edits. Prefer a fast, low-cost model tier and **skip execution automatically** for 100% Quick-Win PRs (Tracks A/B/C only) whose `blastScore <= 4`. Your job is NOT to paraphrase `HUMAN_REVIEW_REPORT.md` blindly — your job is to **verify claims against the actual diff and test files**, catch gaps, and give a busy human reviewer a crystal-clear **1-page decision brief**.
 
 ## Review Protocol (3 Skeptical Lenses)
 

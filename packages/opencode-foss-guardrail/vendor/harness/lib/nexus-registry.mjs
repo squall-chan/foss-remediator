@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
+import { readTtlDiskCache, withSingleFlight, writeTtlDiskCache } from './perf-cache.mjs';
+
+const NEXUS_TTL_MS = 6 * 60 * 60 * 1000; // 6h persistent disk TTL for Nexus/Artifactory availability snapshots
 
 function buildNexusAuthHeaders(env = process.env) {
   const headers = { Accept: 'application/json' };
@@ -242,100 +245,97 @@ export async function queryNexusAvailableVersions({
   const pkg = String(packageKey || '').trim();
   const resolvedUrls = parseNexusUrls({ nexusUrl, nexusUrls, env });
   const cacheKey = `${ecosystem || ''}::${pkg.toLowerCase()}::${resolvedUrls.join('|')}`;
-  if (cache && cache.has(cacheKey)) {
-    return cache.get(cacheKey);
-  }
 
-  const offline = lookupOfflineNexusEntry(pkg, { nexusVersionMap, cacheDir, baseDir });
-  if (offline) {
-    const qSet = new Set((offline.quarantinedVersions || []).map(String));
-    const avail = Array.from(new Set((offline.availableVersions || []).map(String)))
-      .filter((v) => !qSet.has(v))
-      .sort(compareVersions);
-    const res = {
-      queried: true,
-      source: offline.source,
-      packageKey: pkg,
-      availableVersions: avail,
-      quarantinedVersions: Array.from(qSet).sort(compareVersions),
-      versionTimestamps: offline.versionTimestamps || {},
-      registrySources: [{ url: 'offline-map', source: offline.source, availableCount: avail.length, quarantinedCount: qSet.size }],
-      warning: null
-    };
-    if (cache) cache.set(cacheKey, res);
-    return res;
-  }
+  return withSingleFlight(cache, cacheKey, async () => {
+    const offline = lookupOfflineNexusEntry(pkg, { nexusVersionMap, cacheDir, baseDir });
+    if (offline) {
+      const qSet = new Set((offline.quarantinedVersions || []).map(String));
+      const avail = Array.from(new Set((offline.availableVersions || []).map(String)))
+        .filter((v) => !qSet.has(v))
+        .sort(compareVersions);
+      return {
+        queried: true,
+        source: offline.source,
+        packageKey: pkg,
+        availableVersions: avail,
+        quarantinedVersions: Array.from(qSet).sort(compareVersions),
+        versionTimestamps: offline.versionTimestamps || {},
+        registrySources: [{ url: 'offline-map', source: offline.source, availableCount: avail.length, quarantinedCount: qSet.size }],
+        warning: null
+      };
+    }
 
-  if (resolvedUrls.length === 0 || typeof fetchImpl !== 'function') {
-    const res = {
+    if (resolvedUrls.length === 0 || typeof fetchImpl !== 'function') {
+      return {
+        queried: false,
+        source: 'not-configured',
+        packageKey: pkg,
+        availableVersions: [],
+        quarantinedVersions: [],
+        versionTimestamps: {},
+        registrySources: [],
+        warning: resolvedUrls.length > 0 ? 'HTTP fetch unavailable' : 'NEXUS_URL / NEXUS_URLS not configured (using reliable advisory source directly)'
+      };
+    }
+
+    // Check persistent 6h TTL disk cache before hitting live corporate Nexus
+    const diskHit = cacheDir ? readTtlDiskCache(cacheDir, 'nexus', cacheKey, { ttlMs: NEXUS_TTL_MS }) : null;
+    if (diskHit) return diskHit;
+
+    const headers = buildNexusAuthHeaders(env);
+    const perRegistry = await Promise.all(
+      resolvedUrls.map((url) =>
+        querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl: url, headers, fetchImpl, timeoutMs })
+      )
+    );
+
+    const succeeded = perRegistry.filter((r) => r.queried);
+    const allErrors = perRegistry.flatMap((r) => r.errors || []);
+    const quarSet = new Set();
+    const availSet = new Set();
+    const mergedTimestamps = {};
+    const registrySources = [];
+
+    for (const r of succeeded) {
+      for (const q of r.quarantinedVersions || []) quarSet.add(String(q));
+      for (const a of r.availableVersions || []) availSet.add(String(a));
+      Object.assign(mergedTimestamps, r.versionTimestamps || {});
+      registrySources.push({
+        url: r.registryUrl,
+        source: r.source,
+        availableCount: (r.availableVersions || []).length,
+        quarantinedCount: (r.quarantinedVersions || []).length
+      });
+    }
+
+    if (succeeded.length > 0) {
+      // Fail-safe across multiple corporate Nexus registries: if ANY internal Nexus Firewall quarantined a version, exclude it!
+      const availableVersions = Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions);
+      const res = {
+        queried: true,
+        source: succeeded.length > 1 ? `multi-registry(${succeeded.map((s) => s.source).join('+')})` : succeeded[0].source,
+        packageKey: pkg,
+        availableVersions,
+        quarantinedVersions: Array.from(quarSet).sort(compareVersions),
+        versionTimestamps: mergedTimestamps,
+        registrySources,
+        warning: allErrors.length > 0 && succeeded.length < resolvedUrls.length ? `Partial registry reachability: ${allErrors.join('; ')}` : null
+      };
+      if (cacheDir) writeTtlDiskCache(cacheDir, 'nexus', cacheKey, res, { ttlMs: NEXUS_TTL_MS });
+      return res;
+    }
+
+    return {
       queried: false,
-      source: 'not-configured',
+      source: 'nexus-error',
       packageKey: pkg,
       availableVersions: [],
       quarantinedVersions: [],
       versionTimestamps: {},
       registrySources: [],
-      warning: resolvedUrls.length > 0 ? 'HTTP fetch unavailable' : 'NEXUS_URL / NEXUS_URLS not configured (using reliable advisory source directly)'
+      warning: `Best-effort registry query failed across ${resolvedUrls.length} registry(ies) for ${pkg}: ${allErrors.join('; ')}`
     };
-    if (cache) cache.set(cacheKey, res);
-    return res;
-  }
-
-  const headers = buildNexusAuthHeaders(env);
-  const perRegistry = await Promise.all(
-    resolvedUrls.map((url) =>
-      querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl: url, headers, fetchImpl, timeoutMs })
-    )
-  );
-
-  const succeeded = perRegistry.filter((r) => r.queried);
-  const allErrors = perRegistry.flatMap((r) => r.errors || []);
-  const quarSet = new Set();
-  const availSet = new Set();
-  const mergedTimestamps = {};
-  const registrySources = [];
-
-  for (const r of succeeded) {
-    for (const q of r.quarantinedVersions || []) quarSet.add(String(q));
-    for (const a of r.availableVersions || []) availSet.add(String(a));
-    Object.assign(mergedTimestamps, r.versionTimestamps || {});
-    registrySources.push({
-      url: r.registryUrl,
-      source: r.source,
-      availableCount: (r.availableVersions || []).length,
-      quarantinedCount: (r.quarantinedVersions || []).length
-    });
-  }
-
-  if (succeeded.length > 0) {
-    // Fail-safe across multiple corporate Nexus registries: if ANY internal Nexus Firewall quarantined a version, exclude it!
-    const availableVersions = Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions);
-    const res = {
-      queried: true,
-      source: succeeded.length > 1 ? `multi-registry(${succeeded.map((s) => s.source).join('+')})` : succeeded[0].source,
-      packageKey: pkg,
-      availableVersions,
-      quarantinedVersions: Array.from(quarSet).sort(compareVersions),
-      versionTimestamps: mergedTimestamps,
-      registrySources,
-      warning: allErrors.length > 0 && succeeded.length < resolvedUrls.length ? `Partial registry reachability: ${allErrors.join('; ')}` : null
-    };
-    if (cache) cache.set(cacheKey, res);
-    return res;
-  }
-
-  const res = {
-    queried: false,
-    source: 'nexus-error',
-    packageKey: pkg,
-    availableVersions: [],
-    quarantinedVersions: [],
-    versionTimestamps: {},
-    registrySources: [],
-    warning: `Best-effort registry query failed across ${resolvedUrls.length} registry(ies) for ${pkg}: ${allErrors.join('; ')}`
-  };
-  if (cache) cache.set(cacheKey, res);
-  return res;
+  });
 }
 
 /**

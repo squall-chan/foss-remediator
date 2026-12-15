@@ -217,7 +217,8 @@ Usage:
     const grouped = groupByRepo(rows);
     const acquired = [];
     for (const [repoUrl, repoRows] of grouped.entries()) {
-      const res = acquireRepo(repoUrl, { workRoot, repoMap, runId });
+      const baseBranch = repoRows.find((r) => r.branch)?.branch || opts['base-branch'] || 'main';
+      const res = acquireRepo(repoUrl, { workRoot, repoMap, runId, baseBranch });
       if (!loadState(res.repoDir)) {
         initSession(res.repoDir, { ecosystem: 'pending', repoUrl, branch: res.branch });
       }
@@ -255,7 +256,7 @@ Usage:
     }));
     const plan = buildPortfolioExecutionPlan(entries, {
       repoMap,
-      maxConcurrency: Number(opts.concurrency || 4),
+      maxConcurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
       verifyBuild: Boolean(opts['verify-build'])
     });
     printJson({ warnings, ...plan });
@@ -290,9 +291,14 @@ Usage:
       runtimeTrace,
       verifyBuild: Boolean(opts['verify-build']),
       useWorktree: Boolean(opts['use-worktree']),
+      mirrorDir: opts['mirror-dir'] ? path.resolve(opts['mirror-dir']) : process.env.FOSS_GIT_MIRROR_DIR || null,
+      diskCacheDir: opts['disk-cache-dir'] ? path.resolve(opts['disk-cache-dir']) : process.env.FOSS_DISK_CACHE_DIR || null,
+      enableCasCache: Boolean(opts['cas-cache']) || process.env.FOSS_ENABLE_CAS_CACHE === 'true',
+      speculativePrefetch: !opts['no-speculative-prefetch'],
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
       outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : path.resolve('.foss-remediator/portfolio'),
-      concurrency: Number(opts.concurrency || 4),
+      concurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
+      baseBranch: opts['base-branch'] || 'main',
       minEolMonths: Number(opts['min-eol-months'] || 3),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
@@ -329,7 +335,13 @@ Usage:
         failedApps: res.metrics.failedApps,
         concurrency: res.metrics.concurrency,
         schedulingStrategy: res.executionPlan?.strategy || 'PARALLEL_SINGLE_WAVE',
+        schedulingMode: res.executionPlan?.schedulingMode || 'EVENT_DRIVEN_DAG',
         totalWaves: res.executionPlan?.totalWaves || 1,
+        barrierStallsAvoided: res.executionPlan?.barrierStallsAvoided || 0,
+        speculativePrefetchedCount: res.executionPlan?.speculativePrefetchedCount || 0,
+        casCacheHits: res.executionPlan?.casCacheHits || 0,
+        playbooksCreated: res.executionPlan?.playbooksCreated || 0,
+        playbooksReused: res.executionPlan?.playbooksReused || 0,
         durationMs: res.metrics.durationMs,
         totalCves: res.metrics.totalCves,
         sharedCvesCount: (res.metrics.sharedCves || []).length,
@@ -362,7 +374,8 @@ Usage:
       iqReportMap,
       iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
       confluenceMap,
-      concurrency: Number(opts.concurrency || 4),
+      concurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
+      baseBranch: opts['base-branch'] || 'main',
       minEolMonths: Number(opts['min-eol-months'] || 3),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,

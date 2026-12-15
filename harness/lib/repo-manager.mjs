@@ -1,6 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { execFileAsync } from './exec-async.mjs';
+
+const IGNORE_COPY_NAMES = new Set(['.git', 'target', 'node_modules', '.foss-remediator']);
+const mirrorInFlight = new Map();
 
 export function slugifyRepoUrl(repoUrl) {
   return String(repoUrl || 'repo')
@@ -15,7 +20,7 @@ export function slugifyRepoUrl(repoUrl) {
 function copyDirRecursive(src, dst) {
   fs.mkdirSync(dst, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (entry.name === '.git' || entry.name === 'target' || entry.name === 'node_modules' || entry.name === '.foss-remediator') {
+    if (IGNORE_COPY_NAMES.has(entry.name)) {
       continue;
     }
     const srcPath = path.join(src, entry.name);
@@ -23,15 +28,94 @@ function copyDirRecursive(src, dst) {
     if (entry.isDirectory()) {
       copyDirRecursive(srcPath, dstPath);
     } else if (entry.isFile()) {
-      fs.copyFileSync(srcPath, dstPath);
+      fs.copyFileSync(srcPath, dstPath, fs.constants.COPYFILE_FICLONE);
     }
   }
 }
 
+async function copyDirRecursiveAsync(src, dst) {
+  await fsp.mkdir(dst, { recursive: true });
+  const entries = await fsp.readdir(src, { withFileTypes: true });
+  await Promise.all(
+    entries.map(async (entry) => {
+      if (IGNORE_COPY_NAMES.has(entry.name)) return;
+      const srcPath = path.join(src, entry.name);
+      const dstPath = path.join(dst, entry.name);
+      if (entry.isDirectory()) {
+        await copyDirRecursiveAsync(srcPath, dstPath);
+      } else if (entry.isFile()) {
+        try {
+          await fsp.copyFile(srcPath, dstPath, fs.constants.COPYFILE_FICLONE);
+        } catch {
+          await fsp.copyFile(srcPath, dstPath);
+        }
+      }
+    })
+  );
+}
+
+function resolveGitBaseRef(repoDir, preferredBranch = 'main') {
+  const candidates = Array.from(
+    new Set([preferredBranch, `origin/${preferredBranch}`, 'main', 'origin/main', 'master', 'origin/master', 'HEAD'].filter(Boolean))
+  );
+  for (const ref of candidates) {
+    try {
+      execFileSync('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: repoDir, stdio: 'pipe' });
+      return ref;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return 'HEAD';
+}
+
+async function resolveGitBaseRefAsync(repoDir, preferredBranch = 'main') {
+  const candidates = Array.from(
+    new Set([preferredBranch, `origin/${preferredBranch}`, 'main', 'origin/main', 'master', 'origin/master', 'HEAD'].filter(Boolean))
+  );
+  for (const ref of candidates) {
+    try {
+      await execFileAsync('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: repoDir });
+      return ref;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return 'HEAD';
+}
+
+async function ensureBareMirrorAsync(repoUrl, mirrorRoot) {
+  const slug = slugifyRepoUrl(repoUrl);
+  const mirrorPath = path.join(path.resolve(mirrorRoot), `${slug}.git`);
+  const key = `${mirrorPath}::${repoUrl}`;
+  if (mirrorInFlight.has(key)) {
+    return mirrorInFlight.get(key);
+  }
+  const p = (async () => {
+    await fsp.mkdir(path.dirname(mirrorPath), { recursive: true });
+    if (fs.existsSync(mirrorPath)) {
+      try {
+        await execFileAsync('git', ['fetch', '--prune', 'origin'], { cwd: mirrorPath });
+      } catch {
+        // Offline or unreachable remote: reuse existing mirror snapshot cleanly
+      }
+    } else {
+      await execFileAsync('git', ['clone', '--mirror', repoUrl, mirrorPath]);
+    }
+    return mirrorPath;
+  })();
+  mirrorInFlight.set(key, p);
+  try {
+    return await p;
+  } finally {
+    mirrorInFlight.delete(key);
+  }
+}
+
 /**
- * Safely acquires a repository into an isolated workspace directory and creates a
- * dedicated remediation branch. Supports --repo-map (offline/air-gapped/local fixtures),
- * local directory paths, and standard Git URLs.
+ * Safely acquires a repository into an isolated workspace directory using `main` as the
+ * default base branch for checkout and build, then creates a dedicated remediation branch.
+ * Supports --repo-map (offline/air-gapped/local fixtures), local directory paths, and Git URLs.
  */
 export function acquireRepo(
   repoUrl,
@@ -39,12 +123,14 @@ export function acquireRepo(
     workRoot,
     repoMap = {},
     runId = new Date().toISOString().slice(0, 10),
+    baseBranch = 'main',
     branchPrefix = 'foss-remediate',
     initGitForCopy = false,
     useWorktree = false
   }
 ) {
   const slug = slugifyRepoUrl(repoUrl);
+  const effectiveBaseBranch = String(baseBranch || 'main').trim() || 'main';
   const branch = `${branchPrefix}/${runId}`;
   const repoDir = path.join(path.resolve(workRoot), `${slug}-${runId}`);
 
@@ -53,18 +139,20 @@ export function acquireRepo(
     const absMapped = path.resolve(mappedLocal);
     fs.rmSync(repoDir, { recursive: true, force: true });
 
-    // Optional fast Git worktree isolation for large monorepos (with fault-tolerant fallback to clean copy)
+    // Optional fast Git worktree isolation for large monorepos — defaults to checking out from `main`
     if (useWorktree && fs.existsSync(path.join(absMapped, '.git'))) {
       try {
         fs.mkdirSync(path.dirname(repoDir), { recursive: true });
+        const baseRef = resolveGitBaseRef(absMapped, effectiveBaseBranch);
         const wtBranch = `${branch}-${Math.random().toString(36).slice(2, 6)}`;
-        execFileSync('git', ['worktree', 'add', '-b', wtBranch, repoDir], {
+        execFileSync('git', ['worktree', 'add', '-b', wtBranch, repoDir, baseRef], {
           cwd: absMapped,
           stdio: 'pipe'
         });
         return {
           repoUrl,
           repoDir,
+          baseBranch: baseRef,
           branch: wtBranch,
           sourceMode: 'git-worktree'
         };
@@ -76,7 +164,7 @@ export function acquireRepo(
 
     copyDirRecursive(absMapped, repoDir);
     if (initGitForCopy) {
-      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['init', '-b', effectiveBaseBranch], { cwd: repoDir, stdio: 'pipe' });
       execFileSync('git', ['config', 'user.name', 'FOSS Remediator'], { cwd: repoDir, stdio: 'pipe' });
       execFileSync('git', ['config', 'user.email', 'foss-remediator@hkbank.internal'], { cwd: repoDir, stdio: 'pipe' });
       execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
@@ -86,17 +174,157 @@ export function acquireRepo(
     return {
       repoUrl,
       repoDir,
+      baseBranch: effectiveBaseBranch,
       branch,
       sourceMode: repoMap[repoUrl] ? 'repo-map-copy' : 'local-copy'
     };
   }
 
   fs.mkdirSync(path.dirname(repoDir), { recursive: true });
-  execFileSync('git', ['clone', '--depth', '1', repoUrl, repoDir], { stdio: 'pipe' });
+  let clonedBaseBranch = effectiveBaseBranch;
+  try {
+    // Principle: Always prefer `main` (or explicit baseBranch) as the default checkout & build branch
+    execFileSync('git', ['clone', '--depth', '1', '--branch', effectiveBaseBranch, '--single-branch', repoUrl, repoDir], {
+      stdio: 'pipe'
+    });
+  } catch {
+    // Fallback cleanly if legacy remote uses a different default branch (e.g. `master`)
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    execFileSync('git', ['clone', '--depth', '1', repoUrl, repoDir], { stdio: 'pipe' });
+    try {
+      clonedBaseBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+        cwd: repoDir,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe']
+      }).trim() || 'HEAD';
+    } catch {
+      clonedBaseBranch = 'HEAD';
+    }
+  }
   execFileSync('git', ['checkout', '-b', branch], { cwd: repoDir, stdio: 'pipe' });
   return {
     repoUrl,
     repoDir,
+    baseBranch: clonedBaseBranch,
+    branch,
+    sourceMode: 'git-clone'
+  };
+}
+
+/**
+ * Non-blocking async repository acquisition for parallel portfolio execution.
+ * Uses non-blocking git processes, copy-on-write reflinks, and an optional local bare Git
+ * mirror pool (`mirrorDir` / `FOSS_GIT_MIRROR_DIR`) + `git worktree add` from `main`
+ * so concurrent workers never stall the Node.js event loop.
+ */
+export async function acquireRepoAsync(
+  repoUrl,
+  {
+    workRoot,
+    repoMap = {},
+    runId = new Date().toISOString().slice(0, 10),
+    baseBranch = 'main',
+    branchPrefix = 'foss-remediate',
+    initGitForCopy = false,
+    useWorktree = false,
+    mirrorDir = process.env.FOSS_GIT_MIRROR_DIR || null
+  }
+) {
+  const slug = slugifyRepoUrl(repoUrl);
+  const effectiveBaseBranch = String(baseBranch || 'main').trim() || 'main';
+  const branch = `${branchPrefix}/${runId}`;
+  const repoDir = path.join(path.resolve(workRoot), `${slug}-${runId}`);
+
+  const mappedLocal = repoMap[repoUrl] || (fs.existsSync(repoUrl) ? repoUrl : null);
+  if (mappedLocal) {
+    const absMapped = path.resolve(mappedLocal);
+    await fsp.rm(repoDir, { recursive: true, force: true });
+
+    if (useWorktree && fs.existsSync(path.join(absMapped, '.git'))) {
+      try {
+        await fsp.mkdir(path.dirname(repoDir), { recursive: true });
+        const baseRef = await resolveGitBaseRefAsync(absMapped, effectiveBaseBranch);
+        const wtBranch = `${branch}-${Math.random().toString(36).slice(2, 6)}`;
+        await execFileAsync('git', ['worktree', 'add', '-b', wtBranch, repoDir, baseRef], { cwd: absMapped });
+        return {
+          repoUrl,
+          repoDir,
+          baseBranch: baseRef,
+          branch: wtBranch,
+          sourceMode: 'git-worktree'
+        };
+      } catch {
+        await fsp.rm(repoDir, { recursive: true, force: true });
+      }
+    }
+
+    await copyDirRecursiveAsync(absMapped, repoDir);
+    if (initGitForCopy) {
+      await execFileAsync('git', ['init', '-b', effectiveBaseBranch], { cwd: repoDir });
+      await execFileAsync('git', ['config', 'user.name', 'FOSS Remediator'], { cwd: repoDir });
+      await execFileAsync('git', ['config', 'user.email', 'foss-remediator@hkbank.internal'], { cwd: repoDir });
+      await execFileAsync('git', ['add', '.'], { cwd: repoDir });
+      await execFileAsync('git', ['commit', '-m', 'chore: baseline snapshot'], { cwd: repoDir });
+      await execFileAsync('git', ['checkout', '-b', branch], { cwd: repoDir });
+    }
+    return {
+      repoUrl,
+      repoDir,
+      baseBranch: effectiveBaseBranch,
+      branch,
+      sourceMode: repoMap[repoUrl] ? 'repo-map-copy' : 'local-copy'
+    };
+  }
+
+  await fsp.mkdir(path.dirname(repoDir), { recursive: true });
+  await fsp.rm(repoDir, { recursive: true, force: true });
+
+  // SOTA bare-mirror worktree pool when FOSS_GIT_MIRROR_DIR / mirrorDir is configured
+  if (mirrorDir) {
+    try {
+      const mirrorPath = await ensureBareMirrorAsync(repoUrl, mirrorDir);
+      const baseRef = await resolveGitBaseRefAsync(mirrorPath, effectiveBaseBranch);
+      const wtBranch = `${branch}-${Math.random().toString(36).slice(2, 6)}`;
+      await execFileAsync('git', ['worktree', 'add', '-b', wtBranch, repoDir, baseRef], { cwd: mirrorPath });
+      return {
+        repoUrl,
+        repoDir,
+        baseBranch: baseRef,
+        branch: wtBranch,
+        sourceMode: 'git-mirror-worktree'
+      };
+    } catch {
+      await fsp.rm(repoDir, { recursive: true, force: true });
+    }
+  }
+
+  let clonedBaseBranch = effectiveBaseBranch;
+  try {
+    await execFileAsync('git', [
+      'clone',
+      '--depth',
+      '1',
+      '--branch',
+      effectiveBaseBranch,
+      '--single-branch',
+      repoUrl,
+      repoDir
+    ]);
+  } catch {
+    await fsp.rm(repoDir, { recursive: true, force: true });
+    await execFileAsync('git', ['clone', '--depth', '1', repoUrl, repoDir]);
+    try {
+      const { stdout } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoDir });
+      clonedBaseBranch = stdout.trim() || 'HEAD';
+    } catch {
+      clonedBaseBranch = 'HEAD';
+    }
+  }
+  await execFileAsync('git', ['checkout', '-b', branch], { cwd: repoDir });
+  return {
+    repoUrl,
+    repoDir,
+    baseBranch: clonedBaseBranch,
     branch,
     sourceMode: 'git-clone'
   };

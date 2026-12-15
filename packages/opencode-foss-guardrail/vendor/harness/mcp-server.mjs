@@ -8,12 +8,19 @@
  *
  * Supports both newline-delimited JSON-RPC (MCP 2025+) and Content-Length framed messages.
  */
-import { FOSS_TOOL_SCHEMAS, executeFossTool } from './lib/tool-dispatcher.mjs';
+import { FOSS_TOOL_SCHEMAS, executeFossTool, filterToolsForRole } from './lib/tool-dispatcher.mjs';
 
 const SERVER_INFO = {
   name: 'foss-remediator-mcp',
-  version: '2.0.0'
+  version: '2.1.0'
 };
+
+const PRETTY_JSON = process.env.FOSS_PRETTY_JSON === '1';
+const ACTIVE_TOOLS = filterToolsForRole(FOSS_TOOL_SCHEMAS, process.env.FOSS_MCP_ROLE || 'all');
+
+function serializeToolOutput(result) {
+  return PRETTY_JSON ? JSON.stringify(result, null, 2) : JSON.stringify(result);
+}
 
 let useContentLength = false;
 
@@ -57,7 +64,7 @@ async function handleRequest(req) {
     writeMessage({
       jsonrpc: '2.0',
       id,
-      result: { tools: FOSS_TOOL_SCHEMAS }
+      result: { tools: ACTIVE_TOOLS }
     });
     return;
   }
@@ -66,12 +73,16 @@ async function handleRequest(req) {
     const toolName = params?.name;
     const args = params?.arguments || {};
     try {
-      const result = await executeFossTool(toolName, args, process.env.FOSS_WORKSPACE_DIR || process.cwd());
+      const result = await executeFossTool(
+        toolName,
+        { compact: true, ...args },
+        process.env.FOSS_WORKSPACE_DIR || process.cwd()
+      );
       writeMessage({
         jsonrpc: '2.0',
         id,
         result: {
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          content: [{ type: 'text', text: serializeToolOutput(result) }],
           isError: false
         }
       });

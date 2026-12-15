@@ -71,15 +71,20 @@ Follow this 3-step efficiency & safety principle:
 1. **Parallel External Reliable Search First → Multi-Nexus Triage:**
    - Query reliable external CVE fix sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) **in parallel** (deduplicated across CVEs/apps) for efficiency (and auto-failover within 10s whenever Sonatype IQ is unreachable).
    - Triage those fixes concurrently against **all available Nexus / Artifactory registries** (supports multiple internal Nexus instances via `--nexus-urls <u1,u2>` / `NEXUS_URLS`).
-2. **Run in Full Parallel When No Parent BOM Dependencies Exist — Adaptive DAG Waves When They Do:**
-   - Run **`portfolio-plan`** first before dispatching parallel subagents:
+2. **Default `main` Branch Checkout + CPU/Memory Adaptive Parallelism (DAG Waves When Parent BOMs Exist):**
+   - Always check out and build from the **`main`** branch by default (`--base-branch main`, falling back cleanly only if a legacy repo has no `main` or specifies a CSV `branch`), isolating edits on `foss-remediate/<runId>`.
+   - Run **`portfolio-plan`** first before dispatching parallel subagents (defaults to `--concurrency auto`, maximizing safe concurrency from live CPU cores & free memory headroom):
      ```bash
-     node <skill-dir>/scripts/cli.mjs portfolio-plan --csv <intake.csv> --repo-map <repo-map.json> --concurrency 4
+     node <skill-dir>/scripts/cli.mjs portfolio-plan --csv <intake.csv> --repo-map <repo-map.json> --concurrency auto
      ```
-   - If **no Parent BOM dependencies** exist (`PARALLEL_SINGLE_WAVE`), run all applications in full parallel immediately.
-   - If **Parent BOM / shared library dependencies** exist (`ADAPTIVE_DAG_WAVES`), dispatch wave-by-wave (or use `portfolio-run`, which handles waves + AIMD concurrency automatically): **Wave 0** runs upstream Parent BOMs **and** unrelated independent apps concurrently; **Wave 1+** runs downstream consumers after Wave 0 with live outcome propagation.
-   - Reduce concurrency dynamically if workers hit Nexus throttling (429/5xx), quarantine storms, or shared Maven `~/.m2` build contention.
-3. **Sonatype IQ & Restricted-Sandbox Intel Resilience (Zero Hardcoded URLs):**
+   - If **no Parent BOM dependencies** exist (`PARALLEL_SINGLE_WAVE`), run all applications in full parallel immediately up to live CPU/memory headroom.
+   - If **Parent BOM / shared library dependencies** exist (`ADAPTIVE_DAG_WAVES`), dispatch wave-by-wave (or use `portfolio-run`, which handles waves + live CPU/memory + AIMD concurrency automatically): **Wave 0** runs upstream Parent BOMs **and** unrelated independent apps concurrently; **Wave 1+** runs downstream consumers after Wave 0 with live outcome propagation.
+   - Scale concurrency dynamically from live CPU/memory headroom (reserving `>= 15%` RAM / min `1 GB`, sizing `256 MB` static / `768 MB` Node-Python / `1,536 MB` JVM build workers) and throttle down if free RAM drops or workers hit Nexus `429`/5xx errors.
+3. **SOTA Speed, Caching & Token-Efficiency Optimizations:**
+   - **Deterministic-First Hybrid Escalation (0 LLM Tokens for Tracks A/B/C):** Run `portfolio-run` deterministically first to resolve Track A (OpenVEX), Track B (dead removal), and clean Track C (minor/patch) at 0 LLM tokens; invoke LLM coding turns only for build failures, Track D bespoke migrations, or Track D/E test refinement.
+   - **Event-Driven DAG + Async Builds + Caching:** Uses non-blocking async clones/builds (Maven `-T 1C` + file-lock sync), zero-barrier ready-queue DAG scheduling with speculative pre-cloning, single-flight coalesced FIRST EPSS batch + OSV/Nexus queries, persistent TTL disk cache (`--disk-cache-dir`), bare Git mirror pool (`--mirror-dir`), **CAS unchanged-app skipping (`--cas-cache`)**, and **Shared-CVE Migration Playbooks** (`<outDir>/playbooks/`) with `OpenRewrite`/`jscodeshift`/`LibCST` codemod hints.
+   - **Compact Token Discipline:** Uses enclosing-block `repo-map` slices, minified MCP/plugin JSON, Pointer-over-Payload `foss_state status` (`compact: true`), role-scoped MCP tools (`FOSS_MCP_ROLE`), and skips LLM `foss-review-summarizer` on pure Quick-Win PRs with `blastScore <= 4`.
+4. **Sonatype IQ & Restricted-Sandbox Intel Resilience (Zero Hardcoded URLs):**
    - Pass `--iq-url <url>` (or `SONATYPE_IQ_URL`) whenever internal Sonatype IQ uses a custom host/port/subpath or relative CSV links.
    - If Sonatype IQ is unreachable within **10 seconds**, the origin circuit breaker trips and automatically fails over to external reliable intel (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) + repo manifests.
    - For zero-network sandboxes, pre-fetch outside the sandbox (`cli.mjs prefetch-intel --csv <intake.csv> --out-dir .foss-intel [--iq-url <url>] [--nexus-url <url>]`) and run inside the sandbox with `--intel-dir .foss-intel --offline`.

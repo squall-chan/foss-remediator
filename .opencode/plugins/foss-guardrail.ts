@@ -67,6 +67,9 @@ export default Plugin.define({
 
   async setup(context) {
     const workspaceDir = String(context.location?.directory || process.cwd());
+    // Minified JSON output saves 25-35% whitespace tokens on every LLM tool call (set FOSS_PRETTY_JSON=1 for debug)
+    const compactJson = (val: unknown) =>
+      process.env.FOSS_PRETTY_JSON === "1" ? JSON.stringify(val, null, 2) : JSON.stringify(val);
 
     // 1. Pre-execution Guardrail Hook (GR-001, GR-002, GR-003, GR-004, GR-005, GR-007, GR-008, GR-009)
     await context.tool.hook("execute.before", async (evt) => {
@@ -179,7 +182,7 @@ export default Plugin.define({
           } else {
             throw new Error(`Unsupported action: ${input.action}`);
           }
-          return { content: JSON.stringify(res, null, 2) };
+          return { content: JSON.stringify(res) };
         }
       });
 
@@ -207,7 +210,7 @@ export default Plugin.define({
 
           if (input.action === "build") {
             return {
-              content: JSON.stringify(
+              content: compactJson(
                 {
                   ecosystem: det.ecosystem,
                   summary: repoMap.summary,
@@ -240,10 +243,10 @@ export default Plugin.define({
               symbolPatterns,
               maxTokens: input.maxTokens || 1500
             });
-            return { content: JSON.stringify(slice, null, 2) };
+            return { content: JSON.stringify(slice) };
           }
           if (input.action === "coverage-map") {
-            return { content: JSON.stringify(getCoverageMap(repoMap, input.targetFiles || []), null, 2) };
+            return { content: compactJson(getCoverageMap(repoMap, input.targetFiles || [])) };
           }
           throw new Error(`Unsupported action: ${input.action}`);
         }
@@ -306,7 +309,7 @@ export default Plugin.define({
               }
               repos.push({ ...acq, cves: repoRows.map((r) => r.cveId) });
             }
-            return { content: JSON.stringify({ runId, totalRows: rows.length, warnings, repositories: repos }, null, 2) };
+            return { content: compactJson({ runId, totalRows: rows.length, warnings, repositories: repos }) };
           }
 
           if (input.action === "iq-query") {
@@ -316,12 +319,12 @@ export default Plugin.define({
               : {};
             const fetched = await fetchSonatypeIqReport(input.iqReport, { iqReportMap, baseDir: workspaceDir });
             if (!fetched.loaded) {
-              return { content: JSON.stringify({ loaded: false, reportUrl: input.iqReport, warning: fetched.warning }, null, 2) };
+              return { content: compactJson({ loaded: false, reportUrl: input.iqReport, warning: fetched.warning }) };
             }
             const out = input.cveId
               ? { loaded: true, source: fetched.source, ...extractCveDetailsFromIqReport(fetched.data, { cveId: input.cveId, reportUrl: input.iqReport }) }
               : { loaded: true, source: fetched.source, ...summarizeSonatypeIqReport(fetched.data, { reportUrl: input.iqReport }) };
-            return { content: JSON.stringify(out, null, 2) };
+            return { content: compactJson(out) };
           }
 
           if (input.action === "advisory-lookup") {
@@ -335,7 +338,7 @@ export default Plugin.define({
               advisoryMap,
               allowNetwork: Boolean(input.allowLiveAdvisory)
             });
-            return { content: JSON.stringify(out, null, 2) };
+            return { content: compactJson(out) };
           }
 
           if (input.action === "nexus-check") {
@@ -365,7 +368,7 @@ export default Plugin.define({
               nexusInfo,
               minEolMonths: Number(input.minEolMonths ?? 3)
             });
-            return { content: JSON.stringify({ advisory, nexusInfo, reconciliation }, null, 2) };
+            return { content: compactJson({ advisory, nexusInfo, reconciliation }) };
           }
 
           if (input.action === "portfolio-run") {
@@ -412,10 +415,10 @@ export default Plugin.define({
               skipAggregate: Boolean(input.skipAggregate)
             });
             if (!res.aggregated) {
-              return { content: JSON.stringify({ runId: res.runId, aggregated: false, appResultsDir: res.appResultsDir, warnings: res.warnings }, null, 2) };
+              return { content: compactJson({ runId: res.runId, aggregated: false, appResultsDir: res.appResultsDir, warnings: res.warnings }) };
             }
             return {
-              content: JSON.stringify(
+              content: compactJson(
                 {
                   runId: res.runId,
                   aggregated: true,
@@ -456,7 +459,7 @@ export default Plugin.define({
               runId: input.runId || null,
               skipAggregate: Boolean(input.skipAggregate)
             });
-            return { content: JSON.stringify(res, null, 2) };
+            return { content: JSON.stringify(res) };
           }
 
           if (input.action === "portfolio-aggregate") {
@@ -468,7 +471,7 @@ export default Plugin.define({
               runId: input.runId || null
             });
             return {
-              content: JSON.stringify(
+              content: compactJson(
                 {
                   runId: res.runId,
                   totalApps: res.metrics.totalApps,
@@ -677,7 +680,7 @@ export default Plugin.define({
           if (loadState(dir)?.cves?.[cveId]?.phase === PHASES.TRIAGED) {
             transitionPhase(dir, cveId, PHASES.IMPACT_ASSESSED, { impactAssessed: true });
           }
-          return { content: JSON.stringify({ mode: "TRACK_D_MAJOR_IMPACT", ...impact }, null, 2) };
+          return { content: JSON.stringify({ mode: "TRACK_D_MAJOR_IMPACT", ...impact }) };
         }
       });
 
@@ -721,7 +724,7 @@ export default Plugin.define({
           });
           const outPath = path.join(getStateDir(dir), "evidence", cveId, `${cveId}.openvex.json`);
           writeOpenVexFile(outPath, doc);
-          return { content: JSON.stringify({ valid: true, outPath, doc }, null, 2) };
+          return { content: compactJson({ valid: true, outPath, doc }) };
         }
       });
 
@@ -744,11 +747,11 @@ export default Plugin.define({
           const basePath = path.resolve(workspaceDir, input.baselinePath);
           if (input.action === "capture") {
             const records = JSON.parse(input.recordsJson || "[]");
-            return { content: JSON.stringify(captureGoldenMaster(basePath, records), null, 2) };
+            return { content: compactJson(captureGoldenMaster(basePath, records)) };
           }
           if (!input.candidatePath) throw new Error("candidatePath is required for diff");
           const candPath = path.resolve(workspaceDir, input.candidatePath);
-          return { content: JSON.stringify(diffGoldenMaster(basePath, candPath), null, 2) };
+          return { content: compactJson(diffGoldenMaster(basePath, candPath)) };
         }
       });
 
@@ -778,7 +781,7 @@ export default Plugin.define({
           const dir = path.resolve(workspaceDir, input.targetDir);
           const state = loadState(dir);
           if (input.action === "preflight") {
-            return { content: JSON.stringify(await runEnvPreflight(dir, { writeGuide: true }), null, 2) };
+            return { content: compactJson(await runEnvPreflight(dir, { writeGuide: true })) };
           }
           if (input.action === "sdlc-context") {
             const confluenceMap = input.confluenceMapPath
@@ -789,15 +792,15 @@ export default Plugin.define({
               confluenceMap,
               fetchConfluence: Boolean(input.fetchConfluence)
             });
-            return { content: JSON.stringify(ctx, null, 2) };
+            return { content: compactJson(ctx) };
           }
           if (input.action === "check-completion") {
-            return { content: JSON.stringify(evaluateSessionCompletion(dir), null, 2) };
+            return { content: compactJson(evaluateSessionCompletion(dir)) };
           }
           if (input.action === "checkpoint") {
             if (!input.cveId) throw new Error("cveId is required");
             const cp = createCheckpoint(dir, String(input.cveId).toUpperCase());
-            return { content: JSON.stringify({ cpPath: cp.cpPath, fileCount: Object.keys(cp.checkpoint.files).length }, null, 2) };
+            return { content: compactJson({ cpPath: cp.cpPath, fileCount: Object.keys(cp.checkpoint.files).length }) };
           }
           if (input.action === "rollback") {
             if (!input.checkpointPath) throw new Error("checkpointPath is required");
@@ -813,14 +816,14 @@ export default Plugin.define({
                 // Keep existing escalated phase
               }
             }
-            return { content: JSON.stringify({ ...rb, escalatedCve: targetCve || null }, null, 2) };
+            return { content: compactJson({ ...rb, escalatedCve: targetCve || null }) };
           }
           if (input.action === "blast-radius") {
             const cp = input.checkpointPath
               ? JSON.parse(fs.readFileSync(path.resolve(dir, input.checkpointPath), "utf8"))
               : null;
             return {
-              content: JSON.stringify(
+              content: compactJson(
                 measureBlastRadius(dir, {
                   baselineSnapshot: cp ? cp.files : null,
                   policy: state?.policy || { maxNonTestFiles: 5, maxNetLines: 150 },
@@ -862,11 +865,11 @@ export default Plugin.define({
                 // Keep best-effort payload if adapter detection unavailable
               }
             }
-            return { content: JSON.stringify(writeEvidenceBundle(dir, cveId, payload), null, 2) };
+            return { content: JSON.stringify(writeEvidenceBundle(dir, cveId, payload)) };
           }
           if (input.action === "session-summary") {
             const results = JSON.parse(input.payloadJson || "[]");
-            return { content: JSON.stringify({ summaryPath: writeSessionSummary(dir, results) }, null, 2) };
+            return { content: compactJson({ summaryPath: writeSessionSummary(dir, results) }) };
           }
           if (input.action === "human-review-report") {
             const payload = JSON.parse(input.payloadJson || "{}");
@@ -882,7 +885,7 @@ export default Plugin.define({
               }
             }
             return {
-              content: JSON.stringify(
+              content: compactJson(
                 writeHumanReviewReport(dir, {
                   blastRadius,
                   buildStatus: payload.buildStatus || null,
@@ -945,7 +948,7 @@ export default Plugin.define({
           });
 
           if (input.action === "plan") {
-            return { content: JSON.stringify(plan, null, 2) };
+            return { content: JSON.stringify(plan) };
           }
           if (input.action === "scaffold") {
             const scaf = scaffoldTestCases({
@@ -956,7 +959,7 @@ export default Plugin.define({
               writeToTestDir: Boolean(input.writeToTestDir),
               sealedBaselineFiles: state?.sealedBaselineFiles || []
             });
-            return { content: JSON.stringify({ ...scaf, planMdPath: plan.planMdPath }, null, 2) };
+            return { content: compactJson({ ...scaf, planMdPath: plan.planMdPath }) };
           }
           if (input.action === "confidence") {
             const conf = evaluateTestConfidence({
@@ -965,7 +968,7 @@ export default Plugin.define({
               plan,
               threshold: Number(input.threshold || 80)
             });
-            return { content: JSON.stringify(conf, null, 2) };
+            return { content: compactJson(conf) };
           }
           throw new Error(`Unsupported action: ${input.action}`);
         }

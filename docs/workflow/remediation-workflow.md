@@ -43,7 +43,9 @@ Whether you run a single repository or a 50-application enterprise portfolio, re
 <OUT_DIR>/                                  # Default: .foss-remediator/portfolio
 ├── EXECUTIVE_PORTFOLIO_SUMMARY.md          # Start here for leadership: criticality counts, trend chart, Adaptive DAG waves, Corporate Parent rollup, shared CVEs
 ├── PORTFOLIO_SUMMARY.md                    # Flat table of all CVEs across all apps
-├── execution-plan.json                     # Adaptive DAG wave schedule, intra-portfolio edges, and AIMD concurrency telemetry
+├── execution-plan.json                     # Event-driven DAG schedule, critical-path priorities, headroom & CAS telemetry
+├── playbooks/                              # Shared-CVE migration recipes (.json + .md) & zero-token AST codemod hints reused across apps
+├── cas-cache/                              # Content-addressable app result cache (--cas-cache) for <5ms unchanged-repo skips
 ├── tickets-export.json & tickets-export.csv # Ready-to-import Jira/ServiceNow tickets (including deduplicated PLATFORM_PARENT_BOM_ESCALATION)
 ├── runs/<runId>/                           # Immutable point-in-time executive archive for CAB / HKMA auditability
 │   ├── EXECUTIVE_PORTFOLIO_SUMMARY.md
@@ -108,26 +110,29 @@ https://github.internal/payments/hk-remittance-service,CVE-2022-1471,hk-remittan
 https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-remittance-portal,HIGH,lodash,2026-12-28,https://iq.internal/ui/links/application/hk-remittance-portal/report/def456
 ```
 
-- **Step 0B.1 — Inspect Adaptive DAG Waves Before Dispatching Subagents (`portfolio-plan`):**
-  When running parallel subagents across a multi-repo portfolio, **never fan out blindly** if corporate Parent POMs, imported BOMs, or shared libraries may exist in the CSV. Run `portfolio-plan` first:
+- **Step 0B.1 — Inspect Adaptive DAG Waves & CPU/Memory Concurrency Before Dispatching Subagents (`portfolio-plan`):**
+  When running parallel subagents across a multi-repo portfolio, **always check out and build from `main` by default (`--base-branch main`)** and let the scheduler compute optimal concurrency from live CPU & memory headroom (`--concurrency auto`):
   ```bash
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-plan \
     --csv path/to/enterprise-inventory.csv \
     --repo-map path/to/repo-map.json \
-    --concurrency 4
+    --concurrency auto
   ```
-  - **No Parent BOM Dependencies (`PARALLEL_SINGLE_WAVE`):** When pre-scan finds 0 intra-portfolio Parent BOM / shared library edges, **all applications run in full parallel immediately** in Wave 0.
+  - **No Parent BOM Dependencies (`PARALLEL_SINGLE_WAVE`):** When pre-scan finds 0 intra-portfolio Parent BOM / shared library edges, **all applications run in full parallel immediately** in Wave 0 at the maximum safe CPU/memory headroom limit.
   - **Parent BOM Dependencies Present (`ADAPTIVE_DAG_WAVES`):** **Wave 0** schedules upstream Parent BOM / shared library repos **and** completely independent apps concurrently; **Wave 1 / Wave 2+** hold only downstream consumers until their upstream wave completes, propagating Wave `k` outcomes (`UPGRADED->X.Y.Z` vs. `BLOCKED_MAJOR`/`BLOCKED_NO_FIX`/`FAILED`) dynamically.
 - **Option 1 — Full Adaptive Wave Portfolio Run (Recommended):**
   - **In OpenCode / VS Code Copilot:** `/foss-portfolio path/to/enterprise-inventory.csv`
   - **Standalone Skill CLI:**
     ```bash
-    # Runs adaptive DAG waves with AIMD concurrency control and persists <outDir>/app-results/<app>.json + execution-plan.json
+    # Checks out & builds from `main` by default, maximizes concurrency from CPU/memory headroom (`--concurrency auto`),
+    # uses the zero-barrier Event-Driven DAG scheduler with speculative pre-acquisition, single-flight batch intel,
+    # optional bare Git mirror pool (`--mirror-dir`), TTL disk cache (`--disk-cache-dir`), and CAS unchanged-app skipping (`--cas-cache`)
     node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-run \
       --csv path/to/enterprise-inventory.csv \
       --out-dir .foss-remediator/portfolio \
-      --concurrency 4 \
-      [--nexus-map nexus-map.json] [--runtime-trace jvm-classload.log] [--verify-build] [--use-worktree]
+      [--base-branch main] [--concurrency auto] \
+      [--cas-cache] [--mirror-dir ~/.foss-mirrors] [--disk-cache-dir ~/.foss-cache] \
+      [--nexus-urls https://nexus-hk.internal,https://nexus-sg.internal] [--runtime-trace jvm-classload.log] [--verify-build] [--use-worktree]
     ```
 - **Option 2 — Decoupled Execution, Failure Retry & Separate Aggregation:**
   ```bash
@@ -302,7 +307,7 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
   - **Wave 1+:** Downstream consumers execute only after their upstream wave completes, receiving live upstream outcomes:
     - If Wave `k` **UPGRADED** the parent repo (e.g., `2.4.1 -> 2.4.2`), Wave `k+1` consumers bump `<parent>` to `2.4.2`, transitively subsume downstream CVEs across 2–3 tiers with `0` extra child pins, and print an explicit **Upstream PR / Release Merge Order** notice in `HUMAN_REVIEW_REPORT.md` (*merge & publish upstream parent PR to Nexus first*).
     - If Wave `k` was **BLOCKED_MAJOR / BLOCKED_NO_FIX / FAILED**, Wave `k+1` consumers dynamically lock `<parent>` and apply only compatibility-guarded cohesive family overrides.
-- **AIMD Concurrency Governor:** Dynamically halves concurrency on Nexus `429`/5xx throttles or worker failures, ramps back up on healthy completions, and caps concurrent Maven builds (`<= 2`) under `--verify-build`.
+- **CPU & Memory Headroom + AIMD Concurrency Governor:** Automatically computes maximum safe parallelism from live CPU cores and free RAM (`--concurrency auto`, reserving `>= 15%` RAM / min `1 GB` and sizing per-worker memory `256 MB` static / `768 MB` Node-Python build / `1,536 MB` JVM build), dynamically scales down mid-wave under memory pressure (`HEADROOM_THROTTLE_DOWN`) or Nexus `429`/5xx throttles, and ramps back up on healthy completions. All checkouts & builds default to the **`main`** branch (`--base-branch main`).
 
 ### Scenario G — 5-Layer Fail-Closed Reachability & Runtime Telemetry (`--runtime-trace`)
 - To eliminate false `UNREACHABLE` verdicts, reachability always scans non-code configs/templates (Spring XML/YAML/SPI, Jinja2 HTML), propagates across files via `repo-map.json`, checks dynamic loaders/deserialization/framework auto-config, optionally invokes `jdeps`/`govulncheck` (`--native-reachability`), and ingests empirical runtime traces (`--runtime-trace jvm-classload.log`).

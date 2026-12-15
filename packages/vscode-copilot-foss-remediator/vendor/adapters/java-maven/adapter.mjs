@@ -1,7 +1,7 @@
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import { spawnAsync } from '../../harness/lib/exec-async.mjs';
 import {
   findStaleOverridesAfterParentUpgrade,
   matchFindingToBomRole,
@@ -16,18 +16,40 @@ function resolveMavenExecutable(repoDir) {
   return isWin ? 'mvn.cmd' : 'mvn';
 }
 
-function runMaven(repoDir, args, phase = 'maven') {
+function buildParallelMavenFlags(repoDir, args) {
+  const extra = [];
+  // Prevent ~/.m2/repository resolver-status lock contention under concurrent Maven workers (Maven 3.9+, harmless on 3.8)
+  if (!args.some((a) => String(a).includes('aether.syncContext'))) {
+    extra.push('-Daether.syncContext.named.factory=file-lock');
+  }
+  // Auto-enable Maven parallel reactor (-T 1C) on multi-module aggregator repos
+  try {
+    const pomPath = path.join(repoDir, 'pom.xml');
+    if (
+      !args.includes('-T') &&
+      !args.some((a) => String(a).startsWith('-T')) &&
+      fs.existsSync(pomPath) &&
+      /<modules>[\s\S]*?<module>/i.test(fs.readFileSync(pomPath, 'utf8'))
+    ) {
+      extra.push('-T', '1C');
+    }
+  } catch {
+    // Ignore pom read errors
+  }
+  return [...extra, ...args];
+}
+
+async function runMaven(repoDir, args, phase = 'maven') {
   const exe = resolveMavenExecutable(repoDir);
+  const fullArgs = buildParallelMavenFlags(repoDir, args);
   const isWinCmd = process.platform === 'win32' && exe.toLowerCase().endsWith('.cmd');
   const res = isWinCmd
-    ? spawnSync('cmd.exe', ['/d', '/c', exe, ...args], {
+    ? await spawnAsync('cmd.exe', ['/d', '/c', exe, ...fullArgs], {
         cwd: repoDir,
-        encoding: 'utf8',
         maxBuffer: 15 * 1024 * 1024
       })
-    : spawnSync(exe, args, {
+    : await spawnAsync(exe, fullArgs, {
         cwd: repoDir,
-        encoding: 'utf8',
         maxBuffer: 15 * 1024 * 1024
       });
   const digest = compactToolOutput({
@@ -147,7 +169,7 @@ export async function inventory(repoDir, { skipMavenExec = false } = {}) {
   let resolutionSource = 'pom-static';
 
   if (!skipMavenExec) {
-    const tree = runMaven(repoDir, ['-B', 'dependency:tree', '-DoutputType=text'], 'inventory-tree');
+    const tree = await runMaven(repoDir, ['-B', 'dependency:tree', '-DoutputType=text'], 'inventory-tree');
     if (tree.ok) {
       resolutionSource = 'maven-dependency-tree';
       const stack = [];
@@ -391,7 +413,7 @@ export async function reachability(repoDir, finding, { coConsumers = {}, bomGrap
 export async function characterize(repoDir, { testClass = null } = {}) {
   const args = ['-B', 'test'];
   if (testClass) args.push(`-Dtest=${testClass}`);
-  const run = runMaven(repoDir, args, 'characterize');
+  const run = await runMaven(repoDir, args, 'characterize');
   return {
     passed: run.ok,
     exitCode: run.exitCode,
@@ -752,7 +774,7 @@ export async function verify(repoDir, { verifyExploits = true } = {}) {
   if (verifyExploits) {
     args.push('-Dfoss.verify.exploits=true');
   }
-  const run = runMaven(repoDir, args, 'verify');
+  const run = await runMaven(repoDir, args, 'verify');
   return {
     compiled: run.ok,
     testsPassed: run.ok,

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -8,8 +9,18 @@ import { writeEvidenceBundle, writeHumanReviewReport } from './evidence-bundler.
 import { analyzeMajorUpgradeImpact, generateNoFixProposal } from './impact-analyzer.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { createOpenVexDocument, writeOpenVexFile } from './openvex.mjs';
-import { acquireRepo, slugifyRepoUrl } from './repo-manager.mjs';
-import { buildRepoMap, queryDependencySlice } from './repo-map.mjs';
+import { acquireRepo, acquireRepoAsync, slugifyRepoUrl } from './repo-manager.mjs';
+import { buildRepoMap, createRepoScanContext, queryDependencySlice } from './repo-map.mjs';
+import { execFileAsync } from './exec-async.mjs';
+import {
+  buildPlaybookKey,
+  computeAppCasKey,
+  loadCasAppResult,
+  loadMigrationPlaybook,
+  saveCasAppResult,
+  saveMigrationPlaybook,
+  suggestZeroTokenCodemod
+} from './perf-cache.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
 import { enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
 import { loadIntelBundle } from './intel-prefetch.mjs';
@@ -26,6 +37,7 @@ import {
 import {
   AdaptiveConcurrencyController,
   buildPortfolioExecutionPlan,
+  executeDagWithAdaptiveConcurrency,
   executeWaveWithAdaptiveConcurrency,
   synthesizeUpstreamOutcome
 } from './portfolio-scheduler.mjs';
@@ -135,12 +147,15 @@ export async function defaultAppWorker({
   intelDir = null,
   kevFile = null,
   advisoryCacheDir = null,
+  nexusCacheDir = null,
+  playbookDir = null,
   iqUnreachableOrigins = null,
   iqTimeoutMs = undefined
 }) {
   const startedAt = Date.now();
   const det = await detectAdapter(repoDir);
   const repoMap = buildRepoMap(repoDir, { ecosystem: det.ecosystem, profile: det.profile });
+  const scanContext = createRepoScanContext(repoDir, repoMap);
   const inv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
 
   // When --verify-build is enabled and no custom probes are supplied, wire real adapter characterize/verify fault-tolerantly
@@ -286,6 +301,7 @@ export async function defaultAppWorker({
     nexusUrl: offline ? null : nexusUrl,
     nexusUrls: offline ? null : nexusUrls,
     nexusVersionMap,
+    cacheDir: nexusCacheDir || process.env.NEXUS_VERSION_CACHE_DIR,
     baseDir: iqBaseDir,
     ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {}),
     cache: nexusCache
@@ -323,7 +339,8 @@ export async function defaultAppWorker({
       inventory: inv,
       enableNativeTools: enableNativeReachability,
       runtimeTrace,
-      externalReachability: externalReachabilityByCve?.[finding.cveId] || null
+      externalReachability: externalReachabilityByCve?.[finding.cveId] || null,
+      scanContext
     });
     const bomRole = inv.bomGraph ? matchFindingToBomRole(finding, inv.bomGraph) : { isBomOrParent: false, role: null, ownership: null, artifact: null };
 
@@ -532,7 +549,8 @@ export async function defaultAppWorker({
       repoDir,
       importPrefixes: finding.importPrefixes || [],
       symbolPatterns: finding.vulnerableSymbols || [],
-      maxTokens: 1500
+      maxTokens: 1500,
+      scanContext
     });
     const architecturalImpact = computeArchitecturalImpact({
       repoMap,
@@ -549,6 +567,7 @@ export async function defaultAppWorker({
     let confidenceScore = null;
     let recommendedAction = '';
     let cveError = null;
+    let cvePlaybookInfo = null;
 
     // Check whether this CVE's package is impacted by a detected Nexus Firewall baseline quarantine
     const cveQuarantined = Boolean(
@@ -966,6 +985,42 @@ export async function defaultAppWorker({
         transitionPhase(repoDir, finding.cveId, PHASES.IMPACT_ASSESSED, { impactAssessed: true });
         status = PHASES.IMPACT_ASSESSED;
         proposalPath = imp.markdownPath;
+
+        // Shared-CVE Migration Playbook Memoization (token-saving reuse across App #2..#N)
+        if (playbookDir && finding.packageKey) {
+          const pbKey = buildPlaybookKey({
+            ecosystem: det.ecosystem,
+            packageKey: finding.packageKey,
+            installedVersion: finding.installedVersion,
+            targetVersion: effectiveRoute.targetVersion
+          });
+          const existingPb = loadMigrationPlaybook(playbookDir, pbKey);
+          if (existingPb) {
+            cvePlaybookInfo = { key: pbKey, reused: true, sourceApp: existingPb.sourceApp, codemod: existingPb.codemod || null };
+          } else {
+            const codemod = suggestZeroTokenCodemod({
+              ecosystem: det.ecosystem,
+              packageKey: finding.packageKey,
+              installedVersion: finding.installedVersion,
+              targetVersion: effectiveRoute.targetVersion
+            });
+            const saved = saveMigrationPlaybook(playbookDir, pbKey, {
+              ecosystem: det.ecosystem,
+              packageKey: finding.packageKey,
+              installedVersion: finding.installedVersion,
+              targetVersion: effectiveRoute.targetVersion,
+              track: effectiveRoute.track,
+              sourceApp: appName,
+              cveIds: [finding.cveId],
+              codemod,
+              breakingSummary: imp.breakingChanges?.join('; ') || `Major API upgrade ${finding.installedVersion} -> ${effectiveRoute.targetVersion}`,
+              requiredDimensions: (plan.dimensions || []).filter((d) => d.required).map((d) => d.id)
+            });
+            if (saved) {
+              cvePlaybookInfo = { key: pbKey, reused: false, sourceApp: appName, codemod, mdPath: saved.mdPath };
+            }
+          }
+        }
         const ev = writeEvidenceBundle(repoDir, finding.cveId, {
           packageKey: finding.packageKey,
           installedVersion: finding.installedVersion,
@@ -1104,6 +1159,7 @@ export async function defaultAppWorker({
       baselineQuarantined: cveQuarantined,
       quarantineStrategy: quarantineRecovery?.strategy || null,
       confidenceScore,
+      playbook: cvePlaybookInfo,
       error: cveError,
       recommendedAction,
       evidencePath,
@@ -1831,7 +1887,7 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
           `- **Scheduling Strategy:** \`${metrics.executionPlan.strategy}\` (**${metrics.executionPlan.totalWaves}** wave(s), **${metrics.executionPlan.totalDependencyEdges}** intra-portfolio parent/BOM dependency edge(s))`,
           ...(metrics.executionPlan.concurrencyControl
             ? [
-                `- **AIMD Concurrency Governor:** Max \`${metrics.executionPlan.concurrencyControl.maxConcurrency}\` | Final \`${metrics.executionPlan.concurrencyControl.finalConcurrency}\` | Throttle-Down Events: **${metrics.executionPlan.concurrencyControl.throttleDownCount}** | Ramp-Up Events: **${metrics.executionPlan.concurrencyControl.rampUpCount}**`
+                `- **Adaptive CPU/Memory & AIMD Concurrency Governor:** Mode \`${metrics.executionPlan.concurrencyControl.mode || 'AUTO_HEADROOM'}\` | Scheduler \`${metrics.executionPlan.schedulingMode || 'EVENT_DRIVEN_DAG'}\` | Max \`${metrics.executionPlan.concurrencyControl.maxConcurrency}\` | Final \`${metrics.executionPlan.concurrencyControl.finalConcurrency}\`${metrics.executionPlan.headroom ? ` (CPU: ${metrics.executionPlan.headroom.cpuCount} cores, Free RAM: ${metrics.executionPlan.headroom.freeMemMb}/${metrics.executionPlan.headroom.totalMemMb} MB, ${metrics.executionPlan.headroom.perWorkerMb} MB/worker)` : ''} | Throttle-Down Events: **${metrics.executionPlan.concurrencyControl.throttleDownCount}** | Ramp-Up Events: **${metrics.executionPlan.concurrencyControl.rampUpCount}**${metrics.executionPlan.barrierStallsAvoided ? ` | Barrier Stalls Avoided: **${metrics.executionPlan.barrierStallsAvoided}**` : ''}${metrics.executionPlan.speculativePrefetchedCount ? ` | Speculative Pre-Clones: **${metrics.executionPlan.speculativePrefetchedCount}**` : ''}${metrics.executionPlan.casCacheHits ? ` | CAS Cache Hits: **${metrics.executionPlan.casCacheHits}**` : ''}`
               ]
             : []),
           ...((metrics.executionPlan.cycleWarnings || []).length > 0
@@ -2004,11 +2060,35 @@ function buildChangeTickets(metrics, outDir) {
   return tickets;
 }
 
+async function computeRepoFingerprintAsync(repoDir) {
+  if (!repoDir || !fs.existsSync(repoDir)) return null;
+  if (fs.existsSync(path.join(repoDir, '.git'))) {
+    try {
+      const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir });
+      const sha = stdout.trim();
+      if (sha) return `git:${sha}`;
+    } catch {
+      // Fallback to manifest hash
+    }
+  }
+  const h = crypto.createHash('sha256');
+  let hashedAny = false;
+  for (const name of ['pom.xml', 'package.json', 'package-lock.json', 'requirements.txt', 'pyproject.toml', 'go.mod', 'Cargo.toml']) {
+    const p = path.join(repoDir, name);
+    if (fs.existsSync(p)) {
+      h.update(name).update(fs.readFileSync(p));
+      hashedAny = true;
+    }
+  }
+  return hashedAny ? `manifest:${h.digest('hex').slice(0, 16)}` : null;
+}
+
 /**
  * Divide-and-Conquer parallel application-level portfolio orchestrator.
  * Splits a multi-application CI CSV by `repoUrl`, executes isolated per-application
- * workers concurrently up to `concurrency`, and aggregates all results into an
- * executive leadership summary with criticality counts and multi-run burn-down trends.
+ * workers concurrently using the Event-Driven Ready-Queue DAG Scheduler, single-flight
+ * coalesced intel prefetching, non-blocking async repo acquisition & builds, optional
+ * CAS unchanged-app skipping, and shared-CVE migration playbook memoization.
  */
 export async function runParallelPortfolio({
   csvPath,
@@ -2032,11 +2112,17 @@ export async function runParallelPortfolio({
   externalReachabilityByCve = {},
   verifyBuild = false,
   useWorktree = false,
+  mirrorDir = process.env.FOSS_GIT_MIRROR_DIR || null,
+  diskCacheDir = process.env.FOSS_DISK_CACHE_DIR || null,
+  enableCasCache = process.env.FOSS_ENABLE_CAS_CACHE === 'true',
+  speculativePrefetch = true,
   baselineProbe = null,
   postBuildProbe = null,
   workRoot,
   outDir,
-  concurrency = 4,
+  concurrency = 'auto',
+  baseBranch = 'main',
+  systemProbe = null,
   minEolMonths = 3,
   referenceDate = new Date().toISOString().slice(0, 10),
   runId = null,
@@ -2054,8 +2140,13 @@ export async function runParallelPortfolio({
   const resolvedCsvPath = path.resolve(csvPath);
   const resolvedOutDir = path.resolve(outDir || '.foss-remediator/portfolio');
   const resolvedWorkRoot = path.resolve(workRoot || path.join(resolvedOutDir, 'workspaces'));
+  const resolvedPlaybookDir = path.join(resolvedOutDir, 'playbooks');
   const resolvedRunId = runId || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const maxWorkers = Math.max(1, Number(concurrency) || 4);
+  const requestedConcurrency =
+    concurrency === 'auto' || concurrency === null || concurrency === undefined || concurrency === ''
+      ? 'auto'
+      : Math.max(1, Number(concurrency) || 1);
+  const effectiveBaseBranch = String(baseBranch || 'main').trim() || 'main';
 
   // Auto-load portable host-to-sandbox intel bundle (--intel-dir, FOSS_INTEL_DIR, or <csv-dir>/.foss-intel)
   const intelBundle = loadIntelBundle(intelDir, { baseDir: path.dirname(resolvedCsvPath) });
@@ -2066,6 +2157,8 @@ export async function runParallelPortfolio({
   const iqUnreachableOrigins = new Set();
   const sharedAdvisoryCache = new Map();
   const sharedNexusCache = new Map();
+  const effectiveAdvisoryCacheDir = intelBundle.advisoryCacheDir || diskCacheDir || null;
+  const effectiveNexusCacheDir = diskCacheDir || process.env.NEXUS_VERSION_CACHE_DIR || null;
 
   const startedAt = Date.now();
   const { rows, warnings } = parseCiCsvFile(resolvedCsvPath);
@@ -2084,154 +2177,222 @@ export async function runParallelPortfolio({
 
   const workerFn = executeAppWorker || defaultAppWorker;
 
+  // Phase 0.25: Portfolio-Wide Overlapped Advisory + Batch EPSS Prefetch
+  // Deduplicates CVEs across the ENTIRE CSV and populates single-flight sharedAdvisoryCache
+  // concurrently with DAG planning & repo acquisition (zero thundering herd!)
+  const portfolioPrefetchPromise =
+    !effectiveOffline && (allowLiveAdvisory || Object.keys(mergedAdvisoryMap).length > 0)
+      ? lookupReliableCveFixesBatch(
+          queue.flatMap((j) => j.rows),
+          {
+            concurrency: 8,
+            advisoryMap: mergedAdvisoryMap,
+            kevFile: intelBundle.kevFile || process.env.FOSS_KEV_FILE || null,
+            cacheDir: effectiveAdvisoryCacheDir,
+            baseDir: path.dirname(resolvedCsvPath),
+            allowNetwork: allowLiveAdvisory,
+            ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {}),
+            cache: sharedAdvisoryCache
+          }
+        ).catch(() => null)
+      : Promise.resolve(null);
+
   // Phase 0.5: Pre-scan manifests to build an intra-portfolio Producer -> Consumer DAG
-  // and partition into adaptive execution waves so upstream Parent POM / BOM repos complete
-  // before their downstream consumers, while unrelated independent apps run at full parallelism!
+  // and compute critical-path priorities + CPU/memory headroom concurrency!
   const executionPlan = buildPortfolioExecutionPlan(queue, {
     repoMap,
-    maxConcurrency: maxWorkers,
-    verifyBuild
+    maxConcurrency: requestedConcurrency,
+    verifyBuild,
+    systemProbe
   });
   const jobByRepoUrl = new Map(queue.map((j) => [j.repoUrl, j]));
-  const controller = new AdaptiveConcurrencyController({ maxConcurrency: maxWorkers });
-  const upstreamOutcomes = {};
-  const waveTelemetry = [];
-  const appResults = [];
+  const hasAnyJvm = executionPlan.waves.some((w) => w.repos.some((r) => r.ecosystem === 'java-maven' || r.ecosystem === 'java-gradle'));
+  const controller = new AdaptiveConcurrencyController({
+    maxConcurrency: requestedConcurrency,
+    verifyBuild,
+    hasJvmRepos: hasAnyJvm,
+    systemProbe
+  });
 
-  for (const wave of executionPlan.waves) {
-    const waveStart = Date.now();
-    // Respect both AIMD governor and wave-level resource contention cap (e.g., concurrent Maven builds)
-    const effectiveCap = Math.max(1, Math.min(controller.currentLimit, wave.recommendedConcurrency));
-    controller.currentLimit = effectiveCap;
+  const nexusSignature = [nexusUrl, ...(Array.isArray(nexusUrls) ? nexusUrls : nexusUrls ? [nexusUrls] : [])]
+    .filter(Boolean)
+    .join(',');
+  let casCacheHits = 0;
 
-    const waveItems = wave.repos
-      .map((planNode) => ({ planNode, job: jobByRepoUrl.get(planNode.repoUrl) }))
-      .filter((x) => Boolean(x.job));
+  const acquireForJob = async (job) => {
+    const jobBaseBranch = job.rows.find((r) => r.branch)?.branch || effectiveBaseBranch;
+    return acquireRepoAsync(job.repoUrl, {
+      workRoot: resolvedWorkRoot,
+      repoMap,
+      runId: resolvedRunId,
+      baseBranch: jobBaseBranch,
+      useWorktree,
+      mirrorDir
+    });
+  };
 
-    const waveResults = await executeWaveWithAdaptiveConcurrency(
-      waveItems,
-      async ({ job }) => {
-        const jobStart = Date.now();
-        let res;
-        try {
-          const acquired = acquireRepo(job.repoUrl, {
-            workRoot: resolvedWorkRoot,
-            repoMap,
-            runId: resolvedRunId,
-            useWorktree
-          });
-          res = await workerFn({
-            repoUrl: job.repoUrl,
-            appName: job.appName,
-            repoDir: acquired.repoDir,
-            branch: acquired.branch,
-            rows: job.rows,
-            minEolMonths,
-            referenceDate,
-            applyQuickWins,
-            skipBuildExec,
-            iqReportMap: mergedIqMap,
-            iqBaseUrl,
-            iqBaseDir: path.dirname(resolvedCsvPath),
-            iqFetchImpl,
-            confluenceMap,
-            confluenceFetchImpl,
-            advisoryMap: mergedAdvisoryMap,
-            allowLiveAdvisory: effectiveOffline ? false : allowLiveAdvisory,
-            advisoryFetchImpl,
-            nexusUrl: effectiveOffline ? null : nexusUrl,
-            nexusUrls: effectiveOffline ? null : nexusUrls,
-            nexusVersionMap: mergedNexusMap,
-            nexusFetchImpl,
-            sharedAdvisoryCache,
-            sharedNexusCache,
-            enforceCooldown,
-            enableNativeReachability,
-            preferMinorOverVex,
-            runtimeTrace,
-            externalReachabilityByCve,
-            verifyBuild,
-            baselineProbe,
-            postBuildProbe,
-            upstreamOutcomes: { ...upstreamOutcomes },
-            waveIndex: wave.waveIndex,
-            offline: effectiveOffline,
-            intelDir: intelBundle.intelDir,
-            kevFile: intelBundle.kevFile,
-            advisoryCacheDir: intelBundle.advisoryCacheDir,
-            iqUnreachableOrigins,
-            iqTimeoutMs
-          });
-        } catch (err) {
-          res = {
+  // Phase 1: Event-Driven Ready-Queue DAG Execution (zero wave-barrier straggler stalls + speculative I/O prefetch!)
+  const dagExec = await executeDagWithAdaptiveConcurrency({
+    executionPlan,
+    itemsByRepoUrl: jobByRepoUrl,
+    controller,
+    verifyBuild,
+    speculativeAcquireFn:
+      speculativePrefetch && !executeAppWorker
+        ? ({ job }) => acquireForJob(job)
+        : null,
+    workerFn: async ({ job, waveIndex, upstreamOutcomes: liveUpstreamOutcomes, preAcquired }) => {
+      const jobStart = Date.now();
+      let res;
+      try {
+        // CAS Unchanged-App Fast-Skip (when enabled and repo has no upstream wave changes)
+        let casKey = null;
+        if (enableCasCache && Object.keys(liveUpstreamOutcomes || {}).length === 0) {
+          const localSrc = repoMap[job.repoUrl] || (fs.existsSync(job.repoUrl) ? job.repoUrl : null);
+          const fp = await computeRepoFingerprintAsync(localSrc);
+          if (fp) {
+            casKey = computeAppCasKey({
+              repoUrl: job.repoUrl,
+              commitSha: fp,
+              rows: job.rows,
+              minEolMonths,
+              applyQuickWins,
+              verifyBuild,
+              preferMinorOverVex,
+              nexusSignature
+            });
+            const casHit = loadCasAppResult(resolvedOutDir, casKey);
+            if (casHit) {
+              casCacheHits += 1;
+              res = { ...casHit, waveIndex, durationMs: Date.now() - jobStart };
+              saveAppResultManifest(resolvedOutDir, res);
+              return res;
+            }
+          }
+        }
+
+        const acquired = preAcquired || (await acquireForJob(job));
+        await portfolioPrefetchPromise;
+
+        res = await workerFn({
+          repoUrl: job.repoUrl,
+          appName: job.appName,
+          repoDir: acquired.repoDir,
+          branch: acquired.branch,
+          rows: job.rows,
+          minEolMonths,
+          referenceDate,
+          applyQuickWins,
+          skipBuildExec,
+          iqReportMap: mergedIqMap,
+          iqBaseUrl,
+          iqBaseDir: path.dirname(resolvedCsvPath),
+          iqFetchImpl,
+          confluenceMap,
+          confluenceFetchImpl,
+          advisoryMap: mergedAdvisoryMap,
+          allowLiveAdvisory: effectiveOffline ? false : allowLiveAdvisory,
+          advisoryFetchImpl,
+          nexusUrl: effectiveOffline ? null : nexusUrl,
+          nexusUrls: effectiveOffline ? null : nexusUrls,
+          nexusVersionMap: mergedNexusMap,
+          nexusFetchImpl,
+          sharedAdvisoryCache,
+          sharedNexusCache,
+          enforceCooldown,
+          enableNativeReachability,
+          preferMinorOverVex,
+          runtimeTrace,
+          externalReachabilityByCve,
+          verifyBuild,
+          baselineProbe,
+          postBuildProbe,
+          upstreamOutcomes: { ...liveUpstreamOutcomes },
+          waveIndex,
+          offline: effectiveOffline,
+          intelDir: intelBundle.intelDir,
+          kevFile: intelBundle.kevFile,
+          advisoryCacheDir: effectiveAdvisoryCacheDir,
+          nexusCacheDir: effectiveNexusCacheDir,
+          playbookDir: resolvedPlaybookDir,
+          iqUnreachableOrigins,
+          iqTimeoutMs
+        });
+
+        if (enableCasCache && res?.status === 'COMPLETED') {
+          if (!casKey) {
+            const fp = await computeRepoFingerprintAsync(acquired.repoDir);
+            if (fp) {
+              casKey = computeAppCasKey({
+                repoUrl: job.repoUrl,
+                commitSha: fp,
+                rows: job.rows,
+                minEolMonths,
+                applyQuickWins,
+                verifyBuild,
+                preferMinorOverVex,
+                nexusSignature
+              });
+            }
+          }
+          if (casKey) saveCasAppResult(resolvedOutDir, casKey, res);
+        }
+      } catch (err) {
+        res = {
+          repoUrl: job.repoUrl,
+          appName: job.appName,
+          ecosystem: 'unknown',
+          repoDir: null,
+          branch: null,
+          waveIndex,
+          status: 'FAILED',
+          error: err.message,
+          durationMs: Date.now() - jobStart,
+          reviewReportPath: null,
+          cves: job.rows.map((r) => ({
             repoUrl: job.repoUrl,
             appName: job.appName,
             ecosystem: 'unknown',
-            repoDir: null,
-            branch: null,
-            waveIndex: wave.waveIndex,
+            cveId: r.cveId,
+            packageKey: r.packageKey || 'unknown',
+            installedVersion: r.installedVersion || null,
+            targetVersion: null,
+            severity: normalizeSeverity(r.severity),
+            slaDueDate: r.slaDueDate || null,
+            track: 'OTHER',
             status: 'FAILED',
-            error: err.message,
-            durationMs: Date.now() - jobStart,
-            reviewReportPath: null,
-            cves: job.rows.map((r) => ({
-              repoUrl: job.repoUrl,
-              appName: job.appName,
-              ecosystem: 'unknown',
-              cveId: r.cveId,
-              packageKey: r.packageKey || 'unknown',
-              installedVersion: r.installedVersion || null,
-              targetVersion: null,
-              severity: normalizeSeverity(r.severity),
-              slaDueDate: r.slaDueDate || null,
-              track: 'OTHER',
-              status: 'FAILED',
-              cleared: false,
-              prReady: false,
-              recommendedAction: `Resolve repo acquisition/worker error: ${err.message}`
-            }))
-          };
-        }
-        res.waveIndex = wave.waveIndex;
-        // Persist each application's result immediately so partial failures never lose completed apps
-        saveAppResultManifest(resolvedOutDir, res);
-        return res;
-      },
-      controller
-    );
-
-    // Synthesize Wave k outcomes for downstream consumers in Wave k+1
-    const propagatedArtifacts = [];
-    for (let i = 0; i < waveItems.length; i++) {
-      const appRes = waveResults[i];
-      const planNode = waveItems[i].planNode;
-      appResults.push(appRes);
-      if (planNode.downstreamCount > 0) {
-        const synthesized = synthesizeUpstreamOutcome(appRes, planNode);
-        for (const out of synthesized) {
-          upstreamOutcomes[out.artifactKey.toLowerCase()] = out;
-          propagatedArtifacts.push(
-            `${out.artifactKey}:${out.status}${out.plannedReleaseVersion ? `->${out.plannedReleaseVersion}` : ''}`
-          );
-        }
+            cleared: false,
+            prReady: false,
+            recommendedAction: `Resolve repo acquisition/worker error: ${err.message}`
+          }))
+        };
       }
+      res.waveIndex = waveIndex;
+      // Persist each application's result immediately so partial failures never lose completed apps
+      saveAppResultManifest(resolvedOutDir, res);
+      return res;
     }
+  });
 
-    waveTelemetry.push({
-      waveIndex: wave.waveIndex,
-      label: wave.label,
-      repoCount: waveItems.length,
-      apps: waveItems.map((x) => x.job.appName),
-      effectiveConcurrency: effectiveCap,
-      durationMs: Date.now() - waveStart,
-      succeeded: waveResults.filter((r) => r?.status === 'COMPLETED').length,
-      failed: waveResults.filter((r) => r?.status !== 'COMPLETED').length,
-      propagatedArtifacts
-    });
-  }
+  const appResults = dagExec.results;
+  const waveTelemetry = dagExec.waveTelemetry;
+  const playbooksReused = appResults.reduce(
+    (acc, a) => acc + (a.cves || []).filter((c) => c.playbook?.reused).length,
+    0
+  );
+  const playbooksCreated = appResults.reduce(
+    (acc, a) => acc + (a.cves || []).filter((c) => c.playbook && !c.playbook.reused).length,
+    0
+  );
 
   const enrichedExecutionPlan = {
     ...executionPlan,
+    schedulingMode: dagExec.schedulingMode,
+    barrierStallsAvoided: dagExec.barrierStallsAvoided,
+    speculativePrefetchedCount: dagExec.speculativePrefetchedCount,
+    casCacheHits,
+    playbooksCreated,
+    playbooksReused,
     waveTelemetry,
     concurrencyControl: controller.getSummary()
   };

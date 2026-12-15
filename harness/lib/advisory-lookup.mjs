@@ -1,6 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compareVersions, loadCatalogData } from './sca-normalizer.mjs';
+import { readTtlDiskCache, withSingleFlight, writeTtlDiskCache } from './perf-cache.mjs';
+
+const ADVISORY_TTL_MS = 24 * 60 * 60 * 1000; // 24h persistent disk TTL for external advisories / KEV / EPSS
 
 function mapOsvEcosystem(ecosystem) {
   const eco = String(ecosystem || '').toLowerCase();
@@ -185,40 +188,64 @@ export async function lookupKevAndEpss(
 
   const liveEnabled = Boolean(allowNetwork || env.FOSS_ENABLE_LIVE_ADVISORY === 'true');
   if (liveEnabled && typeof fetchImpl === 'function') {
-    // 2. Live FIRST EPSS API (fault-tolerant)
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      let resp;
+    // 2. Live FIRST EPSS API (check batch-prefetched / single-flight cache first!)
+    const epssCacheKey = `__epss__::${upper}`;
+    const cachedEpss = cache?.get(epssCacheKey) || readTtlDiskCache(cacheDir, 'epss', upper, { ttlMs: ADVISORY_TTL_MS });
+    if (cachedEpss && cachedEpss.epss != null) {
+      epss = Number(cachedEpss.epss);
+      epssPercentile = cachedEpss.percentile != null ? Number(cachedEpss.percentile) : null;
+      epssSource = cachedEpss.source || 'first.org-epss';
+    } else {
       try {
-        resp = await fetchImpl(`https://api.first.org/data/v1/epss?cve=${encodeURIComponent(upper)}`, {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-          signal: controller.signal
+        const fetched = await withSingleFlight(cache, epssCacheKey, async () => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          let resp;
+          try {
+            resp = await fetchImpl(`https://api.first.org/data/v1/epss?cve=${encodeURIComponent(upper)}`, {
+              method: 'GET',
+              headers: { Accept: 'application/json' },
+              signal: controller.signal
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+          if (!resp.ok) {
+            return { _error: `FIRST EPSS returned HTTP ${resp.status} for ${upper}` };
+          }
+          const json = JSON.parse(await resp.text());
+          const entry = json?.data?.[0];
+          if (entry && entry.epss != null) {
+            const val = {
+              epss: Number(entry.epss),
+              percentile: entry.percentile != null ? Number(entry.percentile) : null,
+              source: 'first.org-epss'
+            };
+            writeTtlDiskCache(cacheDir, 'epss', upper, val, { ttlMs: ADVISORY_TTL_MS });
+            return val;
+          }
+          return { epss: null };
         });
-      } finally {
-        clearTimeout(timer);
-      }
-      if (resp.ok) {
-        const json = JSON.parse(await resp.text());
-        const entry = json?.data?.[0];
-        if (entry && entry.epss != null) {
-          epss = Number(entry.epss);
-          epssPercentile = entry.percentile != null ? Number(entry.percentile) : null;
-          epssSource = 'first.org-epss';
+        if (fetched?._error) {
+          warnings.push(fetched._error);
+        } else if (fetched && fetched.epss != null) {
+          epss = fetched.epss;
+          epssPercentile = fetched.percentile ?? null;
+          epssSource = fetched.source || 'first.org-epss';
         }
-      } else {
-        warnings.push(`FIRST EPSS returned HTTP ${resp.status} for ${upper}`);
+      } catch (err) {
+        warnings.push(`FIRST EPSS unavailable (${err.name === 'AbortError' ? 'timeout' : err.message}); using catalog fallback`);
       }
-    } catch (err) {
-      warnings.push(`FIRST EPSS unavailable (${err.name === 'AbortError' ? 'timeout' : err.message}); using catalog fallback`);
     }
 
-    // 3. Live CISA KEV catalog (fetched at most once per cache instance, fault-tolerant)
+    // 3. Live CISA KEV catalog (single-flight coalesced + TTL disk cached — fetched at most ONCE across all concurrent workers!)
     if (!kev && kevSource === 'default') {
       try {
-        let liveKevSet = cache?.get('__cisa_kev_set__') || null;
-        if (!liveKevSet) {
+        const liveKevSet = await withSingleFlight(cache, '__cisa_kev_set__', async () => {
+          const diskKev = readTtlDiskCache(cacheDir, 'kev', 'cisa-kev-live', { ttlMs: ADVISORY_TTL_MS });
+          if (Array.isArray(diskKev)) {
+            return new Set(diskKev);
+          }
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), timeoutMs);
           let resp;
@@ -232,14 +259,13 @@ export async function lookupKevAndEpss(
           }
           if (resp.ok) {
             const json = JSON.parse(await resp.text());
-            liveKevSet = new Set(
-              (json?.vulnerabilities || []).map((v) => String(v.cveID || '').toUpperCase()).filter(Boolean)
-            );
-            if (cache) cache.set('__cisa_kev_set__', liveKevSet);
-          } else {
-            warnings.push(`CISA KEV feed returned HTTP ${resp.status}`);
+            const ids = (json?.vulnerabilities || []).map((v) => String(v.cveID || '').toUpperCase()).filter(Boolean);
+            writeTtlDiskCache(cacheDir, 'kev', 'cisa-kev-live', ids, { ttlMs: ADVISORY_TTL_MS });
+            return new Set(ids);
           }
-        }
+          warnings.push(`CISA KEV feed returned HTTP ${resp.status}`);
+          return null;
+        });
         if (liveKevSet?.has(upper)) {
           kev = true;
           kevSource = 'cisa-kev-live';
@@ -273,11 +299,15 @@ export async function lookupReliableCveFix(
 ) {
   const upper = String(cveId || '').trim().toUpperCase();
   const cacheKey = `${upper}::${packageKey || ''}::${ecosystem || ''}`;
-  if (cache && cache.has(cacheKey)) {
-    return cache.get(cacheKey);
-  }
 
-  const { cveCatalog } = loadCatalogData(overlayDir);
+  return withSingleFlight(cache, cacheKey, async () => {
+    const diskCached =
+      !advisoryMap?.[upper] && cacheDir
+        ? readTtlDiskCache(cacheDir, 'advisory', cacheKey, { ttlMs: ADVISORY_TTL_MS })
+        : null;
+    if (diskCached) return diskCached;
+
+    const { cveCatalog } = loadCatalogData(overlayDir);
   const catalogEntry = cveCatalog.cves?.[upper] || null;
   const sources = [];
   const fixedSet = new Set(catalogEntry?.fixedVersions || []);
@@ -431,14 +461,126 @@ export async function lookupReliableCveFix(
     warnings
   };
 
-  if (cache) cache.set(cacheKey, result);
-  return result;
+    if (cacheDir && result.status === 'EXTERNAL_SOURCE_VERIFIED') {
+      writeTtlDiskCache(cacheDir, 'advisory', cacheKey, result, { ttlMs: ADVISORY_TTL_MS });
+    }
+    return result;
+  });
+}
+
+/**
+ * Batch-fetches FIRST EPSS scores for up to 100 CVEs in a SINGLE HTTP request
+ * (`?cve=CVE-1,CVE-2,...`), populating `cache` so subsequent per-CVE lookups incur 0 extra HTTP round-trips.
+ */
+export async function prefetchEpssBatch(
+  cveIds = [],
+  { allowNetwork = false, fetchImpl = globalThis.fetch, timeoutMs = 5000, env = process.env, cache = null, cacheDir = process.env.FOSS_ADVISORY_CACHE_DIR } = {}
+) {
+  const liveEnabled = Boolean(allowNetwork || env.FOSS_ENABLE_LIVE_ADVISORY === 'true');
+  if (!liveEnabled || typeof fetchImpl !== 'function') return 0;
+
+  const pending = Array.from(
+    new Set(
+      (cveIds || [])
+        .map((c) => String(c || '').trim().toUpperCase())
+        .filter((c) => /^CVE-\d{4}-\d+$/i.test(c))
+    )
+  ).filter((c) => !(cache?.has(`__epss__::${c}`) || readTtlDiskCache(cacheDir, 'epss', c, { ttlMs: ADVISORY_TTL_MS })));
+
+  if (pending.length <= 1) return 0;
+
+  let fetchedCount = 0;
+  for (let i = 0; i < pending.length; i += 100) {
+    const chunk = pending.slice(i, i + 100);
+    const batchKey = `__epss_batch__::${chunk.join(',')}`;
+    await withSingleFlight(cache, batchKey, async () => {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let resp;
+        try {
+          resp = await fetchImpl(
+            `https://api.first.org/data/v1/epss?cve=${encodeURIComponent(chunk.join(','))}`,
+            { method: 'GET', headers: { Accept: 'application/json' }, signal: controller.signal }
+          );
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!resp.ok) return false;
+        const json = JSON.parse(await resp.text());
+        const byId = new Map();
+        for (const entry of json?.data || []) {
+          const id = String(entry?.cve || '').toUpperCase();
+          if (id && entry.epss != null) {
+            const val = {
+              epss: Number(entry.epss),
+              percentile: entry.percentile != null ? Number(entry.percentile) : null,
+              source: 'first.org-epss-batch'
+            };
+            byId.set(id, val);
+            if (cache) cache.set(`__epss__::${id}`, val);
+            writeTtlDiskCache(cacheDir, 'epss', id, val, { ttlMs: ADVISORY_TTL_MS });
+            fetchedCount += 1;
+          }
+        }
+        // Mark unreturned CVEs so individual lookups don't redundantly re-query FIRST EPSS
+        for (const id of chunk) {
+          if (!byId.has(id) && cache && !cache.has(`__epss__::${id}`)) {
+            cache.set(`__epss__::${id}`, { epss: null, source: 'first.org-epss-batch-miss' });
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  }
+  return fetchedCount;
+}
+
+/**
+ * Queries OSV.dev native `POST /v1/querybatch` for package+version sweeps in 1 HTTP call.
+ */
+export async function queryOsvPackageBatch(
+  packages = [],
+  { fetchImpl = globalThis.fetch, timeoutMs = 8000 } = {}
+) {
+  if (!packages?.length || typeof fetchImpl !== 'function') return [];
+  const queries = packages
+    .map((p) => {
+      const eco = mapOsvEcosystem(p.ecosystem);
+      if (!p.packageKey || !eco) return null;
+      return {
+        package: { name: p.packageKey, ecosystem: eco },
+        ...(p.version ? { version: p.version } : {})
+      };
+    })
+    .filter(Boolean);
+  if (queries.length === 0) return [];
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetchImpl('https://api.osv.dev/v1/querybatch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ queries }),
+      signal: controller.signal
+    });
+    if (!resp.ok) return [];
+    const json = JSON.parse(await resp.text());
+    return json?.results || [];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
  * Parallel batch external reliable CVE fix search (OSV.dev + NVD + CISA KEV + FIRST EPSS).
- * Deduplicates by (cveId, packageKey, ecosystem) and queries concurrently up to `concurrency`
- * for high-throughput triage across large CVE lists.
+ * Uses FIRST EPSS batch query (1 HTTP call for up to 100 CVEs) + single-flight Promise coalescing
+ * + deduplication by (cveId, packageKey, ecosystem) for maximum throughput.
  */
 export async function lookupReliableCveFixesBatch(
   items = [],
@@ -456,6 +598,19 @@ export async function lookupReliableCveFixesBatch(
     seen.add(key);
     uniqueEntries.push({ cveId, packageKey: pkg, ecosystem: eco, key });
   }
+
+  // Batch-prefetch FIRST EPSS in 1 HTTP call before fanning out OSV/NVD lookups
+  await prefetchEpssBatch(
+    uniqueEntries.map((e) => e.cveId),
+    {
+      allowNetwork: options.allowNetwork,
+      fetchImpl: options.fetchImpl,
+      timeoutMs: Math.min(options.timeoutMs || 8000, 5000),
+      env: options.env,
+      cache,
+      cacheDir: options.cacheDir
+    }
+  );
 
   const resultsByKey = new Map();
   const limit = Math.max(1, Number(concurrency) || 6);

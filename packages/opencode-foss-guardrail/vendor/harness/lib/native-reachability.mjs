@@ -168,7 +168,7 @@ export function checkFrameworkAutoConfigRisk({ ecosystem, finding, inventory = n
  * Layer 1: Scans non-code runtime assets (XML, YAML, properties, SPI META-INF/services,
  * Jinja2/HTML/Thymeleaf templates, bundler plugin configs) so non-code references are never missed.
  */
-export function scanNonCodeAssets(repoDir, finding, { ecosystem = null } = {}) {
+export function scanNonCodeAssets(repoDir, finding, { ecosystem = null, scanContext = null } = {}) {
   const prefixes = (finding?.importPrefixes || []).filter(Boolean);
   const pkgShort = finding?.packageKey
     ? finding.packageKey.includes(':')
@@ -178,22 +178,46 @@ export function scanNonCodeAssets(repoDir, finding, { ecosystem = null } = {}) {
   const searchTokens = Array.from(new Set([...prefixes, finding?.packageKey, pkgShort].filter((t) => t && t.length >= 3)));
   const symRes = (finding?.vulnerableSymbols || []).map((s) => new RegExp(s));
 
-  const assetFiles = walkRepoFiles(repoDir, (full, name) => {
-    const rel = normalizeRelPath(path.relative(repoDir, full));
-    if (isTestPath(rel)) return false;
-    if (/^(pom\.xml|package\.json|package-lock\.json|requirements\.txt|README\.md)$/i.test(name)) return false;
-    return (
-      /\.(xml|ya?ml|properties|factories|imports|html|htm|jinja|jinja2|j2|ftl|jsp)$/i.test(name) ||
-      rel.includes('META-INF/services/') ||
-      /^(vite|webpack|babel|postcss|eslint)\.config\.(js|mjs|cjs|ts)$/i.test(name)
-    );
-  });
+  const assetEntries = scanContext
+    ? scanContext.getOrCompute('nonCodeAssets', () =>
+        walkRepoFiles(repoDir, (full, name) => {
+          const rel = normalizeRelPath(path.relative(repoDir, full));
+          if (isTestPath(rel)) return false;
+          if (/^(pom\.xml|package\.json|package-lock\.json|requirements\.txt|README\.md)$/i.test(name)) return false;
+          return (
+            /\.(xml|ya?ml|properties|factories|imports|html|htm|jinja|jinja2|j2|ftl|jsp)$/i.test(name) ||
+            rel.includes('META-INF/services/') ||
+            /^(vite|webpack|babel|postcss|eslint)\.config\.(js|mjs|cjs|ts)$/i.test(name)
+          );
+        }).map((absFile) => {
+          const rel = normalizeRelPath(path.relative(repoDir, absFile));
+          return {
+            rel,
+            isTemplate: /\.(html|htm|jinja|jinja2|j2|ftl|jsp)$/i.test(rel),
+            lines: fs.readFileSync(absFile, 'utf8').split(/\r?\n/)
+          };
+        })
+      )
+    : walkRepoFiles(repoDir, (full, name) => {
+        const rel = normalizeRelPath(path.relative(repoDir, full));
+        if (isTestPath(rel)) return false;
+        if (/^(pom\.xml|package\.json|package-lock\.json|requirements\.txt|README\.md)$/i.test(name)) return false;
+        return (
+          /\.(xml|ya?ml|properties|factories|imports|html|htm|jinja|jinja2|j2|ftl|jsp)$/i.test(name) ||
+          rel.includes('META-INF/services/') ||
+          /^(vite|webpack|babel|postcss|eslint)\.config\.(js|mjs|cjs|ts)$/i.test(name)
+        );
+      }).map((absFile) => {
+        const rel = normalizeRelPath(path.relative(repoDir, absFile));
+        return {
+          rel,
+          isTemplate: /\.(html|htm|jinja|jinja2|j2|ftl|jsp)$/i.test(rel),
+          lines: fs.readFileSync(absFile, 'utf8').split(/\r?\n/)
+        };
+      });
 
   const hits = [];
-  for (const absFile of assetFiles) {
-    const rel = normalizeRelPath(path.relative(repoDir, absFile));
-    const isTemplate = /\.(html|htm|jinja|jinja2|j2|ftl|jsp)$/i.test(rel);
-    const lines = fs.readFileSync(absFile, 'utf8').split(/\r?\n/);
+  for (const { rel, isTemplate, lines } of assetEntries) {
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (isTemplate && symRes.length > 0 && symRes.some((re) => re.test(line))) {
@@ -304,10 +328,11 @@ export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseRea
  * ServiceLoader, importlib, dynamic require/import) and deserialization sinks (ObjectInputStream,
  * XMLDecoder, pickle) for deserialization/gadget CVEs.
  */
-export function scanDynamicAndDeserializationSinks(repoDir, finding, { ecosystem = null } = {}) {
+export function scanDynamicAndDeserializationSinks(repoDir, finding, { ecosystem = null, scanContext = null } = {}) {
   const family = langFamilyForEcosystem(ecosystem);
   const loaderRules = UNIVERSAL_DYNAMIC_LOADERS[family] || [];
-  const deserRules = isDeserializationCve(finding) ? DESERIALIZATION_SINKS[family] || [] : [];
+  const includeDeser = isDeserializationCve(finding);
+  const deserRules = includeDeser ? DESERIALIZATION_SINKS[family] || [] : [];
   const allRules = [...loaderRules, ...deserRules];
   if (allRules.length === 0) return [];
 
@@ -321,26 +346,41 @@ export function scanDynamicAndDeserializationSinks(repoDir, finding, { ecosystem
           : null;
   if (!extRe) return [];
 
-  const sourceFiles = walkRepoFiles(repoDir, (full, name) => {
-    const rel = normalizeRelPath(path.relative(repoDir, full));
-    return extRe.test(name) && !isTestPath(rel);
-  });
+  const computeHits = () => {
+    const sourceEntries = scanContext
+      ? scanContext.getOrCompute(`prodSources:${family}`, () =>
+          walkRepoFiles(repoDir, (full, name) => {
+            const rel = normalizeRelPath(path.relative(repoDir, full));
+            return extRe.test(name) && !isTestPath(rel);
+          }).map((absFile) => ({
+            rel: normalizeRelPath(path.relative(repoDir, absFile)),
+            lines: fs.readFileSync(absFile, 'utf8').split(/\r?\n/)
+          }))
+        )
+      : walkRepoFiles(repoDir, (full, name) => {
+          const rel = normalizeRelPath(path.relative(repoDir, full));
+          return extRe.test(name) && !isTestPath(rel);
+        }).map((absFile) => ({
+          rel: normalizeRelPath(path.relative(repoDir, absFile)),
+          lines: fs.readFileSync(absFile, 'utf8').split(/\r?\n/)
+        }));
 
-  const hits = [];
-  for (const absFile of sourceFiles) {
-    const rel = normalizeRelPath(path.relative(repoDir, absFile));
-    const lines = fs.readFileSync(absFile, 'utf8').split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (/^\s*(\/\/|#|\/\*|\*)/.test(line)) continue;
-      for (const rule of allRules) {
-        if (rule.re.test(line)) {
-          hits.push({ file: rel, line: i + 1, snippet: line.trim(), kind: rule.kind });
+    const hits = [];
+    for (const { rel, lines } of sourceEntries) {
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (/^\s*(\/\/|#|\/\*|\*)/.test(line)) continue;
+        for (const rule of allRules) {
+          if (rule.re.test(line)) {
+            hits.push({ file: rel, line: i + 1, snippet: line.trim(), kind: rule.kind });
+          }
         }
       }
     }
-  }
-  return hits;
+    return hits;
+  };
+
+  return scanContext ? scanContext.getOrCompute(`dynamicHits:${family}:${includeDeser ? '1' : '0'}`, computeHits) : computeHits();
 }
 
 /**
@@ -493,7 +533,8 @@ export function enhanceReachability({
   enableNativeTools = false,
   runtimeTrace = null,
   externalReachability = null,
-  spawnImpl = spawnSync
+  spawnImpl = spawnSync,
+  scanContext = null
 }) {
   const evidence = [...(baseReachability?.evidence || [])];
   const enhancers = [];
@@ -506,7 +547,7 @@ export function enhanceReachability({
   let symbolMatchCount = baseReachability?.symbolMatchCount ?? 0;
 
   // Layer 1: Non-code assets (templates, XML/YAML/properties, SPI, bundler configs)
-  const assetHits = scanNonCodeAssets(repoDir, finding, { ecosystem });
+  const assetHits = scanNonCodeAssets(repoDir, finding, { ecosystem, scanContext });
   if (assetHits.length > 0) {
     for (const h of assetHits) {
       if (!evidence.some((e) => e.file === h.file && e.line === h.line)) {
@@ -568,7 +609,7 @@ export function enhanceReachability({
   }
 
   // Layer 3b: Universal dynamic loading, reflection & deserialization sinks
-  const dynamicHits = scanDynamicAndDeserializationSinks(repoDir, finding, { ecosystem });
+  const dynamicHits = scanDynamicAndDeserializationSinks(repoDir, finding, { ecosystem, scanContext });
   if (dynamicHits.length > 0 && status === 'UNREACHABLE') {
     status = 'POTENTIALLY_REACHABLE';
     confidence = Math.min(confidence, 0.65);

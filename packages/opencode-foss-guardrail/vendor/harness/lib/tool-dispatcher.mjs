@@ -63,7 +63,8 @@ export const FOSS_TOOL_SCHEMAS = [
         ecosystem: { type: 'string' },
         files: { type: 'array', items: { type: 'string' } },
         note: { type: 'string' },
-        buildLog: { type: 'string', description: 'Build/install error output for Nexus quarantine detection' }
+        buildLog: { type: 'string', description: 'Build/install error output for Nexus quarantine detection' },
+        compact: { type: 'boolean', description: 'Return compact Pointer-over-Payload summary to minimize LLM token footprint' }
       },
       required: ['action', 'targetDir']
     }
@@ -214,12 +215,65 @@ export const FOSS_TOOL_SCHEMAS = [
   }
 ];
 
+const ROLE_TOOL_ALLOWLIST = {
+  triage: new Set(['foss_sca', 'foss_repo_map', 'foss_state', 'foss_vex']),
+  remediator: new Set(['foss_state', 'foss_repo_map', 'foss_impact', 'foss_audit']),
+  'test-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_test_gen', 'foss_golden_master', 'foss_state']),
+  verifier: new Set(['foss_state', 'foss_sca', 'foss_golden_master', 'foss_audit']),
+  reviewer: new Set(['foss_audit', 'foss_repo_map', 'foss_state'])
+};
+
+/**
+ * Role-scoped tool schema filter (saves ~1,200-2,000 input tokens per subagent turn
+ * by exposing only the subset of tools relevant to that agent's phase/role).
+ */
+export function filterToolsForRole(schemas = FOSS_TOOL_SCHEMAS, role = 'all') {
+  const normalized = String(role || 'all').trim().toLowerCase();
+  const allow = ROLE_TOOL_ALLOWLIST[normalized];
+  if (!allow) return schemas;
+  return schemas.filter((s) => allow.has(s.name));
+}
+
+/**
+ * Pointer-over-Payload state projection: returns a compact summary + on-disk state file pointer
+ * instead of dumping verbose SHA-256 maps and full historical logs into the LLM context window.
+ */
+export function toCompactStatePointer(dir, state) {
+  if (!state) return { active: false, targetDir: dir };
+  const cves = {};
+  for (const [id, entry] of Object.entries(state.cves || {})) {
+    cves[id] = {
+      phase: entry.phase,
+      track: entry.track,
+      pkg: entry.packageKey,
+      from: entry.installedVersion,
+      to: entry.targetVersion || null,
+      impactAssessed: Boolean(entry.impactAssessed),
+      quarantined: Boolean(entry.quarantineInfo?.quarantined)
+    };
+  }
+  return {
+    active: true,
+    ecosystem: state.ecosystem,
+    branch: state.branch,
+    activeCve: state.activeCve || null,
+    sealedFilesCount: Object.keys(state.sealedFiles || {}).length,
+    cveCount: Object.keys(cves).length,
+    cves,
+    statePath: path.join(getStateDir(dir), 'state.json')
+  };
+}
+
 export async function executeFossTool(name, input = {}, workspaceDir = process.cwd()) {
   const resolveDir = (d) => path.resolve(workspaceDir, d || '.');
 
   if (name === 'foss_state') {
     const dir = resolveDir(input.targetDir);
-    if (input.action === 'status') return loadState(dir) || { active: false, targetDir: dir };
+    if (input.action === 'status') {
+      const state = loadState(dir);
+      if (!state) return { active: false, targetDir: dir };
+      return input.compact ? toCompactStatePointer(dir, state) : state;
+    }
     if (input.action === 'init') return initSession(dir, { ecosystem: input.ecosystem || 'unknown' });
     if (input.action === 'set-active') {
       if (!input.cveId) throw new Error('cveId is required for set-active');

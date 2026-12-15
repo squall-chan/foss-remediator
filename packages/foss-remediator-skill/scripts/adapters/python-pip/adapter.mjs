@@ -1,7 +1,7 @@
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import { spawnAsync } from '../../harness/lib/exec-async.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
 
 function resolvePythonExecutable(repoDir) {
@@ -19,11 +19,10 @@ function stripPythonComments(source) {
   return noDoc.replace(/(["'])(?:\\.|(?!\1).)*\1|#[^\r\n]*/g, (m, q) => (q ? m : ''));
 }
 
-function runPytest(repoDir, args, { phase = 'pytest', env = {} } = {}) {
+async function runPytest(repoDir, args, { phase = 'pytest', env = {} } = {}) {
   const py = resolvePythonExecutable(repoDir);
-  const res = spawnSync(py, ['-m', 'pytest', ...args], {
+  const res = await spawnAsync(py, ['-m', 'pytest', ...args], {
     cwd: repoDir,
-    encoding: 'utf8',
     env: { ...process.env, ...env },
     maxBuffer: 15 * 1024 * 1024
   });
@@ -168,7 +167,7 @@ export async function characterize(repoDir) {
   if (!fs.existsSync(testsDir)) {
     return { passed: true, blueprint: true, message: 'No tests/ directory found; add pytest characterization tests.' };
   }
-  const run = runPytest(repoDir, ['-q'], { phase: 'characterize' });
+  const run = await runPytest(repoDir, ['-q'], { phase: 'characterize' });
   return { passed: run.exitCode === 0, exitCode: run.exitCode, logPath: run.digest.logPath, digest: run.digest.compact };
 }
 
@@ -216,7 +215,7 @@ export async function verify(repoDir, { verifyExploits = true } = {}) {
     return { compiled: true, testsPassed: true, exploitBlocked: true, blueprint: true };
   }
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
-  const run = runPytest(repoDir, ['-q'], { phase: 'verify', env });
+  const run = await runPytest(repoDir, ['-q'], { phase: 'verify', env });
   return {
     compiled: run.exitCode === 0,
     testsPassed: run.exitCode === 0,

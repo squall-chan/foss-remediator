@@ -1,7 +1,7 @@
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
+import { spawnAsync } from './exec-async.mjs';
 import { getStateDir, normalizeRelPath } from './state-machine.mjs';
 
 export function stripCommentsByStyle(source, commentStyle = 'c-style') {
@@ -210,18 +210,16 @@ function parseManifestInventory(repoDir, profile, manifests) {
   return components;
 }
 
-function runShellCommand(repoDir, cmdLine, { phase = 'generic-cmd', env = {} } = {}) {
+async function runShellCommand(repoDir, cmdLine, { phase = 'generic-cmd', env = {} } = {}) {
   const isWin = process.platform === 'win32';
   const res = isWin
-    ? spawnSync('cmd.exe', ['/d', '/c', cmdLine], {
+    ? await spawnAsync('cmd.exe', ['/d', '/c', cmdLine], {
         cwd: repoDir,
-        encoding: 'utf8',
         env: { ...process.env, ...env },
         maxBuffer: 15 * 1024 * 1024
       })
-    : spawnSync('/bin/sh', ['-c', cmdLine], {
+    : await spawnAsync('/bin/sh', ['-c', cmdLine], {
         cwd: repoDir,
-        encoding: 'utf8',
         env: { ...process.env, ...env },
         maxBuffer: 15 * 1024 * 1024
       });
@@ -366,7 +364,7 @@ export function createGenericAdapter(ecosystemId, profile) {
     async characterize(repoDir) {
       const cmd = profile.commands?.test;
       if (!cmd) return { passed: true, declarative: true, message: 'No test command configured in ecosystem profile.' };
-      const res = runShellCommand(repoDir, cmd, { phase: 'characterize' });
+      const res = await runShellCommand(repoDir, cmd, { phase: 'characterize' });
       return { passed: res.exitCode === 0, exitCode: res.exitCode, logPath: res.digest.logPath, digest: res.digest.compact };
     },
 
@@ -421,7 +419,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       const cmd = profile.commands?.build || profile.commands?.test;
       if (!cmd) return { compiled: true, testsPassed: true, exploitBlocked: true, declarative: true };
       const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
-      const res = runShellCommand(repoDir, cmd, { phase: 'verify', env });
+      const res = await runShellCommand(repoDir, cmd, { phase: 'verify', env });
       return {
         compiled: res.exitCode === 0,
         testsPassed: res.exitCode === 0,

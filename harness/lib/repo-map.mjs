@@ -226,16 +226,20 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown', profile = null } 
   }
   const walked = walkFiles(absRoot, absRoot, [], extraIgnore, extraExts, manifestNames);
   const files = [];
+  const rawContents = new Map();
+  let anyChanged = !prevCache || (prevCache.files || []).length !== walked.length;
 
   for (const item of walked) {
     const raw = fs.readFileSync(item.full, 'utf8');
     const hash = crypto.createHash('sha256').update(raw).digest('hex');
+    rawContents.set(item.rel, raw);
     const cached = prevByPath.get(item.rel);
     if (cached && cached.sha256 === hash) {
-      files.push({ ...cached, inboundRefs: [], outboundRefs: [] });
+      files.push(cached);
       continue;
     }
 
+    anyChanged = true;
     const lines = raw.split(/\r?\n/);
     const role = classifyRole(item.rel, raw, activeProfile);
     const imports = extractImports(raw, item.ext, activeProfile);
@@ -259,35 +263,68 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown', profile = null } 
     });
   }
 
-  // Build internal reference graph (Aider-style dependency centrality ranking)
-  const typeToFiles = new Map();
+  // Fast-path SHA-256 short-circuit: 0 files added/removed/modified -> reuse cached graph & centrality directly
+  if (!anyChanged && prevCache && prevCache.ecosystem === ecosystem) {
+    return prevCache;
+  }
+
+  // Reset edge arrays before linear O(N * T) graph construction
   for (const f of files) {
-    if (!typeToFiles.has(f.primaryType)) typeToFiles.set(f.primaryType, []);
-    typeToFiles.get(f.primaryType).push(f);
+    f.inboundRefs = [];
+    f.outboundRefs = [];
+  }
+
+  // Build internal reference graph in linear O(N * avgTokens) time using inverted token index
+  // (replaces O(N^2) nested regex scans and redundant disk re-reads)
+  const typeToFiles = new Map();
+  const nonIdentTypes = [];
+  for (const f of files) {
+    if (!f.primaryType || f.primaryType.length < 3) continue;
+    if (/^[A-Za-z_][A-Za-z0-9_]{2,}$/.test(f.primaryType)) {
+      if (!typeToFiles.has(f.primaryType)) typeToFiles.set(f.primaryType, []);
+      typeToFiles.get(f.primaryType).push(f);
+    } else {
+      nonIdentTypes.push(f);
+    }
   }
 
   for (const src of files) {
-    const fullContent = fs.readFileSync(path.join(absRoot, src.path), 'utf8');
-    for (const dst of files) {
-      if (src.path === dst.path || !dst.primaryType || dst.primaryType.length < 3) continue;
-      if (
-        src.imports.some((imp) => imp.endsWith(`.${dst.primaryType}`) || imp.includes(dst.primaryType)) ||
-        new RegExp(`\\b${dst.primaryType}\\b`).test(fullContent)
-      ) {
+    const fullContent = rawContents.get(src.path) ?? fs.readFileSync(path.join(absRoot, src.path), 'utf8');
+    const tokenSet = new Set(fullContent.match(/\b[A-Za-z_][A-Za-z0-9_]{2,}\b/g) || []);
+    for (const imp of src.imports || []) {
+      for (const part of String(imp).match(/[A-Za-z_][A-Za-z0-9_]{2,}/g) || []) {
+        tokenSet.add(part);
+      }
+    }
+
+    const matchedDstPaths = new Set();
+    for (const tok of tokenSet) {
+      const targets = typeToFiles.get(tok);
+      if (!targets) continue;
+      for (const dst of targets) {
+        if (dst.path !== src.path && !matchedDstPaths.has(dst.path)) {
+          matchedDstPaths.add(dst.path);
+          src.outboundRefs.push(dst.path);
+          dst.inboundRefs.push(src.path);
+        }
+      }
+    }
+
+    for (const dst of nonIdentTypes) {
+      if (dst.path === src.path || matchedDstPaths.has(dst.path)) continue;
+      if ((src.imports || []).some((imp) => imp.endsWith(`.${dst.primaryType}`) || imp.includes(dst.primaryType))) {
+        matchedDstPaths.add(dst.path);
         src.outboundRefs.push(dst.path);
         dst.inboundRefs.push(src.path);
       }
     }
   }
 
-  // Score centrality: inbound references + endpoint proximity weight
+  // Score centrality in O(N) using Map lookup: inbound references + endpoint proximity weight
+  const byPath = new Map(files.map((f) => [f.path, f]));
   for (const f of files) {
     const endpointBoost = f.httpEndpoints.length > 0 ? 3 : 0;
-    const calledByController = f.inboundRefs.some(
-      (r) => files.find((x) => x.path === r)?.role === 'controller'
-    )
-      ? 2
-      : 0;
+    const calledByController = f.inboundRefs.some((r) => byPath.get(r)?.role === 'controller') ? 2 : 0;
     f.centralityScore = f.inboundRefs.length * 2 + f.outboundRefs.length * 0.5 + endpointBoost + calledByController;
   }
 
@@ -320,11 +357,179 @@ function stripCommentsPreservingLines(source, ext) {
   return stripCommentsByStyle(source, 'c-style');
 }
 
+/**
+ * Creates a single-pass, lazily-memoized per-repository scan context reused across all K CVEs
+ * in a repo so source files, stripped lines, non-code assets, and dynamic sinks are read once
+ * instead of K separate times.
+ */
+export function createRepoScanContext(repoDir, repoMap = null) {
+  const absRoot = path.resolve(repoDir || repoMap?.repoDir || '.');
+  const rawTextCache = new Map();
+  const linesCache = new Map();
+  const strippedLinesCache = new Map();
+  const extras = new Map();
+
+  return {
+    repoDir: absRoot,
+    repoMap,
+    stats: { diskReads: 0, cacheHits: 0 },
+    getText(relPath) {
+      const key = normalizeRelPath(relPath);
+      if (rawTextCache.has(key)) {
+        this.stats.cacheHits += 1;
+        return rawTextCache.get(key);
+      }
+      const abs = path.isAbsolute(relPath) ? relPath : path.join(absRoot, key);
+      if (!fs.existsSync(abs)) {
+        rawTextCache.set(key, null);
+        return null;
+      }
+      const text = fs.readFileSync(abs, 'utf8');
+      this.stats.diskReads += 1;
+      rawTextCache.set(key, text);
+      return text;
+    },
+    getLines(relPath) {
+      const key = normalizeRelPath(relPath);
+      if (linesCache.has(key)) return linesCache.get(key);
+      const text = this.getText(key);
+      if (text == null) return null;
+      const lines = text.split(/\r?\n/);
+      linesCache.set(key, lines);
+      return lines;
+    },
+    getStrippedLines(relPath, ext) {
+      const key = `${normalizeRelPath(relPath)}::${ext || ''}`;
+      if (strippedLinesCache.has(key)) return strippedLinesCache.get(key);
+      const text = this.getText(relPath);
+      if (text == null) return null;
+      const stripped = stripCommentsPreservingLines(text, ext).split(/\r?\n/);
+      strippedLinesCache.set(key, stripped);
+      return stripped;
+    },
+    getOrCompute(slotKey, computeFn) {
+      if (extras.has(slotKey)) {
+        this.stats.cacheHits += 1;
+        return extras.get(slotKey);
+      }
+      const val = computeFn();
+      extras.set(slotKey, val);
+      return val;
+    }
+  };
+}
+
+/**
+ * Expands an anchor line to its complete enclosing function/method block (brace-aware for
+ * Java/JS/TS/Go/Rust/C#/PHP, indent-aware for Python/Ruby), bounded by `maxBlockLines`,
+ * so LLMs get a complete code unit in 1 turn without follow-up read_file round-trips.
+ */
+export function expandToEnclosingBlock(lines, anchorLine, ext = '', { snippetRadius = 4, maxBlockLines = 36 } = {}) {
+  const total = lines.length;
+  const idx = Math.max(0, Math.min(total - 1, (anchorLine || 1) - 1));
+  const fallbackStart = Math.max(1, anchorLine - snippetRadius);
+  const fallbackEnd = Math.min(total, anchorLine + snippetRadius);
+
+  if (total === 0) return { startLine: 1, endLine: 1, enclosingBlock: false };
+
+  // Python / indent-delimited blocks
+  if (ext === '.py') {
+    let defIdx = -1;
+    let defIndent = 0;
+    for (let i = idx; i >= Math.max(0, idx - maxBlockLines); i--) {
+      const m = lines[i].match(/^(\s*)(?:async\s+)?(?:def|class)\s+[A-Za-z0-9_]+/);
+      if (m) {
+        defIdx = i;
+        defIndent = m[1].length;
+        // Include contiguous decorators directly above def/class
+        while (defIdx > 0 && /^\s*@/.test(lines[defIdx - 1])) defIdx--;
+        break;
+      }
+    }
+    if (defIdx !== -1) {
+      let endIdx = defIdx;
+      for (let i = defIdx + 1; i < Math.min(total, defIdx + maxBlockLines); i++) {
+        const l = lines[i];
+        if (!l.trim()) {
+          endIdx = i;
+          continue;
+        }
+        const indent = (l.match(/^(\s*)/)?.[1] || '').length;
+        if (i > idx && indent <= defIndent && !/^\s*@/.test(l)) break;
+        endIdx = i;
+      }
+      if (endIdx >= idx) {
+        return { startLine: defIdx + 1, endLine: Math.min(total, endIdx + 1), enclosingBlock: true };
+      }
+    }
+    return { startLine: fallbackStart, endLine: fallbackEnd, enclosingBlock: false };
+  }
+
+  // Brace-delimited languages (Java, Kotlin, JS/TS, C#, Go, Rust, PHP)
+  if (['.java', '.kt', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.cs', '.go', '.rs', '.php'].includes(ext)) {
+    let startIdx = -1;
+    let balance = 0;
+    for (let i = idx; i >= Math.max(0, idx - maxBlockLines); i--) {
+      const line = lines[i];
+      for (let c = line.length - 1; c >= 0; c--) {
+        if (line[c] === '}') balance++;
+        else if (line[c] === '{') {
+          if (balance === 0) {
+            if (/\b(?:function|class|public|private|protected|async|def|func|fn)\b|=>\s*\{|\)\s*(?::[^{]+)?\{/.test(line)) {
+              startIdx = i;
+              // Include annotations above Java/TS methods
+              while (startIdx > 0 && /^\s*@/.test(lines[startIdx - 1])) startIdx--;
+              break;
+            }
+          } else {
+            balance--;
+          }
+        }
+      }
+      if (startIdx !== -1) break;
+    }
+    if (startIdx !== -1) {
+      let openCount = 0;
+      let sawOpen = false;
+      let endIdx = Math.min(total - 1, startIdx + maxBlockLines - 1);
+      for (let i = startIdx; i < Math.min(total, startIdx + maxBlockLines); i++) {
+        const line = lines[i];
+        for (const ch of line) {
+          if (ch === '{') {
+            openCount++;
+            sawOpen = true;
+          } else if (ch === '}') {
+            openCount--;
+          }
+        }
+        if (sawOpen && openCount <= 0 && i >= idx) {
+          endIdx = i;
+          break;
+        }
+      }
+      if (endIdx >= idx && endIdx - startIdx + 1 <= maxBlockLines) {
+        return { startLine: startIdx + 1, endLine: endIdx + 1, enclosingBlock: true };
+      }
+    }
+  }
+
+  return { startLine: fallbackStart, endLine: fallbackEnd, enclosingBlock: false };
+}
+
 export function queryDependencySlice(
   repoMap,
-  { repoDir, importPrefixes = [], symbolPatterns = [], maxTokens = 1500, snippetRadius = 4 }
+  {
+    repoDir,
+    importPrefixes = [],
+    symbolPatterns = [],
+    maxTokens = 1500,
+    snippetRadius = 4,
+    enclosingBlock = true,
+    scanContext = null
+  }
 ) {
   const absRoot = path.resolve(repoDir || repoMap.repoDir);
+  const ctx = scanContext || createRepoScanContext(absRoot, repoMap);
   const byPath = new Map(repoMap.files.map((f) => [f.path, f]));
   const compiledSymbols = symbolPatterns.map((p) => new RegExp(p));
 
@@ -338,11 +543,15 @@ export function queryDependencySlice(
       importPrefixes.length === 0 ||
       f.imports.some((imp) => importPrefixes.some((p) => imp.startsWith(p) || imp.includes(p)));
 
-    const absPath = path.join(absRoot, f.path);
-    if (!fs.existsSync(absPath)) continue;
-    const rawContent = fs.readFileSync(absPath, 'utf8');
-    const lines = rawContent.split(/\r?\n/);
-    const codeLines = stripCommentsPreservingLines(rawContent, f.ext).split(/\r?\n/);
+    // Fast skip: if importPrefixes is set and neither imports nor raw text mention any prefix, avoid comment-stripping
+    const rawContent = ctx.getText(f.path);
+    if (rawContent == null) continue;
+    if (importPrefixes.length > 0 && !importHit && !importPrefixes.some((p) => rawContent.includes(p))) {
+      continue;
+    }
+
+    const lines = ctx.getLines(f.path);
+    const codeLines = ctx.getStrippedLines(f.path, f.ext);
 
     const matchedLines = [];
     for (let i = 0; i < codeLines.length; i++) {
@@ -353,12 +562,6 @@ export function queryDependencySlice(
 
     if (importHit || matchedLines.length > 0) {
       if (importPrefixes.length > 0 && !importHit && matchedLines.length === 0) continue;
-      if (importPrefixes.length > 0 && !importHit) {
-        // Avoid accidental generic regex matches like .load( in unrelated files
-        const rawText = lines.join('\n');
-        const mentionsPrefix = importPrefixes.some((p) => rawText.includes(p));
-        if (!mentionsPrefix) continue;
-      }
 
       callSites.push({
         file: f.path,
@@ -406,16 +609,16 @@ export function queryDependencySlice(
   const endpointPaths = reachingEndpoints
     .map((e) => e.endpoint.split(/\s+/)[1])
     .filter(Boolean);
-  for (const testFile of repoMap.files.filter((f) => f.role === 'test')) {
-    const absTest = path.join(absRoot, testFile.path);
-    if (!fs.existsSync(absTest)) continue;
-    const testBody = fs.readFileSync(absTest, 'utf8');
-    if (endpointPaths.some((ep) => testBody.includes(ep.replace(/\{[^}]+\}/g, '')))) {
-      coveringTests.add(testFile.path);
+  if (endpointPaths.length > 0) {
+    for (const testFile of repoMap.files.filter((f) => f.role === 'test')) {
+      const testBody = ctx.getText(testFile.path);
+      if (testBody && endpointPaths.some((ep) => testBody.includes(ep.replace(/\{[^}]+\}/g, '')))) {
+        coveringTests.add(testFile.path);
+      }
     }
   }
 
-  // Build token-budgeted snippets
+  // Build token-budgeted snippets using enclosing-block slicing when enabled
   const snippets = [];
   let usedTokens = estimateTokens(
     JSON.stringify({ callSites: callSites.map((c) => c.file), reachingEndpoints, coveringTests: [...coveringTests] })
@@ -423,11 +626,20 @@ export function queryDependencySlice(
   let truncated = false;
 
   for (const site of callSites) {
-    const absPath = path.join(absRoot, site.file);
-    const lines = fs.readFileSync(absPath, 'utf8').split(/\r?\n/);
+    const lines = ctx.getLines(site.file) || [];
+    const node = byPath.get(site.file);
     const anchorLine = site.matchedLines[0]?.line || 1;
-    const start = Math.max(1, anchorLine - snippetRadius);
-    const end = Math.min(lines.length, anchorLine + snippetRadius);
+    const range = enclosingBlock
+      ? expandToEnclosingBlock(lines, anchorLine, node?.ext || path.extname(site.file).toLowerCase(), {
+          snippetRadius
+        })
+      : {
+          startLine: Math.max(1, anchorLine - snippetRadius),
+          endLine: Math.min(lines.length, anchorLine + snippetRadius),
+          enclosingBlock: false
+        };
+    const start = range.startLine;
+    const end = range.endLine;
     const body = lines
       .slice(start - 1, end)
       .map((l, idx) => `L${start + idx}: ${l}`)
@@ -438,7 +650,13 @@ export function queryDependencySlice(
       break;
     }
     usedTokens += cost;
-    snippets.push({ file: site.file, startLine: start, endLine: end, body });
+    snippets.push({
+      file: site.file,
+      startLine: start,
+      endLine: end,
+      enclosingBlock: range.enclosingBlock,
+      body
+    });
   }
 
   return {

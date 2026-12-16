@@ -1,17 +1,20 @@
 ---
 name: foss-remediator
-description: Polyglot minimal-impact FOSS vulnerability remediator for banking & enterprise repos. Ingests CI SAST/SCA CSV (github_url, cve_id) or SCA JSON, builds token-bounded source maps, routes CVEs across 5 tracks (OpenVEX, dead removal, SemVer minor-first >=3m EOL, major upgrade deep-dive, no-fix 5-option plan), generates principle-backed confidence test suites, and emits architect-grade blast radius, code-path, FMEA, and HKMA compliance human-review reports.
+description: Pure-Markdown external agentskills.io skill for polyglot minimal-impact FOSS vulnerability remediation. Equips onto the private Cyber Core Harness (or standalone coding agents) for zero-CVE-input daily build-time Sonatype IQ discovery, 5-track SemVer minor-first >=3m EOL routing, mock-isolated confidence tests, SQLite WAL daily snapshots, and HKMA compliance reports.
+cyber_task: foss-remediation
+version: 3.0.0
+guardrails: GR-001,GR-002,GR-003,GR-004,GR-005,GR-007,GR-008,GR-009,STOP-003
 ---
 
-# FOSS Vulnerability Remediator (Portable Agent Skill)
+# FOSS Vulnerability Remediator (Pure-Markdown External Agent Skill)
 
-This skill packages the **polyglot FOSS remediation workflow and zero-dependency Node ESM engine** following the `agentskills.io` standard. It requires **zero files inside the target application repository**—all state and review reports are isolated under `<targetRepo>/.foss-remediator/`.
+This skill is distributed as **100% pure Markdown (`SKILL.md` + `references/*.md` — ZERO proprietary JavaScript/TypeScript code bundled)** following the `agentskills.io` standard, making it safe to share externally without exposing the internal **Cyber Core Harness (`@hkbank/cyber-core-harness`)**. It requires **zero files inside target application repositories**—all state and review reports are isolated under `<targetRepo>/.foss-remediator/`.
 
 > **Enterprise Governance Note:** Text instructions in `SKILL.md` are probabilistic. For **hard deterministic enforcement** of guardrails `GR-001`..`GR-009` (blocking manifest edits before baseline lock, preventing tampering with sealed tests, blocking `-DskipTests` and secret reads, rejecting `< 3`-month EOL versions, and writing a tamper-evident JSONL audit log), pair this skill with the global OpenCode v2 plugin **`@hkbank/opencode-foss-guardrail`** (plus CI PR gates).
 
 ## Core Engineering Principles
 
-1. **Reliable External Source First + Best-Effort Nexus Comparison:** Always look up known fixes from reliable external sources (`advisory-lookup`: OSV.dev, NVD, Sonatype IQ, catalog) first, then compare against available (non-quarantined) versions in internal Nexus (`nexus-check`) before selecting a version.
+1. **Internal Sonatype IQ Server-First Intel Triage + Multi-Nexus Reconciliation:** Perform CVE discovery and fix triage **inside your internal Sonatype IQ Server first** (reading build-time IQ remediation versions and querying the internal Sonatype IQ Component Remediation API v2 -> `INTERNAL_SONATYPE_IQ_VERIFIED`, requiring **0 outbound internet calls**). Fall back to external reliable sources (`advisory-lookup`: OSV.dev, NVD, CISA KEV, FIRST EPSS) only if internal Sonatype IQ is unreachable (`> 10s`) or has no fix for a CVE. Then compare candidate fixes against available (non-quarantined) versions in internal Nexus (`nexus-check`) before selecting a version.
 2. **SemVer Minor-First Quick Wins -> Major + Complementary Tests -> No-Fix + Seam Tests (Never Stop Midway):** Apply minor/patch quick wins and unused removals first with best effort (even when internal Nexus quarantines older libraries), then produce full major-upgrade analysis + complementary confidence tests (`>= 80%`), then full no-fix 5-option proposals + complementary seam tests (`GR-008`). Never abort midway on a build or quarantine error.
 3. **NEVER Static-Only Verification — Mandatory Best-Effort Build With Evidence & Live Progress Logs:** Always execute real native builds and tests (`verifyBuild = true` by default) to verify every remediated application with concrete exit-code and log-file evidence (`STOP-003` flags static-only runs; unverified/failed builds are never marked `prReady`). Always emit `HUMAN_REVIEW_REPORT.md`, per-CVE `DEEP_DIVE.md`, and `EXECUTIVE_PORTFOLIO_SUMMARY.md` regardless of build outcome, explicitly documenting `buildStatus`, `buildVerified`, and log paths. Parallel runs stream real-time worker milestones and periodic `[ALIVE]` heartbeats to `stderr` and `<outDir>/portfolio-run.log`.
 4. **Minimal Impact Only (No Big-Bang Refactoring):** Never refactor naive MVC into Hexagonal/DDD inside a vulnerability patch. Keep edits strictly localized (`<= 5` non-test files, `<= 150` net lines) and reject imminent-EOL branches (`< 3` months remaining OSS support, `GR-009`).
@@ -19,30 +22,46 @@ This skill packages the **polyglot FOSS remediation workflow and zero-dependency
 
 ## Standard 6-Phase Remediation Workflow
 
-Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill directory) or via pinned OpenCode v2 / MCP tools (`foss_*`):
+Run via the installed private **Cyber Core Harness CLI** (`<cyber-core-harness>/cli.mjs`, or `$CYBER_HARNESS_CLI`) or via pinned OpenCode v2 / MCP tools (`foss_*`):
+
+- **v3 Org-Wide Daily Run (Zero CVE IDs in Input — Internal Sonatype IQ Discovery/Triage + Configurable Mounted SQLite WAL Ledger):**
+  ```bash
+  # Reads ONLY (git_repo_url, application_id), resolves internal Sonatype IQ Server URL from Agent.md,
+  # and persists SQLite DB to an externally mounted folder (--db-path or FOSS_LEDGER_DB_PATH) for sandbox durability
+  node <cyber-core-harness>/cli.mjs daily-run \
+    --catalog org-repos.csv \
+    --db-path /mnt/cyber-data/foss-ledger.sqlite \
+    --data-dir /mnt/cyber-data \
+    --prune-workspaces
+
+  # External apps / agents query latest findings, daily diffs, and trends (read-only)
+  node <cyber-core-harness>/cli.mjs query latest-by-app --db-path /mnt/cyber-data/foss-ledger.sqlite
+  node <cyber-core-harness>/cli.mjs query daily-diff --db-path /mnt/cyber-data/foss-ledger.sqlite
+  node <cyber-core-harness>/cli.mjs query trend --db-path /mnt/cyber-data/foss-ledger.sqlite --days 30
+  ```
 
 0. **Phase 0A — Restricted Environment Pre-Flight & SDLC / Confluence Context Alignment (Run First):**
    ```bash
-   node <skill-dir>/scripts/cli.mjs preflight --target <repoDir>
-   node <skill-dir>/scripts/cli.mjs sdlc-context --target <repoDir> [--fetch-confluence]
+   node <cyber-core-harness>/cli.mjs preflight --target <repoDir>
+   node <cyber-core-harness>/cli.mjs sdlc-context --target <repoDir> [--fetch-confluence]
    ```
-   Verifies the target application runtime, local dependency cache, and corporate proxy/mirror readiness (`.foss-remediator/ENV_PREPARATION_GUIDE.md`), and reads any `Agent.md` / `AGENTS.md` / `.github/copilot-instructions.md` to discover internal **Confluence SDLC policy links** (connecting via `CONFLUENCE_PAT`, Confluence MCP server, or `CONFLUENCE_CACHE_DIR` / `--confluence-map`) so branch naming, Jira/CAB tickets, and merge gates align with bank SDLC processes.
+   Verifies the target application runtime, local dependency cache, and corporate proxy/mirror readiness (`.foss-remediator/ENV_PREPARATION_GUIDE.md`), and reads any `Agent.md` / `AGENTS.md` / `.github/copilot-instructions.md` to discover your **internal Sonatype IQ Server URL** and **Confluence SDLC policy links** (connecting via env/Vault credentials only — never plaintext in `Agent.md`) so branch naming, Jira/CAB tickets, and merge gates align with bank SDLC processes.
 
 1. **Phase 0B — Enterprise Portfolio Parallel Execution, Retry & Standalone Aggregation:**
    ```bash
    # Trigger parallel divide-and-conquer runs across all applications in the CSV (persists <outDir>/app-results/*.json)
-   node <skill-dir>/scripts/cli.mjs portfolio-run --csv <inventory.csv> --out-dir .foss-remediator/portfolio --concurrency 4 [--no-aggregate]
+   node <cyber-core-harness>/cli.mjs portfolio-run --csv <inventory.csv> --out-dir .foss-remediator/portfolio --concurrency auto [--no-aggregate]
 
    # If any application failed mid-run, retry ONLY failed app(s) without re-running completed apps
-   node <skill-dir>/scripts/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir .foss-remediator/portfolio --concurrency 4
+   node <cyber-core-harness>/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir .foss-remediator/portfolio --concurrency auto
 
    # Run aggregation separately at any time to regenerate EXECUTIVE_PORTFOLIO_SUMMARY.md and append trend history
-   node <skill-dir>/scripts/cli.mjs portfolio-aggregate --out-dir .foss-remediator/portfolio
+   node <cyber-core-harness>/cli.mjs portfolio-aggregate --out-dir .foss-remediator/portfolio
    ```
    - **Nexus Firewall Quarantined Baseline Recovery:** If internal Nexus Firewall already quarantined a vulnerable baseline artifact (`403 Forbidden` / `quarantined`), run `cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <error-log> --seal <existing-tests>` so Quick Wins (Tracks B/C) can unblock safely while sealing existing tests (`GR-002`) and Scrutiny items (Tracks D/E) escalate cleanly with static impact & seam test plans (`GR-007`/`GR-008`).
 2. **Phase 1 — Source Map, Reachability & 5-Track Routing:**
    ```bash
-   node <skill-dir>/scripts/cli.mjs triage --target <repoDir> --csv <ci-scan-report.csv> --min-eol-months 3
+   node <cyber-core-harness>/cli.mjs triage --target <repoDir> --csv <ci-scan-report.csv> --min-eol-months 3
    ```
    - **Track A (`OPENVEX_NOT_AFFECTED`):** Unreachable vulnerable symbol → emit OpenVEX v0.2.0 (`vex`), 0 code edits.
    - **Track B (`DEAD_DEPENDENCY_REMOVAL`):** 0 code refs & 0 transitive dependents → lock baseline & remove.
@@ -51,8 +70,8 @@ Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill dir
    - **Track E (`NO_FIX_REMEDIATION_PLAN`):** No upstream fix / all fixes `< 3m` EOL → run `impact` + `gen-tests`, pause at `PROPOSAL_READY` for Architect/AppSec sign-off.
 3. **Phase 1.5 — Deep Impact Analysis & Confidence Test Generation (Tracks D & E):**
    ```bash
-   node <skill-dir>/scripts/cli.mjs impact --target <repoDir> --cve <CVE-ID>
-   node <skill-dir>/scripts/cli.mjs gen-tests --target <repoDir> --cve <CVE-ID> --write-scaffold
+   node <cyber-core-harness>/cli.mjs impact --target <repoDir> --cve <CVE-ID>
+   node <cyber-core-harness>/cli.mjs gen-tests --target <repoDir> --cve <CVE-ID> --write-scaffold
    ```
 4. **Phase 2 — Baseline Characterization Lock:**
    Run generated & existing tests against the unmodified baseline (`characterize`) and seal baseline test files before modifying any manifest or source file.
@@ -60,22 +79,22 @@ Run via the bundled standalone CLI (`scripts/cli.mjs` relative to this skill dir
    Apply the smallest possible version bump / call-site update (`remediate`), run clean build + tests + offline exploit/removal proof (`verify`), and run read-only SCA rescan (`rescan`).
 6. **Phase 5 — Evidence Bundles & Consolidated Human Review Report:**
    ```bash
-   node <skill-dir>/scripts/cli.mjs evidence --target <repoDir> --cve <CVE-ID> --summary "<concise rationale>"
-   node <skill-dir>/scripts/cli.mjs review-report --target <repoDir> --test-summary "<test oracle summary>"
+   node <cyber-core-harness>/cli.mjs evidence --target <repoDir> --cve <CVE-ID> --summary "<concise rationale>"
+   node <cyber-core-harness>/cli.mjs review-report --target <repoDir> --test-summary "<test oracle summary>"
    ```
    Present `.foss-remediator/evidence/HUMAN_REVIEW_REPORT.md` plus per-CVE proposals and PR descriptions for Architect, AppSec, and CAB HITL sign-off.
 
-## Multi-Application Portfolio, Parallel Intel & Adaptive Wave Parallelism
+## Multi-Application Portfolio, Internal IQ Intel & Adaptive Wave Parallelism
 
 Follow this 3-step efficiency & safety principle:
-1. **Parallel External Reliable Search First → Multi-Nexus Triage:**
-   - Query reliable external CVE fix sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) **in parallel** (deduplicated across CVEs/apps) for efficiency (and auto-failover within 10s whenever Sonatype IQ is unreachable).
-   - Triage those fixes concurrently against **all available Nexus / Artifactory registries** (supports multiple internal Nexus instances via `--nexus-urls <u1,u2>` / `NEXUS_URLS`).
+1. **Internal Sonatype IQ-First Triage → Multi-Nexus Reconciliation (Targeted External Fallback):**
+   - Triage remediation versions **inside your internal Sonatype IQ Server first** (Component Remediation API v2 -> `INTERNAL_SONATYPE_IQ_VERIFIED`, zero outbound internet needed), falling back in parallel to external reliable sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**) only if IQ is unreachable (`> 10s`) or lacks fix versions.
+   - Reconcile fixes concurrently against **all available Nexus / Artifactory registries** (supports multiple internal Nexus instances via `--nexus-urls <u1,u2>` / `NEXUS_URLS`).
 2. **Default `main` Branch Checkout + CPU/Memory Adaptive Parallelism (DAG Waves When Parent BOMs Exist):**
    - Always check out and build from the **`main`** branch by default (`--base-branch main`, falling back cleanly only if a legacy repo has no `main` or specifies a CSV `branch`), isolating edits on `foss-remediate/<runId>`.
    - Run **`portfolio-plan`** first before dispatching parallel subagents (defaults to `--concurrency auto`, maximizing safe concurrency from live CPU cores & free memory headroom):
      ```bash
-     node <skill-dir>/scripts/cli.mjs portfolio-plan --csv <intake.csv> --repo-map <repo-map.json> --concurrency auto
+     node <cyber-core-harness>/cli.mjs portfolio-plan --csv <intake.csv> --repo-map <repo-map.json> --concurrency auto
      ```
    - If **no Parent BOM dependencies** exist (`PARALLEL_SINGLE_WAVE`), run all applications in full parallel immediately up to live CPU/memory headroom.
    - If **Parent BOM / shared library dependencies** exist (`ADAPTIVE_DAG_WAVES`), dispatch wave-by-wave (or use `portfolio-run`, which handles waves + live CPU/memory + AIMD concurrency automatically): **Wave 0** runs upstream Parent BOMs **and** unrelated independent apps concurrently; **Wave 1+** runs downstream consumers after Wave 0 with live outcome propagation.

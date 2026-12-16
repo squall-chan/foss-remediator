@@ -27,13 +27,14 @@ Global banks and regulated enterprises operate hundreds to thousands of internal
 ## 2. Core Engineering Principles
 
 1. **Minimal-Impact Containment (`GR-005`):** Strictly forbid unsolicited architectural refactoring inside a vulnerability patch. Constrain changes to the dependency manifest and affected local call sites (`<= 5` non-test files, `<= 150` net lines per CVE).
-2. **Parallel External Reliable Search → Multi-Nexus Triage → SemVer Minor-First + `>= 3`-Month EOL (`GR-009`):** First search reliable external CVE fix sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**, plus **Sonatype IQ** with 10s failover) **in parallel** (deduplicated across CVEs and apps) for maximum efficiency; then triage those fixes concurrently against **all available Nexus / Artifactory registries** (supporting multiple internal/regional Nexus instances via `--nexus-urls` / `NEXUS_URLS`, conservatively honoring any corporate quarantine); always select the latest EOL-safe (`>= 90` days) same-major minor/patch version first and reject imminent-EOL branches (e.g., skip Spring Boot `4.0.x` in favor of `4.1.x`).
+2. **Internal Sonatype IQ Server-First Intel Triage → Multi-Nexus Reconciliation → SemVer Minor-First + `>= 3`-Month EOL (`GR-009`):** Perform CVE fix triage **inside the internal corporate Sonatype IQ Server first** (reading build-time IQ remediation guidance and querying the internal Sonatype IQ Component Remediation API v2 -> `INTERNAL_SONATYPE_IQ_VERIFIED`, requiring **zero outbound internet access**). Only if internal Sonatype IQ is unreachable (`> 10s` circuit breaker) or lacks a fix version for a specific CVE does the harness fall back in parallel to external reliable sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**). Then reconcile candidate versions concurrently against **all available Nexus / Artifactory registries** (`--nexus-urls` / `NEXUS_URLS`, conservatively honoring any corporate quarantine), always selecting the latest EOL-safe (`>= 90` days) same-major minor/patch version first and rejecting imminent-EOL branches (e.g., skip Spring Boot `4.0.x` in favor of `4.1.x`).
 3. **Fail-Closed Reachability Before Patching (5-Layer Engine + OpenVEX v0.2.0):** Static analysis alone can miss Spring XML/YAML/SPI wiring, Jinja2 templates, cross-file wrappers, or reflection sinks. The 5-layer fail-closed engine only permits Track A (`OPENVEX_NOT_AFFECTED`) or Track B (`DEAD_DEPENDENCY_REMOVAL`) when all layers clear; any ambiguity or KEV/deserialization risk without runtime telemetry proof fails closed to `POTENTIALLY_REACHABLE` so production is never exposed by a false `UNREACHABLE` verdict.
 4. **Default `main` Branch Checkout & Build + CPU/Memory Headroom Adaptive Concurrency:** Always check out and build from the **`main`** branch by default (`--base-branch main`, with clean fallback if a legacy repo uses `master` or specifies a CSV `branch` column), isolating all edits on `foss-remediate/<runId>` without mutating `main`. Within a Maven repo, Parent POMs and `<scope>import</scope>` BOMs are always evaluated before child dependencies so same-major parent bumps subsume child CVEs and strip stale pins cleanly. Across a multi-repo portfolio, the pre-scan scheduler **runs all applications in full parallel (`PARALLEL_SINGLE_WAVE`) whenever there are no Parent BOM dependencies** (switching to **Adaptive DAG Waves** when Parent BOM edges exist), and **automatically maximizes concurrency based on live CPU and memory headroom** (`--concurrency auto`) to optimize speed while dynamically scaling down under RAM/CPU pressure or registry throttling.
 5. **Context-Efficient Structural Source Mapping:** Index the repository once into `.foss-remediator/repo-map.json` outside the LLM and query centrality-ranked dependency slices strictly bounded to `<= 1,500` tokens. Compact build/test logs to `<= 80` lines (SWE-agent ACI discipline).
 6. **Test-First Confidence, Mock Object Isolation & Test-Integrity Locking (`GR-001`, `GR-002`):** Generate and execute characterization / Golden Master / wire-seam tests against the *unmodified baseline* first, using **mock objects** as simulated stand-ins for external dependencies (databases, network APIs, file systems) so tests run deterministically offline, return predictable data, and verify how the code called those dependencies—while keeping the upgraded/replaced FOSS library itself real. Seal baseline tests and deterministically block any subsequent modification (`GR-002`).
 7. **Zero-Code Polyglot Extensibility:** Drive language detection, manifest parsing, comment-stripped reachability, route extraction, and confidence scoring from a declarative JSON registry (`adapters/registry.json` + repo-local `.foss-remediator/ecosystem.json`), plus standard SCA formats (CSV, Trivy, OSV-Scanner, CycloneDX, SARIF).
 8. **NEVER Static-Only Verification — Mandatory Best-Effort Real Build With Evidence (`STOP-003`) & Live Progress Heartbeat:** Static manifest or SCA parsing alone is **NEVER** sufficient to verify a CVE fix. Every application must attempt a **real native build and test execution** with best-effort (`verifyBuild = true` by default across CLI, MCP, and OpenCode plugins — e.g., `mvnw clean test`, `npm test && npm run build`, `pytest`, or profile build/test commands), recording concrete `buildEvidence` (exit code, duration, log file path, excerpt) in `state.json`, `audit-log.jsonl`, `HUMAN_REVIEW_REPORT.md`, and `EXECUTIVE_PORTFOLIO_SUMMARY.md`. If a build fails or hits Nexus quarantine, execution never stops midway, reports are still emitted, and `buildVerified` / `prReady` are explicitly marked `false` (no fake `STATIC_VERIFIED_NO_BUILD` pass). During parallel runs, real-time progress milestones and periodic **`[ALIVE]` liveness heartbeats** (default every 5s showing active workers, stage, elapsed time, and free RAM) stream to `stderr` and persist to `<outDir>/portfolio-run.log` so operators always have live visibility.
+9. **Zero-CVE-Input Org-Wide Daily Build-Time Sonatype IQ Discovery, Internal IQ Intel Triage & Configurable Mounted SQLite Ledger (v3 Target Architecture):** Do **not** require pre-exported CVE IDs in the intake file—read only `(git_repo_url, application_id)` (plus optional `branch`, `subpath`, `org_unit`). Resolve the internal Sonatype IQ Server URL from `Agent.md` / `AGENTS.md` (with credentials strictly from env/Vault, never plaintext in Git), run language-adapted Sonatype IQ evaluation inside each repo's real build process (`clm-maven-plugin`, `nexus-iq-cli`, or CycloneDX SBOM REST scan), triage safe versions directly inside the internal Sonatype IQ Server first, and persist every daily run into a **configurable-path structured queryable ledger** (`--db-path` / `FOSS_LEDGER_DB_PATH` / `CYBER_LEDGER_DB_PATH` so sandboxed OpenCode/Docker runners mount an external persistent folder for `foss-ledger.sqlite` in WAL mode + immutable daily `snapshots/YYYY-MM-DD/` + `findings.ndjson` + atomic `latest/` pointer + Day $T$ vs. Day $T-1$ diff) consumable by dashboards, portals, and other AI agents via read-only `foss_query` MCP/CLI tools.
 
 ---
 
@@ -43,10 +44,10 @@ The solution uses a **2-Part Global Distribution Architecture** (plus a CI gate 
 
 ```mermaid
 flowchart TB
-    subgraph Inputs["CI / AppSec Inputs"]
-        CSV["CI SAST/SCA CSV<br/>(github_url, cve_id)"]
-        SCA["Trivy / OSV / CycloneDX / SARIF"]
-        OV["Optional Enterprise Feeds<br/>(FOSS_CATALOG_DIR)"]
+    subgraph Inputs["Org-Wide Daily Inputs (Zero CVE IDs Required)"]
+        CSV["Org Repo Catalog CSV / JSON<br/>(git_repo_url, application_id,<br/>optional: branch, subpath, org_unit)"]
+        AGENTMD["Org / Repo Agent.md<br/>(sonatype_iq_server_url + Confluence SDLC)<br/>Credentials strictly via Env / Vault"]
+        OV["Optional Legacy Ad-Hoc Mode<br/>(CVE CSV / Trivy / OSV / CycloneDX / SARIF)"]
     end
 
     subgraph GlobalInstall["Global Developer / CI Installation (Zero Files in App Repos)"]
@@ -65,19 +66,21 @@ flowchart TB
         ORACLES["Verification Oracles, Evidence & Stop-Hook<br/>Golden Master, Blast Radius, OpenVEX, Tickets, Archives"]
     end
 
-    subgraph TargetRepo["Target Application Repository (Any Language / Framework)"]
-        APP["App Source & Manifest<br/>(Java, React, Python, Go, Rust, .NET, Ruby, PHP, Custom)"]
-        ARTIFACTS[".foss-remediator/evidence/<br/>HUMAN_REVIEW_REPORT.md + EXECUTIVE_REVIEW_BRIEF.md<br/>+ OpenVEX + Proposals + audit-log.jsonl"]
+    subgraph TargetRepo["Target Application Repo & Queryable Daily Ledger"]
+        APP["App Source & Real Native Build<br/>+ Build-Time Sonatype IQ Scan<br/>(Java, React, Python, Go, Rust, .NET, Custom)"]
+        ARTIFACTS[".foss-remediator/evidence/<br/>HUMAN_REVIEW_REPORT.md + DEEP_DIVE.md<br/>+ OpenVEX + Proposals + audit-log.jsonl"]
+        LEDGER["Structured Daily Ledger (Cross-Agent Queryable)<br/>foss-ledger.sqlite (WAL) + snapshots/YYYY-MM-DD/<br/>findings.ndjson + daily-diff.json + latest/ + foss_query MCP"]
     end
 
-    CSV --> TRIAGE
-    SCA --> TRIAGE
+    CSV --> SCHED
+    AGENTMD --> TRIAGE
     OV --> TRIAGE
     SKILL --> Core
     PLUGIN --> Core
     PLUGIN -->|"Deterministic Pre/Post Hooks"| APP
     Core --> APP
     ORACLES --> ARTIFACTS
+    ORACLES --> LEDGER
     REVIEWER -->|"Read-Only Audit (Diff + Tests + Report)"| ARTIFACTS
 ```
 
@@ -87,11 +90,11 @@ flowchart TB
 
 ### 4.1 Why 2-Part Global Packaging (Portable Skill + Deterministic Plugin)?
 
-| Layer | Packaging Standard | Execution Model | Responsibility |
-| :--- | :--- | :--- | :--- |
-| **Part 1 — Portable Agent Skill** | `agentskills.io` (`packages/foss-remediator-skill/`) | **Probabilistic** (progressive-disclosure `SKILL.md` + `references/` + standalone `scripts/cli.mjs`) | Portable workflow guidance, engineering principles, and standalone CLI runnable in any agent or CI pipeline with zero per-repo install. |
-| **Part 2 — Global OpenCode v2 Plugin** | `@hkbank/opencode-foss-guardrail` (`packages/opencode-foss-guardrail/`) | **Deterministic** (`context.tool.hook("execute.before" \| "execute.after")`) | Hard out-of-band enforcement of `GR-001`..`GR-009`, 8 pinned `foss_*` tools, and tamper-evident `.foss-remediator/audit-log.jsonl`. |
-| **Part 3 — CI PR Backstop** | `scripts/cli.mjs` in CI pipeline | **Deterministic** | Re-verifies blast radius, confidence score, and SCA clearance before merge—protecting even non-OpenCode sessions. |
+| Layer | Packaging Standard | Visibility | Responsibility |
+| :--- | :--- | :---: | :--- |
+| **Part 1 — Pure-Markdown External Skills** | `agentskills.io` (`packages/foss-remediator-skill/`, `packages/skills/secret-hygiene-skill/`) | **External / Shareable (0 JS/TS code)** | Pure Markdown (`SKILL.md` + `references/*.md`) encoding workflow, engineering principles, and cyber task metadata—safe to share externally without exposing internal harness code. |
+| **Part 2 — Private Cyber Core Harness** | `@hkbank/cyber-core-harness` (`packages/cyber-core-harness/`) + OpenCode/Copilot plugins | **Private / Internal Core** | Versatile domain-agnostic cyber engine (`cyber-core.mjs`, DAG scheduler, build-time Sonatype IQ scanner, SQLite WAL ledger, daily diff, read-only `foss_query` MCP, deterministic `GR-001`..`GR-009` + `STOP-003` guardrails) that equips any pure-Markdown cyber skill (`foss-remediation`, `secret-hygiene`, custom tasks). |
+| **Part 3 — CI PR Backstop** | `<cyber-core-harness>/cli.mjs` in CI pipeline | **Private / Deterministic** | Re-verifies blast radius, build evidence, confidence score, and SCA clearance before merge—protecting even non-OpenCode sessions. |
 
 > **Why instructions alone are insufficient:** In live OpenCode runs, models under build-failure pressure have attempted to run `-DskipTests` (`GR-003`) or weaken sealed baseline tests (`GR-002`). The deterministic plugin hook intercepts and blocks these actions *before execution*, independent of model compliance.
 
@@ -200,12 +203,12 @@ flowchart LR
 3. **CPU & Memory Headroom + Heterogeneous Per-Repo RAM + AIMD Concurrency Governor (`--concurrency auto`):** Samples live host CPU parallelism/load and free RAM (`computeAdaptiveConcurrencyFromHeadroom()`) to **maximize concurrency safely for speed**—reserving `>= 15%` RAM (min `1 GB`) and 1 OS core while accounting for per-repo memory footprints (`256 MB` static triage, `768 MB` Node/Python builds, `1,536 MB` JVM/Maven builds so non-JVM apps in mixed portfolios are never penalized by JVM budgets). Re-evaluates headroom live mid-wave (`HEADROOM_THROTTLE_DOWN`) and combines with TCP-style AIMD throttling on Nexus `429`/5xx or worker errors.
 4. **Default `main` Branch Checkout & Bare Git Mirror Pool (`repo-manager.mjs`):** Uses non-blocking `acquireRepoAsync()` with copy-on-write reflinks (`COPYFILE_FICLONE`) and an optional persistent local bare mirror pool (`--mirror-dir` / `FOSS_GIT_MIRROR_DIR`) + `git worktree add` explicitly anchored to **`main`** by default (falling back cleanly if a legacy repo uses `master` or specifies a CSV `branch`).
 
-### 4.10 Fault-Tolerant Parallel Vulnerability Intelligence & Multi-Nexus Triage (`advisory-lookup.mjs`, `nexus-registry.mjs`, `sonatype-iq.mjs`, `intel-prefetch.mjs`)
+### 4.10 Fault-Tolerant Internal Sonatype IQ-First Intel Triage & Multi-Nexus Reconciliation (`sonatype-iq-scanner.mjs`, `advisory-lookup.mjs`, `nexus-registry.mjs`, `sonatype-iq.mjs`, `intel-prefetch.mjs`)
 
-- **Parallel External Reliable Search First (`lookupReliableCveFixesBatch`):** Deduplicates CVEs across each app and the shared portfolio cache, querying **OSV.dev** + **CISA KEV** + **FIRST EPSS** (and **NVD API v2** on OSV miss) **concurrently** for low-latency triage.
-- **Parallel Multi-Nexus Triage (`queryNexusAvailableVersionsBatch`):** Supports one or **multiple internal/external Nexus & Artifactory registries** (`--nexus-urls` / `NEXUS_URLS`, comma-separated `--nexus-url`), querying all configured registries in parallel per package, merging available non-quarantined versions, and fail-safe excluding any version quarantined in *any* corporate Nexus Firewall.
-- **Zero Hardcoded Internal URLs:** Sonatype IQ URLs are parsed dynamically from CSV links (preserving custom ports and reverse-proxy subpaths like `/nexus-iq`) or provided explicitly via `--iq-url` / `SONATYPE_IQ_URL`.
-- **10-Second Timeout Guard & Portfolio-Wide Circuit Breaker:** If Sonatype IQ does not respond within **10 seconds** (`SONATYPE_IQ_TIMEOUT_MS=10000`) or hits a sandbox network error (`ENOTFOUND`/`ECONNREFUSED`/`ETIMEDOUT`), the origin circuit breaker trips immediately so remaining apps skip dead IQ hosts in `0ms`, and the engine automatically fails over to parallel external reliable intel (**OSV.dev** / **NVD** / **KEV** / **EPSS**).
+- **Internal Sonatype IQ Server-First Triage (`queryIqComponentRemediation`):** During build-time IQ discovery and remediation triage, the harness reads embedded IQ remediation recommendations and queries your internal Sonatype IQ Component Remediation API v2 (`GET /api/v2/applications?publicId=<id>` -> `POST /api/v2/components/remediation/application/<internalId>?stageId=<stage>`) to resolve safe upgrade versions (`next-no-violations`, `next-non-failing`, `next-no-violations-with-dependencies`) **100% inside the corporate network** (`INTERNAL_SONATYPE_IQ_VERIFIED`, zero outbound internet calls).
+- **Targeted External Fallback (`lookupReliableCveFixesBatch`):** Only when internal Sonatype IQ does not respond within **10 seconds** (`SONATYPE_IQ_TIMEOUT_MS=10000`, tripping the portfolio-wide origin circuit breaker) or has no remediation version for a specific CVE does the harness fall back in parallel to external reliable sources (**OSV.dev**, **NVD**, **CISA KEV**, **FIRST EPSS**).
+- **Parallel Multi-Nexus Reconciliation (`queryNexusAvailableVersionsBatch`):** Supports one or **multiple internal/external Nexus & Artifactory registries** (`--nexus-urls` / `NEXUS_URLS`, comma-separated `--nexus-url`), querying all configured registries in parallel per package, merging available non-quarantined versions, and fail-safe excluding any version quarantined in *any* corporate Nexus Firewall.
+- **Zero Hardcoded Internal URLs:** Sonatype IQ URLs are parsed dynamically from `Agent.md` or CSV links (preserving custom ports and reverse-proxy subpaths like `/nexus-iq`) or provided explicitly via `--iq-url` / `SONATYPE_IQ_URL`.
 - **Host-to-Sandbox Pre-Fetch Bundle (`prefetch-intel` → `--intel-dir --offline`):** For strictly air-gapped sandboxes, one command outside the sandbox snapshots IQ reports, advisories, KEV, and multi-Nexus versions in parallel into a portable read-only folder consumed inside the sandbox with zero network calls.
 
 ### 4.11 SOTA Performance, Caching & Token-Efficiency Architecture (`exec-async.mjs`, `perf-cache.mjs`, `repo-map.mjs`, `mcp-server.mjs`)
@@ -221,6 +224,33 @@ To maximize multi-repo throughput and minimize LLM token spend across banking-sc
 7. **Minified MCP/Plugin Payloads, Pointer-over-Payload & Role-Scoped Tool Schemas:** `mcp-server.mjs` and `foss-guardrail.ts` emit minified JSON (saving 25–35% whitespace tokens per call; opt-in `FOSS_PRETTY_JSON=1`), `foss_state status` defaults to a compact pointer view (`compact: true`), and `FOSS_MCP_ROLE` (`triage` | `remediator` | `test-architect` | `verifier` | `reviewer`) filters tool schemas per subagent role.
 8. **Enclosing-Block Slicing, KV-Cache Prefix Discipline & Selective Adversarial Review:** `queryDependencySlice()` expands matches to complete enclosing functions/methods (brace/indent-aware) to eliminate follow-up `read_file` turns; agent prompts keep static rules byte-identical at the top for 80–90% provider KV cache hits; and `foss-review-summarizer` automatically skips trivial Quick-Win PRs (`blastScore <= 4`).
 9. **Real-Time Parallel Progress & Liveness Heartbeat (`progress-logger.mjs`):** Streams timestamped worker start/stage (`BASELINE_BUILD`, `INTEL_TRIAGE`, `POST_REMEDIATION_BUILD`, `BUILD_RESULT`), `DAG_UNBLOCK`, `CONCURRENCY_CHANGE`, `CAS_HIT`, and periodic **`[ALIVE]`** heartbeats (default 5s, `--heartbeat-ms`, `--quiet`) to `stderr` (keeping `stdout` pure JSON) and persists the full transcript to `<outDir>/portfolio-run.log`.
+
+### 4.12 Org-Wide Daily Sonatype IQ Discovery, Structured Ledger & Cross-Agent Query Architecture (v3)
+
+Full specification: [`docs/superpowers/specs/2026-12-16-org-daily-iq-ledger-design.md`](superpowers/specs/2026-12-16-org-daily-iq-ledger-design.md).
+
+1. **Minimal Org Input (`git_repo_url`, `application_id`):** Daily runs ingest only `(git_repo_url, application_id)` (plus optional `branch`, `subpath` for monorepos, `org_unit`, `owner_team`)—never requiring pre-exported CVE lists. Primary identity is `application_id` so multi-app monorepos never collide.
+2. **Sonatype IQ Server URL from `Agent.md`:** Parsed from repo/org `Agent.md` / `AGENTS.md` (precedence: `--iq-url` > `SONATYPE_IQ_URL` > repo `Agent.md` > org/global `Agent.md`), while credentials remain strictly in environment variables or Vault (`GR-004`).
+3. **Polyglot Build-Time Sonatype IQ Evaluation:** Executed inside each language's real native build so transitive dependencies and BOMs are resolved accurately:
+   - **Java Maven:** `clm-maven-plugin:evaluate` (`-Dclm.applicationId=<id> -Dclm.serverUrl=<url> -Dclm.stage=build -Dclm.resultFile=.foss-remediator/iq-eval-result.json`) or `nexus-iq-cli` on `target/`.
+   - **Java Gradle / Node-React / Python / Go / Rust / .NET / Ruby / PHP:** Native build + `nexus-iq-cli` against resolved lockfiles/artifacts (`build/libs`, `package-lock.json`/`pnpm-lock.yaml`, `.venv`/`requirements.txt`, `go.sum`, `Cargo.lock`, `project.assets.json`), with declarative **CycloneDX SBOM -> IQ REST API** fallback and 10s circuit-breaker failover to OSV.dev (tagged `discoverySource: FALLBACK_OSV_DEGRADED`).
+   - Distinguishes IQ policy-fail non-zero exit codes (scan succeeded, CVEs discovered) from network/auth failures.
+4. **Structured Queryable Storage, Configurable Mounted SQLite Path & Daily Snapshots:**
+   - **Configurable SQLite WAL Ledger (`resolveLedgerPaths`):** Supports mounting an external persistent volume in sandboxed OpenCode / Docker / CI runners with strict precedence: `--db-path` > `CYBER_LEDGER_DB_PATH` / `FOSS_LEDGER_DB_PATH` > `<dataDir>/foss-ledger.sqlite` (and `--data-dir` > `CYBER_DATA_DIR` / `FOSS_DATA_DIR` > parent of `dbPath` > `.foss-remediator/cyber-ledger`). Passing a mounted directory path to `--db-path` automatically appends `foss-ledger.sqlite`. Normalized tables (`runs`, `applications`, `app_snapshots`, `findings`, `daily_diffs`) use idempotent `UPSERT` per `(snapshot_date, task_type, application_id)` and WAL concurrent-reader mode (plus 1:1 PostgreSQL scale-out path).
+   - **Immutable Daily Snapshots (`snapshots/YYYY-MM-DD/`):** `snapshot.json`, streamable `findings.ndjson` (DuckDB/Splunk/BI-ready), `daily-diff.json`, `DAILY_DIFF_SUMMARY.md`, and `manifest.sha256`, promoted atomically to `latest/` (`latest/snapshot.json`, `latest/daily-diff.json`, `latest/apps/<application_id>.json`).
+   - **Daily Diff Engine:** Classifies every change vs. Day $T-1$ into `NEW_DISCLOSURE` (same commit SHA, new CVE), `NEW_DEPENDENCY_COMMIT` (commit SHA changed), `RESOLVED`, `PERSISTENT_OPEN` (with `age_days`), `SEVERITY_OR_KEV_ESCALATED`, and `BUILD_REGRESSED`.
+   - **Cross-Agent / External App Access:** Read-only `foss_query` MCP tools (`FOSS_MCP_ROLE=reader`, supporting `dbPath` & `dataDir`: `latest-by-app`, `daily-diff`, `trend`, `search-cve`), `cli.mjs query --db-path`, versioned JSON schemas, and read-only SQLite WAL access.
+
+### 4.13 Known Concurrency Blockers & Org-Scale Hardening Roadmap
+
+Engineering audit of the current runtime (`c6372b8`) identified the following concurrency blockers and org-scale weaknesses to harden alongside v3 implementation (full file/line matrix in [`2026-12-16-org-daily-iq-ledger-design.md`](superpowers/specs/2026-12-16-org-daily-iq-ledger-design.md#6-deep-engineering-audit-current-design-weaknesses--concurrency-blockers)):
+
+- **Remaining `spawnSync`/`execFileSync` Event-Loop Blockers:** `native-reachability.mjs` Layer 4 (`tryGoVulnCheck`, `tryJavaJdeps`), `blast-radius.mjs`, and `env-preflight.mjs` still run synchronous subprocesses; convert to `spawnAsync`/`execFileAsync`.
+- **Global Worker Stall on `await portfolioPrefetchPromise`:** Remove global upfront await in `portfolio-orchestrator.mjs`; use streaming per-CVE `withSingleFlight()` coalescing as IQ scans report CVEs.
+- **Sonatype IQ Server Concurrency & Per-`application_id` Lock:** Add a dedicated `--iq-concurrency` semaphore (default `4`, decoupled from CPU/build workers), per-`application_id` mutex, and `429`/`503` jitter backoff.
+- **Bare Git Mirror Worktree Lock Collisions & Non-Atomic Cache Writes:** Serialize `git fetch`/`git worktree add` per bare mirror via async mutex; switch `perf-cache.mjs` (`playbooks/`, `cas-cache/`, TTL disk cache) to atomic unique-temp + rename writes.
+- **Remote-Only DAG Blindness:** Pre-scan manifests directly from bare mirrors via `git show main:pom.xml` (zero working-tree checkout) so org-wide remote Git URLs build accurate Parent-BOM DAGs.
+- **Daily CAS Invalidation, Orphan Process-Tree Leaks & Disk/RAM Scale:** Never skip daily IQ discovery on a new calendar day (key remediation CAS on `(commit_sha, iq_findings_hash)`); enforce per-app wall-clock timeout with full process-tree kill (`taskkill /T /F` on Windows, `-pid` group kill on POSIX); stream results to SQLite/NDJSON and immediately prune temp worktrees after artifact extraction; support horizontal sharding (`--shard i/N`) for 500+ repo organizations.
 
 ---
 
@@ -239,4 +269,5 @@ All three stacks below were executed live end-to-end with **OpenCode v2.5.1** us
 ## 6. Next Guides
 - **Install & Configure:** [docs/INSTALLATION.md](INSTALLATION.md)
 - **Step-by-Step Operational Workflow:** [docs/workflow/remediation-workflow.md](workflow/remediation-workflow.md)
+- **v3 Org-Wide Daily IQ Discovery, Ledger & Concurrency Spec:** [docs/superpowers/specs/2026-12-16-org-daily-iq-ledger-design.md](superpowers/specs/2026-12-16-org-daily-iq-ledger-design.md)
 - **Industry Research Foundation:** [docs/research/2026-12-11-foss-remediation-industry-research.md](research/2026-12-11-foss-remediation-industry-research.md)

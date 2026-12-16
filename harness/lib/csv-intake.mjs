@@ -3,9 +3,13 @@ import path from 'node:path';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 
 const HEADER_ALIASES = {
-  repoUrl: ['github_url', 'repo_url', 'repository_url', 'repository', 'repo', 'url', 'git_url'],
+  repoUrl: ['github_url', 'repo_url', 'repository_url', 'repository', 'repo', 'url', 'git_url', 'git_repo_url'],
+  applicationId: ['application_id', 'app_id', 'iq_application_id', 'iq_app_id', 'public_id', 'sonatype_app_id'],
   cveId: ['cve_id', 'cve', 'cve_number', 'vulnerability_id', 'vuln_id', 'advisory_id'],
-  branch: ['branch', 'git_branch', 'target_branch'],
+  branch: ['branch', 'git_branch', 'target_branch', 'default_branch'],
+  subpath: ['subpath', 'sub_path', 'module_dir', 'module_path', 'subdir', 'working_dir'],
+  orgUnit: ['org_unit', 'organization', 'org', 'bu', 'business_unit', 'division'],
+  ownerTeam: ['owner_team', 'team', 'squad', 'owner'],
   appName: ['app_name', 'application', 'service', 'service_name', 'app'],
   packageKey: ['package_key', 'package_name', 'package', 'dependency', 'component', 'purl'],
   installedVersion: ['installed_version', 'current_version', 'version'],
@@ -158,6 +162,97 @@ export function parseCiCsv(csvText) {
 export function parseCiCsvFile(csvPath) {
   const text = fs.readFileSync(csvPath, 'utf8');
   return parseCiCsv(text);
+}
+
+/**
+ * Parses a v3 minimal Organization Repository Catalog (CSV or JSON) requiring ONLY
+ * `(git_repo_url, application_id)` — ZERO CVE IDs in input.
+ * CVEs are discovered dynamically via build-time Sonatype IQ evaluation (or another equipped cyber skill).
+ * Keyed uniquely by `application_id` so monorepos with multiple apps via `subpath` never collide.
+ */
+export function parseOrgRepoCatalog(rawText, { format = 'auto' } = {}) {
+  const text = String(rawText || '').replace(/^\uFEFF/, '').trim();
+  if (!text) return { apps: [], warnings: ['Org repo catalog is empty'] };
+
+  const detectedFormat =
+    format === 'auto' ? (text.startsWith('[') || text.startsWith('{') ? 'json' : 'csv') : format;
+  const warnings = [];
+  const rawItems = [];
+
+  if (detectedFormat === 'json') {
+    const parsed = JSON.parse(text);
+    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed.applications) ? parsed.applications : Array.isArray(parsed.repos) ? parsed.repos : [];
+    list.forEach((item, idx) => {
+      rawItems.push({
+        rowNumber: idx + 1,
+        repoUrl: item.git_repo_url || item.repoUrl || item.github_url || item.repo_url || '',
+        applicationId: item.application_id || item.applicationId || item.app_id || item.iq_application_id || '',
+        appName: item.app_name || item.appName || null,
+        branch: item.branch || item.default_branch || 'main',
+        subpath: item.subpath || item.module_dir || null,
+        orgUnit: item.org_unit || item.orgUnit || null,
+        ownerTeam: item.owner_team || item.ownerTeam || null
+      });
+    });
+  } else {
+    const records = parseCsvRecords(text);
+    if (records.length < 2) {
+      return { apps: [], warnings: ['Org repo catalog CSV contains no data rows'] };
+    }
+    const headers = records[0].map(mapCanonicalField);
+    for (let i = 1; i < records.length; i++) {
+      const raw = records[i];
+      const obj = {};
+      for (let c = 0; c < headers.length; c++) {
+        obj[headers[c]] = raw[c] ?? '';
+      }
+      rawItems.push({
+        rowNumber: i + 1,
+        repoUrl: obj.repoUrl || '',
+        applicationId: obj.applicationId || obj.appName || '',
+        appName: obj.appName || null,
+        branch: obj.branch || 'main',
+        subpath: obj.subpath || null,
+        orgUnit: obj.orgUnit || null,
+        ownerTeam: obj.ownerTeam || null
+      });
+    }
+  }
+
+  const apps = [];
+  const seenAppIds = new Set();
+  for (const item of rawItems) {
+    const repoUrl = String(item.repoUrl || '').trim();
+    const applicationId = String(item.applicationId || '').trim();
+    if (!repoUrl || !applicationId) {
+      warnings.push(`Row ${item.rowNumber}: skipped because git_repo_url or application_id is missing`);
+      continue;
+    }
+    const normId = applicationId.toLowerCase();
+    if (seenAppIds.has(normId)) {
+      warnings.push(`Row ${item.rowNumber}: duplicate application_id '${applicationId}' skipped`);
+      continue;
+    }
+    seenAppIds.add(normId);
+    apps.push({
+      rowNumber: item.rowNumber,
+      repoUrl,
+      applicationId,
+      appName: item.appName || applicationId,
+      branch: String(item.branch || 'main').trim() || 'main',
+      subpath: item.subpath ? String(item.subpath).trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : null,
+      orgUnit: item.orgUnit || null,
+      ownerTeam: item.ownerTeam || null
+    });
+  }
+  return { apps, warnings };
+}
+
+export function parseOrgRepoCatalogFile(catalogPath) {
+  const abs = path.resolve(catalogPath);
+  const text = fs.readFileSync(abs, 'utf8');
+  const format = abs.toLowerCase().endsWith('.json') ? 'json' : 'csv';
+  return parseOrgRepoCatalog(text, { format });
 }
 
 export function groupByRepo(rows) {

@@ -51,6 +51,33 @@ function safeFileSlug(key) {
 }
 
 /**
+ * Concurrency-safe atomic write using a unique PID+nonce temp file + rename.
+ * Eliminates partial/corrupt JSON writes and Windows EBUSY collisions when parallel
+ * workers simultaneously update shared cache or playbook files.
+ */
+export function atomicWriteFileSync(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const nonce = crypto.randomBytes(4).toString('hex');
+  const tmpPath = `${filePath}.${process.pid}.${nonce}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  try {
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // Fallback if another worker renamed concurrently on Windows
+    try {
+      fs.copyFileSync(tmpPath, filePath);
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
  * Reads a TTL-bounded persistent disk cache entry (returning null on miss or expiration).
  */
 export function readTtlDiskCache(cacheDir, namespace, key, { ttlMs = 24 * 60 * 60 * 1000, now = Date.now() } = {}) {
@@ -77,9 +104,8 @@ export function writeTtlDiskCache(cacheDir, namespace, key, value, { ttlMs = 24 
   if (!cacheDir) return false;
   try {
     const dir = path.join(path.resolve(cacheDir), namespace);
-    fs.mkdirSync(dir, { recursive: true });
     const filePath = path.join(dir, safeFileSlug(key));
-    fs.writeFileSync(filePath, JSON.stringify({ key, cachedAt: now, ttlMs, value }), 'utf8');
+    atomicWriteFileSync(filePath, JSON.stringify({ key, cachedAt: now, ttlMs, value }));
     return true;
   } catch {
     return false;
@@ -140,12 +166,10 @@ export function saveCasAppResult(outDir, casKey, result) {
   if (!outDir || !casKey || result?.status !== 'COMPLETED') return false;
   try {
     const dir = path.join(path.resolve(outDir), 'cas-cache');
-    fs.mkdirSync(dir, { recursive: true });
     const casFile = path.join(dir, `${casKey}.json`);
-    fs.writeFileSync(
+    atomicWriteFileSync(
       casFile,
-      JSON.stringify({ casKey, cachedAt: new Date().toISOString(), result }, null, 2) + '\n',
-      'utf8'
+      JSON.stringify({ casKey, cachedAt: new Date().toISOString(), result }, null, 2) + '\n'
     );
     return true;
   } catch {
@@ -233,7 +257,7 @@ export function saveMigrationPlaybook(playbookDir, key, playbook) {
     const jsonPath = path.join(dir, `${slug}.json`);
     const mdPath = path.join(dir, `${slug}.md`);
     const payload = { key, updatedAt: new Date().toISOString(), ...playbook };
-    fs.writeFileSync(jsonPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    atomicWriteFileSync(jsonPath, JSON.stringify(payload, null, 2) + '\n');
 
     const mdLines = [
       `# Shared Migration Playbook — \`${playbook.packageKey}\` (${playbook.installedVersion} -> ${playbook.targetVersion || 'No Upstream Fix'})`,
@@ -251,7 +275,7 @@ export function saveMigrationPlaybook(playbookDir, key, playbook) {
       `- **Token-Saving Reuse Instruction:** Inject this compact recipe (~250 tokens) into App #2..#N instead of re-exploring upstream changelogs or rewriting test templates from scratch.`,
       ''
     ].join('\n');
-    fs.writeFileSync(mdPath, mdLines, 'utf8');
+    atomicWriteFileSync(mdPath, mdLines);
     return { jsonPath, mdPath, payload };
   } catch {
     return null;

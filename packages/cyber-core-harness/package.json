@@ -1,0 +1,11 @@
+{
+  "name": "@hkbank/cyber-core-harness",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Private versatile Cyber Core Harness (DAG scheduler, build-time Sonatype IQ discovery, SQLite WAL daily ledger, cross-agent query MCP) equipped by external pure-Markdown cyber skills.",
+  "bin": {
+    "cyber-harness": "./cli.mjs",
+    "cyber-harness-mcp": "./mcp-server.mjs"
+  }
+}

@@ -16,14 +16,17 @@ test('build-packages produces standalone agentskills.io Skill and global OpenCod
     encoding: 'utf8'
   });
 
-  // 1. Verify Skill package structure (agentskills.io)
+  // 1. Verify Pure-Markdown External Skill package (agentskills.io — ZERO proprietary JS/TS harness code!)
   const skillDir = path.join(ROOT, 'packages', 'foss-remediator-skill');
+  const coreHarnessDir = path.join(ROOT, 'packages', 'cyber-core-harness');
   const skillMd = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
   assert.match(skillMd, /^---\r?\nname:\s*foss-remediator\r?\ndescription:/);
   assert.ok(fs.existsSync(path.join(skillDir, 'references', 'remediation-tracks-and-eol.md')));
   assert.ok(fs.existsSync(path.join(skillDir, 'references', 'testing-principles-and-confidence.md')));
   assert.ok(fs.existsSync(path.join(skillDir, 'references', 'hkma-governance-and-blast-radius.md')));
-  assert.ok(fs.existsSync(path.join(skillDir, 'scripts', 'cli.mjs')));
+  assert.ok(!fs.existsSync(path.join(skillDir, 'scripts')), 'External Markdown skill must NOT bundle private JS harness scripts/');
+  assert.ok(fs.existsSync(path.join(coreHarnessDir, 'cli.mjs')), 'Private Cyber Core Harness must expose cli.mjs');
+  assert.ok(fs.existsSync(path.join(coreHarnessDir, 'mcp-server.mjs')), 'Private Cyber Core Harness must expose mcp-server.mjs');
 
   // 2. Verify Global OpenCode v2 Plugin package has rewritten relative vendor imports
   const pluginDir = path.join(ROOT, 'packages', 'opencode-foss-guardrail');
@@ -33,20 +36,22 @@ test('build-packages produces standalone agentskills.io Skill and global OpenCod
   assert.ok(!bundledPlugin.includes('../../harness/'), 'bundled plugin must not reference repo-relative ../../harness/');
   assert.ok(bundledPlugin.includes('../vendor/harness/'), 'bundled plugin must import from ../vendor/harness/');
 
-  // 3. Copy Skill + clean Java target to isolated temp dirs (ZERO files added to target repo)
+  // 3. Copy Pure-Markdown Skill + Private Cyber Core Harness + clean Java target to isolated temp dirs
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'foss-pkg-test-'));
   const standaloneSkill = path.join(tmpBase, 'skills', 'foss-remediator');
+  const standaloneCore = path.join(tmpBase, 'cyber-core-harness');
   const cleanTarget = path.join(tmpBase, 'clean-java-app');
   const fakeConfigHome = path.join(tmpBase, 'xdg-config');
 
   fs.cpSync(skillDir, standaloneSkill, { recursive: true });
+  fs.cpSync(coreHarnessDir, standaloneCore, { recursive: true });
   fs.cpSync(JAVA_EXAMPLE, cleanTarget, {
     recursive: true,
     filter: (src) => !src.includes(`${path.sep}target`) && !src.includes(`${path.sep}remediation-reference`)
   });
 
-  // Execute standalone Skill CLI against cleanTarget with zero files installed in cleanTarget
-  const cliPath = path.join(standaloneSkill, 'scripts', 'cli.mjs');
+  // Execute private Cyber Core Harness CLI against cleanTarget with zero files installed in cleanTarget
+  const cliPath = path.join(standaloneCore, 'cli.mjs');
   const triageOut = JSON.parse(
     execFileSync(
       process.execPath,

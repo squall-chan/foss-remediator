@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeRelPath } from './state-machine.mjs';
+import { spawnAsync } from './exec-async.mjs';
 
 /**
  * Framework auto-configuration map:
@@ -510,6 +511,85 @@ function tryJavaJdeps(repoDir, finding, { spawnImpl = spawnSync, timeoutMs = 100
   } catch {
     return null;
   }
+}
+
+async function tryGoVulnCheckAsync(repoDir, cveId, { timeoutMs = 15000 } = {}) {
+  try {
+    const res = await spawnAsync('govulncheck', ['-json', './...'], { cwd: repoDir, timeoutMs });
+    if (res.error || !res.stdout) return null;
+    const upper = String(cveId || '').toUpperCase();
+    const mentionsCve = res.stdout.toUpperCase().includes(upper);
+    const hasCallStack = /"frames"\s*:\s*\[/.test(res.stdout);
+    return {
+      tool: 'govulncheck',
+      executed: true,
+      reachable: mentionsCve && hasCallStack,
+      detail: mentionsCve && hasCallStack
+        ? `govulncheck confirmed call-stack reachability for ${upper}`
+        : `govulncheck did not find an active call stack for ${upper}`
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function tryJavaJdepsAsync(repoDir, finding, { timeoutMs = 10000 } = {}) {
+  const classesDir = path.join(repoDir, 'target', 'classes');
+  if (!fs.existsSync(classesDir)) return null;
+  const prefixes = finding?.importPrefixes || [];
+  if (prefixes.length === 0) return null;
+  try {
+    const res = await spawnAsync('jdeps', ['-verbose:class', classesDir], { cwd: repoDir, timeoutMs });
+    if (res.error || res.status !== 0 || !res.stdout) return null;
+    const matched = prefixes.some((p) => res.stdout.includes(p));
+    return {
+      tool: 'jdeps',
+      executed: true,
+      packageReferencedInBytecode: matched,
+      detail: matched
+        ? `jdeps bytecode analysis confirmed compiled classes reference ${prefixes.join(', ')}`
+        : `jdeps bytecode analysis found 0 references to ${prefixes.join(', ')} in target/classes`
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Non-blocking async version of enhanceReachability(): runs Layer 4 native tools
+ * (`govulncheck`, `jdeps`) via `spawnAsync` without freezing the Node.js event loop.
+ */
+export async function enhanceReachabilityAsync(opts) {
+  const { repoDir, ecosystem, finding, enableNativeTools = false } = opts || {};
+  let precomputedNative = null;
+  if (enableNativeTools) {
+    if (ecosystem === 'go-mod') {
+      precomputedNative = await tryGoVulnCheckAsync(repoDir, finding?.cveId);
+    } else if (ecosystem === 'java-maven' || ecosystem === 'java-gradle') {
+      precomputedNative = await tryJavaJdepsAsync(repoDir, finding);
+    }
+  }
+  const base = enhanceReachability({ ...opts, enableNativeTools: false });
+  if (!precomputedNative) return base;
+
+  const enhancers = [...(base.enhancers || []), precomputedNative];
+  let status = base.status;
+  let confidence = base.confidence;
+  const failClosedReasons = [...(base.failClosedReasons || [])];
+  if (precomputedNative.tool === 'govulncheck' && precomputedNative.reachable) {
+    status = 'REACHABLE';
+    confidence = 0.98;
+  } else if (
+    precomputedNative.tool === 'jdeps' &&
+    precomputedNative.packageReferencedInBytecode &&
+    status === 'UNREACHABLE' &&
+    (base.packageReferenceCount || 0) === 0
+  ) {
+    status = 'POTENTIALLY_REACHABLE';
+    confidence = 0.85;
+    failClosedReasons.push(precomputedNative.detail);
+  }
+  return { ...base, status, confidence, enhancers, failClosedReasons };
 }
 
 /**

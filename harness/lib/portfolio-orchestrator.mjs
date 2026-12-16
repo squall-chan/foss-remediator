@@ -28,7 +28,7 @@ import { loadSdlcContext } from './sdlc-context.mjs';
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
 import { lookupReliableCveFix, lookupReliableCveFixesBatch } from './advisory-lookup.mjs';
 import { queryNexusAvailableVersions, queryNexusAvailableVersionsBatch, reconcileFixWithNexus } from './nexus-registry.mjs';
-import { enhanceReachability } from './native-reachability.mjs';
+import { enhanceReachability, enhanceReachabilityAsync } from './native-reachability.mjs';
 import {
   evaluateChildSubsumption,
   evaluateParentCompatibilityBoundary,
@@ -291,22 +291,74 @@ export async function defaultAppWorker({
   const rowByCve = new Map(effectiveRows.map((r) => [r.cveId, r]));
   const cveRecords = [];
 
-  // Step 1A: Parallel external reliable CVE fix search (OSV.dev + NVD + CISA KEV + FIRST EPSS)
-  // Deduplicates across the app (and shared portfolio cache) for maximum efficiency!
+  // Step 1A: Internal Sonatype IQ-First Intel Triage!
+  // Whenever internal Sonatype IQ Server already supplied candidate safe versions (via build-time
+  // IQ evaluation or IQ Component Remediation API), use internal IQ as the primary intel triage source
+  // (zero external internet required!). Fall back to external OSV.dev/NVD/KEV/EPSS ONLY for findings
+  // without internal IQ remediation intelligence (or when IQ was unreachable >10s).
   const advisoryCache = sharedAdvisoryCache || new Map();
   const nexusCache = sharedNexusCache || new Map();
-  const { resultsByKey: advisoryResults } = await lookupReliableCveFixesBatch(findings, {
-    concurrency: 6,
-    ecosystem: det.ecosystem,
-    overlayDir: getStateDir(repoDir),
-    advisoryMap,
-    kevFile: kevFile || process.env.FOSS_KEV_FILE || null,
-    cacheDir: advisoryCacheDir || process.env.FOSS_ADVISORY_CACHE_DIR,
-    baseDir: iqBaseDir,
-    allowNetwork: effectiveAllowLiveAdvisory,
-    ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {}),
-    cache: advisoryCache
-  });
+  const advisoryResults = new Map();
+  const findingsNeedingExternalFallback = [];
+
+  for (const finding of findings) {
+    const srcRow = rowByCve.get(finding.cveId) || {};
+    const iqRecObj = srcRow.iqDetail?.recommendedVersions || finding.iqDetail?.recommendedVersions || null;
+    const iqCandidates = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(srcRow.fixedVersions) ? srcRow.fixedVersions : []),
+          iqRecObj?.nextNoViolations,
+          iqRecObj?.nextNonFailing,
+          iqRecObj?.nextNoViolationsWithDependencies
+        ].filter(Boolean)
+      )
+    );
+
+    if (iqCandidates.length > 0 && (srcRow.triageSource === 'INTERNAL_SONATYPE_IQ' || srcRow.scanner === 'SONATYPE-IQ-BUILD')) {
+      finding.fixedVersions = Array.from(new Set([...(finding.fixedVersions || []), ...iqCandidates]));
+      const iqAdv = {
+        cveId: finding.cveId,
+        packageKey: finding.packageKey,
+        status: 'INTERNAL_SONATYPE_IQ_VERIFIED',
+        sources: ['internal-sonatype-iq'],
+        fixedVersions: finding.fixedVersions,
+        summary: `Internal Sonatype IQ remediation guidance (${iqCandidates.join(', ')})`,
+        severity: srcRow.severity || finding.severity || null,
+        cvss: srcRow.cvss ?? finding.cvss ?? null,
+        kev: Boolean(finding.kev),
+        kevSource: 'internal-sonatype-iq',
+        epss: finding.epss ?? null,
+        epssPercentile: null,
+        epssSource: 'internal-sonatype-iq',
+        references: srcRow.sonatypeIqReport ? [srcRow.sonatypeIqReport] : [],
+        warnings: []
+      };
+      const advKey = `${finding.cveId}::${finding.packageKey || ''}::${det.ecosystem || ''}`;
+      advisoryResults.set(advKey, iqAdv);
+      advisoryResults.set(finding.cveId, iqAdv);
+    } else {
+      findingsNeedingExternalFallback.push(finding);
+    }
+  }
+
+  if (findingsNeedingExternalFallback.length > 0) {
+    const { resultsByKey: fallbackAdvisoryResults } = await lookupReliableCveFixesBatch(findingsNeedingExternalFallback, {
+      concurrency: 6,
+      ecosystem: det.ecosystem,
+      overlayDir: getStateDir(repoDir),
+      advisoryMap,
+      kevFile: kevFile || process.env.FOSS_KEV_FILE || null,
+      cacheDir: advisoryCacheDir || process.env.FOSS_ADVISORY_CACHE_DIR,
+      baseDir: iqBaseDir,
+      allowNetwork: effectiveAllowLiveAdvisory,
+      ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {}),
+      cache: advisoryCache
+    });
+    for (const [k, v] of fallbackAdvisoryResults.entries()) {
+      advisoryResults.set(k, v);
+    }
+  }
 
   // Backfill any missing packageKey/installedVersion from parallel advisory results BEFORE querying Nexus
   for (const finding of findings) {
@@ -365,7 +417,7 @@ export async function defaultAppWorker({
       coConsumers: inv.coConsumers,
       bomGraph: inv.bomGraph || null
     });
-    const reach = enhanceReachability({
+    const reach = await enhanceReachabilityAsync({
       repoDir,
       repoMap,
       ecosystem: det.ecosystem,
@@ -2413,7 +2465,8 @@ export async function runParallelPortfolio({
           }
 
           const acquired = preAcquired || (await acquireForJob(job));
-          await portfolioPrefetchPromise;
+          // Do NOT block worker start on global portfolioPrefetchPromise (eliminates slow-CVE head-of-line stall);
+          // sharedAdvisoryCache single-flight coalescing automatically joins any in-flight CVE requests!
 
           res = await workerFn({
             repoUrl: job.repoUrl,

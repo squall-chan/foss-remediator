@@ -39,10 +39,11 @@ test('zero-dependency stdio MCP server serves initialize, tools/list (8 tools), 
   const lines = res.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
   assert.equal(lines.length, 3);
   assert.equal(lines[0].result.serverInfo.name, 'foss-remediator-mcp');
-  assert.equal(lines[1].result.tools.length, 8);
+  assert.equal(lines[1].result.tools.length, 9);
   const toolNames = lines[1].result.tools.map((t) => t.name);
   assert.ok(toolNames.includes('foss_test_gen'));
   assert.ok(toolNames.includes('foss_audit'));
+  assert.ok(toolNames.includes('foss_query'));
 
   const mapResult = JSON.parse(lines[2].result.content[0].text);
   assert.equal(mapResult.ecosystem, 'python-pip');

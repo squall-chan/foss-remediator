@@ -600,11 +600,13 @@ export function summarizeSonatypeIqReport(iqJson, { reportUrl = null } = {}) {
 export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
   const cache = new Map();
   const warnings = [];
+  const isAlreadyBuildEnriched = (r) => r?.scanner === 'SONATYPE-IQ-BUILD' && Boolean(r?.iqDetail);
+  const rowsNeedingFetch = (rows || []).filter((r) => r.sonatypeIqReport && !isAlreadyBuildEnriched(r));
   const uniqueRefs = Array.from(
-    new Set((rows || []).map((r) => r.sonatypeIqReport).filter(Boolean))
+    new Set(rowsNeedingFetch.map((r) => r.sonatypeIqReport).filter(Boolean))
   );
 
-  let reportsLoaded = 0;
+  let reportsLoaded = (rows || []).some((r) => isAlreadyBuildEnriched(r)) ? 1 : 0;
   let reportsUnreachable = 0;
   for (const ref of uniqueRefs) {
     const res = await fetchSonatypeIqReport(ref, { ...options, cache });
@@ -618,6 +620,13 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
 
   let cvesEnriched = 0;
   const enrichedRows = (rows || []).map((row) => {
+    if (isAlreadyBuildEnriched(row)) {
+      cvesEnriched += 1;
+      return {
+        ...row,
+        iqFallbackStatus: { available: true, source: 'internal-sonatype-iq-build', reportUrl: row.sonatypeIqReport || null, reason: null }
+      };
+    }
     if (!row.sonatypeIqReport) return row;
     const fetched = cache.get(row.sonatypeIqReport);
     if (!fetched?.loaded || !fetched.data) {

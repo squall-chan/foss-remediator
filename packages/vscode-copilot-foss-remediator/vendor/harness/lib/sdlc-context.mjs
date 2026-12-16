@@ -105,7 +105,8 @@ export function discoverAgentContextFiles(
 }
 
 /**
- * Extracts Confluence links, MCP hints, and SDLC policy bullets from an Agent.md / AGENTS.md text.
+ * Extracts Confluence links, Sonatype IQ server URL/stage, extensible cyber tool URLs,
+ * MCP hints, credential-hygiene warnings (GR-004), and SDLC policy bullets from Agent.md / AGENTS.md.
  */
 export function extractAgentDirectives(content) {
   const text = String(content || '');
@@ -120,6 +121,51 @@ export function extractAgentDirectives(content) {
       /confluence|\/wiki\/|viewpage\.action|\/display\/|\/rest\/api\/content/i.test(cleaned)
     ) {
       urls.add(cleaned);
+    }
+  }
+
+  // Extract Sonatype IQ server URL & stage + extensible cyber tool URLs (never hardcoded!)
+  let sonatypeIqServerUrl = null;
+  let sonatypeIqStage = null;
+  const cyberToolUrls = {};
+  const secretHygieneWarnings = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // GR-004 Credential Hygiene check: warn if someone put plaintext credentials inside Agent.md
+    if (/(?:sonatype_iq_password|iq_password|api_token|secret_key|password)\s*[:=]\s*[^\s$`<]{6,}/i.test(line) && !/\$\{|\benv\b|vault|1password|placeholder|example/i.test(line)) {
+      secretHygieneWarnings.push(
+        'GR-004 warning: Possible plaintext credential detected in Agent.md — store only server URLs in Agent.md and inject secrets via environment variables or Vault.'
+      );
+    }
+
+    // Explicit Sonatype IQ / Nexus IQ server URL lines
+    if (/(?:sonatype[\s_-]*iq|nexus[\s_-]*iq|iq[\s_-]*server)/i.test(line)) {
+      const iqUrlMatch = line.match(/https?:\/\/[^\s)>"'`,;]+/i);
+      if (iqUrlMatch && !sonatypeIqServerUrl) {
+        sonatypeIqServerUrl = iqUrlMatch[0].replace(/[.,;:/]+$/, '');
+        cyberToolUrls.sonatypeIq = sonatypeIqServerUrl;
+      }
+    }
+    const stageMatch = line.match(/(?:sonatype[\s_-]*iq|iq)[\s_-]*stage\s*[:=]\s*[`"']?([a-z0-9-]+)[`"']?/i);
+    if (stageMatch && !sonatypeIqStage) {
+      sonatypeIqStage = stageMatch[1].toLowerCase();
+    }
+
+    // Extensible cyber tool URLs for equipping other cyber skills (SonarQube, SAST, Nexus, etc.)
+    const toolPatterns = [
+      ['sonarqube', /sonarqube|sonar[\s_-]*url/i],
+      ['nexus', /(?:^|[^a-z])nexus[\s_-]*(?:repo|registry|url)/i],
+      ['sast', /\b(?:sast|checkmarx|veracode|semgrep)[\s_-]*(?:server|url)/i],
+      ['secrets', /\b(?:vault|secret[\s_-]*scanner|trufflehog|gitleaks)[\s_-]*(?:server|url)/i]
+    ];
+    for (const [key, re] of toolPatterns) {
+      if (!cyberToolUrls[key] && re.test(line)) {
+        const u = line.match(/https?:\/\/[^\s)>"'`,;]+/i);
+        if (u) cyberToolUrls[key] = u[0].replace(/[.,;:/]+$/, '');
+      }
     }
   }
 
@@ -146,9 +192,70 @@ export function extractAgentDirectives(content) {
 
   return {
     confluenceUrls: Array.from(urls),
+    sonatypeIqServerUrl,
+    sonatypeIqStage: sonatypeIqStage || 'build',
+    cyberToolUrls,
+    secretHygieneWarnings,
     mentionsConfluenceMcp,
     sdlcDirectives
   };
+}
+
+/**
+ * Resolves the active Sonatype IQ server URL using deterministic precedence:
+ *   1. Explicit CLI flag (`cliIqUrl`)
+ *   2. Environment variable (`SONATYPE_IQ_URL`)
+ *   3. Repo-level `Agent.md` / `AGENTS.md`
+ *   4. Org / global `Agent.md` (`orgAgentMdPath` or `~/.config/opencode/AGENTS.md`)
+ */
+export function resolveSonatypeIqServerUrl({
+  cliIqUrl = null,
+  env = process.env,
+  repoDir = null,
+  orgAgentMdPath = null,
+  sdlcContext = null
+} = {}) {
+  if (cliIqUrl) return { url: String(cliIqUrl).trim().replace(/\/+$/, ''), source: 'cli-flag', stage: 'build', warnings: [] };
+  if (env?.SONATYPE_IQ_URL) {
+    return { url: String(env.SONATYPE_IQ_URL).trim().replace(/\/+$/, ''), source: 'env', stage: env.SONATYPE_IQ_STAGE || 'build', warnings: [] };
+  }
+  if (sdlcContext?.sonatypeIqServerUrl) {
+    return {
+      url: sdlcContext.sonatypeIqServerUrl,
+      source: 'repo-agent-md',
+      stage: sdlcContext.sonatypeIqStage || 'build',
+      warnings: sdlcContext.secretHygieneWarnings || []
+    };
+  }
+  if (repoDir && fs.existsSync(repoDir)) {
+    const repoFiles = discoverAgentContextFiles(repoDir, {
+      extraPaths: orgAgentMdPath ? [orgAgentMdPath] : [],
+      includeGlobal: true,
+      env
+    });
+    for (const f of repoFiles) {
+      const parsed = extractAgentDirectives(f.content);
+      if (parsed.sonatypeIqServerUrl) {
+        return {
+          url: parsed.sonatypeIqServerUrl,
+          source: f.scope === 'repo' ? `repo:${f.relPath}` : `${f.scope}:${path.basename(f.path)}`,
+          stage: parsed.sonatypeIqStage || 'build',
+          warnings: parsed.secretHygieneWarnings || []
+        };
+      }
+    }
+  } else if (orgAgentMdPath && fs.existsSync(orgAgentMdPath)) {
+    const parsed = extractAgentDirectives(fs.readFileSync(orgAgentMdPath, 'utf8'));
+    if (parsed.sonatypeIqServerUrl) {
+      return {
+        url: parsed.sonatypeIqServerUrl,
+        source: `org:${path.basename(orgAgentMdPath)}`,
+        stage: parsed.sonatypeIqStage || 'build',
+        warnings: parsed.secretHygieneWarnings || []
+      };
+    }
+  }
+  return { url: null, source: 'not-configured', stage: 'build', warnings: [] };
 }
 
 /**

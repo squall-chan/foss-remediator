@@ -311,7 +311,7 @@ test('Built standalone Agent Skill CLI executes parallel --no-aggregate run and 
   fs.writeFileSync(iqMapFile, JSON.stringify(IQ_MAP), 'utf8');
   fs.writeFileSync(confMapFile, JSON.stringify(CONFLUENCE_MAP), 'utf8');
 
-  const skillCli = path.join(ROOT, 'packages', 'foss-remediator-skill', 'scripts', 'cli.mjs');
+  const skillCli = path.join(ROOT, 'packages', 'cyber-core-harness', 'cli.mjs');
 
   // Step 1: Trigger parallel runs via Agent Skill CLI without aggregating yet
   const runOut = JSON.parse(

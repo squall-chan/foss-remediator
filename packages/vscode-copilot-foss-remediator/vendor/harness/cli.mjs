@@ -38,6 +38,8 @@ import {
   summarizeSonatypeIqReport
 } from './lib/sonatype-iq.mjs';
 import { loadSdlcContext } from './lib/sdlc-context.mjs';
+import { openCyberLedger } from './lib/ledger-store.mjs';
+import { discoverMarkdownSkills, listCyberTasks, runDailyCyberOrgScan } from './lib/cyber-core.mjs';
 import {
   evaluateTestConfidence,
   generateTestPlan,
@@ -820,6 +822,140 @@ Usage:
     const res = evaluateSessionCompletion(target);
     printJson(res);
     if (!res.readyToComplete) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'daily-run') {
+    const catalogPath = opts.catalog || opts.csv || positional[0];
+    if (!catalogPath) throw new Error('--catalog <org-repos.csv|json> is required');
+    const repoMap = opts['repo-map'] ? JSON.parse(fs.readFileSync(opts['repo-map'], 'utf8')) : {};
+    const iqEvalMap = opts['iq-eval-map'] ? JSON.parse(fs.readFileSync(opts['iq-eval-map'], 'utf8')) : {};
+    const advisoryMap = opts['advisory-map'] ? JSON.parse(fs.readFileSync(opts['advisory-map'], 'utf8')) : {};
+    const nexusVersionMap = opts['nexus-map'] ? JSON.parse(fs.readFileSync(opts['nexus-map'], 'utf8')) : {};
+    const confluenceMap = opts['confluence-map'] ? JSON.parse(fs.readFileSync(opts['confluence-map'], 'utf8')) : {};
+    const skillDirs = opts['skill-dir']
+      ? String(opts['skill-dir']).split(',').map((s) => path.resolve(s.trim())).filter(Boolean)
+      : [];
+    const res = await runDailyCyberOrgScan({
+      catalogPath: path.resolve(catalogPath),
+      taskId: opts.task || 'foss-remediation',
+      skillDirs,
+      dataDir: opts['data-dir'] || opts['out-dir'] || null,
+      dbPath: opts['db-path'] || null,
+      workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : null,
+      repoMap,
+      iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
+      orgAgentMdPath: opts['org-agent-md'] ? path.resolve(opts['org-agent-md']) : null,
+      iqEvalMap,
+      maxIqConcurrency: Number(opts['iq-concurrency'] || 4),
+      advisoryMap,
+      allowLiveAdvisory: Boolean(opts['live-advisory']),
+      nexusUrl: opts['nexus-url'] || null,
+      nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null,
+      nexusVersionMap,
+      confluenceMap,
+      verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
+      applyQuickWins: !opts['dry-run'],
+      useWorktree: Boolean(opts['use-worktree']),
+      mirrorDir: opts['mirror-dir'] ? path.resolve(opts['mirror-dir']) : process.env.FOSS_GIT_MIRROR_DIR || null,
+      diskCacheDir: opts['disk-cache-dir'] ? path.resolve(opts['disk-cache-dir']) : process.env.FOSS_DISK_CACHE_DIR || null,
+      pruneWorkspaces: Boolean(opts['prune-workspaces']),
+      concurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
+      baseBranch: opts['base-branch'] || 'main',
+      snapshotDate: opts.date || new Date().toISOString().slice(0, 10),
+      runId: opts['run-id'] || null,
+      shard: opts.shard || null,
+      offline: Boolean(opts.offline),
+      showProgress: !opts.quiet,
+      heartbeatIntervalMs: opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000
+    });
+    printJson({
+      runId: res.runId,
+      snapshotDate: res.snapshotDate,
+      prevSnapshotDate: res.prevSnapshotDate,
+      taskId: res.taskId,
+      equippedSkills: res.equippedSkills,
+      warnings: res.warnings,
+      iqConcurrencyStats: res.iqConcurrencyStats,
+      runLogPath: res.runLogPath,
+      summary: res.summary,
+      diffSummary: res.diffSummary,
+      paths: res.paths
+    });
+    return;
+  }
+
+  if (cmd === 'query') {
+    const action = opts.action || positional[0] || 'latest-by-app';
+    if (action === 'list-tasks') {
+      printJson({ tasks: listCyberTasks() });
+      return;
+    }
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const ledger = openCyberLedger(storeDir, { readonly: true, dbPath: explicitDbPath });
+    try {
+      const taskType = opts.task || 'foss-remediation';
+      if (action === 'latest-by-app') {
+        printJson(
+          ledger.queryLatestByApp({
+            taskType,
+            applicationId: opts['app-id'] || opts.app || null,
+            orgUnit: opts['org-unit'] || null,
+            minSeverity: opts['min-severity'] || null,
+            onlyOpen: Boolean(opts['only-open'])
+          })
+        );
+        return;
+      }
+      if (action === 'daily-diff') {
+        printJson(
+          ledger.queryDailyDiff({
+            snapshotDate: opts.date || null,
+            compareDate: opts['compare-date'] || null,
+            taskType,
+            applicationId: opts['app-id'] || opts.app || null,
+            diffType: opts['diff-type'] || null
+          })
+        );
+        return;
+      }
+      if (action === 'trend') {
+        printJson(
+          ledger.queryTrend({
+            taskType,
+            applicationId: opts['app-id'] || opts.app || null,
+            orgUnit: opts['org-unit'] || null,
+            days: Number(opts.days || 30)
+          })
+        );
+        return;
+      }
+      if (action === 'search-cve') {
+        printJson(
+          ledger.searchFindingAcrossOrg({
+            findingId: opts.cve || opts.finding || positional[1],
+            snapshotDate: opts.date || null,
+            taskType,
+            onlyOpen: !opts['include-cleared']
+          })
+        );
+        return;
+      }
+      throw new Error(`Unknown query action: ${action}`);
+    } finally {
+      ledger.close();
+    }
+  }
+
+  if (cmd === 'skills') {
+    const dirs = opts.dir
+      ? String(opts.dir).split(',').map((s) => path.resolve(s.trim())).filter(Boolean)
+      : [path.resolve('packages/foss-remediator-skill'), path.resolve('packages/skills')];
+    printJson({
+      tasks: listCyberTasks(),
+      skills: discoverMarkdownSkills(dirs)
+    });
     return;
   }
 

@@ -1,244 +1,302 @@
-# Installation & Configuration Guide
+# Installation, Setup & Uninstallation Guide (Plain-English Edition)
 
-The FOSS Remediator is packaged as a **2-part global distribution** so you install it **once on your workstation or CI runner** and add **zero files into your application repositories**:
-
-1. **Portable Agent Skill (`packages/foss-remediator-skill/`):** Follows the `agentskills.io` standard (`SKILL.md` + `references/` + zero-dependency Node ESM CLI). Works across OpenCode, Claude Code, Cursor, Codex, and CI scripts.
-2. **Global OpenCode v2 Guardrail Plugin (`packages/opencode-foss-guardrail/` → `@hkbank/opencode-foss-guardrail`):** Registers hard pre/post tool hooks (`GR-001`..`GR-009`), JSONL audit logging, 8 pinned `foss_*` tools, 8 slash commands, and 6 specialized agents (including the independent read-only reviewer `foss-review-summarizer`).
+Welcome! This guide walks you step-by-step from a fresh machine (or locked-down corporate sandbox) to your first working FOSS vulnerability scan—written in plain English with copy-paste commands.
 
 ---
 
-## Prerequisites
+## First: How the Two Parts Fit Together (30-Second Mental Model)
 
-- **Node.js `>= 20.0.0`** (the core harness has **zero runtime npm dependencies**)
-- **Git `>= 2.30`**
-- **OpenCode v2.5+** (`@opencode/cli@2.5.1` or later) for Mode A, **OpenCode v1.19.x** for Mode B, or **VS Code GitHub Copilot** for Mode C
-- **Target project's native build/test toolchain** (e.g., JDK 17 + Maven/Gradle, Node/npm, Python/venv/pytest, Go, Cargo, .NET SDK)
+Think of this tool like a **car** and a **GPS guidebook**:
+
+1. **The Private Core Harness (`packages/cyber-core-harness/` + OpenCode/Copilot plugins)** is the **engine**. It runs your builds, talks to your internal Sonatype IQ server, enforces safety guardrails (`GR-001`–`GR-009`), and stores daily results in a small SQLite database file. You keep this inside your company.
+2. **The Pure-Markdown Skill (`packages/foss-remediator-skill/` & `packages/skills/`)** is the **guidebook**. It contains **100% plain Markdown files (`0` JavaScript/TypeScript code)** explaining the workflow to AI coding agents. It is completely safe to share externally without leaking internal engine code.
+
+> **Best part:** You install this **once** on your workstation, sandbox, or CI runner. **Zero files are ever copied into your application Git repositories.**
 
 ---
 
-## Environment Preparation Phase (Restricted Workstations & Corporate Sandboxes)
+## Step 1: 3-Item Quick Pre-Check (2 Minutes)
 
-In restricted corporate or banking environments (e.g., locked-down developer VMs, sandboxed AI agent terminals, corporate TLS proxies, or internal Nexus/Artifactory mirrors), the **user** should complete **Environment Preparation** before invoking the remediation agent—especially where the user can install application runtimes and pull libraries via permitted internet or corporate mirrors, while the AI agent runs with restricted permissions:
+Open a terminal (PowerShell on Windows, Terminal on macOS/Linux) and check these three things:
 
-### Step 0.1 — Install Application Runtimes & Verify `PATH`
-Install the required runtime for each target repository (via your corporate software catalog or approved internet distribution) and confirm it resolves cleanly on `PATH`:
-- **Java (Maven / Gradle):** JDK 17+ with `JAVA_HOME` configured (`java -version`).
-- **Node / React / TypeScript:** Node.js `>= 20` and `npm` (`node -v && npm -v`).
-- **Python (Flask / FastAPI / Django):** Python `>= 3.10` with `venv` (`python --version`).
-- **Go / Rust / .NET:** `go version`, `cargo --version`, or `dotnet --version`.
+```bash
+node -v        # Needs Node.js 22 or newer (24 recommended — includes built-in SQLite with zero extra installs!)
+git --version  # Needs Git 2.30 or newer
+```
 
-### Step 0.2 — Configure Corporate TLS Proxy, Root CA & Package Mirrors (If Applicable)
-If outbound traffic goes through a corporate proxy or internal Nexus/Artifactory mirror, configure TLS trust and registry URLs **before** downloading libraries:
+Also check that the normal build tool for your app works on your machine:
+- **Java app:** `java -version` (JDK 17+) and `./mvnw -v` (or `mvn -v`)
+- **React / Node app:** `npm -v`
+- **Python app:** `python --version` (Python 3.10+)
 
-| Ecosystem | Corporate CA / Proxy Env Vars | Registry / Mirror Config |
+*(Using a different language like Go, Rust, .NET, Ruby, or PHP? It works out of the box too—just make sure `go`, `cargo`, `dotnet`, `bundle`, or `composer` runs in your terminal.)*
+
+---
+
+## Step 2: Download & Install Once
+
+### Option A — Windows (PowerShell)
+
+```powershell
+# 1. Clone the repository and build the local packages
+git clone https://github.com/squall-chan/foss-remediator.git
+Set-Location foss-remediator
+npm run build:packages
+
+# 2. Pick ONE install target for the coding agent you use:
+node scripts/install-global.mjs --target opencode-v2     # OpenCode v2.5+ (Recommended)
+node scripts/install-global.mjs --target opencode-v1     # OpenCode v1.19.x
+node scripts/install-global.mjs --target vscode-copilot  # VS Code GitHub Copilot
+node scripts/install-global.mjs --target all             # Both OpenCode v2 + VS Code Copilot
+```
+
+### Option B — macOS / Linux (Bash / Zsh)
+
+```bash
+# 1. Clone the repository and build the local packages
+git clone https://github.com/squall-chan/foss-remediator.git
+cd foss-remediator
+npm run build:packages
+
+# 2. Pick ONE install target for the coding agent you use:
+node scripts/install-global.mjs --target opencode-v2     # OpenCode v2.5+ (Recommended)
+node scripts/install-global.mjs --target opencode-v1     # OpenCode v1.19.x
+node scripts/install-global.mjs --target vscode-copilot  # VS Code GitHub Copilot
+node scripts/install-global.mjs --target all             # Both OpenCode v2 + VS Code Copilot
+```
+
+### Option C — Just Verify Everything Works Locally (Optional, 15 Seconds)
+
+```bash
+npm test
+```
+
+You should see all **114 automated tests pass** with `0` failures.
+
+### What Gets Installed (And Where)
+
+| Your Coding Tool | What `install-global.mjs` Sets Up Automatically |
+| :--- | :--- |
+| **OpenCode v2.5+** | Installs the pure-Markdown skill, guardrail plugin (`GR-001`–`GR-009`), 8 `foss_*` tools, slash commands (`/foss-run`, `/foss-preflight`, `/foss-review-brief`), and specialized agents into `~/.config/opencode/` (does **not** overwrite your API keys or models). |
+| **OpenCode v1.19.x** | Installs the v1 plugin + local stdio MCP server into `~/.config/opencode/` so all tools and guardrails work on v1.19.x. |
+| **VS Code GitHub Copilot** | Installs Copilot Skill, `PreToolUse`/`PostToolUse` guardrail hooks, custom agents, prompts into `~/.copilot/`, and registers the local MCP server in VS Code `mcp.json`. |
+| **Claude Code / Cursor / Codex / CI** | Run `node scripts/install-global.mjs --skill-only --agents-skills-dir ~/.agents/skills` for the pure-Markdown skill, and invoke the private core CLI at `packages/cyber-core-harness/cli.mjs`. |
+
+*(Tip: Want to test in an isolated folder without touching your normal OpenCode config? Add `--config-home /tmp/opencode-test` or `--config-home D:\dev-cache\opencode-test`.)*
+
+---
+
+## Step 3: Save Your SQLite Database Outside the Sandbox (Important!)
+
+### Why does this matter?
+
+If you run OpenCode inside a **sandbox, ephemeral VM, or Docker container**, files written inside the container's workspace disappear when the sandbox restarts.
+
+To keep your **daily vulnerability history, trends, and day-over-day diffs** permanently, mount an **external persistent folder** from your host machine (or shared storage) into the sandbox and tell the tool to put its SQLite database file there.
+
+### How to Configure the SQLite File Location (Pick Any One)
+
+The tool checks these settings in order from highest to lowest priority:
+
+| Priority | Setting | Example | When to Use It |
+| :---: | :--- | :--- | :--- |
+| **1 (Highest)** | `--db-path <path>` CLI flag | `--db-path /mnt/cyber-data/foss-ledger.sqlite` | Override for one specific command |
+| **2** | `FOSS_LEDGER_DB_PATH` (or `CYBER_LEDGER_DB_PATH`) env var | `FOSS_LEDGER_DB_PATH=/mnt/cyber-data/foss-ledger.sqlite` | **Easiest for sandboxes & Docker** — set once and every CLI/MCP command uses it automatically |
+| **3** | `--data-dir <folder>` (or `FOSS_DATA_DIR` / `CYBER_DATA_DIR`) | `--data-dir /mnt/cyber-data` | Stores both snapshots and `foss-ledger.sqlite` together in one mounted folder |
+| **4 (Default)** | *(None set)* | `.foss-remediator/cyber-ledger/foss-ledger.sqlite` | Local laptop testing only (not recommended for ephemeral sandboxes) |
+
+*(Good to know: If you pass a folder path to `--db-path` or `FOSS_LEDGER_DB_PATH` instead of a `.sqlite` file name, the tool automatically creates `foss-ledger.sqlite` inside that folder for you!)*
+
+### Copy-Paste Sandbox & Mount Examples
+
+**Example 1 — Docker / Linux Sandbox Container (Mount External Host Folder):**
+
+```bash
+# Mount host folder /srv/bank-cyber-data into the sandbox at /mnt/cyber-data
+docker run --rm -it \
+  -v /srv/bank-cyber-data:/mnt/cyber-data \
+  -e FOSS_LEDGER_DB_PATH=/mnt/cyber-data/foss-ledger.sqlite \
+  -e FOSS_DATA_DIR=/mnt/cyber-data \
+  -e SONATYPE_IQ_USER=ci-scanner \
+  -e SONATYPE_IQ_PASSWORD="YOUR_SECRET_FROM_VAULT" \
+  your-opencode-sandbox-image
+```
+
+Now every `daily-run`, `query`, and MCP `foss_query` call inside the sandbox automatically reads and writes `/mnt/cyber-data/foss-ledger.sqlite`—surviving every sandbox restart!
+
+**Example 2 — Windows PowerShell (Persistent Shared Drive / Mounted Folder):**
+
+```powershell
+# Point SQLite DB + daily snapshots to a persistent external folder outside your workspace
+$env:FOSS_LEDGER_DB_PATH = 'D:\cyber-persistent-data\foss-ledger.sqlite'
+$env:FOSS_DATA_DIR       = 'D:\cyber-persistent-data'
+```
+
+**Example 3 — Separate SQLite Location vs. Snapshot Folder:**
+
+```bash
+# Put the live SQLite database on a fast mounted volume, and daily JSON/Markdown reports in another folder
+node packages/cyber-core-harness/cli.mjs daily-run \
+  --catalog org-repos.csv \
+  --db-path /mnt/fast-volume/org-foss-ledger.sqlite \
+  --data-dir /mnt/shared-reports/cyber-snapshots
+```
+
+---
+
+## Step 4: Connect Your Internal Sonatype IQ Server (`Agent.md`)
+
+### How Internal Sonatype IQ Triage Works (No Outbound Internet Needed!)
+
+You do **not** need to export CVE spreadsheets manually, and you do **not** need outbound internet access for normal bank runs:
+
+1. During each repo's build, the tool runs your internal **Sonatype IQ** scanner (automatically picking `clm-maven-plugin` for Java Maven or `nexus-iq-cli` for React/Node, Python, Go, .NET, Gradle, etc.).
+2. To decide the safest fix version, the tool **triages inside your internal Sonatype IQ Server first** (reading embedded IQ remediation guidance and querying your internal IQ Component Remediation API v2 -> marked `INTERNAL_SONATYPE_IQ_VERIFIED`, making **zero external internet calls**).
+3. Only if your internal IQ server is unreachable for **10 seconds** or has no fix version for a specific CVE does it gracefully fall back to external reliable sources (OSV.dev / NVD / KEV / EPSS) or your local offline catalog.
+
+### Step 4.1 — Put Your Internal IQ Server URL in `Agent.md`
+
+Create (or edit) `Agent.md` at the root of your application repo—or once in an org-wide `Agent.md` file:
+
+```markdown
+# Engineering & Security Context
+
+- **Sonatype IQ Server:** https://iq.yourbank.internal:8070/nexus-iq
+- **Sonatype IQ Stage:** build
+- **Confluence SDLC:** https://confluence.yourbank.internal/display/SDLC/FOSS-Patch-Policy
+```
+
+> **SECURITY RULE (`GR-004`) — READ THIS CAREFULLY:**
+> - **DO** put your Sonatype IQ **URL** in `Agent.md` (no URL is hardcoded anywhere in this tool).
+> - **NEVER** put passwords, API tokens, or secrets in `Agent.md` or Git! The tool automatically scans `Agent.md` and raises a `GR-004` security warning if it spots a hardcoded credential.
+
+### Step 4.2 — Put Your Credentials in Environment Variables Only
+
+**Windows PowerShell:**
+
+```powershell
+$env:SONATYPE_IQ_USER     = 'your-service-account'
+$env:SONATYPE_IQ_PASSWORD = 'your-secret-password'
+# Or token auth instead of username/password:
+# $env:SONATYPE_IQ_TOKEN  = 'your-iq-api-token'
+```
+
+**macOS / Linux:**
+
+```bash
+export SONATYPE_IQ_USER="your-service-account"
+export SONATYPE_IQ_PASSWORD="your-secret-password"
+# Or token auth:
+# export SONATYPE_IQ_TOKEN="your-iq-api-token"
+```
+
+*(Optional: If you also want to override the IQ URL from the command line instead of `Agent.md`, pass `--iq-url https://iq.yourbank.internal:8070/nexus-iq` or set `SONATYPE_IQ_URL`.)*
+
+---
+
+## Step 5: Run Your First Daily Org Scan & Query Results (3 Commands)
+
+### 5.1 — Create a Tiny Repo List (`org-repos.csv`)
+
+Notice there are **zero CVE columns**—just your Git repo URL and Sonatype IQ `application_id` (plus optional `branch`, `subpath` for monorepos, `org_unit`, `owner_team`):
+
+```csv
+git_repo_url,application_id,branch,subpath,org_unit,owner_team
+https://git.yourbank.internal/payments/remittance-svc.git,hk-remit-java,main,,Payments,FPS-Squad
+https://git.yourbank.internal/channels/remittance-portal.git,hk-portal-react,main,,Channels,Web-Squad
+https://git.yourbank.internal/treasury/fx-monorepo.git,hk-fx-pricer,main,services/pricer,Treasury,FX-Squad
+```
+
+### 5.2 — Run the Daily Scan (Command 1)
+
+```bash
+node packages/cyber-core-harness/cli.mjs daily-run \
+  --catalog org-repos.csv \
+  --db-path /mnt/cyber-data/foss-ledger.sqlite \
+  --data-dir /mnt/cyber-data \
+  --prune-workspaces
+```
+
+While it runs in parallel across your repos, you will see live progress lines and periodic `[ALIVE]` heartbeat updates showing active workers, current stage, and free memory—so you always know the process is healthy and moving forward.
+
+### 5.3 — View Latest Vulnerabilities by Application (Command 2)
+
+```bash
+node packages/cyber-core-harness/cli.mjs query latest-by-app \
+  --db-path /mnt/cyber-data/foss-ledger.sqlite
+```
+
+### 5.4 — Compare Today vs. Yesterday (Command 3)
+
+```bash
+node packages/cyber-core-harness/cli.mjs query daily-diff \
+  --db-path /mnt/cyber-data/foss-ledger.sqlite
+```
+
+This shows what is **newly disclosed** (`NEW_DISCLOSURE`), **introduced by a new commit** (`NEW_DEPENDENCY_COMMIT`), **fixed** (`RESOLVED`), **escalated** (`SEVERITY_OR_KEV_ESCALATED`), or **regressed in build** (`BUILD_REGRESSED`).
+
+Other handy queries:
+- **30-day trend:** `node packages/cyber-core-harness/cli.mjs query trend --days 30 --db-path /mnt/cyber-data/foss-ledger.sqlite`
+- **Find every app affected by one CVE:** `node packages/cyber-core-harness/cli.mjs query search-cve --cve CVE-2022-1471 --db-path /mnt/cyber-data/foss-ledger.sqlite`
+
+### 5.5 — Let Another App or AI Agent Query the Data Safely (Read-Only)
+
+Other dashboards, portals, or AI agents can read the exact same mounted SQLite database **while daily scans are running** (SQLite WAL mode allows concurrent readers with zero locking errors):
+
+- **Read-Only MCP Server (for other AI agents):** Start `packages/cyber-core-harness/mcp-server.mjs` with `FOSS_MCP_ROLE=reader` and `FOSS_LEDGER_DB_PATH=/mnt/cyber-data/foss-ledger.sqlite`. The other agent sees **only** the read-only `foss_query` tool and can never edit code or trigger builds.
+- **Static Files (for BI / Splunk / DuckDB / web portals):** Read `/mnt/cyber-data/latest/snapshot.json`, `/mnt/cyber-data/latest/daily-diff.json`, or `/mnt/cyber-data/snapshots/YYYY-MM-DD/findings.ndjson`.
+
+---
+
+## Step 6: Corporate Proxy, Root CA & Private Nexus Setup (Restricted Environments)
+
+If your company uses a TLS proxy or private Nexus/Artifactory mirror, configure your runtime **before** running scans so builds can download approved libraries smoothly:
+
+| Ecosystem | Corporate CA / Proxy Env Vars | Internal Mirror Config |
 | :--- | :--- | :--- |
-| **Java (Maven)** | Import corporate Root CA into JDK `cacerts` (or `-Djavax.net.ssl.trustStore=...`) | `~/.m2/settings.xml` (`<mirrors>`, `<proxies>`) |
+| **Java (Maven)** | Import corporate Root CA into JDK `cacerts` | `~/.m2/settings.xml` (`<mirrors>`, `<proxies>`) |
 | **Node / React (npm)** | `NODE_EXTRA_CA_CERTS=/path/to/corp-ca.pem`, `HTTPS_PROXY` | `.npmrc` (`registry=https://nexus.internal/repository/npm-group/`) |
 | **Python (pip)** | `PIP_CERT=/path/to/corp-ca.pem`, `REQUESTS_CA_BUNDLE=...`, `HTTPS_PROXY` | `pip.conf` / `pip.ini` (`index-url = https://nexus.internal/repository/pypi/simple`) |
 | **Go / .NET** | `SSL_CERT_FILE=/path/to/corp-ca.pem` | `GOPROXY=https://nexus.internal/repository/go-group/`, `NuGet.Config` |
 
-### Step 0.3 — Pre-Install Libraries & Warm Local Caches (Confirm Green Baseline)
-While your user shell has permitted internet or corporate mirror access, install baseline dependencies and verify the untouched repository passes its existing tests:
+**Run the built-in Pre-Flight Check anytime to verify a repo is ready:**
 
 ```bash
-# Java (Maven) — warm ~/.m2 cache and verify baseline build
-./mvnw -B dependency:go-offline test          # Windows: .\mvnw.cmd -B dependency:go-offline test
-
-# React / Node (npm) — install node_modules and verify baseline tests & build
-npm install --no-audit --no-fund && npm test
-
-# Python (Flask / pip) — create isolated .venv, install requirements, verify baseline pytest
-python -m venv .venv
-./.venv/bin/python -m pip install -r requirements.txt   # Windows: .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-./.venv/bin/python -m pytest -q                         # Windows: .\.venv\Scripts\python.exe -m pytest -q
-```
-
-> **Tip for Sandboxed Agent Runs:** When the agent upgrades a vulnerable library during Phase 3 (Tracks C/D), the package manager will fetch the target version from the internet or your configured corporate mirror (`npm install`, `pip install <pkg>==<ver>`, or `mvnw`). Ensure your user shell / agent execution policy allows package fetches from your approved registry (or pre-cache approved upgrade versions in your local `~/.m2`, npm cache, or Python `wheelhouse/`).
-
-### Step 0.4 — Run the Automated Pre-Flight Check (`preflight`)
-Before starting Phase 1, run the deterministic pre-flight check against your target repository:
-
-```bash
-# Standalone CLI (from repo or installed skill)
-node harness/cli.mjs preflight --target /path/to/target-repo
+# CLI
+node packages/cyber-core-harness/cli.mjs preflight --target /path/to/your-app-repo
 
 # Or inside OpenCode / VS Code Copilot
 /foss-preflight
 ```
-This inspects runtimes, lockfiles, local dependency caches, and `FOSS_CATALOG_DIR`, and writes a tailored **`.foss-remediator/ENV_PREPARATION_GUIDE.md`** confirming whether the environment is **`READY`** or listing the exact setup commands needed.
 
-### Step 0.5 — Configure Internal Sonatype IQ & Sandbox Intel Pre-Fetching (Optional)
-No Sonatype IQ URL is hardcoded anywhere in the framework—internal URLs are parsed dynamically from your CSV (preserving custom ports and reverse-proxy subpaths like `/nexus-iq`) or supplied explicitly via `--iq-url` / `SONATYPE_IQ_URL`:
+It checks your runtimes, lockfiles, and caches and writes a plain checklist to `.foss-remediator/ENV_PREPARATION_GUIDE.md`.
 
-| Variable / Flag | Purpose |
-| :--- | :--- |
-| `SONATYPE_IQ_URL` / `--iq-url <url>` | Your internal Sonatype IQ base URL (e.g., `https://iq.yourbank.internal:8070` or `https://tools.yourbank.internal/nexus-iq`). Resolves relative CSV report paths or overrides host/port. |
-| `SONATYPE_IQ_USER` + `SONATYPE_IQ_PASSWORD` (or `SONATYPE_IQ_TOKEN`) | Credentials for live Sonatype IQ REST API v2 (`/raw` & `/policy`). |
-| `SONATYPE_IQ_TIMEOUT_MS` | Timeout guard before tripping the origin circuit breaker and auto-failing over to parallel external reliable intel (**OSV.dev / NVD / KEV / EPSS**). Default: **`10000`** (10 seconds). |
-| `NEXUS_URLS` / `--nexus-urls <u1,u2>` | One or **multiple internal/regional Nexus or Artifactory URLs** (comma-separated) queried in parallel during triage; any quarantine in any corporate registry is conservatively respected. |
-| `FOSS_INTEL_DIR` / `--intel-dir <dir>` + `--offline` | Mount a pre-fetched offline intel bundle inside a restricted zero-network agent sandbox. |
-
-**Host-to-Sandbox Pre-Fetch (when your agent sandbox cannot reach Sonatype IQ or Nexus):**
-```bash
-# 1. Run OUTSIDE the sandbox (workstation or CI prep stage with internal IQ/Nexus access)
-node harness/cli.mjs prefetch-intel \
-  --csv path/to/enterprise-inventory.csv \
-  --out-dir .foss-intel \
-  --iq-url https://your-internal-iq-host:8070 \
-  --nexus-url https://your-internal-nexus-host
-
-# 2. Run INSIDE the restricted sandbox (0 network calls)
-node harness/cli.mjs portfolio-run \
-  --csv path/to/enterprise-inventory.csv \
-  --intel-dir .foss-intel \
-  --offline
-```
+*(Have multiple internal Nexus instances? Pass `--nexus-urls https://nexus-hk.internal,https://nexus-uk.internal` or set `NEXUS_URLS`. Running inside a 100% air-gapped zero-network sandbox? Run `cli.mjs prefetch-intel --csv inventory.csv --out-dir .foss-intel` outside the sandbox, mount `.foss-intel`, and add `--intel-dir .foss-intel --offline`.)*
 
 ---
 
-## Supported Coding Agents & Platforms (One Shared Core Engine)
+## Step 7: Optional Extras (When You Need Them Later)
 
-| Platform | Guardrails (`GR-001`–`GR-009`) | 8 `foss_*` Tools | Install Command |
-| :--- | :--- | :--- | :--- |
-| **OpenCode v2.5+** | Native `@opencode/plugin` (`execute.before` / `execute.after`) | Pinned native tools (`tool.transform`) | `node scripts/install-global.mjs --target opencode-v2` |
-| **OpenCode v1.19.x** | Native `@opencode-ai/plugin` (`tool.execute.before` / `after`) | Native v1 `tool()` + zero-dep stdio MCP | `node scripts/install-global.mjs --target opencode-v1` |
-| **VS Code GitHub Copilot** | Deterministic Copilot `PreToolUse` / `PostToolUse` hooks (`copilot-hook.mjs`) | Zero-dep stdio MCP (`mcp-server.mjs`) | `node scripts/install-global.mjs --target vscode-copilot` |
-| **Claude Code / Cursor / Codex / CI** | CI Gate Backstop (`scripts/cli.mjs`) | Portable `agentskills.io` Skill CLI + stdio MCP | `node scripts/install-global.mjs --skill-only --agents-skills-dir ~/.agents/skills` |
+### 1. Run Other Cyber Skills on the Exact Same Core Harness
 
----
-
-## Mode A: OpenCode v2.5+ Global Install (Recommended)
-
-Installs both the **Portable Skill** and the **Global Deterministic Guardrail Plugin** once into your OpenCode config directory (`~/.config/opencode/` by default, or `$XDG_CONFIG_HOME/opencode/`).
-
-### Step 1 — Clone & Build the Distribution Packages
-```bash
-git clone <your-internal-git-url>/foss-remediator.git
-cd foss-remediator
-npm run build:packages
-```
-*(Optional: run `npm test` to verify all 107 automated unit, polyglot, reachability, Parent BOM, event-driven DAG, CPU/RAM headroom, mandatory build verification, live progress/heartbeat, SOTA speed/token optimization, multi-Nexus, and IQ sandbox failover tests pass locally.)*
-
-### Step 2 — Install Globally (Zero Target-Repo Pollution)
-```bash
-# Default install into ~/.config/opencode (or $XDG_CONFIG_HOME/opencode)
-npm run install:global
-```
-
-**Isolated / Side-by-Side Install (recommended for pilot testing or CI runners):**
-```bash
-# Linux / macOS
-node scripts/install-global.mjs --config-home /tmp/opencode-foss-config
-
-# Windows PowerShell 5.1
-node scripts/install-global.mjs --config-home D:\dev-cache\opencode-foss-config
-```
-
-What `install-global.mjs` installs cleanly outside your application repositories:
-- `<configHome>/opencode/skills/foss-remediator/` — Portable `SKILL.md`, `references/`, and standalone `scripts/cli.mjs`
-- `<configHome>/opencode/extensions/opencode-foss-guardrail/` — Vendored polyglot engine + plugin bundle
-- `<configHome>/opencode/plugins/foss-guardrail.ts` — Auto-discovered OpenCode v2 global plugin entrypoint
-- `<configHome>/opencode/commands/foss-*.md` — Global slash commands (`/foss-batch`, `/foss-run`, `/foss-triage`, `/foss-gen-tests`, `/foss-characterize`, `/foss-remediate`, `/foss-verify`, `/foss-review-brief`)
-- `<configHome>/opencode/agents/foss-*.md` — Least-privilege SoD agents (`foss-orchestrator`, `foss-triage`, `foss-test-architect`, `foss-remediator`, `foss-verifier`, `foss-review-summarizer`)
-- Merges `deny` shell rules (`-DskipTests`, `-Dmaven.test.skip`, `--no-verify`, `git push --force`) safely into `<configHome>/opencode/opencode.json` without overwriting your existing model/API key configuration.
-
-### Step 3 — Verify Plugin Discovery in Any Application Repository
-Open any clean application repository (with **zero** `.opencode/` files inside it) and verify OpenCode loads the plugin with zero errors:
+Because the engine and skills are strictly separated, you can equip other pure-Markdown cyber skills (like `secret-hygiene`, which scans repos for leaked AWS keys, private keys, and tokens) into the **same mounted SQLite database**:
 
 ```bash
-# Linux / macOS
-cd /path/to/any-app-repo
-opencode --standalone --print-logs plugin list
+# List all discovered pure-Markdown skills and available cyber tasks
+node packages/cyber-core-harness/cli.mjs skills
 
-# Windows PowerShell (when using an isolated --config-home)
-$env:XDG_CONFIG_HOME = 'D:\dev-cache\opencode-foss-config'
-Set-Location 'D:\path\to\any-app-repo'
-opencode --standalone --print-logs plugin list
-```
-Confirm the startup logs show `loading plugin ... foss-guardrail.ts` with zero errors.
-
----
-
-## Mode B: OpenCode v1.19.x Global Install
-
-For teams pinned on **OpenCode v1.19.x** (`@opencode-ai/plugin` API):
-
-```bash
-npm run build:packages
-node scripts/install-global.mjs --target opencode-v1
+# Run the secret-hygiene skill on the same org catalog and mounted SQLite database
+node packages/cyber-core-harness/cli.mjs daily-run \
+  --task secret-hygiene \
+  --catalog org-repos.csv \
+  --db-path /mnt/cyber-data/foss-ledger.sqlite
 ```
 
-This installs cleanly outside your application repositories:
-- `<configHome>/opencode/skills/foss-remediator/` (portable Skill)
-- `<configHome>/opencode/extensions/opencode-v1-foss-guardrail/` + `<configHome>/opencode/plugin/foss-guardrail.ts` (`@opencode-ai/plugin` `tool.execute.before` / `tool.execute.after` enforcing `GR-001`..`GR-009`)
-- `<configHome>/opencode/command/` & `<configHome>/opencode/agent/`
-- Merges `"plugin": ["file:///.../plugin/foss-guardrail.ts"]` AND a local stdio MCP entry (`mcp["foss-remediator"]`) into `<configHome>/opencode/opencode.json` so all 8 `foss_*` tools work reliably across every v1.19.x build.
+### 2. Support a Brand-New Language Without Writing Code
 
----
+Nine languages (`java-maven`, `java-gradle`, `node-npm`, `python-pip`, `go-mod`, `rust-cargo`, `dotnet-nuget`, `ruby-bundler`, `php-composer`) work out of the box via [`adapters/registry.json`](../adapters/registry.json).
 
-## Mode C: VS Code GitHub Copilot Install (Agent Mode + Deterministic Guardrails)
-
-Brings the **exact same 8 `foss_*` tools (via zero-dependency stdio MCP)** AND **deterministic `GR-001`..`GR-009` guardrails (via Copilot `PreToolUse` / `PostToolUse` lifecycle hooks)** natively to VS Code GitHub Copilot:
-
-### Global User Install (Zero Files in Target Repos)
-```bash
-npm run build:packages
-node scripts/install-global.mjs --target vscode-copilot
-```
-
-What gets installed automatically:
-- `~/.copilot/skills/foss-remediator/` — Native Copilot Agent Skill
-- `~/.copilot/hooks/foss-guardrails.json` — Deterministic `PreToolUse`/`PostToolUse` hooks running `copilot-hook.mjs` (`GR-001`..`GR-009` + `.foss-remediator/audit-log.jsonl`)
-- `~/.copilot/agents/` — `foss-orchestrator.agent.md` & `foss-review-summarizer.agent.md`
-- `~/.copilot/prompts/` — `/foss-run`, `/foss-gen-tests`, `/foss-review-brief`
-- VS Code User `mcp.json` (`%APPDATA%\Code\User\mcp.json` on Windows, `~/Library/Application Support/Code/User/mcp.json` on macOS, `~/.config/Code/User/mcp.json` on Linux) registering the zero-dependency `foss-remediator` stdio MCP server.
-
-### Optional Team-Shared Workspace Install (Committed in Git)
-```bash
-node scripts/install-global.mjs --target vscode-copilot --copilot-workspace /path/to/app-repo
-```
-Creates `.vscode/mcp.json`, `.github/copilot-instructions.md`, `.github/agents/`, `.github/prompts/`, `.github/hooks/foss-guardrails.json`, and `.github/skills/foss-remediator/`.
-
-### Install Both OpenCode v2 + VS Code Copilot Together
-```bash
-node scripts/install-global.mjs --target all
-```
-
----
-
-## Mode D: Portable Skill-Only Install (Non-OpenCode Agents or CI Pipelines)
-
-If your team uses Claude Code, Cursor, Codex, Antigravity, or pure CLI/CI automation without OpenCode v2:
-
-```bash
-npm run build:packages
-node scripts/install-global.mjs --skill-only --agents-skills-dir ~/.agents/skills
-```
-
-You can now run the zero-dependency CLI directly from the installed skill directory against any repository:
-```bash
-node ~/.agents/skills/foss-remediator/scripts/cli.mjs --help
-```
-
-> **Governance Reminder:** In Skill-Only mode, `SKILL.md` guidance is probabilistic. Always pair Skill-Only mode with a **CI PR gate** running `cli.mjs review-report` / `cli.mjs rescan` so blast-radius budgets, sealed tests, and CVE clearance remain deterministically enforced before merge.
-
----
-
-## Mode E: Enterprise Distribution via Internal Nexus / Artifactory
-
-For bank-wide rollout across hundreds of developer workstations:
-1. Run `npm run build:packages`.
-2. Publish `packages/opencode-foss-guardrail/` (`@hkbank/opencode-foss-guardrail`) to your internal npm registry (Nexus/Artifactory).
-3. Distribute `packages/foss-remediator-skill/` via your internal developer workstation bootstrapper or dotfile image into `~/.agents/skills/foss-remediator/` and `~/.config/opencode/skills/foss-remediator/`.
-
----
-
-## Zero-Code Customization (No JavaScript Edits Needed)
-
-### 1. Supporting a Brand-New Language or Internal Framework
-Nine ecosystems (`java-maven`, `java-gradle`, `node-npm`, `python-pip`, `go-mod`, `rust-cargo`, `dotnet-nuget`, `ruby-bundler`, `php-composer`) plus CycloneDX/SPDX SBOM fallback work out of the box via [adapters/registry.json](../adapters/registry.json).
-
-For any other language or internal framework, drop a declarative JSON file at `<target-repo>/.foss-remediator/ecosystem.json`:
+For any other language (e.g., Elixir, Scala, Swift), drop a short JSON file at `<target-repo>/.foss-remediator/ecosystem.json`:
 
 ```json
 {
@@ -259,19 +317,164 @@ For any other language or internal framework, drop a declarative JSON file at `<
   }
 }
 ```
-The engine will immediately auto-detect the repo, parse dependencies, build `repo-map.json`, trace reachability, generate a language-neutral `TEST_SPEC_<CVE>.md`, and emit `HUMAN_REVIEW_REPORT.md` with **0 lines of code**.
 
-### 2. Connecting Internal CVE / EOL Feeds (Air-Gapped or Live Overlays)
-- **Scanner Formats Supported Directly (no catalog edit needed):** Trivy JSON, Google OSV-Scanner JSON, CycloneDX 1.5, SARIF, and CI CSV (`github_url, cve_id` + optional `component, fixed_versions, severity`).
-- **Enterprise Catalog Overlays:** Set `FOSS_CATALOG_DIR=/path/to/bank-security-feeds` (or place JSON overlays inside `<target-repo>/.foss-remediator/`) containing any of:
-  - `cve-catalog.json`
-  - `eol-lifecycle.json`
-  - `vulnerable-symbols.json`
+### 3. Single-App Interactive Mode in OpenCode / VS Code Copilot
+
+Open any clean application repository in OpenCode or VS Code Copilot and type:
+- `/foss-preflight` — Check environment readiness
+- `/foss-run .` — Run full minimal-impact remediation on the current repo
+- `/foss-review-brief` — Generate a 60-second independent read-only review summary
 
 ---
 
-## Troubleshooting & Platform Notes
+## Step 8: Plain-English Troubleshooting ("If You See X, Do Y")
 
-- **Windows PowerShell 5.1 Headless OpenCode Runs:** Pipe empty stdin (`"" | opencode --standalone run --auto -m <provider/model> "<prompt>"`) so headless runs do not wait on stdin EOF.
-- **Windows PowerShell Maven `-D` Properties:** Always quote dotted Maven flags (e.g., `".\mvnw.cmd -B clean test \"-Dfoss.verify.exploits=true\""`) so PowerShell does not split on `.`.
-- **Clean State Reset:** All run state lives exclusively in `<target-repo>/.foss-remediator/`. Removing that folder resets a test run cleanly without touching your Git history (remember to keep `.foss-remediator/` out of production commits or archive only the evidence bundle per your CAB process).
+| Problem You See | Simple Fix |
+| :--- | :--- |
+| **`Cannot find module 'node:sqlite'`** | Your Node.js is older than v22. Upgrade to **Node.js 22+ (24 recommended)** and run `node -v` to confirm. |
+| **My daily history disappeared after restarting the OpenCode sandbox** | Your SQLite file was written inside the temporary container. Mount an external folder (`-v /host/data:/mnt/cyber-data`) and set `FOSS_LEDGER_DB_PATH=/mnt/cyber-data/foss-ledger.sqlite`. |
+| **Sonatype IQ timed out or returned `401 Unauthorized`** | Check that `Agent.md` has the right IQ Server URL (including any `/nexus-iq` path) and that `SONATYPE_IQ_USER` + `SONATYPE_IQ_PASSWORD` (or `SONATYPE_IQ_TOKEN`) are exported in your environment (not inside `Agent.md`). Note: after 10 seconds, the tool safely falls back so your run never hangs. |
+| **Internal Nexus returned `403` (library quarantined)** | Do not worry—the tool never stops midway. It automatically searches your internal Sonatype IQ + Nexus for the best non-quarantined minor version, applies safe quick wins, and documents the quarantine clearly in `HUMAN_REVIEW_REPORT.md`. |
+| **Windows PowerShell splits Maven `-D` flags** | Wrap dotted Maven flags in quotes, e.g. `".\mvnw.cmd -B clean test \"-Dfoss.verify.exploits=true\""`. |
+| **Windows PowerShell headless OpenCode waits forever on input** | Pipe an empty string into `opencode`: `"" \| opencode --standalone run --auto -m <provider/model> "<prompt>"`. |
+| **Want a clean reset on a single test repo?** | Delete `<target-repo>/.foss-remediator/`. Your Git history and app code stay untouched. |
+
+---
+
+## Step 9: Uninstallation Guide (Clean Removal)
+
+Because this tool installs **globally once** and never modifies your application Git repositories, uninstalling is quick and leaves your models, API keys, and app code untouched.
+
+### A. Uninstall from OpenCode v2.5+
+
+*(Shortcut: if you installed into an isolated `--config-home` test folder, simply delete that folder and you are done!)*
+
+**Windows (PowerShell):**
+
+```powershell
+$oc = if ($env:XDG_CONFIG_HOME) { Join-Path $env:XDG_CONFIG_HOME 'opencode' } else { Join-Path $HOME '.config\opencode' }
+
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue `
+  (Join-Path $oc 'skills\foss-remediator'), `
+  (Join-Path $oc 'skills\secret-hygiene-skill'), `
+  (Join-Path $oc 'cyber-core-harness'), `
+  (Join-Path $oc 'extensions\opencode-foss-guardrail'), `
+  (Join-Path $oc 'plugins\foss-guardrail.ts')
+
+Remove-Item -Force -ErrorAction SilentlyContinue `
+  (Join-Path $oc 'commands\foss-*.md'), `
+  (Join-Path $oc 'agents\foss-*.md')
+```
+
+**macOS / Linux (Bash / Zsh):**
+
+```bash
+OC="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+
+rm -rf \
+  "$OC/skills/foss-remediator" \
+  "$OC/skills/secret-hygiene-skill" \
+  "$OC/cyber-core-harness" \
+  "$OC/extensions/opencode-foss-guardrail" \
+  "$OC/plugins/foss-guardrail.ts"
+
+rm -f "$OC"/commands/foss-*.md "$OC"/agents/foss-*.md
+```
+
+- **Optional config cleanup:** Open `<opencode>/opencode.json` and (if desired) remove the 4 `deny` rules added under `"permissions"` (`* -DskipTests*`, `* -Dmaven.test.skip*`, `* --no-verify*`, `*git push --force*`). Do **not** delete your model/provider settings.
+
+### B. Uninstall from OpenCode v1.19.x
+
+**Windows (PowerShell):**
+
+```powershell
+$oc = if ($env:XDG_CONFIG_HOME) { Join-Path $env:XDG_CONFIG_HOME 'opencode' } else { Join-Path $HOME '.config\opencode' }
+
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue `
+  (Join-Path $oc 'skills\foss-remediator'), `
+  (Join-Path $oc 'skills\secret-hygiene-skill'), `
+  (Join-Path $oc 'cyber-core-harness'), `
+  (Join-Path $oc 'extensions\opencode-v1-foss-guardrail'), `
+  (Join-Path $oc 'plugin\foss-guardrail.ts')
+
+Remove-Item -Force -ErrorAction SilentlyContinue `
+  (Join-Path $oc 'command\foss-*.md'), `
+  (Join-Path $oc 'agent\foss-*.md')
+```
+
+**macOS / Linux (Bash / Zsh):**
+
+```bash
+OC="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+
+rm -rf \
+  "$OC/skills/foss-remediator" \
+  "$OC/skills/secret-hygiene-skill" \
+  "$OC/cyber-core-harness" \
+  "$OC/extensions/opencode-v1-foss-guardrail" \
+  "$OC/plugin/foss-guardrail.ts"
+
+rm -f "$OC"/command/foss-*.md "$OC"/agent/foss-*.md
+```
+
+- **Config cleanup:** Open `<opencode>/opencode.json`, remove the `file:///.../plugin/foss-guardrail.ts` entry from `"plugin": [...]`, and remove the `"foss-remediator"` entry under `"mcp": { ... }`.
+
+### C. Uninstall from VS Code GitHub Copilot
+
+**Global User Install — Windows (PowerShell):**
+
+```powershell
+$cp = Join-Path $HOME '.copilot'
+
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue `
+  (Join-Path $cp 'extensions\foss-remediator'), `
+  (Join-Path $cp 'skills\foss-remediator'), `
+  (Join-Path $cp 'hooks\foss-guardrails.json')
+
+Remove-Item -Force -ErrorAction SilentlyContinue `
+  (Join-Path $cp 'agents\foss-*.agent.md'), `
+  (Join-Path $cp 'prompts\foss-*.prompt.md')
+```
+
+**Global User Install — macOS / Linux (Bash / Zsh):**
+
+```bash
+rm -rf \
+  "$HOME/.copilot/extensions/foss-remediator" \
+  "$HOME/.copilot/skills/foss-remediator" \
+  "$HOME/.copilot/hooks/foss-guardrails.json"
+
+rm -f "$HOME"/.copilot/agents/foss-*.agent.md "$HOME"/.copilot/prompts/foss-*.prompt.md
+```
+
+- **Remove MCP server entry from VS Code User `mcp.json`:** Open your VS Code User `mcp.json` and delete only the `"foss-remediator"` block inside `"servers"`:
+  - **Windows:** `%APPDATA%\Code\User\mcp.json`
+  - **macOS:** `~/Library/Application Support/Code/User/mcp.json`
+  - **Linux:** `~/.config/Code/User/mcp.json`
+- **If you also used `--copilot-workspace <repoDir>`:** Delete `.github/skills/foss-remediator/`, `.github/hooks/foss-guardrails.json`, `.github/agents/foss-*.agent.md`, `.github/prompts/foss-*.prompt.md`, remove `"foss-remediator"` from `.vscode/mcp.json`, and remove `.github/copilot-instructions.md` if it was created solely by this tool.
+
+### D. Uninstall Portable Skill-Only (`~/.agents/skills/`)
+
+```bash
+# macOS / Linux
+rm -rf ~/.agents/skills/foss-remediator ~/.agents/skills/secret-hygiene-skill
+
+# Windows PowerShell
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$HOME\.agents\skills\foss-remediator", "$HOME\.agents\skills\secret-hygiene-skill"
+```
+
+### E. Clean Up Run Reports, Environment Variables & Mounted SQLite Data (Optional)
+
+1. **Per-repository run artifacts:** Delete `<target-repo>/.foss-remediator/`. Your source code and Git history are unaffected.
+2. **Mounted SQLite database & daily snapshots (back up first if needed for audit!):** Delete `foss-ledger.sqlite` (along with SQLite WAL companion files `foss-ledger.sqlite-wal` and `foss-ledger.sqlite-shm` if present) and the `snapshots/` / `latest/` folders inside your mounted `FOSS_DATA_DIR` / `FOSS_LEDGER_DB_PATH` directory.
+3. **Remove environment variables:** Clear `FOSS_LEDGER_DB_PATH`, `CYBER_LEDGER_DB_PATH`, `FOSS_DATA_DIR`, `CYBER_DATA_DIR`, `SONATYPE_IQ_URL`, `SONATYPE_IQ_USER`, `SONATYPE_IQ_PASSWORD`, and `SONATYPE_IQ_TOKEN` from your shell profile, CI secrets, or Docker run flags.
+4. **Remove cloned repository (optional):** Delete your local `foss-remediator/` checkout folder.
+
+### F. Verify Clean Uninstall (10-Second Check)
+
+```bash
+# For OpenCode — confirm foss-guardrail.ts is no longer listed
+opencode --standalone --print-logs plugin list
+```
+
+For VS Code Copilot, reload the VS Code window (`Ctrl+Shift+P` -> `Developer: Reload Window`) and verify `foss-remediator` no longer appears under MCP servers.

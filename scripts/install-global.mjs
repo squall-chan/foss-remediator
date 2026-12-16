@@ -102,11 +102,13 @@ const copilotHome = path.resolve(opts['copilot-home'] || path.join(os.homedir(),
 const vscodeUserDir = path.resolve(opts['vscode-user-dir'] || defaultVsCodeUserDir());
 
 const skillSrc = path.join(ROOT, 'packages', 'foss-remediator-skill');
+const extraSkillsSrc = path.join(ROOT, 'packages', 'skills');
+const coreHarnessSrc = path.join(ROOT, 'packages', 'cyber-core-harness');
 const pluginV2Src = path.join(ROOT, 'packages', 'opencode-foss-guardrail');
 const pluginV1Src = path.join(ROOT, 'packages', 'opencode-v1-foss-guardrail');
 const copilotSrc = path.join(ROOT, 'packages', 'vscode-copilot-foss-remediator');
 
-if (!fs.existsSync(path.join(skillSrc, 'scripts', 'harness', 'cli.mjs'))) {
+if (!fs.existsSync(path.join(coreHarnessSrc, 'cli.mjs'))) {
   console.error('Packages not built yet. Run `npm run build:packages` first.');
   process.exit(1);
 }
@@ -131,11 +133,22 @@ const result = {
 const installOpenCode = ['opencode-v2', 'opencode-v1', 'all'].includes(target) || Boolean(opts['skill-only']);
 const installCopilot = ['vscode-copilot', 'all'].includes(target) || Boolean(opts['copilot-workspace']);
 
-// 1. Install Portable Agent Skill (always for OpenCode / --skill-only / --agents-skills-dir)
+// 1. Install Pure-Markdown External Skills + Private Cyber Core Harness
 if (installOpenCode) {
   fs.mkdirSync(opencodeConfigDir, { recursive: true });
   result.installedSkillDir = path.join(opencodeConfigDir, 'skills', 'foss-remediator');
   copyDir(skillSrc, result.installedSkillDir);
+  if (!opts['skill-only']) {
+    result.installedCoreHarnessDir = path.join(opencodeConfigDir, 'cyber-core-harness');
+    copyDir(coreHarnessSrc, result.installedCoreHarnessDir);
+  }
+  if (fs.existsSync(extraSkillsSrc)) {
+    for (const entry of fs.readdirSync(extraSkillsSrc, { withFileTypes: true })) {
+      if (entry.isDirectory() && fs.existsSync(path.join(extraSkillsSrc, entry.name, 'SKILL.md'))) {
+        copyDir(path.join(extraSkillsSrc, entry.name), path.join(opencodeConfigDir, 'skills', entry.name));
+      }
+    }
+  }
 }
 
 if (opts['agents-skills-dir']) {

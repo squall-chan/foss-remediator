@@ -167,11 +167,11 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs nexus-check --cve CVE-2022-42889 --pkg org.apache.commons:commons-text --installed 1.9 [--nexus-url https://nexus.internal]
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs triage --target . --csv path/to/ci-scan-report.csv --min-eol-months 3
   ```
-- **Best-Effort Non-Stop Execution Strategy (Parallel Intel → Multi-Nexus Triage → Adaptive Parallelism):**
-  1. **Search External Reliable Sources in Parallel First (`lookupReliableCveFixesBatch` / `advisory-lookup`):** Deduplicates CVEs and queries **OSV.dev**, **NVD CVE API v2**, **CISA KEV**, **FIRST EPSS**, Sonatype IQ (10s timeout + automatic external failover), and catalog overlays **in parallel** for efficiency.
-  2. **Triage Against All Available Internal / Multiple Nexus Registries in Parallel (`queryNexusAvailableVersionsBatch` / `nexus-check`):** Best-effort queries one or **multiple Nexus / Artifactory URLs** (`--nexus-urls url1,url2` / `NEXUS_URLS` or `--nexus-map`) concurrently, merging available non-quarantined versions while fail-safe excluding any version quarantined by *any* corporate Nexus Firewall, to pick the best EOL-safe version actually buildable.
+- **Best-Effort Non-Stop Execution Strategy (Internal Sonatype IQ-First Triage → Multi-Nexus Reconciliation → Adaptive Parallelism):**
+  1. **Triage Inside Internal Sonatype IQ Server First (`queryIqComponentRemediation` / `sonatype-iq-scanner.mjs`):** During build-time IQ discovery and remediation triage, read embedded IQ remediation guidance and query your internal Sonatype IQ Component Remediation API v2 (`GET /api/v2/applications?publicId=<id>` -> `POST /api/v2/components/remediation/application/<internalId>`) to resolve safe upgrade versions **inside the corporate network (`INTERNAL_SONATYPE_IQ_VERIFIED`, zero outbound internet needed)**. Only if internal Sonatype IQ is unreachable (`> 10s` circuit breaker) or has no fix version for a CVE does the harness fall back in parallel to external reliable sources (**OSV.dev**, **NVD CVE API v2**, **CISA KEV**, **FIRST EPSS**).
+  2. **Reconcile Against All Available Internal / Multiple Nexus Registries in Parallel (`queryNexusAvailableVersionsBatch` / `nexus-check`):** Best-effort queries one or **multiple Nexus / Artifactory URLs** (`--nexus-urls url1,url2` / `NEXUS_URLS` or `--nexus-map`) concurrently, merging available non-quarantined versions while fail-safe excluding any version quarantined by *any* corporate Nexus Firewall, to pick the best EOL-safe version actually buildable.
   3. **Execute in Parallel When No Parent BOM Dependencies Exist (or Adaptive DAG Waves When Present):** Runs all independent repos concurrently in Wave 0; sequences only downstream Parent BOM consumers into Wave 1+. Within each app, applies Quick Wins (Track B unused removal, Track C minor/patch upgrade, Track A OpenVEX) first -> then Track D major-upgrade impact analysis + complementary confidence tests -> then Track E no-fix 5-option proposals + complementary seam tests without stopping midway.
-  4. **Always Generate Markdown Reports Regardless of Build Outcome:** Even if a build fails or a library is quarantined by Nexus, `HUMAN_REVIEW_REPORT.md`, per-CVE `DEEP_DIVE.md`, and `EXECUTIVE_PORTFOLIO_SUMMARY.md` are **always generated** with the exact `buildStatus` (`BUILD_PASSED`, `BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK`, `BUILD_FAILED`, `BUILD_BLOCKED_QUARANTINE`, or `STATIC_VERIFIED_NO_BUILD`) documented upfront.
+  4. **Always Generate Markdown Reports Regardless of Build Outcome (NEVER Static-Only):** Real native builds run by default (`verifyBuild = true`). Even if a build fails or a library is quarantined by Nexus, `HUMAN_REVIEW_REPORT.md`, per-CVE `DEEP_DIVE.md`, and `EXECUTIVE_PORTFOLIO_SUMMARY.md` are **always generated** with the exact `buildStatus` (`BUILD_PASSED`, `BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK`, `BUILD_FAILED`, `BUILD_BLOCKED_QUARANTINE`, or `BUILD_NOT_EXECUTED_UNVERIFIED`) documented upfront.
 - **5 Deterministic Tracks:**
 
 | Priority | Track | Meaning | Next Step |
@@ -244,11 +244,22 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
 
 ## 4. Handling Special Enterprise Scenarios
 
-### Scenario A — Input CSV Includes a `sonatype_iq_report` Column (Including Unreachable Sandbox Failover)
-- **How It Works:** When the CSV contains `sonatype_iq_report` (or `sonatypeiq_report`, `iq_report_url`, `nexus_iq_report`), the harness parses UI links (`/ui/links/application/<app>/report/<id>` or `/assets/index.html#/applicationReport/<app>/<id>`), derives Nexus IQ REST API v2 endpoints (`/raw` and `/policy`), and queries **once per unique report** with a **10-second timeout guard** (`SONATYPE_IQ_TIMEOUT_MS=10000`).
-- **Automatic 10-Second Timeout & Sandbox Failover:**
-  - If Sonatype IQ is **not reachable within 10 seconds** (firewall drop, DNS failure, `ECONNREFUSED`, or timeout), an **origin-level circuit breaker** trips immediately so remaining applications skip dead IQ hosts in `0ms` without timeout storms.
-  - Unless strict `--offline` (`FOSS_OFFLINE_MODE=true`) is forced, the harness **automatically falls back to external reliable intel sources** (**OSV.dev** primary → **NVD API v2** secondary → **CISA KEV** + **FIRST EPSS**), recovering `packageKey` and exact `fixedVersions` from OSV + repository manifests, and transparently records `UNREACHABLE_IN_SANDBOX` + the failover path in `HUMAN_REVIEW_REPORT.md` and `DEEP_DIVE.md`.
+### Scenario A — Daily Zero-CVE Org Runs, Internal Sonatype IQ Triage & Mounted Sandbox SQLite Storage
+- **Minimal Org Catalog (`daily-run`):** Pass a CSV with only `(git_repo_url, application_id)` (no CVE IDs needed) and configure your internal Sonatype IQ Server URL in `Agent.md` (credentials via `SONATYPE_IQ_USER`/`SONATYPE_IQ_PASSWORD` or `SONATYPE_IQ_TOKEN` env vars only — never in Git).
+- **Mounted Persistent SQLite Database (Sandboxed OpenCode / Docker):** Point `--db-path` or `FOSS_LEDGER_DB_PATH` (or `CYBER_LEDGER_DB_PATH`) to an externally mounted persistent folder so daily vulnerability history, snapshots, and Day $T$ vs. Day $T-1$ diffs survive sandbox restarts:
+  ```bash
+  node packages/cyber-core-harness/cli.mjs daily-run \
+    --catalog org-repos.csv \
+    --db-path /mnt/cyber-data/foss-ledger.sqlite \
+    --data-dir /mnt/cyber-data \
+    --prune-workspaces
+
+  # Query from another app or read-only agent (FOSS_MCP_ROLE=reader)
+  node packages/cyber-core-harness/cli.mjs query daily-diff --db-path /mnt/cyber-data/foss-ledger.sqlite
+  ```
+- **Internal Sonatype IQ-First Intel Triage & 10-Second Failover:**
+  - During build-time IQ scans (or legacy CSV runs with `sonatype_iq_report`), safe fix versions are triaged **inside your internal Sonatype IQ Server first** (Component Remediation API v2 -> `INTERNAL_SONATYPE_IQ_VERIFIED`, 0 outbound internet calls).
+  - If Sonatype IQ is **not reachable within 10 seconds** (`SONATYPE_IQ_TIMEOUT_MS=10000`) or returns no remediation for a CVE, an **origin-level circuit breaker** trips immediately and the harness **automatically falls back to external reliable intel sources** (**OSV.dev** primary → **NVD API v2** secondary → **CISA KEV** + **FIRST EPSS**), unless strict `--offline` (`FOSS_OFFLINE_MODE=true`) is forced.
 - **Host-to-Sandbox Pre-Fetch (Zero-Network Sandbox Parity):**
   - Outside the sandbox (developer workstation or CI prep stage with IQ + Nexus access):
     ```bash

@@ -34,6 +34,8 @@ import {
   summarizeSonatypeIqReport
 } from './sonatype-iq.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
+import { openCyberLedger } from './ledger-store.mjs';
+import { discoverMarkdownSkills, listCyberTasks } from './cyber-core.mjs';
 import {
   PHASES,
   TRACKS,
@@ -212,6 +214,32 @@ export const FOSS_TOOL_SCHEMAS = [
       },
       required: ['action', 'targetDir', 'cveId']
     }
+  },
+  {
+    name: 'foss_query',
+    description:
+      'Read-only structured query tool for external apps and agents: query latest daily vulnerabilities grouped by application_id, Day T vs Day T-1 diffs, multi-day burn-down trends, cross-org CVE blast searches, and equipped cyber tasks/skills from the SQLite WAL ledger.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['latest-by-app', 'daily-diff', 'trend', 'search-cve', 'list-tasks', 'list-skills'] },
+        dataDir: { type: 'string', description: 'Path to mounted persistent Cyber Ledger data directory (or CYBER_DATA_DIR / FOSS_DATA_DIR)' },
+        dbPath: { type: 'string', description: 'Explicit path to SQLite ledger file on mounted external folder (or CYBER_LEDGER_DB_PATH / FOSS_LEDGER_DB_PATH)' },
+        taskType: { type: 'string', description: 'Cyber task namespace (default: foss-remediation)' },
+        applicationId: { type: 'string' },
+        orgUnit: { type: 'string' },
+        cveId: { type: 'string' },
+        findingId: { type: 'string' },
+        snapshotDate: { type: 'string' },
+        compareDate: { type: 'string' },
+        diffType: { type: 'string' },
+        minSeverity: { type: 'string' },
+        onlyOpen: { type: 'boolean' },
+        days: { type: 'number' },
+        skillDirs: { type: 'array', items: { type: 'string' } }
+      },
+      required: ['action']
+    }
   }
 ];
 
@@ -220,7 +248,8 @@ const ROLE_TOOL_ALLOWLIST = {
   remediator: new Set(['foss_state', 'foss_repo_map', 'foss_impact', 'foss_audit']),
   'test-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_test_gen', 'foss_golden_master', 'foss_state']),
   verifier: new Set(['foss_state', 'foss_sca', 'foss_golden_master', 'foss_audit']),
-  reviewer: new Set(['foss_audit', 'foss_repo_map', 'foss_state'])
+  reviewer: new Set(['foss_audit', 'foss_repo_map', 'foss_state']),
+  reader: new Set(['foss_query'])
 };
 
 /**
@@ -871,6 +900,61 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       return evaluateTestConfidence({ repoDir: dir, repoMap, plan, threshold: Number(input.threshold || 80) });
     }
     throw new Error(`Unsupported action: ${input.action}`);
+  }
+
+  if (name === 'foss_query') {
+    if (input.action === 'list-tasks') {
+      return { tasks: listCyberTasks() };
+    }
+    if (input.action === 'list-skills') {
+      const dirs = Array.isArray(input.skillDirs) && input.skillDirs.length > 0
+        ? input.skillDirs.map((d) => resolveDir(d))
+        : [resolveDir('packages/foss-remediator-skill'), resolveDir('packages/skills')];
+      return { skills: discoverMarkdownSkills(dirs) };
+    }
+    const storeDir = input.dataDir ? resolveDir(input.dataDir) : null;
+    const explicitDbPath = input.dbPath ? resolveDir(input.dbPath) : null;
+    const ledger = openCyberLedger(storeDir, { readonly: true, dbPath: explicitDbPath });
+    try {
+      const taskType = input.taskType || 'foss-remediation';
+      if (input.action === 'latest-by-app') {
+        return ledger.queryLatestByApp({
+          taskType,
+          applicationId: input.applicationId || null,
+          orgUnit: input.orgUnit || null,
+          minSeverity: input.minSeverity || null,
+          onlyOpen: Boolean(input.onlyOpen)
+        });
+      }
+      if (input.action === 'daily-diff') {
+        return ledger.queryDailyDiff({
+          snapshotDate: input.snapshotDate || null,
+          compareDate: input.compareDate || null,
+          taskType,
+          applicationId: input.applicationId || null,
+          diffType: input.diffType || null
+        });
+      }
+      if (input.action === 'trend') {
+        return ledger.queryTrend({
+          taskType,
+          applicationId: input.applicationId || null,
+          orgUnit: input.orgUnit || null,
+          days: Number(input.days || 30)
+        });
+      }
+      if (input.action === 'search-cve') {
+        return ledger.searchFindingAcrossOrg({
+          findingId: input.findingId || input.cveId,
+          snapshotDate: input.snapshotDate || null,
+          taskType,
+          onlyOpen: input.onlyOpen !== false
+        });
+      }
+      throw new Error(`Unsupported foss_query action: ${input.action}`);
+    } finally {
+      ledger.close();
+    }
   }
 
   throw new Error(`Unknown FOSS tool: ${name}`);

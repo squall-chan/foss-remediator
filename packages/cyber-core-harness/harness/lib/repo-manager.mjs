@@ -2,10 +2,11 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { execFileAsync } from './exec-async.mjs';
+import { createKeyedMutex, execFileAsync } from './exec-async.mjs';
 
 const IGNORE_COPY_NAMES = new Set(['.git', 'target', 'node_modules', '.foss-remediator']);
 const mirrorInFlight = new Map();
+const mirrorMutex = createKeyedMutex();
 
 export function slugifyRepoUrl(repoUrl) {
   return String(repoUrl || 'repo')
@@ -107,7 +108,7 @@ async function ensureBareMirrorAsync(repoUrl, mirrorRoot) {
   if (mirrorInFlight.has(key)) {
     return mirrorInFlight.get(key);
   }
-  const p = (async () => {
+  const p = mirrorMutex.withLock(mirrorPath, async () => {
     await fsp.mkdir(path.dirname(mirrorPath), { recursive: true });
     if (fs.existsSync(mirrorPath)) {
       try {
@@ -119,12 +120,61 @@ async function ensureBareMirrorAsync(repoUrl, mirrorRoot) {
       await execFileAsync('git', ['clone', '--mirror', repoUrl, mirrorPath]);
     }
     return mirrorPath;
-  })();
+  });
   mirrorInFlight.set(key, p);
   try {
     return await p;
   } finally {
     mirrorInFlight.delete(key);
+  }
+}
+
+/**
+ * Zero-checkout manifest reader for org-wide remote DAG pre-scanning:
+ * Reads a file (e.g. `pom.xml`, `package.json`, `Agent.md`) directly from a bare Git mirror
+ * using `git show <ref>:<relPath>` without checking out a working tree.
+ */
+export async function readFileFromBareMirrorAsync(mirrorPath, preferredBranch = 'main', relPath = 'pom.xml') {
+  if (!mirrorPath || !fs.existsSync(mirrorPath)) return null;
+  const baseRef = await resolveGitBaseRefAsync(mirrorPath, preferredBranch);
+  const cleanRel = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  try {
+    const { stdout } = await execFileAsync('git', ['show', `${baseRef}:${cleanRel}`], { cwd: mirrorPath });
+    return stdout;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Immediately prunes a temporary worker workspace (and detaches git worktree metadata
+ * under per-mirror mutex) after artifacts/logs are exported, preventing disk exhaustion
+ * during 500+ repo daily org runs.
+ */
+export async function cleanupWorkspaceAsync(repoDir, { mirrorPath = null } = {}) {
+  if (!repoDir) return false;
+  const absDir = path.resolve(repoDir);
+  if (mirrorPath && fs.existsSync(mirrorPath)) {
+    await mirrorMutex.withLock(mirrorPath, async () => {
+      try {
+        await execFileAsync('git', ['worktree', 'remove', '--force', absDir], { cwd: mirrorPath });
+      } catch {
+        // Fallback to direct rm + prune
+      }
+      try {
+        await fsp.rm(absDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        await execFileAsync('git', ['worktree', 'prune'], { cwd: mirrorPath });
+      } catch {
+        // ignore cleanup errors
+      }
+    });
+    return true;
+  }
+  try {
+    await fsp.rm(absDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -296,15 +346,20 @@ export async function acquireRepoAsync(
   await fsp.rm(repoDir, { recursive: true, force: true });
 
   // SOTA bare-mirror worktree pool when FOSS_GIT_MIRROR_DIR / mirrorDir is configured
+  // Serializes `git worktree add` per bare mirror via mutex to eliminate `.git/config.lock` collisions!
   if (mirrorDir) {
     try {
       const mirrorPath = await ensureBareMirrorAsync(repoUrl, mirrorDir);
-      const baseRef = await resolveGitBaseRefAsync(mirrorPath, effectiveBaseBranch);
-      const wtBranch = `${branch}-${Math.random().toString(36).slice(2, 6)}`;
-      await execFileAsync('git', ['worktree', 'add', '-b', wtBranch, repoDir, baseRef], { cwd: mirrorPath });
+      const { baseRef, wtBranch } = await mirrorMutex.withLock(mirrorPath, async () => {
+        const ref = await resolveGitBaseRefAsync(mirrorPath, effectiveBaseBranch);
+        const wtb = `${branch}-${Math.random().toString(36).slice(2, 6)}`;
+        await execFileAsync('git', ['worktree', 'add', '-b', wtb, repoDir, ref], { cwd: mirrorPath });
+        return { baseRef: ref, wtBranch: wtb };
+      });
       return {
         repoUrl,
         repoDir,
+        mirrorPath,
         baseBranch: baseRef,
         branch: wtBranch,
         sourceMode: 'git-mirror-worktree'

@@ -1,10 +1,40 @@
 import { execFile, spawn } from 'node:child_process';
 
 /**
+ * Terminates a subprocess AND its entire descendant process tree so timed-out
+ * Maven/Gradle/npm/pytest wrappers (`cmd.exe /c`, `/bin/sh -c`) never leak orphaned JVMs.
+ */
+export function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  const pid = child.pid;
+  try {
+    if (process.platform === 'win32') {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore'
+      });
+      killer.unref?.();
+    } else {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+    }
+  } catch {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+/**
  * Non-blocking async process runner replacing spawnSync/execFileSync on hot parallel paths.
- * Streams stdout/stderr with bounded memory caps and AbortSignal/timeout support so
- * concurrent portfolio workers (git clone, Maven/npm/pytest builds, jdeps/govulncheck)
- * execute in true parallel without freezing the Node.js event loop.
+ * Streams stdout/stderr with bounded memory caps and full process-tree timeout cleanup so
+ * concurrent portfolio workers execute in true parallel without freezing the Node.js event loop
+ * or leaking orphaned child processes.
  */
 export function spawnAsync(
   command,
@@ -42,6 +72,7 @@ export function spawnAsync(
         cwd,
         env,
         windowsHide,
+        detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe']
       });
     } catch (err) {
@@ -53,11 +84,7 @@ export function spawnAsync(
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            try {
-              child.kill('SIGTERM');
-            } catch {
-              // ignore kill errors
-            }
+            killProcessTree(child);
             finish(124, new Error(`Process timed out after ${timeoutMs}ms: ${command}`));
           }, timeoutMs)
         : null;
@@ -110,4 +137,76 @@ export function execFileAsync(command, args = [], options = {}) {
       }
     );
   });
+}
+
+/**
+ * Bounded async concurrency semaphore (used for Sonatype IQ server lane & external scanner limits).
+ */
+export function createAsyncSemaphore(maxConcurrent = 4) {
+  const limit = Math.max(1, Number(maxConcurrent) || 4);
+  let active = 0;
+  let peakActive = 0;
+  const waiters = [];
+
+  const acquire = () => {
+    if (active < limit) {
+      active += 1;
+      peakActive = Math.max(peakActive, active);
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => waiters.push(resolve));
+  };
+
+  const release = () => {
+    if (waiters.length > 0) {
+      const next = waiters.shift();
+      next();
+    } else {
+      active = Math.max(0, active - 1);
+    }
+  };
+
+  return {
+    limit,
+    getStats() {
+      return { limit, active, peakActive, queued: waiters.length };
+    },
+    async run(fn) {
+      await acquire();
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    }
+  };
+}
+
+/**
+ * Per-key async mutex queue (prevents concurrent git worktree lock collisions on the same
+ * bare mirror and per-application_id evaluation locks on Sonatype IQ Server).
+ */
+export function createKeyedMutex() {
+  const tails = new Map();
+  return {
+    async withLock(key, fn) {
+      const k = String(key || '__default__');
+      const prev = tails.get(k) || Promise.resolve();
+      let releaseCurrent;
+      const current = new Promise((resolve) => {
+        releaseCurrent = resolve;
+      });
+      const tail = prev.then(() => current);
+      tails.set(k, tail);
+      await prev;
+      try {
+        return await fn();
+      } finally {
+        releaseCurrent();
+        if (tails.get(k) === tail) {
+          tails.delete(k);
+        }
+      }
+    }
+  };
 }

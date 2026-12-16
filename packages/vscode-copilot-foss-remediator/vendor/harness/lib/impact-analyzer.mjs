@@ -105,6 +105,11 @@ export function analyzeMajorUpgradeImpact({
     `- **Structural Blast Risk Tier:** **${architecturalImpact.riskTier}** (Score: ${architecturalImpact.structuralBlastScore})`,
     `- **Source Map Slice Size:** ~${slice.estimatedTokens} tokens (truncated: ${slice.truncated})`,
     '',
+    '## Plain-English Summary (What This Means for Your Team)',
+    `- **Why we didn't just bump this automatically:** Going from \`${finding.installedVersion}\` to \`${finding.targetVersion}\` is a **major version jump**, which can change method signatures or default behavior in ways that silently break your app.`,
+    `- **Where to look in our code:** Focus only on the **${targetFiles.length} affected file(s)** listed below (you do **not** need to rewrite the whole app).`,
+    `- **How to upgrade safely in 3 steps:** (1) Add the proposed baseline tests below and confirm they **pass on the current code**, (2) bump \`${finding.packageKey}\` to \`${finding.targetVersion}\` and adjust only the affected call site(s), (3) re-run the same tests to prove behavior stayed identical.`,
+    '',
     ...renderArchitecturalImpactMarkdown(architecturalImpact),
     '## 1. Affected Call Sites & Existing Test Coverage',
     ...(targetFiles.length > 0
@@ -161,7 +166,8 @@ export function generateNoFixProposal({
   repoMap,
   finding,
   reachability,
-  failureDiagnostics = null
+  failureDiagnostics = null,
+  graphContext = null
 }) {
   const slice = queryDependencySlice(repoMap, {
     repoDir,
@@ -184,27 +190,43 @@ export function generateNoFixProposal({
     finding,
     track: TRACKS.NO_FIX_REMEDIATION_PLAN
   });
-  const alts = finding.recommendedAlternatives?.length
-    ? finding.recommendedAlternatives
-    : ['Standard library equivalent or bank-approved actively maintained library'];
+
+  // Closed-Loop Graph Opportunity #1: inject Confluence-certified bank replacement (`REPLACES` edge) directly into Option 1!
+  const bankAlt = graphContext?.bankApprovedAlt || null;
+  const bankAltCitation = bankAlt
+    ? `${bankAlt.approvedPkg}${bankAlt.provenance?.pageId ? ` (Confluence page:${bankAlt.provenance.pageId} v${bankAlt.provenance.pageVersion || 1})` : ' (Certified Bank Ontology)'}`
+    : null;
+  const alts = bankAlt
+    ? [bankAltCitation, ...(finding.recommendedAlternatives || [])]
+    : finding.recommendedAlternatives?.length
+      ? finding.recommendedAlternatives
+      : ['Standard library equivalent or bank-approved actively maintained library'];
+
+  const d3fendHint = graphContext?.ontologySafety?.d3fendCountermeasure || null;
 
   const options = [
     {
       rank: 1,
       id: 'MICRO_SEAM_REPLACEMENT',
-      title: 'Minimal-Impact Replacement Behind Local Micro-Seam Wrapper (Recommended)',
+      title: bankAlt
+        ? `Bank-Certified Replacement Behind Local Micro-Seam Wrapper: ${bankAlt.approvedPkg} (Recommended)`
+        : 'Minimal-Impact Replacement Behind Local Micro-Seam Wrapper (Recommended)',
       effort: 'Low-Medium (1–3 days)',
       regressionRisk: 'Low (with characterization baseline)',
-      description: `Lock existing caller behavior in ${targetFiles.join(', ') || 'affected module'} with boundary characterization tests, then replace ${finding.packageKey}:${finding.installedVersion} with ${alts[0]} inside a tiny package-local helper without refactoring surrounding MVC classes.`,
+      description: bankAlt
+        ? `Lock existing caller behavior in ${targetFiles.join(', ') || 'affected module'} with boundary characterization tests, then replace ${finding.packageKey}:${finding.installedVersion} with bank-certified standard \`${bankAlt.approvedPkg}\` inside a tiny package-local helper without refactoring surrounding MVC classes. Standard note: ${bankAlt.notes}. Provenance: ${bankAltCitation}.`
+        : `Lock existing caller behavior in ${targetFiles.join(', ') || 'affected module'} with boundary characterization tests, then replace ${finding.packageKey}:${finding.installedVersion} with ${alts[0]} inside a tiny package-local helper without refactoring surrounding MVC classes.`,
       hkmaCompliance: 'Fully eliminates EOL/unpatched component from SBOM (SPM TM-G-1 & C-RAF compliant).'
     },
     {
       rank: 2,
       id: 'INLINE_CODE_MITIGATION',
-      title: 'Inline Hardening / Strict Input Validation & Feature Disablement',
+      title: d3fendHint
+        ? `Inline Hardening (${d3fendHint}) & Strict Input Validation`
+        : 'Inline Hardening / Strict Input Validation & Feature Disablement',
       effort: 'Low (0.5–1 day)',
       regressionRisk: 'Low',
-      description: `Constrain untrusted inputs or enforce strict TLS/hostname/allow-list checks directly around the call site, backed by a negative security test. If proven non-exploitable, issue OpenVEX (inline_mitigations_already_exist).`,
+      description: `Constrain untrusted inputs or enforce strict TLS/hostname/allow-list checks directly around the call site${d3fendHint ? ` applying MITRE D3FEND countermeasure **${d3fendHint}**` : ''}, backed by a negative security test. If proven non-exploitable, issue OpenVEX (inline_mitigations_already_exist).`,
       hkmaCompliance: 'Acceptable interim mitigation; EOL library remains in SBOM and requires follow-up removal.'
     },
     {
@@ -253,6 +275,8 @@ export function generateNoFixProposal({
     coverageGap,
     architecturalImpact,
     failureDiagnostics,
+    bankApprovedReplacement: bankAlt,
+    d3fendCountermeasure: d3fendHint,
     recommendedOptionId: options[0].id,
     options
   };
@@ -267,7 +291,14 @@ export function generateNoFixProposal({
     `- **Affected Files (${targetFiles.length}):** ${targetFiles.map((f) => `\`${f}\``).join(', ') || 'None'}`,
     `- **Structural Blast Risk Tier:** **${architecturalImpact.riskTier}** (Score: ${architecturalImpact.structuralBlastScore})`,
     `- **Existing Test Coverage on Call Sites:** **${Math.round(coverageGap.coverageRatio * 100)}%**`,
+    ...(bankAlt ? [`- **Bank-Certified Replacement (SQLite Ontology \`REPLACES\`):** \`${bankAlt.approvedPkg}\` — ${bankAlt.notes} (${bankAltCitation})`] : []),
+    ...(d3fendHint ? [`- **MITRE D3FEND Countermeasure:** ${d3fendHint}`] : []),
     ...(failureDiagnostics ? [`- **Escalation Trigger:** ${failureDiagnostics}`] : []),
+    '',
+    '## Plain-English Summary (What This Means for Your Team)',
+    `- **Why code edits were paused:** There is currently **no safe upgraded version** of \`${finding.packageKey}\` that fixes \`${finding.cveId}\` (or the only fix expires within 3 months). Blindly deleting or swapping it could break production, so Guardrail \`GR-008\` paused safely for human sign-off.`,
+    `- **Recommended path (simplest & safest):** **${options[0].title}** — lock current behavior with a small mock-isolated test first, then swap only the **${targetFiles.length || 1}** affected call site(s) behind a tiny helper without refactoring the rest of the app.`,
+    `- **What to do next:** Share this file with your Tech Lead / Architect and AppSec to pick **Option 1–5** below before writing production code.`,
     '',
     ...renderArchitecturalImpactMarkdown(architecturalImpact),
     '## Recommended Remediation Plan',

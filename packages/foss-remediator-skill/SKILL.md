@@ -6,9 +6,9 @@ version: 3.0.0
 guardrails: GR-001,GR-002,GR-003,GR-004,GR-005,GR-007,GR-008,GR-009,STOP-003
 ---
 
-# FOSS Vulnerability Remediator (Pure-Markdown External Agent Skill)
+# FOSS Vulnerability Remediator (Thin Pure-Markdown External Agent Skill)
 
-This skill is distributed as **100% pure Markdown (`SKILL.md` + `references/*.md` — ZERO proprietary JavaScript/TypeScript code bundled)** following the `agentskills.io` standard, making it safe to share externally without exposing the internal **Cyber Core Harness (`@hkbank/cyber-core-harness`)**. It requires **zero files inside target application repositories**—all state and review reports are isolated under `<targetRepo>/.foss-remediator/`.
+This skill is distributed as a **thin, 100% pure-Markdown layer (`SKILL.md` + `references/*.md` — ZERO executable code and ZERO proprietary core intelligence bundled)** following the `agentskills.io` standard. It is safe to share externally without exposing the private **Cyber Core Harness (`@hkbank/cyber-core-harness`, `private: true`)**, where proprietary cross-repo intelligence, policy orchestration, and execution resilience run opaquely server-side. It requires **zero files inside target application repositories**—all state and review reports are isolated under `<targetRepo>/.foss-remediator/`.
 
 > **Enterprise Governance Note:** Text instructions in `SKILL.md` are probabilistic. For **hard deterministic enforcement** of guardrails `GR-001`..`GR-009` (blocking manifest edits before baseline lock, preventing tampering with sealed tests, blocking `-DskipTests` and secret reads, rejecting `< 3`-month EOL versions, and writing a tamper-evident JSONL audit log), pair this skill with the global OpenCode v2 plugin **`@hkbank/opencode-foss-guardrail`** (plus CI PR gates).
 
@@ -18,7 +18,7 @@ This skill is distributed as **100% pure Markdown (`SKILL.md` + `references/*.md
 2. **SemVer Minor-First Quick Wins -> Major + Complementary Tests -> No-Fix + Seam Tests (Never Stop Midway):** Apply minor/patch quick wins and unused removals first with best effort (even when internal Nexus quarantines older libraries), then produce full major-upgrade analysis + complementary confidence tests (`>= 80%`), then full no-fix 5-option proposals + complementary seam tests (`GR-008`). Never abort midway on a build or quarantine error.
 3. **NEVER Static-Only Verification — Mandatory Best-Effort Build With Evidence & Live Progress Logs:** Always execute real native builds and tests (`verifyBuild = true` by default) to verify every remediated application with concrete exit-code and log-file evidence (`STOP-003` flags static-only runs; unverified/failed builds are never marked `prReady`). Always emit `HUMAN_REVIEW_REPORT.md`, per-CVE `DEEP_DIVE.md`, and `EXECUTIVE_PORTFOLIO_SUMMARY.md` regardless of build outcome, explicitly documenting `buildStatus`, `buildVerified`, and log paths. Parallel runs stream real-time worker milestones and periodic `[ALIVE]` heartbeats to `stderr` and `<outDir>/portfolio-run.log`.
 4. **Minimal Impact Only (No Big-Bang Refactoring):** Never refactor naive MVC into Hexagonal/DDD inside a vulnerability patch. Keep edits strictly localized (`<= 5` non-test files, `<= 150` net lines) and reject imminent-EOL branches (`< 3` months remaining OSS support, `GR-009`).
-5. **Context-Efficient Structural Source Map & Architecture Transparency:** Index once into `.foss-remediator/repo-map.json`, query bounded dependency slices (`<= 1,500` tokens), and explain **Blast Radius**, **Code Paths**, **FMEA**, **Advisory vs. Nexus Comparison**, **Confidence Dimensions**, and **Residual Blind Spots**.
+5. **Context-Efficient Structural Source Map, Junior-Friendly Clarity & Zero-Polling Execution:** Index once into `.foss-remediator/repo-map.json`, query bounded dependency slices (`<= 1,500` tokens), write every report with a plain-English junior walkthrough + developer glossary (zero `"Principal Engineer"` wording), persist every Sonatype IQ report URL + per-app breakdown in SQLite (`foss_query app-breakdown` / `v_latest_app_vulnerability_breakdown`), export permanent per-Git-repo evidence package bundles (`evidence-bundles/<repoSlug>/`), and **never poll in a loop mid-run** — rely on push webhooks (`--notify-webhook`) and the atomic `RUN_COMPLETE.json` sentinel!
 
 ## Standard 6-Phase Remediation Workflow
 
@@ -27,17 +27,25 @@ Run via the installed private **Cyber Core Harness CLI** (`<cyber-core-harness>/
 - **v3 Org-Wide Daily Run (Zero CVE IDs in Input — Internal Sonatype IQ Discovery/Triage + Configurable Mounted SQLite WAL Ledger):**
   ```bash
   # Reads ONLY (git_repo_url, application_id), resolves internal Sonatype IQ Server URL from Agent.md,
-  # and persists SQLite DB to an externally mounted folder (--db-path or FOSS_LEDGER_DB_PATH) for sandbox durability
+  # runs the resilient 5-lane pipeline, pushes Slack/Teams/Feishu completion notifications (NO polling needed!),
+  # exports permanent per-Git-repo evidence package bundles (surviving --prune-workspaces),
+  # supports crash-safe --resume, and persists 100% structured scan data to the mounted SQLite DB!
   node <cyber-core-harness>/cli.mjs daily-run \
     --catalog org-repos.csv \
     --db-path /mnt/cyber-data/foss-ledger.sqlite \
     --data-dir /mnt/cyber-data \
-    --prune-workspaces
+    --post-scan-iq \
+    --notify-webhook "$FOSS_NOTIFY_WEBHOOK_URL" \
+    --no-heartbeat \
+    --prune-workspaces [--resume] [--app-timeout-ms 600000] [--max-app-retries 2]
 
-  # External apps / agents query latest findings, daily diffs, and trends (read-only)
+  # External apps / agents query per-app breakdowns, latest findings, per-repo evidence bundles, daily diffs, and trends (read-only)
+  node <cyber-core-harness>/cli.mjs query app-breakdown --db-path /mnt/cyber-data/foss-ledger.sqlite [--app-id <app-id>] [--format markdown]
   node <cyber-core-harness>/cli.mjs query latest-by-app --db-path /mnt/cyber-data/foss-ledger.sqlite
+  node <cyber-core-harness>/cli.mjs query repo-bundles --db-path /mnt/cyber-data/foss-ledger.sqlite
   node <cyber-core-harness>/cli.mjs query daily-diff --db-path /mnt/cyber-data/foss-ledger.sqlite
   node <cyber-core-harness>/cli.mjs query trend --db-path /mnt/cyber-data/foss-ledger.sqlite --days 30
+  node <cyber-core-harness>/cli.mjs query search-cve --cve CVE-2022-42889 --db-path /mnt/cyber-data/foss-ledger.sqlite
   ```
 
 0. **Phase 0A — Restricted Environment Pre-Flight & SDLC / Confluence Context Alignment (Run First):**
@@ -98,7 +106,7 @@ Follow this 3-step efficiency & safety principle:
      ```
    - If **no Parent BOM dependencies** exist (`PARALLEL_SINGLE_WAVE`), run all applications in full parallel immediately up to live CPU/memory headroom.
    - If **Parent BOM / shared library dependencies** exist (`ADAPTIVE_DAG_WAVES`), dispatch wave-by-wave (or use `portfolio-run`, which handles waves + live CPU/memory + AIMD concurrency automatically): **Wave 0** runs upstream Parent BOMs **and** unrelated independent apps concurrently; **Wave 1+** runs downstream consumers after Wave 0 with live outcome propagation.
-   - Scale concurrency dynamically from live CPU/memory headroom (reserving `>= 15%` RAM / min `1 GB`, sizing `256 MB` static / `768 MB` Node-Python / `1,536 MB` JVM build workers) and throttle down if free RAM drops or workers hit Nexus `429`/5xx errors.
+   - Scale concurrency eagerly from live CPU/memory headroom (reserving only **10%** CPU/RAM by default, min `512 MB`, up to `32` workers, sizing `256 MB` static / `768 MB` Node-Python / `1,536 MB` JVM build workers; configurable via `--reserve-ratio` / `FOSS_RESERVE_RATIO`) and throttle down only if free RAM drops below reserve or workers hit Nexus `429`/5xx errors, ramping back up `+1` on every healthy completion.
 3. **SOTA Speed, Caching & Token-Efficiency Optimizations:**
    - **Deterministic-First Hybrid Escalation (0 LLM Tokens for Tracks A/B/C):** Run `portfolio-run` deterministically first to resolve Track A (OpenVEX), Track B (dead removal), and clean Track C (minor/patch) at 0 LLM tokens; invoke LLM coding turns only for build failures, Track D bespoke migrations, or Track D/E test refinement.
    - **Event-Driven DAG + Async Builds + Caching:** Uses non-blocking async clones/builds (Maven `-T 1C` + file-lock sync), zero-barrier ready-queue DAG scheduling with speculative pre-cloning, single-flight coalesced FIRST EPSS batch + OSV/Nexus queries, persistent TTL disk cache (`--disk-cache-dir`), bare Git mirror pool (`--mirror-dir`), **CAS unchanged-app skipping (`--cas-cache`)**, and **Shared-CVE Migration Playbooks** (`<outDir>/playbooks/`) with `OpenRewrite`/`jscodeshift`/`LibCST` codemod hints.

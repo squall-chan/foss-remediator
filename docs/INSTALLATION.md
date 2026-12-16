@@ -8,8 +8,8 @@ Welcome! This guide walks you step-by-step from a fresh machine (or locked-down 
 
 Think of this tool like a **car** and a **GPS guidebook**:
 
-1. **The Private Core Harness (`packages/cyber-core-harness/` + OpenCode/Copilot plugins)** is the **engine**. It runs your builds, talks to your internal Sonatype IQ server, enforces safety guardrails (`GR-001`–`GR-009`), and stores daily results in a small SQLite database file. You keep this inside your company.
-2. **The Pure-Markdown Skill (`packages/foss-remediator-skill/` & `packages/skills/`)** is the **guidebook**. It contains **100% plain Markdown files (`0` JavaScript/TypeScript code)** explaining the workflow to AI coding agents. It is completely safe to share externally without leaking internal engine code.
+1. **The Proprietary Private Core Harness (`packages/cyber-core-harness/` + OpenCode/Copilot plugins)** is the **engine** (`private: true`, `UNLICENSED`). It contains the **proprietary Operational Cyber Ontology + Delta-Edge Knowledge Graph intelligence engine (`harness/core/intelligence/`)**, runs your builds, talks to your internal Sonatype IQ server, enforces safety guardrails (`GR-001`–`GR-009`), and stores daily results in a small SQLite database file. You keep this strictly proprietary inside your company.
+2. **The Thin Pure-Markdown Skill (`packages/foss-remediator-skill/` & `packages/skills/`)** is the **guidebook**. It contains **100% plain Markdown files (`0` code files and `0` proprietary graph/ontology internals — enforced automatically by `scripts/ip-boundary-check.mjs` on every `npm run build:packages`)** explaining the workflow to AI coding agents. It is completely safe to share externally without leaking any proprietary core intelligence or engine code.
 
 > **Best part:** You install this **once** on your workstation, sandbox, or CI runner. **Zero files are ever copied into your application Git repositories.**
 
@@ -71,7 +71,7 @@ node scripts/install-global.mjs --target all             # Both OpenCode v2 + VS
 npm test
 ```
 
-You should see all **114 automated tests pass** with `0` failures.
+You should see all **125 automated tests pass** with `0` failures.
 
 ### What Gets Installed (And Where)
 
@@ -142,6 +142,23 @@ node packages/cyber-core-harness/cli.mjs daily-run \
   --data-dir /mnt/shared-reports/cyber-snapshots
 ```
 
+### Co-Located Ontology Storage (Persisted Automatically Next to SQLite!)
+
+Your bank's certified ontology rules (HKMA SLAs, approved replacement libraries, corporate Parent BOMs, and Confluence drift state) are stored **right next to your SQLite database file** in `<dirname(dbPath)>/ontology/` (overridable via `--ontology-dir` or `CYBER_ONTOLOGY_DIR`):
+
+```text
+/mnt/cyber-data/                     # ONE mounted folder keeps EVERYTHING safe across sandbox restarts!
+├── foss-ledger.sqlite               # SQLite WAL database (snapshots + ontology + knowledge graph + FTS5)
+├── ontology/
+│   ├── ontology-certified.json      # Active certified rules (auto-hydrated if DB is ever rebuilt!)
+│   ├── ontology-bootstrap-draft.json # Latest draft pulled from Confluence MCP
+│   ├── ONTOLOGY_BOOTSTRAP_REVIEW.md  # 1-page review checklist with Confluence citations
+│   ├── drift-status.json            # Last Confluence page-version drift check
+│   └── history/                     # Immutable timestamped backups of prior certified versions
+├── snapshots/YYYY-MM-DD/            # Immutable daily JSON/NDJSON/Markdown snapshots
+└── latest/                          # Latest pointers for dashboards and BI
+```
+
 ---
 
 ## Step 4: Connect Your Internal Sonatype IQ Server (`Agent.md`)
@@ -161,9 +178,14 @@ Create (or edit) `Agent.md` at the root of your application repo—or once in an
 ```markdown
 # Engineering & Security Context
 
+- **Region:** HK
+- **Regulatory Packs:** GLOBAL-CORE, HK-HKMA, PCI-DSS-4
 - **Sonatype IQ Server:** https://iq.yourbank.internal:8070/nexus-iq
 - **Sonatype IQ Stage:** build
-- **Confluence SDLC:** https://confluence.yourbank.internal/display/SDLC/FOSS-Patch-Policy
+- **Confluence Ontology Spaces:** HKSEC, SDLC
+- **Confluence SDLC:** https://confluence.yourbank.internal/pages/viewpage.action?pageId=10101
+- **Confluence Approved Libraries:** https://confluence.yourbank.internal/pages/viewpage.action?pageId=10202
+- **Jira Security Project:** HKSEC
 ```
 
 > **SECURITY RULE (`GR-004`) — READ THIS CAREFULLY:**
@@ -214,17 +236,35 @@ node packages/cyber-core-harness/cli.mjs daily-run \
   --catalog org-repos.csv \
   --db-path /mnt/cyber-data/foss-ledger.sqlite \
   --data-dir /mnt/cyber-data \
+  --post-scan-iq \
+  --notify-webhook https://open.feishu.cn/open-apis/bot/v2/hook/your-bot-id \
+  --no-heartbeat \
   --prune-workspaces
 ```
 
-While it runs in parallel across your repos, you will see live progress lines and periodic `[ALIVE]` heartbeat updates showing active workers, current stage, and free memory—so you always know the process is healthy and moving forward.
+> **No Polling Needed — Push Notifications & Permanent Per-Repo Evidence Bundles:**
+> - **Automatic Push Notifications (`--notify-webhook` / `FOSS_NOTIFY_WEBHOOK_URL`):** Auto-detects **Slack**, **Microsoft Teams**, **Feishu/Lark**, or generic **JSON** webhooks and pings you automatically on `RUN_START`, `25%`/`50%`/`75%` milestones, `APP_FAILED`, and `RUN_COMPLETE`—so you never need to keep polling mid-run!
+> - **Completion Sentinel:** When the entire run finishes (including post-scans, SQLite commits, and evidence export), `/mnt/cyber-data/latest/RUN_COMPLETE.json` and `/mnt/cyber-data/latest/run-status.json` are written atomically.
+> - **Per-Git-Repo Permanent Evidence Bundles:** Even with `--prune-workspaces`, every Git repository's complete evidence package (`HUMAN_REVIEW_REPORT.md`, `REPO_REVIEW_REPORT.md`, `repo-evidence-package.json`, `manifest.sha256`, `DEEP_DIVE.md`, `build-logs/`, generated tests) is permanently exported to `/mnt/cyber-data/snapshots/<date>/evidence-bundles/<repoSlug>/` (and `/mnt/cyber-data/latest/evidence-bundles/<repoSlug>/`) and indexed in SQLite (`cli.mjs query repo-bundles --db-path /mnt/cyber-data/foss-ledger.sqlite`).
+> - **Junior-Friendly Plain-English Reports:** Every `HUMAN_REVIEW_REPORT.md` opens with a 3-step **Plain-English Action Plan** + **Quick Glossary**, and every `DEEP_DIVE.md` opens with a 5-question **Plain-English Walkthrough** (*What is wrong?*, *Does this affect our code?*, *What did the tool do?*, *Could this break our app?*, *Your exact 1-2-3 next steps*).
+> - **Crash Recovery & Flaky Corporate Network Resilience:** Transient `502`/`503`/`504`, `429 Retry-After`, and `ECONNRESET` blips automatically retry with jitter backoff; a 3-state circuit breaker auto-recovers after cooldown (`CLOSED -> OPEN -> HALF_OPEN`); hung repos are protected by `--app-timeout-ms 600000` + `--max-app-retries 2`; and re-running with **`--resume`** skips already-completed apps in SQLite WAL in `< 5 ms`!
 
-### 5.3 — View Latest Vulnerabilities by Application (Command 2)
+### 5.3 — View Per-Application Vulnerability Breakdown & Sonatype IQ Report Links (Command 2)
 
 ```bash
-node packages/cyber-core-harness/cli.mjs query latest-by-app \
+# Structured JSON breakdown per application (severity, track, status, reachability, packages, and persisted Sonatype IQ report URLs)
+node packages/cyber-core-harness/cli.mjs query app-breakdown \
+  --db-path /mnt/cyber-data/foss-ledger.sqlite
+
+# Human-readable Markdown breakdown table (optionally filtered to one app or open HIGH+ CVEs)
+node packages/cyber-core-harness/cli.mjs query app-breakdown \
+  --app-id hk-remit-java \
+  --only-open \
+  --format markdown \
   --db-path /mnt/cyber-data/foss-ledger.sqlite
 ```
+
+*(You can also run raw SQL directly against the built-in SQLite views: `SELECT application_id, iq_report_url, post_iq_report_url, open_critical, open_high, open_medium, open_low, track_minor_upgrade, track_major_upgrade, track_no_fix FROM v_latest_app_vulnerability_breakdown;` or `SELECT * FROM v_latest_app_findings WHERE application_id = 'hk-remit-java';`.)*
 
 ### 5.4 — Compare Today vs. Yesterday (Command 3)
 
@@ -236,14 +276,46 @@ node packages/cyber-core-harness/cli.mjs query daily-diff \
 This shows what is **newly disclosed** (`NEW_DISCLOSURE`), **introduced by a new commit** (`NEW_DEPENDENCY_COMMIT`), **fixed** (`RESOLVED`), **escalated** (`SEVERITY_OR_KEV_ESCALATED`), or **regressed in build** (`BUILD_REGRESSED`).
 
 Other handy queries:
+- **Raw latest app snapshots:** `node packages/cyber-core-harness/cli.mjs query latest-by-app --db-path /mnt/cyber-data/foss-ledger.sqlite`
 - **30-day trend:** `node packages/cyber-core-harness/cli.mjs query trend --days 30 --db-path /mnt/cyber-data/foss-ledger.sqlite`
 - **Find every app affected by one CVE:** `node packages/cyber-core-harness/cli.mjs query search-cve --cve CVE-2022-1471 --db-path /mnt/cyber-data/foss-ledger.sqlite`
+- **Rank Parent BOMs by CVEs cleared:** `node packages/cyber-core-harness/cli.mjs query bom-leverage --db-path /mnt/cyber-data/foss-ledger.sqlite`
+- **Find cross-skill toxic combinations (CVE + leaked secret):** `node packages/cyber-core-harness/cli.mjs query toxic-combos --db-path /mnt/cyber-data/foss-ledger.sqlite`
+- **Check HKMA (or global EU-DORA / PCI-DSS-4 / MAS-TRM) compliance posture:** `node packages/cyber-core-harness/cli.mjs query regulatory-posture --jurisdiction HK-HKMA --db-path /mnt/cyber-data/foss-ledger.sqlite`
+- **Search approved replacements & playbooks (built-in FTS5):** `node packages/cyber-core-harness/cli.mjs query search-knowledge --q "logback-classic" --db-path /mnt/cyber-data/foss-ledger.sqlite`
+- **Pick the safest Canary app before Tier-1 rollout:** `node packages/cyber-core-harness/cli.mjs query canary-plan --db-path /mnt/cyber-data/foss-ledger.sqlite`
+- **Find exposed Tier-1 HTTP endpoints for a CVE (zero repo cloning):** `node packages/cyber-core-harness/cli.mjs query endpoint-exposure --cve CVE-2022-1471 --db-path /mnt/cyber-data/foss-ledger.sqlite`
+- **Simulate a Parent BOM / library upgrade before editing code:** `node packages/cyber-core-harness/cli.mjs query simulate-upgrade --pkg hk-parent-bom --to 2.5.0 --db-path /mnt/cyber-data/foss-ledger.sqlite`
+
+### 5.4B — Auto-Bootstrap Your Bank's FOSS / Cyber / SDLC Ontology via Internal Confluence MCP (3 Minutes)
+
+Instead of writing policy JSON by hand, let the tool read **only** your whitelisted FOSS, Cyber, and SDLC Confluence pages (blocking HR, Payroll, M&A, and Customer PII pages automatically) and save the ontology right alongside your mounted SQLite DB:
+
+```bash
+# 1. Pull rules from whitelisted Confluence spaces/pages via your internal Confluence MCP server
+node packages/cyber-core-harness/cli.mjs ontology bootstrap \
+  --agent-md Agent.md \
+  --confluence-mcp-cmd "npx -y @atlassian/confluence-mcp" \
+  --db-path /mnt/cyber-data/foss-ledger.sqlite
+
+# 2. Review the 1-page citation table saved at /mnt/cyber-data/ontology/ONTOLOGY_BOOTSTRAP_REVIEW.md
+# 3. Certify it into /mnt/cyber-data/ontology/ontology-certified.json + SQLite
+node packages/cyber-core-harness/cli.mjs ontology certify \
+  --db-path /mnt/cyber-data/foss-ledger.sqlite
+
+# 4. Anytime later: check if any whitelisted Confluence policy page changed version (0 LLM tokens!)
+node packages/cyber-core-harness/cli.mjs ontology check-drift \
+  --confluence-mcp-cmd "npx -y @atlassian/confluence-mcp" \
+  --db-path /mnt/cyber-data/foss-ledger.sqlite
+```
+
+*(Inside OpenCode, you can simply run `/foss-bootstrap-ontology` to do the same flow interactively! For complete `Agent.md` templates, supported MCP tool names, Confluence table formats, air-gapped `--confluence-map` mode, scope firewall rules, and troubleshooting, see **[docs/ONTOLOGY_CONFLUENCE_BOOTSTRAP.md](ONTOLOGY_CONFLUENCE_BOOTSTRAP.md)**.)*
 
 ### 5.5 — Let Another App or AI Agent Query the Data Safely (Read-Only)
 
 Other dashboards, portals, or AI agents can read the exact same mounted SQLite database **while daily scans are running** (SQLite WAL mode allows concurrent readers with zero locking errors):
 
-- **Read-Only MCP Server (for other AI agents):** Start `packages/cyber-core-harness/mcp-server.mjs` with `FOSS_MCP_ROLE=reader` and `FOSS_LEDGER_DB_PATH=/mnt/cyber-data/foss-ledger.sqlite`. The other agent sees **only** the read-only `foss_query` tool and can never edit code or trigger builds.
+- **Read-Only MCP Server (for other AI agents):** Start `packages/cyber-core-harness/mcp-server.mjs` with `FOSS_MCP_ROLE=reader` (internal full query) or `FOSS_MCP_ROLE=thin-reader` / `CYBER_CORE_EXPOSURE=thin-skill` (external thin-skill mode — exposes `app-breakdown`, `latest-by-app`, `daily-diff`, `trend`, `search-cve`, `repo-bundles` while hiding and blocking all proprietary Graph/Ontology actions) and `FOSS_LEDGER_DB_PATH=/mnt/cyber-data/foss-ledger.sqlite`. The other agent sees **only** the read-only `foss_query` tool and can never edit code or trigger builds.
 - **Static Files (for BI / Splunk / DuckDB / web portals):** Read `/mnt/cyber-data/latest/snapshot.json`, `/mnt/cyber-data/latest/daily-diff.json`, or `/mnt/cyber-data/snapshots/YYYY-MM-DD/findings.ndjson`.
 
 ---

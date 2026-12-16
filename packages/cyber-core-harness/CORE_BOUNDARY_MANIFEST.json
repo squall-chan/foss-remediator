@@ -1,0 +1,26 @@
+{
+  "schemaVersion": "1.0.0",
+  "classification": "PROPRIETARY_CORE_ONLY",
+  "proprietaryCore": {
+    "packageName": "@hkbank/cyber-core-harness",
+    "private": true,
+    "license": "UNLICENSED",
+    "intelligenceNamespace": "harness/core/intelligence/",
+    "modules": [
+      "harness/core/intelligence/index.mjs",
+      "harness/core/intelligence/cyber-ontology.mjs",
+      "harness/core/intelligence/graph-advisor.mjs",
+      "harness/core/intelligence/ontology-bootstrap.mjs",
+      "harness/core/intelligence/data/ontology-core.json",
+      "harness/core/intelligence/data/regulatory-packs.json"
+    ]
+  },
+  "shareableThinSkills": {
+    "pureMarkdownOnly": true,
+    "proprietaryCoreLeakageChecked": true,
+    "packages": [
+      "packages/foss-remediator-skill",
+      "packages/skills/secret-hygiene-skill"
+    ]
+  }
+}

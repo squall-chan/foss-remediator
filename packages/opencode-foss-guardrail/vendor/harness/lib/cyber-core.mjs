@@ -6,14 +6,22 @@ import { detectAdapter } from './adapter-loader.mjs';
 import { parseOrgRepoCatalogFile } from './csv-intake.mjs';
 import { execFileAsync } from './exec-async.mjs';
 import { openCyberLedger, resolveLedgerPaths } from './ledger-store.mjs';
-import { defaultAppWorker } from './portfolio-orchestrator.mjs';
+import { seedSchedulerFromGraph } from '../core/intelligence/graph-advisor.mjs';
+import { createRunNotifier } from './notifier.mjs';
+import {
+  defaultAppWorker,
+  finalizeAppPostRemediationPhase,
+  runAppBuildAndPatchPhase
+} from './portfolio-orchestrator.mjs';
 import {
   AdaptiveConcurrencyController,
   buildPortfolioExecutionPlan,
   executeDagWithAdaptiveConcurrency
 } from './portfolio-scheduler.mjs';
 import { createPortfolioProgressTracker } from './progress-logger.mjs';
+import { exportRepoEvidencePackage } from './repo-evidence-packager.mjs';
 import { acquireRepoAsync, cleanupWorkspaceAsync, slugifyRepoUrl } from './repo-manager.mjs';
+import { classifyFailureKind, OriginCircuitBreaker } from './resilience.mjs';
 import { resolveSonatypeIqServerUrl } from './sdlc-context.mjs';
 import { createIqDiscoveryCoordinator } from './sonatype-iq-scanner.mjs';
 import { normalizeRelPath } from './state-machine.mjs';
@@ -155,17 +163,68 @@ async function resolveCommitShaAsync(repoDir) {
 // Built-in Cyber Task #1: `foss-remediation`
 // Zero-CVE-input build-time Sonatype IQ discovery -> 5-track best-effort remediation
 // ============================================================================
+function decorateFossAppResult(workerRes, { appEntry, iqResolved, discovery, commitSha, startedAt, discoveredRows }) {
+  const resolvedIqReportUrl =
+    discovery.reportUrl ||
+    workerRes.iqReportUrl ||
+    workerRes.iqSummary?.primaryReportUrl ||
+    workerRes.iqSummary?.reportUrls?.[0] ||
+    (discoveredRows || []).find((r) => r.sonatypeIqReport)?.sonatypeIqReport ||
+    (workerRes.cves || []).find((c) => c.sonatypeIqReport)?.sonatypeIqReport ||
+    null;
+  const resolvedPostIqReportUrl = workerRes.postRemediationScan?.reportUrl || workerRes.postIqReportUrl || null;
+
+  return {
+    ...workerRes,
+    applicationId: appEntry.applicationId,
+    appName: appEntry.appName || appEntry.applicationId,
+    gitRepoUrl: appEntry.repoUrl,
+    subpath: appEntry.subpath || null,
+    defaultBranch: appEntry.branch || 'main',
+    orgUnit: appEntry.orgUnit || null,
+    ownerTeam: appEntry.ownerTeam || null,
+    region: appEntry.region || 'HK',
+    legalEntity: appEntry.legalEntity || null,
+    jurisdictions: appEntry.jurisdictions || ['GLOBAL-CORE', 'HK-HKMA'],
+    tier: appEntry.tier ?? 2,
+    parentBoms: appEntry.parentBoms || workerRes.parentBoms || [],
+    bomGraph: workerRes.bomGraph || null,
+    iqServerUrl: iqResolved.url,
+    iqUrlSource: iqResolved.source,
+    iqSecretHygieneWarnings: iqResolved.warnings || [],
+    commitSha,
+    discoverySource: discovery.discoverySource,
+    iqReportId: discovery.reportId || null,
+    iqReportUrl: resolvedIqReportUrl,
+    postIqReportUrl: resolvedPostIqReportUrl,
+    iqPolicyAction: discovery.policyAction,
+    discoveryWarnings: discovery.warnings || [],
+    durationMs: Date.now() - startedAt,
+    findings: (workerRes.cves || []).map((c) => {
+      const matchedRow = (discoveredRows || []).find((r) => r.cveId === c.cveId);
+      return {
+        ...c,
+        findingId: c.cveId,
+        resourceKey: c.packageUrl || c.packageKey || 'unknown',
+        iqPolicyAction: matchedRow?.iqPolicyAction || null,
+        iqReportUrl: c.sonatypeIqReport || matchedRow?.sonatypeIqReport || resolvedIqReportUrl || null
+      };
+    })
+  };
+}
+
 registerCyberTask('foss-remediation', {
   name: 'FOSS Vulnerability Discovery & Minimal-Impact Remediation',
   description:
     'Reads only (git_repo_url, application_id), resolves Sonatype IQ URL from Agent.md, discovers CVEs via language-adapted build-time IQ scans, applies best-effort remediation with mandatory real build verification, and persists daily snapshots & diffs.',
   defaultSkill: 'foss-remediator',
-  async executeApp({
+  async executeAppCore({
     appEntry,
     workDir,
     branch,
     commitSha,
     iqCoordinator,
+    signal,
     options,
     progress
   }) {
@@ -194,13 +253,14 @@ registerCyberTask('foss-remediation', {
       iqEvalMap: options.iqEvalMap || {},
       iqScanExecutor: options.iqScanExecutor || null,
       iqFetchImpl: options.iqFetchImpl,
+      signal,
       offline: Boolean(options.offline)
     });
 
     const discoveredRows = discovery.discoveredRows || [];
 
-    // Execute our existing 5-track, fail-closed, mandatory-build remediation worker on the discovered CVEs!
-    const workerRes = await defaultAppWorker({
+    // Lane 3 (`CPU_BUILD_PATCH`): Stage A overlap + Stage B parallel reachability + minimal patches + single post-build
+    const coreRes = await runAppBuildAndPatchPhase({
       repoUrl: appEntry.repoUrl,
       appName: appEntry.appName || appEntry.applicationId,
       repoDir: workDir,
@@ -212,6 +272,7 @@ registerCyberTask('foss-remediation', {
       skipBuildExec: options.skipBuildExec !== false,
       iqBaseUrl: iqResolved.url,
       iqFetchImpl: options.iqFetchImpl,
+      iqUnreachableOrigins: iqCoordinator?.unreachableOrigins || null,
       confluenceMap: options.confluenceMap || {},
       advisoryMap: options.advisoryMap || {},
       allowLiveAdvisory: Boolean(!options.offline && options.allowLiveAdvisory),
@@ -222,44 +283,51 @@ registerCyberTask('foss-remediation', {
       nexusFetchImpl: options.nexusFetchImpl,
       sharedAdvisoryCache: options.sharedAdvisoryCache,
       sharedNexusCache: options.sharedNexusCache,
+      networkCircuitBreaker: options.networkCircuitBreaker || null,
       verifyBuild: options.verifyBuild !== false,
       baselineProbe: options.baselineProbe || null,
       postBuildProbe: options.postBuildProbe || null,
+      postRemediationScanFn: options.postRemediationScanFn || null,
+      postScanIq: Boolean(options.postScanIq),
+      iqCoordinator,
+      iqScanExecutor: options.iqScanExecutor || null,
       upstreamOutcomes: options.upstreamOutcomes || {},
       waveIndex: options.waveIndex || 0,
       offline: Boolean(options.offline),
       advisoryCacheDir: options.diskCacheDir || null,
       nexusCacheDir: options.diskCacheDir || null,
       playbookDir: options.playbookDir || null,
+      ledger: options.ledger || null,
+      applicationId: appEntry.applicationId,
+      tier: appEntry.tier ?? 2,
+      commitSha,
+      signal,
       progress
     });
 
-    return {
-      ...workerRes,
-      applicationId: appEntry.applicationId,
-      appName: appEntry.appName || appEntry.applicationId,
-      gitRepoUrl: appEntry.repoUrl,
-      subpath: appEntry.subpath || null,
-      defaultBranch: appEntry.branch || 'main',
-      orgUnit: appEntry.orgUnit || null,
-      ownerTeam: appEntry.ownerTeam || null,
-      iqServerUrl: iqResolved.url,
-      iqUrlSource: iqResolved.source,
-      iqSecretHygieneWarnings: iqResolved.warnings || [],
+    const decorated = decorateFossAppResult(coreRes, {
+      appEntry,
+      iqResolved,
+      discovery,
       commitSha,
-      discoverySource: discovery.discoverySource,
-      iqReportId: discovery.reportId,
-      iqReportUrl: discovery.reportUrl,
-      iqPolicyAction: discovery.policyAction,
-      discoveryWarnings: discovery.warnings || [],
-      durationMs: Date.now() - startedAt,
-      findings: (workerRes.cves || []).map((c) => ({
-        ...c,
-        findingId: c.cveId,
-        resourceKey: c.packageUrl || c.packageKey || 'unknown',
-        iqPolicyAction: discoveredRows.find((r) => r.cveId === c.cveId)?.iqPolicyAction || null
-      }))
+      startedAt,
+      discoveredRows
+    });
+    decorated._postScanContext = {
+      innerContext: coreRes._postScanContext,
+      meta: { appEntry, iqResolved, discovery, commitSha, startedAt, discoveredRows }
     };
+    return decorated;
+  },
+  async finalizeAppPostScan(postScanContext) {
+    const finalized = await finalizeAppPostRemediationPhase(postScanContext.innerContext);
+    return decorateFossAppResult(finalized, postScanContext.meta);
+  },
+  async executeApp(args) {
+    const core = await this.executeAppCore(args);
+    const ctx = core._postScanContext;
+    delete core._postScanContext;
+    return this.finalizeAppPostScan(ctx);
   }
 });
 
@@ -337,6 +405,12 @@ registerCyberTask('secret-hygiene', {
       ecosystem: 'polyglot',
       orgUnit: appEntry.orgUnit || null,
       ownerTeam: appEntry.ownerTeam || null,
+      region: appEntry.region || 'HK',
+      legalEntity: appEntry.legalEntity || null,
+      jurisdictions: appEntry.jurisdictions || ['GLOBAL-CORE', 'HK-HKMA'],
+      tier: appEntry.tier ?? 2,
+      parentBoms: appEntry.parentBoms || [],
+      bomGraph: null,
       commitSha,
       status: 'COMPLETED',
       discoverySource: 'SECRET_HYGIENE_SKILL',
@@ -380,6 +454,7 @@ export async function runDailyCyberOrgScan({
   skillDirs = [],
   dataDir = null,
   dbPath = null,
+  ontologyDir = null,
   workRoot = null,
   repoMap = {},
   iqBaseUrl = process.env.SONATYPE_IQ_URL || null,
@@ -387,7 +462,7 @@ export async function runDailyCyberOrgScan({
   iqEvalMap = {},
   iqScanExecutor = null,
   iqFetchImpl = undefined,
-  maxIqConcurrency = 4,
+  maxIqConcurrency = 6,
   advisoryMap = {},
   allowLiveAdvisory = false,
   advisoryFetchImpl = undefined,
@@ -399,6 +474,20 @@ export async function runDailyCyberOrgScan({
   verifyBuild = true,
   baselineProbe = null,
   postBuildProbe = null,
+  postRemediationScanFn = null,
+  postScanIq = false,
+  postScanConcurrency = null,
+  appTimeoutMs = 600_000,
+  maxAppRetries = 2,
+  retryBackoffMs = 2000,
+  resume = false,
+  speculativePrefetch = true,
+  evidenceDir = null,
+  notifyWebhookUrl = process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
+  notifyFormat = process.env.FOSS_NOTIFY_FORMAT || 'auto',
+  notifyEvents = null,
+  notifyFetchImpl = globalThis.fetch,
+  onNotifyEvent = null,
   applyQuickWins = true,
   skipBuildExec = true,
   useWorktree = false,
@@ -406,6 +495,7 @@ export async function runDailyCyberOrgScan({
   diskCacheDir = process.env.FOSS_DISK_CACHE_DIR || null,
   pruneWorkspaces = false,
   concurrency = 'auto',
+  reserveRatio = null,
   baseBranch = 'main',
   snapshotDate = new Date().toISOString().slice(0, 10),
   runId = null,
@@ -423,9 +513,10 @@ export async function runDailyCyberOrgScan({
   }
 
   const equippedSkills = discoverMarkdownSkills(skillDirs);
-  const ledgerPaths = resolveLedgerPaths({ dataDir, dbPath });
+  const ledgerPaths = resolveLedgerPaths({ dataDir, dbPath, ontologyDir });
   const resolvedDataDir = ledgerPaths.dataDir;
   const resolvedDbPath = ledgerPaths.dbPath;
+  const resolvedOntologyDir = ledgerPaths.ontologyDir;
   const resolvedWorkRoot = path.resolve(workRoot || path.join(resolvedDataDir, 'workspaces'));
   const resolvedPlaybookDir = path.join(resolvedDataDir, 'playbooks');
   const resolvedRunId = runId || `daily-${snapshotDate}-${Date.now().toString(36)}`;
@@ -442,7 +533,12 @@ export async function runDailyCyberOrgScan({
       branch: a.branch || baseBranch || 'main',
       subpath: a.subpath || null,
       orgUnit: a.orgUnit || a.org_unit || null,
-      ownerTeam: a.ownerTeam || a.owner_team || null
+      ownerTeam: a.ownerTeam || a.owner_team || null,
+      region: a.region || 'HK',
+      legalEntity: a.legalEntity || a.legal_entity || null,
+      jurisdictions: a.jurisdictions || null,
+      tier: a.tier ?? 2,
+      parentBoms: a.parentBoms || []
     }));
   } else if (catalogPath) {
     const parsed = parseOrgRepoCatalogFile(catalogPath);
@@ -473,61 +569,140 @@ export async function runDailyCyberOrgScan({
     appEntry: a
   }));
 
-  const executionPlan = buildPortfolioExecutionPlan(planEntries, {
-    repoMap: {},
-    maxConcurrency: concurrency,
-    verifyBuild,
-    systemProbe
-  });
-  const entryById = new Map(planEntries.map((e) => [e.repoUrl, e]));
-  const hasAnyJvm = executionPlan.waves.some((w) =>
-    w.repos.some((r) => r.ecosystem === 'java-maven' || r.ecosystem === 'java-gradle')
-  );
-
-  const runLogDir = path.join(resolvedDataDir, 'runs', resolvedRunId);
-  const progress = createPortfolioProgressTracker({
-    runId: resolvedRunId,
-    totalApps: catalogApps.length,
-    outDir: runLogDir,
-    enabled: Boolean(showProgress),
-    stream: progressStream,
-    heartbeatIntervalMs,
-    onProgress
-  });
-
-  const controller = new AdaptiveConcurrencyController({
-    maxConcurrency: concurrency,
-    verifyBuild,
-    hasJvmRepos: hasAnyJvm,
-    systemProbe,
-    onEvent: (ev) => progress.concurrencyAdjusted(ev)
-  });
-
-  progress.start({
-    totalCves: 0,
-    baseBranch,
-    verifyBuild,
-    schedulingStrategy: executionPlan.strategy,
-    totalWaves: executionPlan.totalWaves,
-    dependencyEdges: executionPlan.totalDependencyEdges,
-    headroom: executionPlan.headroom,
-    maxConcurrency: controller.maxConcurrency
-  });
-
-  const iqCoordinator = createIqDiscoveryCoordinator({ maxIqConcurrency });
+  const ledger = openCyberLedger(resolvedDataDir, { dbPath: resolvedDbPath, ontologyDir: resolvedOntologyDir });
+  let executionPlan;
+  let graphSeed;
+  let entryById;
+  let hasAnyJvm;
+  let progress;
+  let controller;
+  let iqCoordinator;
   const sharedAdvisoryCache = new Map();
   const sharedNexusCache = new Map();
-  const ledger = openCyberLedger(resolvedDataDir, { dbPath: resolvedDbPath });
+  const networkCircuitBreaker = new OriginCircuitBreaker({
+    transientFailureThreshold: 3,
+    hardFailureThreshold: 1,
+    baseCooldownMs: 30_000,
+    maxCooldownMs: 120_000
+  });
+  let resumedSkippedAppIds = [];
 
-  let dagExec;
   try {
-    dagExec = await executeDagWithAdaptiveConcurrency({
+    // Crash-Safe `--resume` via SQLite WAL: skip apps already persisted cleanly for (snapshotDate, taskType) in <5ms!
+    let activePlanEntries = planEntries;
+    if (resume) {
+      const alreadyDone = ledger.getCompletedAppIdsForDate({ snapshotDate, taskType: driver.id });
+      if (alreadyDone.size > 0) {
+        resumedSkippedAppIds = planEntries
+          .filter((e) => alreadyDone.has(e.appEntry.applicationId))
+          .map((e) => e.appEntry.applicationId);
+        activePlanEntries = planEntries.filter((e) => !alreadyDone.has(e.appEntry.applicationId));
+      }
+    }
+
+    // Closed-Loop Graph Opportunity #4: seed DAG & Tier-1/Toxic-Combo priority from persisted SQLite graph BEFORE cloning!
+    graphSeed = seedSchedulerFromGraph(ledger, activePlanEntries, { snapshotDate });
+    executionPlan = buildPortfolioExecutionPlan(activePlanEntries, {
+      repoMap: {},
+      maxConcurrency: concurrency,
+      verifyBuild,
+      reserveRatio,
+      systemProbe,
+      graphSeed
+    });
+    entryById = new Map(activePlanEntries.map((e) => [e.repoUrl, e]));
+    hasAnyJvm = executionPlan.waves.some((w) =>
+      w.repos.some((r) => r.ecosystem === 'java-maven' || r.ecosystem === 'java-gradle')
+    );
+
+    const runLogDir = path.join(resolvedDataDir, 'runs', resolvedRunId);
+    const evidenceBundlesRoot = path.resolve(
+      evidenceDir || path.join(resolvedDataDir, 'snapshots', snapshotDate, 'evidence-bundles')
+    );
+    const latestEvidenceBundlesRoot = path.join(resolvedDataDir, 'latest', 'evidence-bundles');
+
+    progress = createPortfolioProgressTracker({
+      runId: resolvedRunId,
+      totalApps: activePlanEntries.length,
+      outDir: runLogDir,
+      enabled: Boolean(showProgress),
+      stream: progressStream,
+      heartbeatIntervalMs,
+      onProgress
+    });
+
+    // Zero-Polling Push Notifier & Atomic Completion Sentinel (`run-status.json`, `events.ndjson`, `RUN_COMPLETE.json`)
+    const notifier = createRunNotifier({
+      runId: resolvedRunId,
+      taskType: driver.id,
+      totalApps: activePlanEntries.length,
+      outDir: runLogDir,
+      latestDir: path.join(resolvedDataDir, 'latest'),
+      webhookUrl: notifyWebhookUrl,
+      notifyFormat,
+      notifyEvents,
+      fetchImpl: notifyFetchImpl,
+      onEvent: onNotifyEvent
+    });
+    const exportedRepoBundles = new Map();
+
+    controller = new AdaptiveConcurrencyController({
+      maxConcurrency: concurrency,
+      verifyBuild,
+      hasJvmRepos: hasAnyJvm,
+      reserveRatio,
+      systemProbe,
+      onEvent: (ev) => progress.concurrencyAdjusted(ev)
+    });
+
+    progress.start({
+      totalCves: 0,
+      baseBranch,
+      verifyBuild,
+      schedulingStrategy: executionPlan.strategy,
+      totalWaves: executionPlan.totalWaves,
+      dependencyEdges: executionPlan.totalDependencyEdges,
+      headroom: executionPlan.headroom,
+      maxConcurrency: controller.maxConcurrency
+    });
+    notifier.notifyStart({ maxConcurrency: controller.maxConcurrency, schedulingStrategy: executionPlan.strategy });
+
+    iqCoordinator = createIqDiscoveryCoordinator({ maxIqConcurrency });
+    const supportsDecoupledPostScan =
+      typeof driver.executeAppCore === 'function' && typeof driver.finalizeAppPostScan === 'function';
+
+    const acquireAppForDaily = async (appEntry, signal = null) => {
+      const perAppRepoMap = {
+        ...repoMap,
+        ...(repoMap[appEntry.applicationId] ? { [appEntry.repoUrl]: repoMap[appEntry.applicationId] } : {})
+      };
+      const acquired = await acquireRepoAsync(appEntry.repoUrl, {
+        workRoot: path.join(resolvedWorkRoot, slugifyRepoUrl(appEntry.applicationId)),
+        repoMap: perAppRepoMap,
+        runId: resolvedRunId,
+        baseBranch: appEntry.branch || baseBranch || 'main',
+        useWorktree,
+        mirrorDir,
+        signal
+      });
+      const commitSha = await resolveCommitShaAsync(acquired.repoDir);
+      return { ...acquired, commitSha };
+    };
+
+    const dagExec = await executeDagWithAdaptiveConcurrency({
       executionPlan,
       itemsByRepoUrl: entryById,
       controller,
       verifyBuild,
       progress,
-      workerFn: async ({ job, planNode, waveIndex, upstreamOutcomes }) => {
+      appTimeoutMs,
+      maxAppRetries,
+      retryBackoffMs,
+      postScanConcurrency,
+      speculativeAcquireFn: speculativePrefetch
+        ? ({ job }) => acquireAppForDaily(job.appEntry)
+        : null,
+      workerFn: async ({ job, planNode, waveIndex, upstreamOutcomes, preAcquired, signal }) => {
         const appEntry = job.appEntry;
         const jobStart = Date.now();
         progress.appStart({
@@ -541,29 +716,18 @@ export async function runDailyCyberOrgScan({
         let acquired = null;
         let res;
         try {
-          const perAppRepoMap = {
-            ...repoMap,
-            ...(repoMap[appEntry.applicationId] ? { [appEntry.repoUrl]: repoMap[appEntry.applicationId] } : {})
-          };
-          acquired = await acquireRepoAsync(appEntry.repoUrl, {
-            workRoot: path.join(resolvedWorkRoot, slugifyRepoUrl(appEntry.applicationId)),
-            repoMap: perAppRepoMap,
-            runId: resolvedRunId,
-            baseBranch: appEntry.branch || baseBranch || 'main',
-            useWorktree,
-            mirrorDir
-          });
-
+          acquired = preAcquired || (await acquireAppForDaily(appEntry, signal));
           const targetDir = appEntry.subpath ? path.join(acquired.repoDir, appEntry.subpath) : acquired.repoDir;
-          const commitSha = await resolveCommitShaAsync(acquired.repoDir);
+          const commitSha = acquired.commitSha || (await resolveCommitShaAsync(acquired.repoDir));
 
-          res = await driver.executeApp({
+          const execPayload = {
             appEntry,
             repoDir: acquired.repoDir,
             workDir: targetDir,
             branch: acquired.branch,
             commitSha,
             iqCoordinator,
+            signal,
             progress,
             options: {
               iqBaseUrl,
@@ -581,9 +745,12 @@ export async function runDailyCyberOrgScan({
               confluenceMap,
               sharedAdvisoryCache,
               sharedNexusCache,
+              networkCircuitBreaker,
               verifyBuild,
               baselineProbe,
               postBuildProbe,
+              postRemediationScanFn,
+              postScanIq,
               applyQuickWins,
               skipBuildExec,
               upstreamOutcomes,
@@ -591,10 +758,19 @@ export async function runDailyCyberOrgScan({
               snapshotDate,
               offline,
               diskCacheDir,
-              playbookDir: resolvedPlaybookDir
+              playbookDir: resolvedPlaybookDir,
+              ledger
             }
-          });
+          };
+
+          res = supportsDecoupledPostScan
+            ? await driver.executeAppCore(execPayload)
+            : await driver.executeApp(execPayload);
+          if (pruneWorkspaces && acquired?.repoDir) {
+            res._cleanupPayload = { repoDir: acquired.repoDir, mirrorPath: acquired.mirrorPath || null };
+          }
         } catch (err) {
+          const cls = classifyFailureKind({ status: 'FAILED', error: err.message, timedOut: Boolean(err?.timedOut) });
           res = {
             applicationId: appEntry.applicationId,
             appName: appEntry.appName || appEntry.applicationId,
@@ -602,42 +778,86 @@ export async function runDailyCyberOrgScan({
             subpath: appEntry.subpath || null,
             orgUnit: appEntry.orgUnit || null,
             ownerTeam: appEntry.ownerTeam || null,
-            status: 'FAILED',
-            buildStatus: 'BUILD_FAILED',
+            status: cls.category === 'INFRA_PRESSURE' ? 'INFRA_ERROR_RETRYABLE' : 'FAILED',
+            buildStatus: cls.category === 'INFRA_PRESSURE' ? 'INFRA_ERROR_RETRYABLE' : 'BUILD_FAILED',
             buildVerified: false,
+            failureCategory: cls.category,
             error: err.message,
             durationMs: Date.now() - jobStart,
             findings: [],
-            cves: []
+            cves: [],
+            ...(pruneWorkspaces && acquired?.repoDir
+              ? { _cleanupPayload: { repoDir: acquired.repoDir, mirrorPath: acquired.mirrorPath || null } }
+              : {})
           };
-        } finally {
-          if (pruneWorkspaces && acquired?.repoDir) {
-            await cleanupWorkspaceAsync(acquired.repoDir, { mirrorPath: acquired.mirrorPath || null });
-          }
+        }
+        return res;
+      },
+      postScanFn: supportsDecoupledPostScan
+        ? async ({ postScanContext }) => driver.finalizeAppPostScan(postScanContext)
+        : null,
+      persistFn: async ({ job, result }) => {
+        const cleanupInfo = result._cleanupPayload || null;
+        delete result._postScanContext;
+        delete result._cleanupPayload;
+        const appEntry = job.appEntry;
+
+        // Export permanent per-Git-repo evidence package bundle BEFORE workspace pruning runs!
+        const sourceWorkDir = result.repoDir || cleanupInfo?.repoDir || null;
+        const bundleEntry = await exportRepoEvidencePackage({
+          gitRepoUrl: appEntry.repoUrl,
+          applicationId: appEntry.applicationId,
+          appName: appEntry.appName || appEntry.applicationId,
+          subpath: appEntry.subpath || null,
+          workDir: sourceWorkDir,
+          repoDir: cleanupInfo?.repoDir || sourceWorkDir,
+          appResult: result,
+          evidenceRootDir: evidenceBundlesRoot,
+          latestEvidenceRootDir: latestEvidenceBundlesRoot,
+          snapshotDate,
+          runId: resolvedRunId,
+          taskType: driver.id
+        });
+        if (bundleEntry) {
+          exportedRepoBundles.set(bundleEntry.repoSlug, bundleEntry);
+          ledger.upsertRepoEvidenceBundle({
+            snapshotDate,
+            taskType: driver.id,
+            bundle: bundleEntry
+          });
         }
 
-        // Stream directly into SQLite WAL ledger (idempotent UPSERT!)
+        // Stream directly into SQLite WAL ledger (idempotent UPSERT with full structured report data!)
         ledger.upsertAppResult({
           runId: resolvedRunId,
           snapshotDate,
           taskType: driver.id,
-          app: res
+          app: result
         });
-
-        const findings = res.findings || res.cves || [];
+        const findings = result.findings || result.cves || [];
         progress.appDone({
           appName: appEntry.applicationId,
-          status: res.status || 'COMPLETED',
+          status: result.status || 'COMPLETED',
           clearedCount: findings.filter((f) => f.cleared).length,
           totalCves: findings.length,
-          buildStatus: res.buildStatus,
-          buildVerified: Boolean(res.buildVerified),
-          durationMs: res.durationMs ?? Date.now() - jobStart,
-          error: res.error || null
+          buildStatus: result.buildStatus,
+          buildVerified: Boolean(result.buildVerified),
+          durationMs: result.durationMs ?? 0,
+          error: result.error || null
         });
-
-        return res;
-      }
+        notifier.notifyAppResult({
+          appName: appEntry.applicationId,
+          status: result.status || 'COMPLETED',
+          buildStatus: result.buildStatus,
+          buildVerified: Boolean(result.buildVerified),
+          clearedCount: findings.filter((f) => f.cleared).length,
+          totalCves: findings.length,
+          error: result.error || null
+        });
+      },
+      cleanupFn: pruneWorkspaces
+        ? async ({ repoDir, mirrorPath }) => cleanupWorkspaceAsync(repoDir, { mirrorPath: mirrorPath || null })
+        : null
     });
 
     const finalized = ledger.finalizeDailySnapshot({
@@ -654,6 +874,22 @@ export async function runDailyCyberOrgScan({
       executiveSummaryPath: finalized.paths.dailyDiffMdPath
     });
 
+    const perRepoEvidenceBundles = Array.from(exportedRepoBundles.values());
+    const fullPaths = {
+      ...finalized.paths,
+      evidenceBundlesDir: evidenceBundlesRoot,
+      latestEvidenceBundlesDir: latestEvidenceBundlesRoot,
+      runStatusPath: notifier.paths.statusJsonPath,
+      eventsNdjsonPath: notifier.paths.eventsNdjsonPath,
+      completionSentinelPath: notifier.paths.completionSentinelPath
+    };
+    await notifier.notifyComplete({
+      status: 'COMPLETED',
+      summary: finalized.snapshotDoc.summary,
+      paths: fullPaths,
+      perRepoEvidenceBundles
+    });
+
     return {
       runId: resolvedRunId,
       snapshotDate,
@@ -665,11 +901,28 @@ export async function runDailyCyberOrgScan({
         pureMarkdown: s.pureMarkdown
       })),
       warnings,
+      resumedSkippedCount: resumedSkippedAppIds.length,
+      resumedSkippedAppIds,
+      perRepoEvidenceBundles,
+      notifierStats: notifier.getStats(),
+      pipelineTelemetry: {
+        schedulingMode: dagExec.schedulingMode,
+        pipelineMode: dagExec.pipelineMode,
+        barrierStallsAvoided: dagExec.barrierStallsAvoided || 0,
+        speculativePrefetchedCount: dagExec.speculativePrefetchedCount || 0,
+        postScanOverlaps: dagExec.postScanOverlaps || 0,
+        peakPostScans: dagExec.peakPostScans || 0,
+        deferredRetriesAttempted: dagExec.deferredRetriesAttempted || 0,
+        deferredRetriesRecovered: dagExec.deferredRetriesRecovered || 0,
+        appTimeouts: dagExec.appTimeouts || 0,
+        cleanupPoolStats: dagExec.cleanupPoolStats || null,
+        concurrencyControl: controller.getSummary()
+      },
       iqConcurrencyStats: iqCoordinator.getStats(),
       runLogPath: progress.logPath,
       summary: finalized.snapshotDoc.summary,
       diffSummary: finalized.diffReport.summary,
-      paths: finalized.paths,
+      paths: fullPaths,
       apps: dagExec.results
     };
   } finally {

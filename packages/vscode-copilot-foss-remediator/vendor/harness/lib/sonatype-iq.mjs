@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { adaptCircuitBreaker, classifyHttpFailure, fetchWithResilience } from './resilience.mjs';
 
 function slugifyRef(ref) {
   return String(ref || 'iq-report')
@@ -197,6 +198,11 @@ export async function fetchSonatypeIqReport(
     baseDir = process.cwd(),
     fetchImpl = globalThis.fetch,
     timeoutMs = Number(process.env.SONATYPE_IQ_TIMEOUT_MS || 10000),
+    maxAttempts = 3,
+    baseDelayMs = 250,
+    maxDelayMs = 2500,
+    retryOnTimeout = false,
+    signal = null,
     offline = false,
     unreachableOrigins = null,
     env = process.env,
@@ -280,7 +286,8 @@ export async function fetchSonatypeIqReport(
   } catch {
     originKey = null;
   }
-  if (originKey && unreachableOrigins?.has(originKey)) {
+  const breaker = adaptCircuitBreaker(unreachableOrigins);
+  if (originKey && breaker && !breaker.canAttempt(originKey, { reserveProbe: false }).allowed) {
     const res = {
       loaded: false,
       source: 'circuit-breaker-unreachable',
@@ -288,7 +295,7 @@ export async function fetchSonatypeIqReport(
       appPublicId: parsed.appPublicId,
       reportId: parsed.reportId,
       data: null,
-      warning: `Sonatype IQ host (${originKey}) already marked unreachable in this sandbox (circuit breaker open — skipped in 0ms); using fallback intel.`
+      warning: `Sonatype IQ host (${originKey}) circuit breaker open — skipped in 0ms; will auto-probe after cooldown; using fallback intel.`
     };
     if (cache) cache.set(parsed.originalRef, res);
     return res;
@@ -311,17 +318,26 @@ export async function fetchSonatypeIqReport(
   let mergedRaw = null;
   let mergedPolicy = null;
   let trippedNetworkError = false;
+  let circuitOpenTripped = false;
 
   for (const url of parsed.candidateUrls) {
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      let resp;
-      try {
-        resp = await fetchImpl(url, { method: 'GET', headers, signal: controller.signal });
-      } finally {
-        clearTimeout(timer);
-      }
+      const resp = await fetchWithResilience(
+        url,
+        { method: 'GET', headers },
+        {
+          fetchImpl,
+          timeoutMs,
+          totalBudgetMs: timeoutMs,
+          maxAttempts,
+          baseDelayMs,
+          maxDelayMs,
+          retryOnTimeout,
+          tripBreakerOnTimeout: Boolean(breaker?.isLegacySet),
+          circuitBreaker: breaker,
+          signal
+        }
+      );
 
       if (resp.status === 401 || resp.status === 403) {
         errors.push(`${url}: HTTP ${resp.status} (set SONATYPE_IQ_USER + SONATYPE_IQ_PASSWORD or SONATYPE_IQ_TOKEN)`);
@@ -345,13 +361,16 @@ export async function fetchSonatypeIqReport(
       }
       if (mergedRaw && (mergedPolicy || parsed.candidateUrls.length === 1)) break;
     } catch (err) {
+      if (err?.circuitOpen || err?.code === 'CIRCUIT_OPEN') {
+        circuitOpenTripped = true;
+        errors.push(`${url}: ${err.message}`);
+        break;
+      }
       errors.push(`${url}: ${err.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : err.message}`);
-      if (isNetworkOrSandboxError(err)) {
+      const cls = classifyHttpFailure({ error: err });
+      if (cls.hardUnreachable || cls.isTimeout || isNetworkOrSandboxError(err)) {
         trippedNetworkError = true;
-        if (originKey && unreachableOrigins) {
-          unreachableOrigins.add(originKey);
-        }
-        // Fail fast: do not burn 3x timeouts on the same unreachable sandbox origin!
+        // Fail fast across candidate URLs so a single hanging/unreachable IQ origin does not burn 3x timeouts!
         break;
       }
     }
@@ -374,7 +393,7 @@ export async function fetchSonatypeIqReport(
 
   const res = {
     loaded: false,
-    source: trippedNetworkError ? 'sandbox-unreachable' : 'http-error',
+    source: circuitOpenTripped ? 'circuit-breaker-unreachable' : trippedNetworkError ? 'sandbox-unreachable' : 'http-error',
     reportUrl: parsed.originalRef,
     appPublicId: parsed.appPublicId,
     reportId: parsed.reportId,
@@ -668,6 +687,14 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
     };
   });
 
+  const allReportUrls = Array.from(
+    new Set(
+      (rows || [])
+        .map((r) => r.sonatypeIqReport || r.iqReportUrl || null)
+        .filter(Boolean)
+    )
+  );
+
   return {
     rows: enrichedRows,
     iqSummary: {
@@ -676,6 +703,8 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
       reportsUnreachable,
       cvesEnriched,
       fallbackActive: reportsUnreachable > 0,
+      reportUrls: allReportUrls,
+      primaryReportUrl: allReportUrls[0] || null,
       warnings
     }
   };

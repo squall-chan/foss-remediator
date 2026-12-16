@@ -1,6 +1,7 @@
 {
   "name": "@hkbank/opencode-foss-guardrail",
   "version": "1.0.0",
+  "private": true,
   "description": "Global OpenCode v2 deterministic guardrail plugin (GR-001..GR-009), JSONL audit logger, and 8 pinned polyglot FOSS remediation tools (foss_*). Zero files required inside target application repositories.",
   "type": "module",
   "main": "./plugins/foss-guardrail.ts",

@@ -1,0 +1,414 @@
+{
+  "ontologyVersion": "1.0.0",
+  "scopeDomains": ["FOSS", "CYBER", "SDLC"],
+  "excludedDomains": [
+    "HR",
+    "PAYROLL",
+    "CUSTOMER_PII",
+    "MERGERS_AND_ACQUISITIONS",
+    "BOARD_MINUTES",
+    "TRADING_ALPHA",
+    "CREDIT_UNDERWRITING"
+  ],
+  "classes": [
+    {
+      "classId": "OrgUnit",
+      "parentClass": null,
+      "domain": "ORG",
+      "description": "Organizational ownership and sovereign jurisdiction boundary.",
+      "allowedActions": [],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "Region",
+      "parentClass": "OrgUnit",
+      "domain": "ORG",
+      "description": "Sovereign geographic hub (e.g., HK, APAC, EMEA, AMER).",
+      "allowedActions": [],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "OwnerTeam",
+      "parentClass": "OrgUnit",
+      "domain": "ORG",
+      "description": "Engineering squad or platform team accountable for remediation.",
+      "allowedActions": ["ASSIGN_REMEDIATION", "REVIEW_PR"],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "Asset",
+      "parentClass": null,
+      "domain": "ASSET",
+      "description": "Software application, repository, module, or runtime surface.",
+      "allowedActions": ["SCAN_DAILY", "VERIFY_BUILD"],
+      "forbiddenActions": ["STATIC_ONLY_VERIFY"],
+      "requiredGuardrails": ["STOP-003"]
+    },
+    {
+      "classId": "Application",
+      "parentClass": "Asset",
+      "domain": "ASSET",
+      "description": "Tracked enterprise application anchored on immutable application_id.",
+      "allowedActions": ["SCAN_DAILY", "VERIFY_BUILD", "CREATE_DRAFT_PR"],
+      "forbiddenActions": ["AUTO_MERGE_PR", "STATIC_ONLY_VERIFY"],
+      "requiredGuardrails": ["GR-001", "GR-002", "GR-003", "GR-005", "STOP-003"]
+    },
+    {
+      "classId": "CriticalOperationAsset",
+      "parentClass": "Application",
+      "domain": "ASSET",
+      "description": "Tier-1 critical banking operation (HKMA OR-2 / PRA SS1/21 / DORA: FPS, RTGS, CHATS, Core Banking, Digital Channels).",
+      "allowedActions": ["SCAN_DAILY", "VERIFY_BUILD", "CREATE_DRAFT_PR", "ESCALATE_P0"],
+      "forbiddenActions": ["AUTO_MERGE_PR", "STATIC_ONLY_VERIFY", "SKIP_CONFIDENCE_TESTS"],
+      "requiredGuardrails": ["GR-001", "GR-002", "GR-003", "GR-005", "GR-007", "GR-009", "STOP-003"]
+    },
+    {
+      "classId": "Component",
+      "parentClass": null,
+      "domain": "COMPONENT",
+      "description": "FOSS or internal software dependency identified by canonical Package URL (purl).",
+      "allowedActions": ["UPGRADE_MINOR", "UPGRADE_MAJOR_WITH_TESTS"],
+      "forbiddenActions": ["UPGRADE_IMMINENT_EOL"],
+      "requiredGuardrails": ["GR-009"]
+    },
+    {
+      "classId": "DirectDependency",
+      "parentClass": "Component",
+      "domain": "COMPONENT",
+      "description": "Directly declared FOSS dependency in an application manifest.",
+      "allowedActions": ["UPGRADE_MINOR", "UPGRADE_MAJOR_WITH_TESTS", "REMOVE_IF_DEAD", "EMIT_OPENVEX_IF_PROVEN"],
+      "forbiddenActions": ["UPGRADE_IMMINENT_EOL"],
+      "requiredGuardrails": ["GR-001", "GR-002", "GR-005", "GR-009"]
+    },
+    {
+      "classId": "TransitiveDependency",
+      "parentClass": "Component",
+      "domain": "COMPONENT",
+      "description": "Indirectly pulled dependency managed via a parent or direct library.",
+      "allowedActions": ["SUBSUME_VIA_PARENT", "APPLY_COHESIVE_FAMILY_OVERRIDE", "UPGRADE_DIRECT_OWNER"],
+      "forbiddenActions": ["BREAK_FRAMEWORK_COMPAT_BOUNDARY"],
+      "requiredGuardrails": ["GR-005", "GR-009"]
+    },
+    {
+      "classId": "ManagedParentBOM",
+      "parentClass": "Component",
+      "domain": "COMPONENT",
+      "description": "Maven <parent> POM or <scope>import</scope> BOM governing child versions.",
+      "allowedActions": ["UPGRADE_PARENT_MINOR", "PLAN_PARENT_MAJOR", "APPLY_COHESIVE_CHILD_OVERRIDE"],
+      "forbiddenActions": ["REMOVE_DEPENDENCY", "SUPPRESS_OPENVEX"],
+      "requiredGuardrails": ["GR-007", "GR-009"]
+    },
+    {
+      "classId": "OSSParentBOM",
+      "parentClass": "ManagedParentBOM",
+      "domain": "COMPONENT",
+      "description": "External OSS parent POM or BOM (e.g., spring-boot-starter-parent).",
+      "allowedActions": ["UPGRADE_PARENT_MINOR", "PLAN_PARENT_MAJOR", "SUBSUME_CHILD_CVES"],
+      "forbiddenActions": ["REMOVE_DEPENDENCY", "SUPPRESS_OPENVEX"],
+      "requiredGuardrails": ["GR-007", "GR-009"]
+    },
+    {
+      "classId": "CorpParentBOM",
+      "parentClass": "ManagedParentBOM",
+      "domain": "COMPONENT",
+      "description": "Internal corporate/bank parent POM carrying Nexus mirrors, audit plugins, and compliance defaults.",
+      "allowedActions": ["ESCALATE_PLATFORM_TICKET", "APPLY_COHESIVE_CHILD_OVERRIDE"],
+      "forbiddenActions": ["DETACH_PARENT", "REMOVE_DEPENDENCY", "SUPPRESS_OPENVEX"],
+      "requiredGuardrails": ["GR-008", "GR-009"]
+    },
+    {
+      "classId": "Finding",
+      "parentClass": null,
+      "domain": "FINDING",
+      "description": "Security or compliance issue detected by any equipped Cyber Core skill.",
+      "allowedActions": ["TRIAGE", "REMEDIATE", "ESCALATE"],
+      "forbiddenActions": ["SILENT_SUPPRESS"],
+      "requiredGuardrails": ["STOP-003"]
+    },
+    {
+      "classId": "VulnerabilityFinding",
+      "parentClass": "Finding",
+      "domain": "FINDING",
+      "description": "FOSS CVE / advisory finding discovered via internal Sonatype IQ or SCA fallback.",
+      "allowedActions": ["TRACK_A_OPENVEX", "TRACK_B_REMOVE", "TRACK_C_MINOR", "TRACK_D_MAJOR", "TRACK_E_PROPOSAL"],
+      "forbiddenActions": ["SILENT_SUPPRESS", "STATIC_ONLY_VERIFY"],
+      "requiredGuardrails": ["GR-001", "GR-002", "GR-005", "GR-007", "GR-008", "GR-009", "STOP-003"]
+    },
+    {
+      "classId": "SecretFinding",
+      "parentClass": "Finding",
+      "domain": "FINDING",
+      "description": "Hardcoded credential, API token, or private key detected by secret-hygiene skill.",
+      "allowedActions": ["ROTATE_CREDENTIAL_TICKET", "REPLACE_WITH_VAULT_REF"],
+      "forbiddenActions": ["TRACK_A_OPENVEX", "SILENT_SUPPRESS"],
+      "requiredGuardrails": ["GR-004"]
+    },
+    {
+      "classId": "SastFinding",
+      "parentClass": "Finding",
+      "domain": "FINDING",
+      "description": "Static code security finding from SAST skills (SonarQube, Semgrep, Checkmarx).",
+      "allowedActions": ["PATCH_MINIMAL", "ESCALATE"],
+      "forbiddenActions": ["SILENT_SUPPRESS"],
+      "requiredGuardrails": ["GR-005", "STOP-003"]
+    },
+    {
+      "classId": "Weakness",
+      "parentClass": null,
+      "domain": "WEAKNESS",
+      "description": "CWE software weakness category enabling semantic inheritance of safety rules.",
+      "allowedActions": [],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "HighRiskRuntimeWeakness",
+      "parentClass": "Weakness",
+      "domain": "WEAKNESS",
+      "description": "Weakness class that may trigger via reflection, SPI, or framework auto-config; requires runtime zero-load proof before OpenVEX.",
+      "allowedActions": ["REQUIRE_RUNTIME_TRACE_BEFORE_OPENVEX"],
+      "forbiddenActions": ["STATIC_ONLY_OPENVEX"],
+      "requiredGuardrails": ["GR-007"]
+    },
+    {
+      "classId": "DeserializationWeakness",
+      "parentClass": "HighRiskRuntimeWeakness",
+      "domain": "WEAKNESS",
+      "description": "Unsafe deserialization / gadget chains (e.g., CWE-502, CWE-915).",
+      "allowedActions": ["REQUIRE_RUNTIME_TRACE_BEFORE_OPENVEX", "ENFORCE_SAFE_CONSTRUCTOR"],
+      "forbiddenActions": ["STATIC_ONLY_OPENVEX"],
+      "requiredGuardrails": ["GR-007"]
+    },
+    {
+      "classId": "InjectionWeakness",
+      "parentClass": "HighRiskRuntimeWeakness",
+      "domain": "WEAKNESS",
+      "description": "Expression language, template, SQL, or code injection (e.g., CWE-94, CWE-917, CWE-89, CWE-78).",
+      "allowedActions": ["REQUIRE_RUNTIME_TRACE_BEFORE_OPENVEX"],
+      "forbiddenActions": ["STATIC_ONLY_OPENVEX"],
+      "requiredGuardrails": ["GR-007"]
+    },
+    {
+      "classId": "HardcodedCredentialWeakness",
+      "parentClass": "Weakness",
+      "domain": "WEAKNESS",
+      "description": "Hardcoded passwords, cloud access keys, or private keys (e.g., CWE-798, CWE-321).",
+      "allowedActions": ["ROTATE_CREDENTIAL_TICKET", "REPLACE_WITH_VAULT_REF"],
+      "forbiddenActions": ["TRACK_A_OPENVEX"],
+      "requiredGuardrails": ["GR-004"]
+    },
+    {
+      "classId": "Countermeasure",
+      "parentClass": null,
+      "domain": "ACTION",
+      "description": "MITRE D3FEND defensive technique, remediation track, approved alternative library, or verified playbook.",
+      "allowedActions": [],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "ApprovedReplacementLibrary",
+      "parentClass": "Countermeasure",
+      "domain": "ACTION",
+      "description": "Bank-certified replacement library bootstrapped from SDLC Confluence standards for Track E no-fix proposals.",
+      "allowedActions": ["RECOMMEND_IN_TRACK_E"],
+      "forbiddenActions": [],
+      "requiredGuardrails": ["GR-008"]
+    },
+    {
+      "classId": "VerifiedPlaybook",
+      "parentClass": "Countermeasure",
+      "domain": "ACTION",
+      "description": "Human-verified migration recipe learned from a green merged PR ('Learn' pillar).",
+      "allowedActions": ["SUGGEST_MIGRATION_RECIPE"],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "Evidence",
+      "parentClass": null,
+      "domain": "EVIDENCE",
+      "description": "Verifiable audit artifact proving build execution, sealed tests, reachability, or risk acceptance.",
+      "allowedActions": [],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "BuildLogEvidence",
+      "parentClass": "Evidence",
+      "domain": "EVIDENCE",
+      "description": "Real native build & test execution transcript with exit code and duration (STOP-003).",
+      "allowedActions": [],
+      "forbiddenActions": ["FORGE_STATIC_BUILD_PASS"],
+      "requiredGuardrails": ["GR-003", "STOP-003"]
+    },
+    {
+      "classId": "SealedTestEvidence",
+      "parentClass": "Evidence",
+      "domain": "EVIDENCE",
+      "description": "SHA-256 sealed characterization/confidence baseline test suite (GR-002).",
+      "allowedActions": [],
+      "forbiddenActions": ["MODIFY_SEALED_TESTS"],
+      "requiredGuardrails": ["GR-001", "GR-002"]
+    },
+    {
+      "classId": "OpenVexAttestation",
+      "parentClass": "Evidence",
+      "domain": "EVIDENCE",
+      "description": "OpenVEX v0.2.0 not_affected document with auditable justification.",
+      "allowedActions": [],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "RuntimeTraceEvidence",
+      "parentClass": "Evidence",
+      "domain": "EVIDENCE",
+      "description": "Layer-5 empirical runtime class/module load trace proving zero load in prod/staging.",
+      "allowedActions": [],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "ExceptionWaiver",
+      "parentClass": "Evidence",
+      "domain": "EVIDENCE",
+      "description": "Time-bounded risk acceptance / AppSec waiver with mandatory expiry date (HKMA C-RAF max 90d).",
+      "allowedActions": ["CHECK_EXPIRY_DAILY"],
+      "forbiddenActions": ["PERMANENT_WAIVER"],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "RegulatoryControl",
+      "parentClass": null,
+      "domain": "CONTROL",
+      "description": "Global or regional banking regulatory clause mapped to deterministic constraints and evidence.",
+      "allowedActions": [],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "WorkItem",
+      "parentClass": null,
+      "domain": "SDLC",
+      "description": "Thin non-sensitive pointer to Jira, ServiceNow, or CAB tracking item (no bulk text crawl).",
+      "allowedActions": ["CREATE_DRAFT_COMMENT", "SYNC_STATUS_POINTER"],
+      "forbiddenActions": ["AUTO_CLOSE_COMPLIANCE_TICKET"],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "JiraIssue",
+      "parentClass": "WorkItem",
+      "domain": "SDLC",
+      "description": "Thin Jira issue pointer (key, issueType, status, slaDueDate, waiverExpiry).",
+      "allowedActions": ["CREATE_DRAFT_COMMENT", "SYNC_STATUS_POINTER"],
+      "forbiddenActions": ["AUTO_CLOSE_COMPLIANCE_TICKET"],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "PolicyDoc",
+      "parentClass": "WorkItem",
+      "domain": "SDLC",
+      "description": "Whitelisted Confluence SDLC/Cyber/FOSS policy seed page pointer (pageId, spaceKey, pageVersion).",
+      "allowedActions": ["BOOTSTRAP_SEED", "CHECK_VERSION_DRIFT"],
+      "forbiddenActions": ["BULK_CRAWL_UNWHITELISTED_SPACE"],
+      "requiredGuardrails": ["GR-004"]
+    },
+    {
+      "classId": "CodeChange",
+      "parentClass": null,
+      "domain": "SDLC",
+      "description": "Thin pointer to a GitHub/Git PR or commit enforcing Segregation of Duties (author !== approver).",
+      "allowedActions": ["CREATE_DRAFT_PR"],
+      "forbiddenActions": ["AUTO_MERGE_PR", "SELF_APPROVE_PR"],
+      "requiredGuardrails": ["GR-005", "GR-006"]
+    },
+    {
+      "classId": "PullRequest",
+      "parentClass": "CodeChange",
+      "domain": "SDLC",
+      "description": "Thin PR pointer (url, state, branch, author, approver) for SoD and duplicate-PR avoidance.",
+      "allowedActions": ["CREATE_DRAFT_PR"],
+      "forbiddenActions": ["AUTO_MERGE_PR", "SELF_APPROVE_PR"],
+      "requiredGuardrails": ["GR-005", "GR-006"]
+    }
+  ],
+  "relations": [
+    { "relType": "OWNED_BY", "srcClass": "Asset", "dstClass": "OrgUnit", "transitive": false, "description": "Links an Application to its accountable OwnerTeam or Region." },
+    { "relType": "IN_REGION", "srcClass": "Asset", "dstClass": "Region", "transitive": false, "description": "Links an Application to its sovereign data-residency region." },
+    { "relType": "INHERITS_PARENT", "srcClass": "Asset", "dstClass": "ManagedParentBOM", "transitive": true, "description": "Application or BOM inherits from a parent POM." },
+    { "relType": "IMPORTS_BOM", "srcClass": "Asset", "dstClass": "ManagedParentBOM", "transitive": true, "description": "Application imports a Maven BOM (<scope>import</scope>)." },
+    { "relType": "DEPENDS_DIRECT", "srcClass": "Asset", "dstClass": "Component", "transitive": false, "description": "Application directly depends on a component." },
+    { "relType": "DEPENDS_TRANSITIVE", "srcClass": "Component", "dstClass": "Component", "transitive": true, "description": "Component transitively pulls another component." },
+    { "relType": "HAS_FINDING", "srcClass": "Asset", "dstClass": "Finding", "transitive": false, "description": "Application currently exhibits a security finding." },
+    { "relType": "AFFECTS", "srcClass": "Finding", "dstClass": "Component", "transitive": false, "description": "Finding affects a specific software component." },
+    { "relType": "SUBSUMED_BY", "srcClass": "Finding", "dstClass": "Component", "transitive": false, "description": "Child CVE is automatically resolved by upgrading a Parent BOM." },
+    { "relType": "INSTANCE_OF", "srcClass": "Finding", "dstClass": "Weakness", "transitive": false, "description": "Maps a CVE or secret finding to its CWE Weakness class." },
+    { "relType": "MITIGATED_BY", "srcClass": "Weakness", "dstClass": "Countermeasure", "transitive": false, "description": "Maps a Weakness to a MITRE D3FEND countermeasure or playbook." },
+    { "relType": "REPLACES", "srcClass": "ApprovedReplacementLibrary", "dstClass": "Component", "transitive": false, "description": "Bank-approved replacement library for an EOL/no-fix component." },
+    { "relType": "VERIFIED_BY", "srcClass": "Finding", "dstClass": "Evidence", "transitive": false, "description": "Finding remediation is backed by real build/test evidence." },
+    { "relType": "ATTESTED_BY", "srcClass": "Finding", "dstClass": "OpenVexAttestation", "transitive": false, "description": "Track A finding attested by an OpenVEX document." },
+    { "relType": "WAIVED_BY", "srcClass": "Finding", "dstClass": "ExceptionWaiver", "transitive": false, "description": "Open finding temporarily covered by a time-bounded waiver." },
+    { "relType": "PROVES_COMPLIANCE_FOR", "srcClass": "Evidence", "dstClass": "RegulatoryControl", "transitive": false, "description": "Evidence satisfies an HKMA / global regulatory clause." },
+    { "relType": "TRACKED_BY", "srcClass": "Finding", "dstClass": "WorkItem", "transitive": false, "description": "Thin pointer linking a finding to a Jira/ServiceNow ticket." },
+    { "relType": "ADDRESSED_BY", "srcClass": "Finding", "dstClass": "CodeChange", "transitive": false, "description": "Thin pointer linking a finding to a GitHub Pull Request." },
+    { "relType": "GOVERNED_BY", "srcClass": "Asset", "dstClass": "PolicyDoc", "transitive": false, "description": "Links an asset or region to a whitelisted SDLC Confluence policy seed." }
+  ],
+  "cweToWeaknessClass": {
+    "CWE-502": { "weaknessClass": "DeserializationWeakness", "d3fend": "D3-DN (Deserialization Hardening / SafeConstructor)" },
+    "CWE-915": { "weaknessClass": "DeserializationWeakness", "d3fend": "D3-IV (Input Validation / Allowlist Binding)" },
+    "CWE-94": { "weaknessClass": "InjectionWeakness", "d3fend": "D3-EAL (Disable Dynamic Code Evaluation)" },
+    "CWE-917": { "weaknessClass": "InjectionWeakness", "d3fend": "D3-IV (Expression Language Sandboxing)" },
+    "CWE-89": { "weaknessClass": "InjectionWeakness", "d3fend": "D3-SQV (Parameterized Queries)" },
+    "CWE-78": { "weaknessClass": "InjectionWeakness", "d3fend": "D3-IV (OS Command Sanitization)" },
+    "CWE-798": { "weaknessClass": "HardcodedCredentialWeakness", "d3fend": "D3-CH (Credential Vaulting & Rotation)" },
+    "CWE-321": { "weaknessClass": "HardcodedCredentialWeakness", "d3fend": "D3-CH (Key Management & Rotation)" }
+  },
+  "constraints": [
+    {
+      "constraintId": "ONT-C01",
+      "severity": "ERROR",
+      "controlRef": "GLOBAL-NIST-SSDF-RV.1 / HKMA-TM-G-1-3.1 / STOP-003",
+      "description": "Every cleared Track B/C/D VulnerabilityFinding MUST have a real passing build verification (never static-only verification).",
+      "violationSql": "SELECT f.application_id AS app_id, f.finding_id AS entity_id, 'Cleared finding lacks passing real build evidence (STOP-003)' AS reason FROM findings f JOIN app_snapshots s ON s.snapshot_date = f.snapshot_date AND s.task_type = f.task_type AND s.application_id = f.application_id WHERE f.snapshot_date = :snapshotDate AND f.cleared = 1 AND f.track IN ('DEAD_DEPENDENCY_REMOVAL','MINOR_OR_PATCH_UPGRADE','MAJOR_UPGRADE_DEEP_DIVE') AND s.build_verified = 0"
+    },
+    {
+      "constraintId": "ONT-C02",
+      "severity": "ERROR",
+      "controlRef": "GLOBAL-OWASP-A03 / HKMA-TM-C-1-CRAF",
+      "description": "Every Track A OpenVEX finding MUST carry non-empty evidence path and must not suppress HighRiskRuntimeWeakness without runtime verification.",
+      "violationSql": "SELECT f.application_id AS app_id, f.finding_id AS entity_id, 'Track A OpenVEX finding missing attestation evidence' AS reason FROM findings f WHERE f.snapshot_date = :snapshotDate AND f.track = 'OPENVEX_NOT_AFFECTED' AND (f.evidence_path IS NULL OR TRIM(f.evidence_path) = '')"
+    },
+    {
+      "constraintId": "ONT-C03",
+      "severity": "ERROR",
+      "controlRef": "HKMA-TM-G-1-5.1 / HKMA-SA-2",
+      "description": "Corporate Parent BOM components must NEVER have a DETACHED_BY or REMOVED_BY edge.",
+      "violationSql": "SELECT e.src_id AS app_id, e.dst_id AS entity_id, 'Illegal detach/removal edge on CorpParentBOM' AS reason FROM graph_edges_current e JOIN graph_nodes n ON n.node_id = e.dst_id WHERE n.node_type = 'CorpParentBOM' AND e.rel_type IN ('DETACHED_BY','REMOVED_BY')"
+    },
+    {
+      "constraintId": "ONT-C04",
+      "severity": "WARNING",
+      "controlRef": "HKMA-TM-C-1-CRAF / PCI-DSS-4-6.3.3",
+      "description": "Open CRITICAL findings exceeding active SLA threshold MUST link to an active ExceptionWaiver or escalated Jira WorkItem.",
+      "violationSql": "SELECT f.application_id AS app_id, f.finding_id AS entity_id, 'Open CRITICAL finding exceeded SLA (' || f.age_days || 'd > ' || :criticalSlaDays || 'd) without active waiver or ticket' AS reason FROM findings f WHERE f.snapshot_date = :snapshotDate AND f.cleared = 0 AND f.severity = 'CRITICAL' AND f.age_days > :criticalSlaDays AND NOT EXISTS (SELECT 1 FROM graph_edges_current e WHERE e.src_id = ('finding:' || f.application_id || ':' || f.finding_id) AND e.rel_type IN ('WAIVED_BY','TRACKED_BY'))"
+    },
+    {
+      "constraintId": "ONT-C05",
+      "severity": "ERROR",
+      "controlRef": "HKMA-TM-G-1-3.2 / SOX-ITGC / EU-DORA-ART9",
+      "description": "Linked PullRequest nodes MUST satisfy Segregation of Duties (author !== approver) when merged.",
+      "violationSql": "SELECT n.node_id AS app_id, n.node_id AS entity_id, 'SoD violation: PR author equals approver' AS reason FROM graph_nodes n WHERE n.node_type = 'PullRequest' AND json_extract(n.props_json, '$.state') = 'MERGED' AND json_extract(n.props_json, '$.author') IS NOT NULL AND LOWER(json_extract(n.props_json, '$.author')) = LOWER(json_extract(n.props_json, '$.approver'))"
+    },
+    {
+      "constraintId": "ONT-C06",
+      "severity": "WARNING",
+      "controlRef": "HKMA-TM-C-1-CRAF-WAIVER / SG-MAS-TRM-13",
+      "description": "Expired ExceptionWaiver nodes MUST NOT cover open findings (auto-flagged WAIVER_EXPIRED).",
+      "violationSql": "SELECT e.src_id AS app_id, n.node_id AS entity_id, 'ExceptionWaiver expired on ' || json_extract(n.props_json, '$.expiryDate') AS reason FROM graph_edges_current e JOIN graph_nodes n ON n.node_id = e.dst_id WHERE e.rel_type = 'WAIVED_BY' AND json_extract(n.props_json, '$.expiryDate') IS NOT NULL AND json_extract(n.props_json, '$.expiryDate') < :snapshotDate"
+    }
+  ]
+}

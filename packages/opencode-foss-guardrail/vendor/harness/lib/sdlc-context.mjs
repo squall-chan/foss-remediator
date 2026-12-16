@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fetchWithResilience } from './resilience.mjs';
 import { getStateDir } from './state-machine.mjs';
 
 const REPO_CONTEXT_CANDIDATES = [
@@ -125,14 +126,45 @@ export function extractAgentDirectives(content) {
   }
 
   // Extract Sonatype IQ server URL & stage + extensible cyber tool URLs (never hardcoded!)
+  // + HK/Global region, regulatory packs, Jira security project, and whitelisted Confluence ontology spaces!
   let sonatypeIqServerUrl = null;
   let sonatypeIqStage = null;
+  let region = null;
+  let jiraProject = null;
+  const regulatoryPacks = [];
+  const confluenceOntologySpaces = [];
   const cyberToolUrls = {};
   const secretHygieneWarnings = [];
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
+
+    // Region (e.g. "- **Region:** HK")
+    const regM = line.match(/^\s*[-*]?\s*\*{0,2}region\*{0,2}\s*[:=]\s*[`"']?([A-Za-z0-9_-]{2,20})[`"']?/i);
+    if (regM && !region) region = regM[1].toUpperCase();
+
+    // Regulatory Packs (e.g. "- **Regulatory Packs:** GLOBAL-CORE, HK-HKMA, PCI-DSS-4")
+    const packM = line.match(/regulatory\s+packs?\s*[:=]\s*(.+)$/i);
+    if (packM) {
+      for (const tok of packM[1].replace(/[`*]/g, '').split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean)) {
+        if (/^[A-Z0-9-]{3,30}$/.test(tok) && !regulatoryPacks.includes(tok)) regulatoryPacks.push(tok);
+      }
+    }
+
+    // Whitelisted Confluence Ontology Spaces (e.g. "- **Confluence Spaces:** HKSEC, SDLC, APPSEC")
+    const spM = line.match(/confluence\s+(?:ontology\s+)?spaces?\s*[:=]\s*(.+)$/i);
+    if (spM) {
+      for (const tok of spM[1].replace(/[`*]/g, '').split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean)) {
+        if (/^[A-Za-z0-9_-]{2,25}$/.test(tok) && !confluenceOntologySpaces.includes(tok.toUpperCase())) {
+          confluenceOntologySpaces.push(tok.toUpperCase());
+        }
+      }
+    }
+
+    // Jira Security Project (e.g. "- **Jira Security Project:** HKSEC")
+    const jpM = line.match(/jira\s+(?:security\s+)?project\s*[:=]\s*[`"']?([A-Z][A-Z0-9_]{1,15})[`"']?/i);
+    if (jpM && !jiraProject) jiraProject = jpM[1].toUpperCase();
 
     // GR-004 Credential Hygiene check: warn if someone put plaintext credentials inside Agent.md
     if (/(?:sonatype_iq_password|iq_password|api_token|secret_key|password)\s*[:=]\s*[^\s$`<]{6,}/i.test(line) && !/\$\{|\benv\b|vault|1password|placeholder|example/i.test(line)) {
@@ -192,6 +224,10 @@ export function extractAgentDirectives(content) {
 
   return {
     confluenceUrls: Array.from(urls),
+    confluenceOntologySpaces,
+    region,
+    regulatoryPacks,
+    jiraProject,
     sonatypeIqServerUrl,
     sonatypeIqStage: sonatypeIqStage || 'build',
     cyberToolUrls,
@@ -513,6 +549,8 @@ export async function fetchConfluencePage(
     fetchImpl = globalThis.fetch,
     allowNetwork = true,
     timeoutMs = 15000,
+    circuitBreaker = null,
+    signal = null,
     env = process.env
   } = {}
 ) {
@@ -567,14 +605,11 @@ export async function fetchConfluencePage(
   const errors = [];
   for (const url of parsed.candidateUrls) {
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      let resp;
-      try {
-        resp = await fetchImpl(url, { method: 'GET', headers, signal: controller.signal });
-      } finally {
-        clearTimeout(timer);
-      }
+      const resp = await fetchWithResilience(
+        url,
+        { method: 'GET', headers },
+        { fetchImpl, timeoutMs, maxAttempts: 3, baseDelayMs: 300, maxDelayMs: 2500, circuitBreaker, signal }
+      );
 
       if (resp.status === 401 || resp.status === 403) {
         errors.push(

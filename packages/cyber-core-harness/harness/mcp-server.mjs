@@ -8,7 +8,12 @@
  *
  * Supports both newline-delimited JSON-RPC (MCP 2025+) and Content-Length framed messages.
  */
-import { FOSS_TOOL_SCHEMAS, executeFossTool, filterToolsForRole } from './lib/tool-dispatcher.mjs';
+import {
+  FOSS_TOOL_SCHEMAS,
+  executeFossTool,
+  filterToolsForRole,
+  isProprietaryCoreAction
+} from './lib/tool-dispatcher.mjs';
 
 const SERVER_INFO = {
   name: 'foss-remediator-mcp',
@@ -16,7 +21,12 @@ const SERVER_INFO = {
 };
 
 const PRETTY_JSON = process.env.FOSS_PRETTY_JSON === '1';
-const ACTIVE_TOOLS = filterToolsForRole(FOSS_TOOL_SCHEMAS, process.env.FOSS_MCP_ROLE || 'all');
+const MCP_ROLE = String(process.env.FOSS_MCP_ROLE || 'all').trim().toLowerCase();
+const CORE_EXPOSURE = String(process.env.CYBER_CORE_EXPOSURE || 'core').trim().toLowerCase();
+const IS_THIN_SKILL_EXPOSURE =
+  CORE_EXPOSURE === 'thin-skill' || MCP_ROLE === 'thin-skill' || MCP_ROLE === 'thin-reader';
+const ACTIVE_TOOLS = filterToolsForRole(FOSS_TOOL_SCHEMAS, MCP_ROLE, { exposure: CORE_EXPOSURE });
+const ACTIVE_TOOL_NAMES = new Set(ACTIVE_TOOLS.map((t) => t.name));
 
 function serializeToolOutput(result) {
   return PRETTY_JSON ? JSON.stringify(result, null, 2) : JSON.stringify(result);
@@ -73,6 +83,14 @@ async function handleRequest(req) {
     const toolName = params?.name;
     const args = params?.arguments || {};
     try {
+      if (!ACTIVE_TOOL_NAMES.has(toolName)) {
+        throw new Error(`Tool '${toolName}' is not permitted under FOSS_MCP_ROLE=${MCP_ROLE}.`);
+      }
+      if (IS_THIN_SKILL_EXPOSURE && isProprietaryCoreAction(toolName, args?.action)) {
+        throw new Error(
+          `Proprietary Core Intelligence action '${args.action}' on '${toolName}' is restricted to internal core operators (CYBER_CORE_EXPOSURE=core).`
+        );
+      }
       const result = await executeFossTool(
         toolName,
         { compact: true, ...args },

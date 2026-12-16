@@ -425,8 +425,8 @@ public class App { ObjectMapper m = new ObjectMapper(); RestTemplate rt = new Re
   assert.ok(!consumerPom.includes('6.1.6'));
 });
 
-test('computeAdaptiveConcurrencyFromHeadroom maximizes concurrency from CPU & RAM headroom and scales down live under memory pressure', () => {
-  // High-spec workstation (16 cores, 64 GB total, 48 GB free)
+test('computeAdaptiveConcurrencyFromHeadroom maximizes concurrency eagerly with 10% default reserve (90% utilization) and scales down live under memory pressure', () => {
+  // High-spec workstation (16 cores, 64 GB total, 48 GB free) -> eager 10% reserve & 32 ceiling
   const highStatic = computeAdaptiveConcurrencyFromHeadroom({
     verifyBuild: false,
     hasJvmRepos: false,
@@ -434,7 +434,10 @@ test('computeAdaptiveConcurrencyFromHeadroom maximizes concurrency from CPU & RA
     systemProbe: () => ({ cpuCount: 16, totalMemMb: 65536, freeMemMb: 49152, loadAvg1m: 1.0 })
   });
   assert.equal(highStatic.mode, 'AUTO_HEADROOM');
-  assert.equal(highStatic.computedConcurrency, 16);
+  assert.equal(highStatic.reserveRatio, 0.1);
+  assert.equal(highStatic.reserveMemMb, Math.round(65536 * 0.1));
+  assert.equal(highStatic.hardCeiling, 32);
+  assert.equal(highStatic.computedConcurrency, 30);
 
   const highJvmBuild = computeAdaptiveConcurrencyFromHeadroom({
     verifyBuild: true,
@@ -445,6 +448,16 @@ test('computeAdaptiveConcurrencyFromHeadroom maximizes concurrency from CPU & RA
   assert.equal(highJvmBuild.perWorkerMb, 1536);
   assert.equal(highJvmBuild.computedConcurrency, 15);
 
+  // 24-core CI runner with 64 GB RAM -> uses 22 eager build slots (~90% CPU) instead of old 16 cap
+  const runner24 = computeAdaptiveConcurrencyFromHeadroom({
+    verifyBuild: true,
+    hasJvmRepos: false,
+    requestedConcurrency: 'auto',
+    systemProbe: () => ({ cpuCount: 24, totalMemMb: 65536, freeMemMb: 49152, loadAvg1m: 0 })
+  });
+  assert.equal(runner24.reserveCores, 2);
+  assert.equal(runner24.computedConcurrency, 22);
+
   // Constrained VM (8 cores, 8 GB total, 2.8 GB free) -> memory-bounded for JVM builds to prevent OOM
   const tightJvm = computeAdaptiveConcurrencyFromHeadroom({
     verifyBuild: true,
@@ -452,6 +465,7 @@ test('computeAdaptiveConcurrencyFromHeadroom maximizes concurrency from CPU & RA
     requestedConcurrency: 'auto',
     systemProbe: () => ({ cpuCount: 8, totalMemMb: 8192, freeMemMb: 2800, loadAvg1m: 0 })
   });
+  assert.equal(tightJvm.reserveMemMb, Math.round(8192 * 0.1));
   assert.equal(tightJvm.computedConcurrency, 1);
 
   // Live mid-wave headroom pressure triggers HEADROOM_THROTTLE_DOWN immediately
@@ -464,7 +478,7 @@ test('computeAdaptiveConcurrencyFromHeadroom maximizes concurrency from CPU & RA
   });
   assert.equal(controller.currentLimit, 7);
 
-  simulatedFreeMb = 6500; // Drops so only ~1 JVM worker fits above 15% reserve (~4915 MB)
+  simulatedFreeMb = 5000; // Drops so only 1 JVM worker fits above 10% reserve (~3277 MB)
   controller.refreshFromHeadroom();
   assert.equal(controller.currentLimit, 1);
   assert.equal(controller.getSummary().headroomThrottleCount, 1);

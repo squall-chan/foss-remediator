@@ -38,8 +38,13 @@ import {
   summarizeSonatypeIqReport
 } from './lib/sonatype-iq.mjs';
 import { loadSdlcContext } from './lib/sdlc-context.mjs';
-import { openCyberLedger } from './lib/ledger-store.mjs';
+import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown } from './lib/ledger-store.mjs';
 import { discoverMarkdownSkills, listCyberTasks, runDailyCyberOrgScan } from './lib/cyber-core.mjs';
+import {
+  certifyOntologyDraft,
+  checkOntologyDrift,
+  runOntologyBootstrap
+} from './core/intelligence/ontology-bootstrap.mjs';
 import {
   evaluateTestConfidence,
   generateTestPlan,
@@ -93,7 +98,9 @@ Usage:
   node harness/cli.mjs advisory-lookup --cve <CVE-ID> [--pkg <pkgKey>] [--ecosystem <eco>] [--live] [--advisory-map <map.json>]
   node harness/cli.mjs nexus-check --cve <CVE-ID> --pkg <pkgKey> --installed <ver> [--ecosystem <eco>] [--nexus-url <url>] [--nexus-map <map.json>] [--live]
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
-  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--prefer-minor-over-vex] [--runtime-trace <file>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
+  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--db-path <sqlite-file>] [--data-dir <dir>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--prefer-minor-over-vex] [--runtime-trace <file>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
+  node harness/cli.mjs daily-run --catalog <org-repos.csv> [--db-path <sqlite-file>] [--data-dir <dir>] [--notify-webhook <url>] [--post-scan-iq] [--resume]
+  node harness/cli.mjs query <app-breakdown|latest-by-app|daily-diff|trend|search-cve|repo-bundles|bom-leverage|blast-graph|toxic-combos|regulatory-posture|canary-plan|endpoint-exposure|simulate-upgrade> [--db-path <sqlite-file>] [--app-id <id>] [--org-unit <unit>] [--ecosystem <eco>] [--min-severity <HIGH|CRITICAL>] [--only-open] [--format <json|markdown>]
   node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--verify-build] [--concurrency 4] [--no-aggregate]
   node harness/cli.mjs portfolio-aggregate --out-dir <dir> [--repos <dir1,dir2,...>] [--run-id <id>]
   node harness/cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <build-error-log-or-text> [--seal <file1,file2>]
@@ -259,6 +266,7 @@ Usage:
     const plan = buildPortfolioExecutionPlan(entries, {
       repoMap,
       maxConcurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
+      reserveRatio: opts['reserve-ratio'] != null ? Number(opts['reserve-ratio']) : null,
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build'])
     });
     printJson({ warnings, ...plan });
@@ -302,10 +310,19 @@ Usage:
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
       outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : path.resolve('.foss-remediator/portfolio'),
       concurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
+      reserveRatio: opts['reserve-ratio'] != null ? Number(opts['reserve-ratio']) : null,
       baseBranch: opts['base-branch'] || 'main',
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
+      postScanIq: Boolean(opts['post-scan-iq']),
+      postScanConcurrency: opts['post-scan-concurrency'] != null ? Number(opts['post-scan-concurrency']) : null,
+      appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : 600_000,
+      maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
+      evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
+      notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
+      notifyFormat: opts['notify-format'] || process.env.FOSS_NOTIFY_FORMAT || 'auto',
+      notifyEvents: opts['notify-events'] || process.env.FOSS_NOTIFY_EVENTS || null,
       showProgress: !opts.quiet,
-      heartbeatIntervalMs: opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
+      heartbeatIntervalMs: opts['no-heartbeat'] ? 0 : opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
       minEolMonths: Number(opts['min-eol-months'] || 3),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
@@ -313,6 +330,9 @@ Usage:
       skipAggregate: Boolean(opts['no-aggregate']),
       offline: Boolean(opts.offline),
       intelDir: opts['intel-dir'] ? path.resolve(opts['intel-dir']) : null,
+      dataDir: opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null,
+      dbPath: opts['db-path'] ? path.resolve(opts['db-path']) : null,
+      ontologyDir: opts['ontology-dir'] ? path.resolve(opts['ontology-dir']) : null,
       appFilter: opts.apps ? String(opts.apps).split(',').map((s) => s.trim()).filter(Boolean) : null
     });
     if (!res.aggregated) {
@@ -346,9 +366,13 @@ Usage:
         concurrency: res.metrics.concurrency,
         schedulingStrategy: res.executionPlan?.strategy || 'PARALLEL_SINGLE_WAVE',
         schedulingMode: res.executionPlan?.schedulingMode || 'EVENT_DRIVEN_DAG',
+        pipelineMode: res.executionPlan?.pipelineMode || 'FIVE_LANE_PIPELINED_DAG',
         totalWaves: res.executionPlan?.totalWaves || 1,
         barrierStallsAvoided: res.executionPlan?.barrierStallsAvoided || 0,
         speculativePrefetchedCount: res.executionPlan?.speculativePrefetchedCount || 0,
+        postScanOverlaps: res.executionPlan?.postScanOverlaps || 0,
+        deferredRetriesAttempted: res.executionPlan?.deferredRetriesAttempted || 0,
+        deferredRetriesRecovered: res.executionPlan?.deferredRetriesRecovered || 0,
         casCacheHits: res.executionPlan?.casCacheHits || 0,
         playbooksCreated: res.executionPlan?.playbooksCreated || 0,
         playbooksReused: res.executionPlan?.playbooksReused || 0,
@@ -363,6 +387,9 @@ Usage:
         remainingByCriticality: res.metrics.remainingByCriticality
       },
       runLogPath: res.runLogPath || null,
+      evidenceBundlesDir: res.evidenceBundlesDir || null,
+      perRepoEvidenceBundles: res.perRepoEvidenceBundles || [],
+      notifierStats: res.notifierStats || null,
       outputs: res.outputs
     });
     return;
@@ -386,10 +413,19 @@ Usage:
       iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
       confluenceMap,
       concurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
+      reserveRatio: opts['reserve-ratio'] != null ? Number(opts['reserve-ratio']) : null,
       baseBranch: opts['base-branch'] || 'main',
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
+      postScanIq: Boolean(opts['post-scan-iq']),
+      postScanConcurrency: opts['post-scan-concurrency'] != null ? Number(opts['post-scan-concurrency']) : null,
+      appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : 600_000,
+      maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
+      evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
+      notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
+      notifyFormat: opts['notify-format'] || process.env.FOSS_NOTIFY_FORMAT || 'auto',
+      notifyEvents: opts['notify-events'] || process.env.FOSS_NOTIFY_EVENTS || null,
       showProgress: !opts.quiet,
-      heartbeatIntervalMs: opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
+      heartbeatIntervalMs: opts['no-heartbeat'] ? 0 : opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
       minEolMonths: Number(opts['min-eol-months'] || 3),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
@@ -441,6 +477,9 @@ Usage:
       remainingTotal: res.metrics.remainingTotal,
       remainingByCriticality: res.metrics.remainingByCriticality,
       runLogPath: res.runLogPath || null,
+      evidenceBundlesDir: res.evidenceBundlesDir || null,
+      perRepoEvidenceBundles: res.perRepoEvidenceBundles || [],
+      notifierStats: res.notifierStats || null,
       outputs: res.outputs
     });
     return;
@@ -842,12 +881,14 @@ Usage:
       skillDirs,
       dataDir: opts['data-dir'] || opts['out-dir'] || null,
       dbPath: opts['db-path'] || null,
+      ontologyDir: opts['ontology-dir'] || null,
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : null,
       repoMap,
       iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
       orgAgentMdPath: opts['org-agent-md'] ? path.resolve(opts['org-agent-md']) : null,
       iqEvalMap,
-      maxIqConcurrency: Number(opts['iq-concurrency'] || 4),
+      maxIqConcurrency: Number(opts['iq-concurrency'] || 6),
+      reserveRatio: opts['reserve-ratio'] != null ? Number(opts['reserve-ratio']) : null,
       advisoryMap,
       allowLiveAdvisory: Boolean(opts['live-advisory']),
       nexusUrl: opts['nexus-url'] || null,
@@ -855,19 +896,29 @@ Usage:
       nexusVersionMap,
       confluenceMap,
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
+      postScanIq: Boolean(opts['post-scan-iq']),
+      postScanConcurrency: opts['post-scan-concurrency'] != null ? Number(opts['post-scan-concurrency']) : null,
+      appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : 600_000,
+      maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
+      resume: Boolean(opts.resume),
+      evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
+      notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
+      notifyFormat: opts['notify-format'] || process.env.FOSS_NOTIFY_FORMAT || 'auto',
+      notifyEvents: opts['notify-events'] || process.env.FOSS_NOTIFY_EVENTS || null,
       applyQuickWins: !opts['dry-run'],
       useWorktree: Boolean(opts['use-worktree']),
       mirrorDir: opts['mirror-dir'] ? path.resolve(opts['mirror-dir']) : process.env.FOSS_GIT_MIRROR_DIR || null,
       diskCacheDir: opts['disk-cache-dir'] ? path.resolve(opts['disk-cache-dir']) : process.env.FOSS_DISK_CACHE_DIR || null,
       pruneWorkspaces: Boolean(opts['prune-workspaces']),
       concurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
+      reserveRatio: opts['reserve-ratio'] != null ? Number(opts['reserve-ratio']) : null,
       baseBranch: opts['base-branch'] || 'main',
       snapshotDate: opts.date || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
       shard: opts.shard || null,
       offline: Boolean(opts.offline),
       showProgress: !opts.quiet,
-      heartbeatIntervalMs: opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000
+      heartbeatIntervalMs: opts['no-heartbeat'] ? 0 : opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000
     });
     printJson({
       runId: res.runId,
@@ -876,6 +927,10 @@ Usage:
       taskId: res.taskId,
       equippedSkills: res.equippedSkills,
       warnings: res.warnings,
+      resumedSkippedCount: res.resumedSkippedCount || 0,
+      perRepoEvidenceBundles: res.perRepoEvidenceBundles || [],
+      notifierStats: res.notifierStats || null,
+      pipelineTelemetry: res.pipelineTelemetry || null,
       iqConcurrencyStats: res.iqConcurrencyStats,
       runLogPath: res.runLogPath,
       summary: res.summary,
@@ -893,7 +948,8 @@ Usage:
     }
     const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
     const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
-    const ledger = openCyberLedger(storeDir, { readonly: true, dbPath: explicitDbPath });
+    const explicitOntDir = opts['ontology-dir'] ? path.resolve(opts['ontology-dir']) : null;
+    const ledger = openCyberLedger(storeDir, { readonly: true, dbPath: explicitDbPath, ontologyDir: explicitOntDir });
     try {
       const taskType = opts.task || 'foss-remediation';
       if (action === 'latest-by-app') {
@@ -906,6 +962,25 @@ Usage:
             onlyOpen: Boolean(opts['only-open'])
           })
         );
+        return;
+      }
+      if (action === 'app-breakdown' || action === 'breakdown') {
+        const res = ledger.queryAppVulnerabilityBreakdown({
+          snapshotDate: opts.date || null,
+          taskType,
+          applicationId: opts['app-id'] || opts.app || positional[1] || null,
+          orgUnit: opts['org-unit'] || null,
+          ecosystem: opts.ecosystem || null,
+          minSeverity: opts['min-severity'] || null,
+          onlyOpen: Boolean(opts['only-open']),
+          includeFindings: !opts['summary-only']
+        });
+        const fmt = String(opts.format || 'json').toLowerCase();
+        if (fmt === 'markdown' || fmt === 'md') {
+          process.stdout.write(renderAppVulnerabilityBreakdownMarkdown(res));
+        } else {
+          printJson(res);
+        }
         return;
       }
       if (action === 'daily-diff') {
@@ -942,7 +1017,167 @@ Usage:
         );
         return;
       }
+      if (action === 'ontology-schema') {
+        printJson(ledger.queryOntologySchema());
+        return;
+      }
+      if (action === 'ontology-validate') {
+        printJson(
+          ledger.validateOntology({
+            snapshotDate: opts.date || null,
+            jurisdiction: opts.jurisdiction || 'HK-HKMA'
+          })
+        );
+        return;
+      }
+      if (action === 'bom-leverage') {
+        printJson(ledger.queryBomLeverage({ limit: Number(opts.limit || 20) }));
+        return;
+      }
+      if (action === 'blast-graph') {
+        printJson(
+          ledger.queryBlastGraph({
+            findingId: opts.cve || opts.finding || null,
+            packageKey: opts.pkg || opts.package || null,
+            maxDepth: Number(opts['max-depth'] || 6)
+          })
+        );
+        return;
+      }
+      if (action === 'toxic-combos') {
+        printJson(ledger.queryToxicCombos({ snapshotDate: opts.date || null }));
+        return;
+      }
+      if (action === 'regulatory-posture') {
+        printJson(
+          ledger.queryRegulatoryPosture({
+            jurisdiction: opts.jurisdiction || 'HK-HKMA',
+            snapshotDate: opts.date || null
+          })
+        );
+        return;
+      }
+      if (action === 'search-knowledge') {
+        printJson(
+          ledger.searchKnowledge({
+            query: opts.q || opts.query || positional[1] || '',
+            docType: opts['doc-type'] || null,
+            ecosystem: opts.ecosystem || null,
+            jurisdiction: opts.jurisdiction || null,
+            limit: Number(opts.limit || 10)
+          })
+        );
+        return;
+      }
+      if (action === 'canary-plan') {
+        printJson(
+          ledger.queryCanaryPlan({
+            snapshotDate: opts.date || null,
+            onlyTrack: opts.track || null
+          })
+        );
+        return;
+      }
+      if (action === 'endpoint-exposure') {
+        printJson(
+          ledger.queryEndpointExposure({
+            findingId: opts.cve || opts.finding || null,
+            packageKey: opts.pkg || opts.package || null
+          })
+        );
+        return;
+      }
+      if (action === 'simulate-upgrade') {
+        printJson(
+          ledger.simulateUpgrade({
+            packageKey: opts.pkg || opts.package || positional[1],
+            targetVersion: opts.to || opts.version || null,
+            snapshotDate: opts.date || null,
+            jurisdiction: opts.jurisdiction || 'HK-HKMA'
+          })
+        );
+        return;
+      }
+      if (action === 'repo-bundles') {
+        printJson(
+          ledger.queryRepoBundles({
+            snapshotDate: opts.date || null,
+            taskType,
+            repoSlug: opts['repo-slug'] || opts.slug || null,
+            gitRepoUrl: opts.repo || opts['repo-url'] || null
+          })
+        );
+        return;
+      }
       throw new Error(`Unknown query action: ${action}`);
+    } finally {
+      ledger.close();
+    }
+  }
+
+  if (cmd === 'ontology') {
+    const sub = opts.action || positional[0] || 'schema';
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const explicitOntDir = opts['ontology-dir'] ? path.resolve(opts['ontology-dir']) : null;
+    const readonly = sub === 'schema' || sub === 'validate';
+    const ledger = openCyberLedger(storeDir, { readonly, dbPath: explicitDbPath, ontologyDir: explicitOntDir });
+    try {
+      if (sub === 'schema') {
+        printJson(ledger.queryOntologySchema());
+        return;
+      }
+      if (sub === 'validate') {
+        printJson(ledger.validateOntology({ snapshotDate: opts.date || null, jurisdiction: opts.jurisdiction || 'HK-HKMA' }));
+        return;
+      }
+      if (sub === 'bootstrap') {
+        const splitCsv = (v) => (v ? String(v).split(',').map((s) => s.trim()).filter(Boolean) : []);
+        const confluenceMap = opts['confluence-map'] ? JSON.parse(fs.readFileSync(path.resolve(opts['confluence-map']), 'utf8')) : {};
+        const llmCandidates = opts['llm-candidates'] ? JSON.parse(fs.readFileSync(path.resolve(opts['llm-candidates']), 'utf8')) : null;
+        const res = await runOntologyBootstrap({
+          ledger,
+          ontologyDir: ledger.ontologyDir,
+          agentMdPath: opts['agent-md'] ? path.resolve(opts['agent-md']) : null,
+          repoDir: opts.target ? path.resolve(opts.target) : null,
+          seedUrls: splitCsv(opts['seed-url'] || opts['seed-urls']),
+          seedPageIds: splitCsv(opts['page-id'] || opts['page-ids']),
+          allowedSpaces: splitCsv(opts.space || opts.spaces),
+          region: opts.region || null,
+          activePacks: opts.packs ? splitCsv(opts.packs) : null,
+          ontologyVersion: opts.version || null,
+          confluenceMcpCmd: opts['confluence-mcp-cmd'] || process.env.CONFLUENCE_MCP_CMD || null,
+          confluenceMap,
+          llmCandidates,
+          autoCertify: Boolean(opts['auto-certify']),
+          certifiedBy: opts['certified-by'] || 'automated-scoped-bootstrap'
+        });
+        printJson(res);
+        return;
+      }
+      if (sub === 'certify') {
+        const res = certifyOntologyDraft({
+          ledger,
+          ontologyDir: ledger.ontologyDir,
+          draftPath: opts.draft ? path.resolve(opts.draft) : null,
+          certifiedBy: opts['certified-by'] || 'architect',
+          gitCommit: opts['git-commit'] || null
+        });
+        printJson(res);
+        return;
+      }
+      if (sub === 'check-drift') {
+        const confluenceMap = opts['confluence-map'] ? JSON.parse(fs.readFileSync(path.resolve(opts['confluence-map']), 'utf8')) : {};
+        const res = await checkOntologyDrift({
+          ledger,
+          ontologyDir: ledger.ontologyDir,
+          confluenceMcpCmd: opts['confluence-mcp-cmd'] || process.env.CONFLUENCE_MCP_CMD || null,
+          confluenceMap
+        });
+        printJson(res);
+        return;
+      }
+      throw new Error(`Unknown ontology subcommand: ${sub}`);
     } finally {
       ledger.close();
     }

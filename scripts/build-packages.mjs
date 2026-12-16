@@ -15,6 +15,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  assertCoreIntelligencePresent,
+  assertNoProprietaryCoreLeakage,
+  assertPureMarkdownDir,
+  REQUIRED_CORE_INTELLIGENCE_FILES
+} from './ip-boundary-check.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -41,50 +47,62 @@ function copyCleanDir(src, dst, { exclude = new Set() } = {}) {
   }
 }
 
-function assertPureMarkdownDir(dir) {
-  const forbidden = [];
-  const walk = (d) => {
-    if (!fs.existsSync(d)) return;
-    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
-      const full = path.join(d, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (/\.(mjs|cjs|js|ts|py|sh|ps1)$/i.test(entry.name)) {
-        forbidden.push(path.relative(dir, full));
-      }
-    }
-  };
-  walk(dir);
-  if (forbidden.length > 0) {
-    throw new Error(`External Markdown skill directory ${dir} must contain ZERO code files; found: ${forbidden.join(', ')}`);
-  }
-}
-
 const HARNESS_EXCLUDES = new Set(['tests', 'run-java-demo.mjs', 'node_modules', '.git']);
 const ADAPTER_EXCLUDES = new Set(['node_modules', '.git']);
 
-// 1. Enforce STRICT Pure-Markdown separation on external skills (strip any legacy bundled scripts/)
+// 1. Enforce STRICT Pure-Markdown + Zero-Proprietary-Graph/Ontology IP separation on external skills
 fs.rmSync(path.join(SKILL_DIR, 'scripts'), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 assertPureMarkdownDir(SKILL_DIR);
+assertNoProprietaryCoreLeakage(SKILL_DIR);
 if (fs.existsSync(EXTRA_SKILLS_DIR)) {
   assertPureMarkdownDir(EXTRA_SKILLS_DIR);
+  assertNoProprietaryCoreLeakage(EXTRA_SKILLS_DIR);
 }
 
 // 2. Private Core Cyber Harness Package (packages/cyber-core-harness/)
 fs.mkdirSync(CORE_HARNESS_DIR, { recursive: true });
 copyCleanDir(path.join(ROOT, 'harness'), path.join(CORE_HARNESS_DIR, 'harness'), { exclude: HARNESS_EXCLUDES });
 copyCleanDir(path.join(ROOT, 'adapters'), path.join(CORE_HARNESS_DIR, 'adapters'), { exclude: ADAPTER_EXCLUDES });
+assertCoreIntelligencePresent(CORE_HARNESS_DIR);
 fs.writeFileSync(
   path.join(CORE_HARNESS_DIR, 'package.json'),
   JSON.stringify(
     {
       name: '@hkbank/cyber-core-harness',
-      version: '3.0.0',
+      version: '4.1.0',
       private: true,
+      license: 'UNLICENSED',
       type: 'module',
-      description: 'Private versatile Cyber Core Harness (DAG scheduler, build-time Sonatype IQ discovery, SQLite WAL daily ledger, cross-agent query MCP) equipped by external pure-Markdown cyber skills.',
+      description:
+        'Private proprietary Cyber Core Harness (Operational Cyber Ontology + Delta-Edge Knowledge Graph intelligence engine, 5-lane pipelined DAG scheduler, build-time Sonatype IQ discovery, SQLite WAL daily ledger, cross-agent query MCP) equipped by external thin pure-Markdown cyber skills.',
+      proprietaryCoreModules: REQUIRED_CORE_INTELLIGENCE_FILES,
       bin: {
         'cyber-harness': './cli.mjs',
         'cyber-harness-mcp': './mcp-server.mjs'
+      }
+    },
+    null,
+    2
+  ) + '\n',
+  'utf8'
+);
+fs.writeFileSync(
+  path.join(CORE_HARNESS_DIR, 'CORE_BOUNDARY_MANIFEST.json'),
+  JSON.stringify(
+    {
+      schemaVersion: '1.0.0',
+      classification: 'PROPRIETARY_CORE_ONLY',
+      proprietaryCore: {
+        packageName: '@hkbank/cyber-core-harness',
+        private: true,
+        license: 'UNLICENSED',
+        intelligenceNamespace: 'harness/core/intelligence/',
+        modules: REQUIRED_CORE_INTELLIGENCE_FILES
+      },
+      shareableThinSkills: {
+        pureMarkdownOnly: true,
+        proprietaryCoreLeakageChecked: true,
+        packages: ['packages/foss-remediator-skill', 'packages/skills/secret-hygiene-skill']
       }
     },
     null,

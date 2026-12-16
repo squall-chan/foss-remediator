@@ -34,6 +34,7 @@ import {
   summarizeSonatypeIqReport
 } from "../vendor/harness/lib/sonatype-iq.mjs";
 import { loadSdlcContext } from "../vendor/harness/lib/sdlc-context.mjs";
+import { FOSS_TOOL_SCHEMAS, executeFossTool } from "../vendor/harness/lib/tool-dispatcher.mjs";
 import {
   evaluateTestConfidence,
   generateTestPlan,
@@ -768,11 +769,28 @@ export default Plugin.define({
           properties: {
             action: {
               type: "string",
-              enum: ["preflight", "sdlc-context", "check-completion", "checkpoint", "rollback", "blast-radius", "bundle-evidence", "session-summary", "human-review-report"]
+              enum: [
+                "preflight",
+                "sdlc-context",
+                "check-completion",
+                "checkpoint",
+                "rollback",
+                "blast-radius",
+                "bundle-evidence",
+                "session-summary",
+                "human-review-report",
+                "ontology-bootstrap",
+                "ontology-certify",
+                "ontology-check-drift",
+                "record-sdlc-link"
+              ]
             },
             targetDir: { type: "string" },
             cveId: { type: "string" },
             agentMdPath: { type: "string" },
+            dataDir: { type: "string" },
+            dbPath: { type: "string" },
+            ontologyDir: { type: "string" },
             confluenceMapPath: { type: "string" },
             fetchConfluence: { type: "boolean" },
             checkpointPath: { type: "string" },
@@ -894,11 +912,12 @@ export default Plugin.define({
                   buildStatus: payload.buildStatus || null,
                   buildDetail: payload.buildDetail || null,
                   testVerificationSummary: payload.testVerificationSummary || null
-                }),
-                null,
-                2
+                })
               )
             };
+          }
+          if (["ontology-bootstrap", "ontology-certify", "ontology-check-drift", "record-sdlc-link"].includes(input.action)) {
+            return { content: compactJson(await executeFossTool("foss_audit", input, workspaceDir)) };
           }
           throw new Error(`Unsupported action: ${input.action}`);
         }
@@ -976,6 +995,19 @@ export default Plugin.define({
           throw new Error(`Unsupported action: ${input.action}`);
         }
       });
+
+      const fossQuerySchema = FOSS_TOOL_SCHEMAS.find((s: any) => s.name === "foss_query");
+      if (fossQuerySchema) {
+        tools.add({
+          name: "foss_query",
+          options: pinnedOpts,
+          description: fossQuerySchema.description,
+          input: fossQuerySchema.inputSchema as any,
+          async execute(input: any) {
+            return { content: compactJson(await executeFossTool("foss_query", input, workspaceDir)) };
+          }
+        });
+      }
     });
   }
 });

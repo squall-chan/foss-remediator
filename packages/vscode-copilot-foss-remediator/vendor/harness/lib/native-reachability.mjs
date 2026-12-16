@@ -614,7 +614,8 @@ export function enhanceReachability({
   runtimeTrace = null,
   externalReachability = null,
   spawnImpl = spawnSync,
-  scanContext = null
+  scanContext = null,
+  ontologySafety = null
 }) {
   const evidence = [...(baseReachability?.evidence || [])];
   const enhancers = [];
@@ -765,7 +766,9 @@ export function enhanceReachability({
   });
 
   // Strict 4-Level Verdict & Fail-Closed VEX / Removal Eligibility Gate
-  const isHighRiskVex = Boolean(finding?.kev || isDeserializationCve(finding));
+  // Closed-Loop Graph Opportunity #3: honor O(1) Operational Ontology closure (`HighRiskRuntimeWeakness` -> forbids STATIC_ONLY_OPENVEX)
+  const ontologyBlockedVex = Boolean(ontologySafety?.forbidsStaticOnlyOpenVex);
+  const isHighRiskVex = Boolean(finding?.kev || isDeserializationCve(finding) || ontologyBlockedVex);
   let verdictLevel;
   let vexEligible = false;
   let deadRemovalEligible = false;
@@ -792,11 +795,13 @@ export function enhanceReachability({
     } else {
       // Used package with 0 symbol hits -> Track A OpenVEX candidate
       if (isHighRiskVex && !runtimeVerifiedZeroLoads) {
-        // KEV or deserialization CVE on an imported library cannot rely on static analysis alone for OpenVEX!
+        // KEV, deserialization, or Ontology HighRiskRuntimeWeakness CVE cannot rely on static analysis alone for OpenVEX!
         verdictLevel = 'STATICALLY_UNREACHABLE_REQUIRES_VERIFICATION';
         vexEligible = false;
         failClosedReasons.push(
-          'High-risk KEV/deserialization CVE on an imported library requires runtime telemetry proof (JVM agent/eBPF/-Xlog:class+load) or safe Track C upgrade before accepting OpenVEX not_affected.'
+          ontologyBlockedVex
+            ? `Ontology closure (${ontologySafety.cweId} -> ${ontologySafety.weaknessClass} subClassOf HighRiskRuntimeWeakness) forbids STATIC_ONLY_OPENVEX without Layer-5 runtime zero-load proof${ontologySafety.d3fendCountermeasure ? ` (MITRE D3FEND: ${ontologySafety.d3fendCountermeasure})` : ''}.`
+            : 'High-risk KEV/deserialization CVE on an imported library requires runtime telemetry proof (JVM agent/eBPF/-Xlog:class+load) or safe Track C upgrade before accepting OpenVEX not_affected.'
         );
       } else {
         verdictLevel = 'VERIFIED_UNREACHABLE';

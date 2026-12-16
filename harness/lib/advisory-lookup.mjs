@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { compareVersions, loadCatalogData } from './sca-normalizer.mjs';
 import { readTtlDiskCache, withSingleFlight, writeTtlDiskCache } from './perf-cache.mjs';
+import { fetchWithResilience } from './resilience.mjs';
 
 const ADVISORY_TTL_MS = 24 * 60 * 60 * 1000; // 24h persistent disk TTL for external advisories / KEV / EPSS
 
@@ -148,6 +149,8 @@ export async function lookupKevAndEpss(
     allowNetwork = false,
     fetchImpl = globalThis.fetch,
     timeoutMs = 5000,
+    circuitBreaker = null,
+    signal = null,
     env = process.env,
     cache = null
   } = {}
@@ -198,18 +201,11 @@ export async function lookupKevAndEpss(
     } else {
       try {
         const fetched = await withSingleFlight(cache, epssCacheKey, async () => {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), timeoutMs);
-          let resp;
-          try {
-            resp = await fetchImpl(`https://api.first.org/data/v1/epss?cve=${encodeURIComponent(upper)}`, {
-              method: 'GET',
-              headers: { Accept: 'application/json' },
-              signal: controller.signal
-            });
-          } finally {
-            clearTimeout(timer);
-          }
+          const resp = await fetchWithResilience(
+            `https://api.first.org/data/v1/epss?cve=${encodeURIComponent(upper)}`,
+            { method: 'GET', headers: { Accept: 'application/json' } },
+            { fetchImpl, timeoutMs, maxAttempts: 3, baseDelayMs: 200, maxDelayMs: 1500, circuitBreaker, signal }
+          );
           if (!resp.ok) {
             return { _error: `FIRST EPSS returned HTTP ${resp.status} for ${upper}` };
           }
@@ -246,17 +242,11 @@ export async function lookupKevAndEpss(
           if (Array.isArray(diskKev)) {
             return new Set(diskKev);
           }
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), timeoutMs);
-          let resp;
-          try {
-            resp = await fetchImpl(
-              'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json',
-              { method: 'GET', headers: { Accept: 'application/json' }, signal: controller.signal }
-            );
-          } finally {
-            clearTimeout(timer);
-          }
+          const resp = await fetchWithResilience(
+            'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json',
+            { method: 'GET', headers: { Accept: 'application/json' } },
+            { fetchImpl, timeoutMs, maxAttempts: 3, baseDelayMs: 250, maxDelayMs: 2000, circuitBreaker, signal }
+          );
           if (resp.ok) {
             const json = JSON.parse(await resp.text());
             const ids = (json?.vulnerabilities || []).map((v) => String(v.cveID || '').toUpperCase()).filter(Boolean);
@@ -293,6 +283,8 @@ export async function lookupReliableCveFix(
     allowNetwork = false,
     fetchImpl = globalThis.fetch,
     timeoutMs = 8000,
+    circuitBreaker = null,
+    signal = null,
     env = process.env,
     cache = null
   } = {}
@@ -353,26 +345,21 @@ export async function lookupReliableCveFix(
     allowNetwork,
     fetchImpl,
     timeoutMs: Math.min(timeoutMs, 5000),
+    circuitBreaker,
+    signal,
     env,
     cache
   });
 
   if (liveEnabled && !cached && typeof fetchImpl === 'function') {
     let liveHit = false;
-    // 2a. OSV.dev
+    // 2a. OSV.dev (resilient fetch with transient retry & circuit breaker)
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      let resp;
-      try {
-        resp = await fetchImpl(`https://api.osv.dev/v1/vulns/${encodeURIComponent(upper)}`, {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-          signal: controller.signal
-        });
-      } finally {
-        clearTimeout(timer);
-      }
+      const resp = await fetchWithResilience(
+        `https://api.osv.dev/v1/vulns/${encodeURIComponent(upper)}`,
+        { method: 'GET', headers: { Accept: 'application/json' } },
+        { fetchImpl, timeoutMs, maxAttempts: 3, baseDelayMs: 250, maxDelayMs: 2000, circuitBreaker, signal }
+      );
       if (resp.ok) {
         const osvJson = JSON.parse(await resp.text());
         const parsed = parseOsvAdvisory(osvJson, { packageKey, ecosystem });
@@ -396,18 +383,11 @@ export async function lookupReliableCveFix(
       try {
         const headers = { Accept: 'application/json' };
         if (env.NVD_API_KEY) headers.apiKey = env.NVD_API_KEY;
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        let resp;
-        try {
-          resp = await fetchImpl(`https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(upper)}`, {
-            method: 'GET',
-            headers,
-            signal: controller.signal
-          });
-        } finally {
-          clearTimeout(timer);
-        }
+        const resp = await fetchWithResilience(
+          `https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(upper)}`,
+          { method: 'GET', headers },
+          { fetchImpl, timeoutMs, maxAttempts: 3, baseDelayMs: 300, maxDelayMs: 2500, circuitBreaker, signal }
+        );
         if (resp.ok) {
           const nvdJson = JSON.parse(await resp.text());
           const parsed = parseNvdAdvisory(nvdJson);
@@ -474,7 +454,7 @@ export async function lookupReliableCveFix(
  */
 export async function prefetchEpssBatch(
   cveIds = [],
-  { allowNetwork = false, fetchImpl = globalThis.fetch, timeoutMs = 5000, env = process.env, cache = null, cacheDir = process.env.FOSS_ADVISORY_CACHE_DIR } = {}
+  { allowNetwork = false, fetchImpl = globalThis.fetch, timeoutMs = 5000, circuitBreaker = null, signal = null, env = process.env, cache = null, cacheDir = process.env.FOSS_ADVISORY_CACHE_DIR } = {}
 ) {
   const liveEnabled = Boolean(allowNetwork || env.FOSS_ENABLE_LIVE_ADVISORY === 'true');
   if (!liveEnabled || typeof fetchImpl !== 'function') return 0;
@@ -495,17 +475,11 @@ export async function prefetchEpssBatch(
     const batchKey = `__epss_batch__::${chunk.join(',')}`;
     await withSingleFlight(cache, batchKey, async () => {
       try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        let resp;
-        try {
-          resp = await fetchImpl(
-            `https://api.first.org/data/v1/epss?cve=${encodeURIComponent(chunk.join(','))}`,
-            { method: 'GET', headers: { Accept: 'application/json' }, signal: controller.signal }
-          );
-        } finally {
-          clearTimeout(timer);
-        }
+        const resp = await fetchWithResilience(
+          `https://api.first.org/data/v1/epss?cve=${encodeURIComponent(chunk.join(','))}`,
+          { method: 'GET', headers: { Accept: 'application/json' } },
+          { fetchImpl, timeoutMs, maxAttempts: 3, baseDelayMs: 200, maxDelayMs: 1500, circuitBreaker, signal }
+        );
         if (!resp.ok) return false;
         const json = JSON.parse(await resp.text());
         const byId = new Map();
@@ -543,7 +517,7 @@ export async function prefetchEpssBatch(
  */
 export async function queryOsvPackageBatch(
   packages = [],
-  { fetchImpl = globalThis.fetch, timeoutMs = 8000 } = {}
+  { fetchImpl = globalThis.fetch, timeoutMs = 8000, circuitBreaker = null, signal = null } = {}
 ) {
   if (!packages?.length || typeof fetchImpl !== 'function') return [];
   const queries = packages
@@ -558,22 +532,21 @@ export async function queryOsvPackageBatch(
     .filter(Boolean);
   if (queries.length === 0) return [];
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetchImpl('https://api.osv.dev/v1/querybatch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ queries }),
-      signal: controller.signal
-    });
+    const resp = await fetchWithResilience(
+      'https://api.osv.dev/v1/querybatch',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ queries })
+      },
+      { fetchImpl, timeoutMs, maxAttempts: 3, baseDelayMs: 250, maxDelayMs: 2000, circuitBreaker, signal }
+    );
     if (!resp.ok) return [];
     const json = JSON.parse(await resp.text());
     return json?.results || [];
   } catch {
     return [];
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -606,6 +579,8 @@ export async function lookupReliableCveFixesBatch(
       allowNetwork: options.allowNetwork,
       fetchImpl: options.fetchImpl,
       timeoutMs: Math.min(options.timeoutMs || 8000, 5000),
+      circuitBreaker: options.circuitBreaker || null,
+      signal: options.signal || null,
       env: options.env,
       cache,
       cacheDir: options.cacheDir

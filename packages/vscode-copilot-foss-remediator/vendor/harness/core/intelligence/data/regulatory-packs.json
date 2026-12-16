@@ -1,0 +1,118 @@
+{
+  "schemaVersion": "1.0.0",
+  "defaultRegion": "HK",
+  "defaultActivePacks": ["GLOBAL-CORE", "HK-HKMA"],
+  "packs": {
+    "GLOBAL-CORE": {
+      "packId": "GLOBAL-CORE",
+      "name": "Global Banking Secure SDLC & Supply-Chain Baseline",
+      "region": "GLOBAL",
+      "alwaysActive": true,
+      "slaDefaults": { "CRITICAL": 14, "HIGH": 30, "MEDIUM": 90, "LOW": 180 },
+      "maxWaiverDays": 90,
+      "controls": [
+        { "controlId": "NIST-SSDF-RV.1", "framework": "NIST SP 800-218", "title": "Identify and confirm vulnerabilities on an ongoing basis", "constraints": ["ONT-C01", "ONT-C02"] },
+        { "controlId": "NIST-SSDF-PW.4", "framework": "NIST SP 800-218", "title": "Reuse well-secured software and maintain up-to-date components", "constraints": ["ONT-C01", "ONT-C03"] },
+        { "controlId": "OWASP-A03", "framework": "OWASP Top 10 / ASVS", "title": "Software Supply Chain & Vulnerable Components", "constraints": ["ONT-C01", "ONT-C02"] },
+        { "controlId": "ISO-27001-A.8.8", "framework": "ISO/IEC 27001:2022", "title": "Management of technical vulnerabilities", "constraints": ["ONT-C01", "ONT-C04"] }
+      ]
+    },
+    "HK-HKMA": {
+      "packId": "HK-HKMA",
+      "name": "Hong Kong Monetary Authority (HKMA) Flagship Pack",
+      "region": "HK",
+      "flagship": true,
+      "slaDefaults": { "CRITICAL": 7, "HIGH": 30, "MEDIUM": 90, "LOW": 180 },
+      "tier1SlaOverrides": { "CRITICAL": 7, "HIGH": 14 },
+      "maxWaiverDays": 90,
+      "controls": [
+        { "controlId": "HKMA-TM-G-1-3.1", "framework": "HKMA SPM TM-G-1", "title": "Change Management, Regression Testing & Verification Evidence", "constraints": ["ONT-C01"] },
+        { "controlId": "HKMA-TM-G-1-3.2", "framework": "HKMA SPM TM-G-1", "title": "Segregation of Duties in Production Changes (CAB / PR SoD)", "constraints": ["ONT-C05"] },
+        { "controlId": "HKMA-TM-G-1-4.2", "framework": "HKMA SPM TM-G-1", "title": "System Security, Timely Patching & Vulnerability Remediation", "constraints": ["ONT-C01", "ONT-C04"] },
+        { "controlId": "HKMA-TM-G-1-5.1", "framework": "HKMA SPM TM-G-1 / SA-2", "title": "Third-Party & OSS Supply-Chain Lifecycle Oversight (>=3m EOL)", "constraints": ["ONT-C03"] },
+        { "controlId": "HKMA-TM-C-1-CRAF", "framework": "HKMA SPM TM-C-1 (C-RAF 2.0)", "title": "Cyber Resilience Vulnerability Management & Time-Bounded Waivers", "constraints": ["ONT-C02", "ONT-C04", "ONT-C06"] },
+        { "controlId": "HKMA-OR-2-TIER1", "framework": "HKMA SPM OR-2", "title": "Operational Resilience for Critical Operations (FPS/RTGS/CHATS/Core)", "constraints": ["ONT-C01", "ONT-C04"] },
+        { "controlId": "HK-PDPO-MINIMIZATION", "framework": "HK PDPO", "title": "Data Minimization & Zero-PII Federated SDLC Boundary", "constraints": [] }
+      ]
+    },
+    "PCI-DSS-4": {
+      "packId": "PCI-DSS-4",
+      "name": "PCI-DSS v4.0.1 Payment Card Security",
+      "region": "GLOBAL",
+      "slaDefaults": { "CRITICAL": 30, "HIGH": 30, "MEDIUM": 90, "LOW": 180 },
+      "maxWaiverDays": 90,
+      "controls": [
+        { "controlId": "PCI-DSS-4-6.3.2", "framework": "PCI-DSS v4.0.1", "title": "Maintain inventory of bespoke, custom, and third-party software (SBOM)", "constraints": ["ONT-C01"] },
+        { "controlId": "PCI-DSS-4-6.3.3", "framework": "PCI-DSS v4.0.1", "title": "Install critical security patches within 30 days of release", "constraints": ["ONT-C04"] },
+        { "controlId": "PCI-DSS-4-6.5", "framework": "PCI-DSS v4.0.1", "title": "Separation of duties in change control", "constraints": ["ONT-C05"] }
+      ]
+    },
+    "EU-DORA": {
+      "packId": "EU-DORA",
+      "name": "EU Digital Operational Resilience Act (DORA)",
+      "region": "EMEA",
+      "slaDefaults": { "CRITICAL": 14, "HIGH": 30, "MEDIUM": 90, "LOW": 180 },
+      "maxWaiverDays": 90,
+      "controls": [
+        { "controlId": "EU-DORA-ART8", "framework": "EU DORA", "title": "ICT Asset & Dependency Mapping", "constraints": ["ONT-C01"] },
+        { "controlId": "EU-DORA-ART9", "framework": "EU DORA", "title": "Protection, Patch Management & SoD", "constraints": ["ONT-C01", "ONT-C05"] },
+        { "controlId": "EU-DORA-ART25", "framework": "EU DORA", "title": "Digital Operational Resilience Testing", "constraints": ["ONT-C01"] },
+        { "controlId": "EU-DORA-ART28", "framework": "EU DORA", "title": "ICT Third-Party / OSS Supply-Chain Risk", "constraints": ["ONT-C03", "ONT-C04"] }
+      ]
+    },
+    "UK-PRA-FCA": {
+      "packId": "UK-PRA-FCA",
+      "name": "UK PRA SS1/21 & SS2/21 Operational Resilience",
+      "region": "EMEA",
+      "slaDefaults": { "CRITICAL": 14, "HIGH": 30, "MEDIUM": 90, "LOW": 180 },
+      "maxWaiverDays": 90,
+      "controls": [
+        { "controlId": "UK-PRA-SS1-21", "framework": "PRA SS1/21", "title": "Operational Resilience for Important Business Services", "constraints": ["ONT-C01", "ONT-C04"] },
+        { "controlId": "UK-PRA-SS2-21", "framework": "PRA SS2/21", "title": "Outsourcing and Third-Party Risk Management", "constraints": ["ONT-C03"] }
+      ]
+    },
+    "US-FFIEC-NYDFS-SOX": {
+      "packId": "US-FFIEC-NYDFS-SOX",
+      "name": "US FFIEC / NYDFS 23 NYCRR 500 / SOX ITGC",
+      "region": "AMER",
+      "slaDefaults": { "CRITICAL": 14, "HIGH": 30, "MEDIUM": 90, "LOW": 180 },
+      "maxWaiverDays": 90,
+      "controls": [
+        { "controlId": "NYDFS-500.05", "framework": "23 NYCRR 500", "title": "Vulnerability Management & Timely Remediation", "constraints": ["ONT-C01", "ONT-C04"] },
+        { "controlId": "NYDFS-500.11", "framework": "23 NYCRR 500", "title": "Third-Party Service Provider & Supply-Chain Policy", "constraints": ["ONT-C03"] },
+        { "controlId": "SOX-ITGC", "framework": "SOX 404 ITGC", "title": "Change Management Segregation of Duties", "constraints": ["ONT-C05"] }
+      ]
+    },
+    "SG-MAS-TRM": {
+      "packId": "SG-MAS-TRM",
+      "name": "Monetary Authority of Singapore (MAS) TRM Guidelines",
+      "region": "APAC",
+      "slaDefaults": { "CRITICAL": 14, "HIGH": 30, "MEDIUM": 90, "LOW": 180 },
+      "maxWaiverDays": 90,
+      "controls": [
+        { "controlId": "SG-MAS-TRM-10", "framework": "MAS TRM", "title": "Secure Software Development & Testing", "constraints": ["ONT-C01"] },
+        { "controlId": "SG-MAS-TRM-13", "framework": "MAS TRM", "title": "Patch & Vulnerability Management + Waiver Governance", "constraints": ["ONT-C04", "ONT-C06"] }
+      ]
+    },
+    "AU-APRA-CPS234": {
+      "packId": "AU-APRA-CPS234",
+      "name": "Australia APRA CPS 234 Information Security",
+      "region": "APAC",
+      "slaDefaults": { "CRITICAL": 14, "HIGH": 30, "MEDIUM": 90, "LOW": 180 },
+      "maxWaiverDays": 90,
+      "controls": [
+        { "controlId": "APRA-CPS234-CTRL", "framework": "APRA CPS 234", "title": "Information Security Control Testing & Third-Party Oversight", "constraints": ["ONT-C01", "ONT-C03", "ONT-C04"] }
+      ]
+    },
+    "CH-FINMA": {
+      "packId": "CH-FINMA",
+      "name": "Switzerland FINMA Circular 2023/1 Operational Risks & Resilience",
+      "region": "EMEA",
+      "slaDefaults": { "CRITICAL": 14, "HIGH": 30, "MEDIUM": 90, "LOW": 180 },
+      "maxWaiverDays": 90,
+      "controls": [
+        { "controlId": "CH-FINMA-2023-1", "framework": "FINMA 2023/1", "title": "ICT Risk Management & Sovereign Data Resilience", "constraints": ["ONT-C01", "ONT-C04", "ONT-C05"] }
+      ]
+    }
+  }
+}

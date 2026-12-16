@@ -1,0 +1,848 @@
+import { spawnAsync } from './exec-async.mjs';
+
+export const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+export const FAIL_FAST_HTTP_STATUSES = new Set([400, 401, 403, 404, 405, 422]);
+
+const HARD_UNREACHABLE_CODES = new Set([
+  'ENOTFOUND',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EACCES',
+  'EPERM'
+]);
+
+const TRANSIENT_NETWORK_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ECONNABORTED',
+  'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT'
+]);
+
+export const TRANSIENT_SUBPROCESS_RE =
+  /(?:\b(?:429|500|502|503|504)\b|connection\s+reset|read\s+timed?\s*out|could\s+not\s+transfer\s+artifact|etimedout|econnreset|eai_again|rpc\s+failed|tls\s+handshake\s+timeout|socket\s+hang\s+up|service\s+unavailable|bad\s+gateway|gateway\s+timeout|too\s+many\s+requests|temporary\s+failure\s+in\s+name\s+resolution|remote\s+end\s+hung\s+up\s+unexpectedly|early\s+eof|unable\s+to\s+access.*(?:502|503|504|timed\s*out))/i;
+
+export const DETERMINISTIC_BUILD_ERROR_RE =
+  /(?:compilation\s+error|cannot\s+find\s+symbol|assertionerror|syntaxerror|modulenotfounderror|importerror|typeerror|referenceerror|quarantin|403\s+forbidden|401\s+unauthorized|enoent|command\s+not\s+found|is\s+not\s+recognized\s+as\s+an\s+internal)/i;
+
+const INFRA_PRESSURE_RE =
+  /(?:timed_out_retryable|infra_error_retryable|app_timeout|\b(?:429|502|503|504)\b|rate\s*limit|too\s+many\s+requests|throttl|service\s+unavailable|bad\s+gateway|gateway\s+timeout|econnreset|etimedout|epipe|eai_again|socket\s+hang\s+up|connection\s+reset|read\s+timed?\s*out|could\s+not\s+transfer\s+artifact|rpc\s+failed|tls\s+handshake\s+timeout|enomem|out\s+of\s+memory|java\s+heap\s+space|timed?\s*out\s+after)/i;
+
+export function extractOrigin(urlOrOrigin) {
+  const raw = String(urlOrOrigin || '').trim();
+  if (!raw) return null;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return raw;
+  }
+}
+
+export function defaultSleep(ms, signal = null) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (delay <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('Operation aborted during retry backoff');
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('Operation aborted during retry backoff');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve();
+    }, delay);
+    if (typeof timer.unref === 'function') {
+      // Keep event loop alive only when needed? No — active retry sleeps MUST keep promise chain alive,
+      // so do NOT unref retry backoff timers.
+    }
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Parses an HTTP `Retry-After` header (delta seconds OR HTTP date) into milliseconds,
+ * clamped to `[0, maxDelayMs]`.
+ */
+export function parseRetryAfterMs(headerValue, { maxDelayMs = 15000, nowMs = Date.now() } = {}) {
+  if (headerValue == null) return null;
+  const str = String(headerValue).trim();
+  if (!str) return null;
+  if (/^\d+(?:\.\d+)?$/.test(str)) {
+    const secs = Number(str);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(maxDelayMs, Math.round(secs * 1000));
+    }
+  }
+  const parsedDate = Date.parse(str);
+  if (!Number.isNaN(parsedDate)) {
+    return Math.min(maxDelayMs, Math.max(0, parsedDate - nowMs));
+  }
+  return null;
+}
+
+/**
+ * Computes full-jitter exponential backoff: `random() * min(maxDelayMs, baseDelayMs * 2^(attempt-1))`
+ * with a small minimum floor so retries never spin at 0ms under burst load.
+ */
+export function computeJitterBackoffMs(
+  attempt,
+  { baseDelayMs = 300, maxDelayMs = 4000, retryAfterMs = null, randomFn = Math.random } = {}
+) {
+  if (retryAfterMs != null && retryAfterMs >= 0) {
+    return Math.min(maxDelayMs, Math.max(0, Math.round(retryAfterMs)));
+  }
+  const exp = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, Math.max(0, attempt - 1)));
+  const floor = Math.min(exp, Math.round(baseDelayMs * 0.25));
+  const jitter = Math.floor(randomFn() * Math.max(1, exp - floor));
+  return Math.min(maxDelayMs, floor + jitter);
+}
+
+/**
+ * Classifies an HTTP status code or thrown network error into retryable vs fail-fast vs hard-unreachable.
+ */
+export function classifyHttpFailure({ status = null, error = null } = {}) {
+  if (status != null) {
+    const code = Number(status);
+    if (RETRYABLE_HTTP_STATUSES.has(code)) {
+      return {
+        retryable: true,
+        hardUnreachable: false,
+        isTimeout: code === 408 || code === 504,
+        failureCategory: 'INFRA_PRESSURE',
+        reason: `HTTP ${code}`
+      };
+    }
+    if (FAIL_FAST_HTTP_STATUSES.has(code)) {
+      return {
+        retryable: false,
+        hardUnreachable: false,
+        isTimeout: false,
+        failureCategory: 'APP_DETERMINISTIC',
+        reason: `HTTP ${code}`
+      };
+    }
+    return {
+      retryable: code >= 500,
+      hardUnreachable: false,
+      isTimeout: false,
+      failureCategory: code >= 500 ? 'INFRA_PRESSURE' : 'APP_DETERMINISTIC',
+      reason: `HTTP ${code}`
+    };
+  }
+
+  const code = String(error?.code || error?.cause?.code || '').toUpperCase();
+  const msg = String(error?.message || error || '');
+  const isAbort = error?.name === 'AbortError' || /timed?\s*out|abort/i.test(msg);
+
+  if (HARD_UNREACHABLE_CODES.has(code) || /enotfound|econnrefused|ehostunreach|enetunreach/i.test(msg)) {
+    return {
+      retryable: false,
+      hardUnreachable: true,
+      isTimeout: false,
+      failureCategory: 'INFRA_PRESSURE',
+      reason: code || msg.slice(0, 120)
+    };
+  }
+
+  if (isAbort) {
+    return {
+      retryable: true,
+      hardUnreachable: false,
+      isTimeout: true,
+      failureCategory: 'INFRA_PRESSURE',
+      reason: 'timeout'
+    };
+  }
+
+  if (
+    TRANSIENT_NETWORK_CODES.has(code) ||
+    /econnreset|etimedout|epipe|eai_again|socket\s+hang\s+up|fetch\s+failed|network/i.test(msg)
+  ) {
+    return {
+      retryable: true,
+      hardUnreachable: false,
+      isTimeout: code === 'ETIMEDOUT',
+      failureCategory: 'INFRA_PRESSURE',
+      reason: code || msg.slice(0, 120)
+    };
+  }
+
+  return {
+    retryable: false,
+    hardUnreachable: false,
+    isTimeout: false,
+    failureCategory: 'APP_DETERMINISTIC',
+    reason: msg.slice(0, 120)
+  };
+}
+
+/**
+ * Classifies an application/worker execution outcome for AIMD concurrency control and deferred tail re-queue:
+ * - `INFRA_PRESSURE`: transient 429/502/503/504, timeout, network reset, OOM -> triggers AIMD throttle & deferred retry
+ * - `APP_DETERMINISTIC`: normal compile error, unit test failure, or single-package 403 Nexus quarantine -> NEVER collapses concurrency!
+ */
+export function classifyFailureKind({
+  status = null,
+  buildStatus = null,
+  error = null,
+  buildDetail = null,
+  stderr = null,
+  stdout = null,
+  timedOut = false,
+  failureCategory = null
+} = {}) {
+  if (failureCategory === 'INFRA_PRESSURE' || failureCategory === 'APP_DETERMINISTIC') {
+    return {
+      category: failureCategory,
+      retryable: failureCategory === 'INFRA_PRESSURE',
+      reason: String(error || buildDetail || buildStatus || failureCategory).slice(0, 180)
+    };
+  }
+
+  if (
+    timedOut ||
+    status === 'TIMED_OUT_RETRYABLE' ||
+    status === 'INFRA_ERROR_RETRYABLE' ||
+    buildStatus === 'TIMED_OUT_RETRYABLE' ||
+    buildStatus === 'INFRA_ERROR_RETRYABLE'
+  ) {
+    return {
+      category: 'INFRA_PRESSURE',
+      retryable: true,
+      reason: String(error || buildDetail || 'App execution timed out or hit transient infra failure').slice(0, 180)
+    };
+  }
+
+  const combined = [error, buildDetail, stderr, stdout].filter(Boolean).join(' ');
+  if (INFRA_PRESSURE_RE.test(combined)) {
+    return {
+      category: 'INFRA_PRESSURE',
+      retryable: true,
+      reason: combined.slice(0, 180)
+    };
+  }
+
+  // Deterministic app build failures, test assertion failures, and single-package 403 quarantines
+  // must NOT collapse portfolio-wide AIMD concurrency!
+  if (
+    buildStatus === 'BUILD_FAILED' ||
+    buildStatus === 'BUILD_BLOCKED_QUARANTINE' ||
+    DETERMINISTIC_BUILD_ERROR_RE.test(combined)
+  ) {
+    return {
+      category: 'APP_DETERMINISTIC',
+      retryable: false,
+      reason: String(error || buildDetail || buildStatus || 'deterministic application build/test failure').slice(0, 180)
+    };
+  }
+
+  if (status && status !== 'COMPLETED') {
+    return {
+      category: 'APP_DETERMINISTIC',
+      retryable: false,
+      reason: String(error || buildDetail || status).slice(0, 180)
+    };
+  }
+
+  return {
+    category: 'HEALTHY',
+    retryable: false,
+    reason: 'ok'
+  };
+}
+
+/**
+ * 3-State Origin Circuit Breaker (`CLOSED -> OPEN -> HALF_OPEN`) with per-origin `429`/`503` pause window.
+ *
+ * - Hard unreachable errors (`ENOTFOUND`, `ECONNREFUSED`) trip immediately to `OPEN` (0ms fast-fail in air-gapped sandboxes).
+ * - Transient failures (`502`/`503`/`504`/`429`/`ECONNRESET`/timeout) trip to `OPEN` after `transientFailureThreshold` consecutive failures.
+ * - After `cooldownMs` elapses (exponentially backing off `30s -> 60s -> 120s`), transitions to `HALF_OPEN`
+ *   and allows ONE single probe request; if it succeeds, automatically restores `CLOSED` for all remaining apps!
+ * - Backward-compatible with legacy `Set` checks (`.has(origin)` / `.add(origin)` / `.values()`).
+ */
+export class OriginCircuitBreaker {
+  constructor({
+    transientFailureThreshold = 3,
+    hardFailureThreshold = 1,
+    baseCooldownMs = 30_000,
+    maxCooldownMs = 120_000,
+    halfOpenMaxInFlight = 1,
+    nowFn = () => Date.now(),
+    onStateChange = null
+  } = {}) {
+    this.transientFailureThreshold = Math.max(1, Number(transientFailureThreshold) || 3);
+    this.hardFailureThreshold = Math.max(1, Number(hardFailureThreshold) || 1);
+    this.baseCooldownMs = Math.max(10, Number(baseCooldownMs) || 30_000);
+    this.maxCooldownMs = Math.max(this.baseCooldownMs, Number(maxCooldownMs) || 120_000);
+    this.halfOpenMaxInFlight = Math.max(1, Number(halfOpenMaxInFlight) || 1);
+    this.nowFn = nowFn;
+    this.onStateChange = typeof onStateChange === 'function' ? onStateChange : null;
+    this.origins = new Map();
+    this.events = [];
+  }
+
+  _getOrCreate(origin) {
+    const key = extractOrigin(origin);
+    if (!key) return null;
+    let rec = this.origins.get(key);
+    if (!rec) {
+      rec = {
+        origin: key,
+        state: 'CLOSED',
+        consecutiveFailures: 0,
+        openCount: 0,
+        openedAt: 0,
+        cooldownMs: this.baseCooldownMs,
+        nextProbeAt: 0,
+        halfOpenInFlight: 0,
+        pausedUntil: 0,
+        lastReason: null,
+        totalFailures: 0,
+        totalSuccesses: 0,
+        recoveries: 0
+      };
+      this.origins.set(key, rec);
+    }
+    return rec;
+  }
+
+  _emit(origin, fromState, toState, reason) {
+    if (fromState === toState) return;
+    const ev = {
+      at: new Date(this.nowFn()).toISOString(),
+      origin,
+      from: fromState,
+      to: toState,
+      reason: reason || null
+    };
+    this.events.push(ev);
+    if (this.onStateChange) {
+      try {
+        this.onStateChange(ev);
+      } catch {
+        // never break caller
+      }
+    }
+  }
+
+  /**
+   * Checks whether a request to `origin` is permitted right now.
+   * When `reserveProbe: true`, transitions `OPEN -> HALF_OPEN` and reserves a single probe slot.
+   */
+  canAttempt(origin, { reserveProbe = false } = {}) {
+    const rec = this._getOrCreate(origin);
+    if (!rec) return { allowed: true, state: 'CLOSED', isProbe: false, retryInMs: 0 };
+    const now = this.nowFn();
+
+    if (rec.state === 'CLOSED') {
+      return { allowed: true, state: 'CLOSED', isProbe: false, retryInMs: 0 };
+    }
+
+    if (rec.state === 'OPEN') {
+      if (now >= rec.nextProbeAt) {
+        if (reserveProbe) {
+          this._emit(rec.origin, 'OPEN', 'HALF_OPEN', 'cooldown elapsed; probing origin recovery');
+          rec.state = 'HALF_OPEN';
+          rec.halfOpenInFlight = 1;
+        }
+        return { allowed: true, state: 'HALF_OPEN', isProbe: true, retryInMs: 0 };
+      }
+      return {
+        allowed: false,
+        state: 'OPEN',
+        isProbe: false,
+        retryInMs: Math.max(0, rec.nextProbeAt - now)
+      };
+    }
+
+    // HALF_OPEN: allow at most `halfOpenMaxInFlight` concurrent probes
+    if (rec.halfOpenInFlight < this.halfOpenMaxInFlight) {
+      if (reserveProbe) rec.halfOpenInFlight += 1;
+      return { allowed: true, state: 'HALF_OPEN', isProbe: true, retryInMs: 0 };
+    }
+    return {
+      allowed: false,
+      state: 'HALF_OPEN',
+      isProbe: false,
+      retryInMs: Math.max(50, Math.min(1000, Math.round(rec.cooldownMs / 4)))
+    };
+  }
+
+  recordSuccess(origin) {
+    const rec = this._getOrCreate(origin);
+    if (!rec) return;
+    const prev = rec.state;
+    rec.totalSuccesses += 1;
+    rec.consecutiveFailures = 0;
+    rec.halfOpenInFlight = 0;
+    rec.openCount = 0;
+    rec.cooldownMs = this.baseCooldownMs;
+    rec.nextProbeAt = 0;
+    rec.pausedUntil = 0;
+    rec.lastReason = null;
+    rec.state = 'CLOSED';
+    if (prev !== 'CLOSED') {
+      rec.recoveries += 1;
+      this._emit(rec.origin, prev, 'CLOSED', 'origin probe succeeded; circuit restored');
+    }
+  }
+
+  recordFailure(origin, { hard = false, retryAfterMs = 0, reason = '' } = {}) {
+    const rec = this._getOrCreate(origin);
+    if (!rec) return;
+    const now = this.nowFn();
+    const prev = rec.state;
+    rec.totalFailures += 1;
+    rec.consecutiveFailures += 1;
+    rec.lastReason = reason || rec.lastReason;
+    if (rec.halfOpenInFlight > 0) {
+      rec.halfOpenInFlight = Math.max(0, rec.halfOpenInFlight - 1);
+    }
+
+    if (retryAfterMs > 0) {
+      rec.pausedUntil = Math.max(rec.pausedUntil, now + retryAfterMs);
+    }
+
+    const shouldOpen =
+      prev === 'HALF_OPEN' ||
+      (hard && rec.consecutiveFailures >= this.hardFailureThreshold) ||
+      rec.consecutiveFailures >= this.transientFailureThreshold;
+
+    if (shouldOpen) {
+      rec.openCount += 1;
+      const backoff = Math.min(
+        this.maxCooldownMs,
+        this.baseCooldownMs * Math.pow(2, Math.max(0, rec.openCount - 1))
+      );
+      rec.cooldownMs = Math.max(backoff, retryAfterMs || 0);
+      rec.openedAt = now;
+      rec.nextProbeAt = now + rec.cooldownMs;
+      rec.state = 'OPEN';
+      this._emit(rec.origin, prev, 'OPEN', reason || (hard ? 'hard unreachable error' : 'transient failure threshold reached'));
+    }
+  }
+
+  pauseOrigin(origin, delayMs) {
+    const rec = this._getOrCreate(origin);
+    if (!rec) return;
+    const d = Math.max(0, Number(delayMs) || 0);
+    if (d > 0) {
+      rec.pausedUntil = Math.max(rec.pausedUntil, this.nowFn() + d);
+    }
+  }
+
+  getPauseRemainingMs(origin) {
+    const rec = this._getOrCreate(origin);
+    if (!rec) return 0;
+    return Math.max(0, rec.pausedUntil - this.nowFn());
+  }
+
+  getOriginState(origin) {
+    const key = extractOrigin(origin);
+    const rec = key ? this.origins.get(key) : null;
+    if (!rec) return { origin: key, state: 'CLOSED', consecutiveFailures: 0, recoveries: 0 };
+    const check = this.canAttempt(key, { reserveProbe: false });
+    return {
+      origin: rec.origin,
+      state: check.state,
+      consecutiveFailures: rec.consecutiveFailures,
+      totalFailures: rec.totalFailures,
+      totalSuccesses: rec.totalSuccesses,
+      recoveries: rec.recoveries,
+      retryInMs: check.retryInMs,
+      lastReason: rec.lastReason
+    };
+  }
+
+  // Backward-compatible Set-like interface so legacy callers (`unreachableOrigins.has(o)` / `.add(o)` / `Array.from(...)`) keep working!
+  has(origin) {
+    return !this.canAttempt(origin, { reserveProbe: false }).allowed;
+  }
+
+  add(origin, opts = { hard: true }) {
+    this.recordFailure(origin, opts);
+    return this;
+  }
+
+  [Symbol.iterator]() {
+    const openOrigins = [];
+    for (const key of this.origins.keys()) {
+      if (!this.canAttempt(key, { reserveProbe: false }).allowed) {
+        openOrigins.push(key);
+      }
+    }
+    return openOrigins[Symbol.iterator]();
+  }
+
+  getSummary() {
+    const origins = {};
+    for (const key of this.origins.keys()) {
+      origins[key] = this.getOriginState(key);
+    }
+    return {
+      origins,
+      openOrigins: Array.from(this),
+      transitions: this.events.slice(-30)
+    };
+  }
+}
+
+/**
+ * Wraps either an `OriginCircuitBreaker`, a legacy `Set<string>`, or `null` into a uniform breaker adapter.
+ */
+export function adaptCircuitBreaker(breakerOrSet) {
+  if (!breakerOrSet) return null;
+  if (typeof breakerOrSet.canAttempt === 'function' && typeof breakerOrSet.recordFailure === 'function') {
+    return breakerOrSet;
+  }
+  if (typeof breakerOrSet.has === 'function' && typeof breakerOrSet.add === 'function') {
+    return {
+      isLegacySet: true,
+      canAttempt(origin) {
+        const key = extractOrigin(origin);
+        const blocked = Boolean(key && breakerOrSet.has(key));
+        return { allowed: !blocked, state: blocked ? 'OPEN' : 'CLOSED', isProbe: false, retryInMs: 0 };
+      },
+      recordSuccess() {
+        // Legacy Set does not track recoveries
+      },
+      recordFailure(origin, { hard = false } = {}) {
+        const key = extractOrigin(origin);
+        if (key && hard) breakerOrSet.add(key);
+      },
+      pauseOrigin() {},
+      getPauseRemainingMs() {
+        return 0;
+      }
+    };
+  }
+  return null;
+}
+
+/**
+ * Shared resilient HTTP client with:
+ * - 3-state `OriginCircuitBreaker` (`CLOSED -> OPEN -> HALF_OPEN`)
+ * - Full-jitter exponential backoff + HTTP `Retry-After` honoring on `408`/`429`/`500`/`502`/`503`/`504` & transient socket resets
+ * - Per-origin `429`/`503` pause governor across concurrent workers
+ * - Strict fail-fast (0 retries) on `400`/`401`/`403`/`404` and hard `ENOTFOUND`/`ECONNREFUSED`
+ * - Total wall-clock budget enforcement so retries NEVER blow past the 10s Sonatype IQ failover SLA!
+ */
+export async function fetchWithResilience(
+  url,
+  init = {},
+  {
+    fetchImpl = globalThis.fetch,
+    timeoutMs = 10_000,
+    totalBudgetMs = null,
+    maxAttempts = 3,
+    baseDelayMs = 300,
+    maxDelayMs = 4000,
+    retryOnTimeout = false,
+    tripBreakerOnTimeout = false,
+    circuitBreaker = null,
+    signal = null,
+    sleepFn = defaultSleep,
+    randomFn = Math.random,
+    onRetry = null
+  } = {}
+) {
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('HTTP fetch implementation is unavailable');
+  }
+  const breaker = adaptCircuitBreaker(circuitBreaker);
+  const origin = extractOrigin(url);
+  const startedAt = Date.now();
+  const effectiveBudgetMs = totalBudgetMs != null ? Math.max(timeoutMs, Number(totalBudgetMs)) : Math.max(timeoutMs, 100);
+  const attemptsCap = Math.max(1, Number(maxAttempts) || 1);
+
+  if (breaker && origin) {
+    const gate = breaker.canAttempt(origin, { reserveProbe: true });
+    if (!gate.allowed) {
+      const err = new Error(`Circuit breaker ${gate.state} for origin ${origin} (retry in ${gate.retryInMs}ms)`);
+      err.code = 'CIRCUIT_OPEN';
+      err.circuitOpen = true;
+      err.origin = origin;
+      err.retryInMs = gate.retryInMs;
+      throw err;
+    }
+  }
+
+  let lastResponse = null;
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= attemptsCap; attempt++) {
+    if (signal?.aborted) {
+      const abortErr = new Error('Request aborted by caller signal');
+      abortErr.name = 'AbortError';
+      abortErr.callerAborted = true;
+      throw abortErr;
+    }
+
+    // Honor per-origin adaptive 429/503 pause window before sending
+    if (breaker && origin) {
+      const pauseMs = breaker.getPauseRemainingMs(origin);
+      const remaining = effectiveBudgetMs - (Date.now() - startedAt);
+      if (pauseMs > 0 && remaining > pauseMs + 25) {
+        await sleepFn(Math.min(pauseMs, maxDelayMs), signal);
+      }
+    }
+
+    const elapsed = Date.now() - startedAt;
+    const remainingBudget = effectiveBudgetMs - elapsed;
+    const attemptTimeout = Math.max(10, Math.min(timeoutMs, remainingBudget > 0 ? remainingBudget : timeoutMs));
+
+    const controller = new AbortController();
+    let timedOutThisAttempt = false;
+    const onParentAbort = () => controller.abort(signal.reason);
+    if (signal) {
+      if (signal.aborted) controller.abort(signal.reason);
+      else signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      timedOutThisAttempt = true;
+      controller.abort();
+    }, attemptTimeout);
+
+    try {
+      const resp = await fetchImpl(url, { ...init, signal: controller.signal });
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onParentAbort);
+
+      if (resp.ok) {
+        if (breaker && origin) breaker.recordSuccess(origin);
+        return resp;
+      }
+
+      const cls = classifyHttpFailure({ status: resp.status });
+      lastResponse = resp;
+
+      if (!cls.retryable) {
+        // Client/auth/quarantine 4xx: origin IS alive and reachable; fail fast with 0 retries.
+        if (breaker && origin) breaker.recordSuccess(origin);
+        return resp;
+      }
+
+      const retryAfterMs = parseRetryAfterMs(resp.headers?.get?.('retry-after'), { maxDelayMs });
+      const delayMs = computeJitterBackoffMs(attempt, { baseDelayMs, maxDelayMs, retryAfterMs, randomFn });
+      if (breaker && origin && (resp.status === 429 || resp.status === 503)) {
+        breaker.pauseOrigin(origin, delayMs);
+      }
+
+      const budgetLeft = effectiveBudgetMs - (Date.now() - startedAt);
+      if (attempt < attemptsCap && budgetLeft > delayMs + 20) {
+        if (typeof onRetry === 'function') {
+          onRetry({ url, origin, attempt, maxAttempts: attemptsCap, delayMs, status: resp.status, reason: cls.reason });
+        }
+        await sleepFn(delayMs, signal);
+        continue;
+      }
+
+      // Final attempt exhausted on transient 5xx/429/408
+      if (breaker && origin) {
+        breaker.recordFailure(origin, { hard: false, retryAfterMs: retryAfterMs || 0, reason: cls.reason });
+      }
+      return resp;
+    } catch (err) {
+      clearTimeout(timer);
+      signal?.removeEventListener?.('abort', onParentAbort);
+      lastError = err;
+
+      if (signal?.aborted) {
+        err.callerAborted = true;
+        throw err;
+      }
+
+      const cls = classifyHttpFailure({ error: err });
+      if (cls.hardUnreachable) {
+        if (breaker && origin) {
+          breaker.recordFailure(origin, { hard: true, reason: cls.reason });
+        }
+        throw err;
+      }
+
+      if (timedOutThisAttempt || cls.isTimeout) {
+        const delayMs = computeJitterBackoffMs(attempt, { baseDelayMs, maxDelayMs, randomFn });
+        const budgetLeft = effectiveBudgetMs - (Date.now() - startedAt);
+        if (retryOnTimeout && attempt < attemptsCap && budgetLeft > delayMs + 30) {
+          if (typeof onRetry === 'function') {
+            onRetry({ url, origin, attempt, maxAttempts: attemptsCap, delayMs, reason: 'timeout' });
+          }
+          await sleepFn(delayMs, signal);
+          continue;
+        }
+        if (breaker && origin) {
+          breaker.recordFailure(origin, { hard: Boolean(tripBreakerOnTimeout), reason: 'timeout' });
+        }
+        throw err;
+      }
+
+      if (cls.retryable) {
+        const delayMs = computeJitterBackoffMs(attempt, { baseDelayMs, maxDelayMs, randomFn });
+        const budgetLeft = effectiveBudgetMs - (Date.now() - startedAt);
+        if (attempt < attemptsCap && budgetLeft > delayMs + 20) {
+          if (typeof onRetry === 'function') {
+            onRetry({ url, origin, attempt, maxAttempts: attemptsCap, delayMs, reason: cls.reason });
+          }
+          await sleepFn(delayMs, signal);
+          continue;
+        }
+        if (breaker && origin) {
+          breaker.recordFailure(origin, { hard: false, reason: cls.reason });
+        }
+        throw err;
+      }
+
+      throw err;
+    }
+  }
+
+  if (lastResponse) return lastResponse;
+  throw lastError || new Error(`Request failed for ${url}`);
+}
+
+/**
+ * Checks whether a non-zero subprocess result looks like a transient infrastructure error
+ * (network reset, Nexus 503/504/429, git RPC failed) rather than a deterministic compile/test/quarantine failure.
+ */
+export function isTransientSubprocessResult(res, { retryOnTimeout = false } = {}) {
+  if (!res || res.status === 0 || res.aborted) return false;
+  if (res.timedOut) return Boolean(retryOnTimeout);
+  const combined = `${res.stderr || ''} ${res.stdout || ''} ${res.error?.message || ''}`;
+  if (DETERMINISTIC_BUILD_ERROR_RE.test(combined) && !TRANSIENT_SUBPROCESS_RE.test(combined)) {
+    return false;
+  }
+  return TRANSIENT_SUBPROCESS_RE.test(combined);
+}
+
+/**
+ * Executes a subprocess via `spawnAsync` with transient-only retries (never retries deterministic
+ * compilation, unit test, or 403 Nexus quarantine errors).
+ */
+export async function spawnAsyncWithRetry(
+  command,
+  args = [],
+  {
+    maxRetries = 2,
+    baseDelayMs = 400,
+    maxDelayMs = 4000,
+    retryOnTimeout = false,
+    signal = null,
+    sleepFn = defaultSleep,
+    randomFn = Math.random,
+    onRetry = null,
+    spawnImpl = spawnAsync,
+    ...spawnOpts
+  } = {}
+) {
+  const attempts = Math.max(1, (Number(maxRetries) || 0) + 1);
+  let lastRes = null;
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const res = await spawnImpl(command, args, { ...spawnOpts, signal });
+    lastRes = { ...res, attempts: attempt };
+    if (res.status === 0 || res.aborted || signal?.aborted) {
+      return lastRes;
+    }
+    if (attempt < attempts && isTransientSubprocessResult(res, { retryOnTimeout })) {
+      const delayMs = computeJitterBackoffMs(attempt, { baseDelayMs, maxDelayMs, randomFn });
+      if (typeof onRetry === 'function') {
+        onRetry({ command, args, attempt, maxAttempts: attempts, delayMs, status: res.status });
+      }
+      await sleepFn(delayMs, signal);
+      continue;
+    }
+    return lastRes;
+  }
+  return lastRes;
+}
+
+/**
+ * Bounded-concurrency async mapper preserving input ordering.
+ */
+export async function mapWithConcurrency(items = [], concurrency = 6, mapperFn) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const limit = Math.max(1, Math.min(list.length, Number(concurrency) || 6));
+  const results = new Array(list.length);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < list.length) {
+      const idx = cursor++;
+      results[idx] = await mapperFn(list[idx], idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
+}
+
+/**
+ * Bounded async background task pool (used for non-blocking workspace cleanup & async Lane 5 side-tasks
+ * so heavy CPU build slots are NEVER stalled waiting on Windows `rm -rf` of `node_modules`/`target`).
+ * Call `await pool.drain()` before exiting to guarantee all background tasks complete cleanly.
+ */
+export function createBackgroundPool(maxConcurrent = 2) {
+  const limit = Math.max(1, Number(maxConcurrent) || 2);
+  const queue = [];
+  const inFlight = new Set();
+  let submitted = 0;
+  let completed = 0;
+  let failed = 0;
+
+  const pump = () => {
+    while (inFlight.size < limit && queue.length > 0) {
+      const { fn, resolve } = queue.shift();
+      const p = Promise.resolve()
+        .then(() => fn())
+        .then((val) => {
+          completed += 1;
+          return val;
+        })
+        .catch(() => {
+          failed += 1;
+          return false;
+        })
+        .finally(() => {
+          inFlight.delete(p);
+          resolve();
+          pump();
+        });
+      inFlight.add(p);
+    }
+  };
+
+  return {
+    submit(fn) {
+      submitted += 1;
+      return new Promise((resolve) => {
+        queue.push({ fn, resolve });
+        pump();
+      });
+    },
+    async drain() {
+      while (queue.length > 0 || inFlight.size > 0) {
+        if (inFlight.size > 0) {
+          await Promise.allSettled(Array.from(inFlight));
+        } else {
+          pump();
+        }
+      }
+    },
+    getStats() {
+      return { limit, submitted, completed, failed, active: inFlight.size, queued: queue.length };
+    }
+  };
+}

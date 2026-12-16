@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
 import { readTtlDiskCache, withSingleFlight, writeTtlDiskCache } from './perf-cache.mjs';
+import { fetchWithResilience } from './resilience.mjs';
 
 const NEXUS_TTL_MS = 6 * 60 * 60 * 1000; // 6h persistent disk TTL for Nexus/Artifactory availability snapshots
 
@@ -110,12 +111,22 @@ export function parseNexusUrls({ nexusUrl = null, nexusUrls = null, env = proces
   return Array.from(new Set(urls));
 }
 
-async function querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl, headers, fetchImpl, timeoutMs }) {
+async function querySingleRegistryUrl({
+  ecosystem,
+  pkg,
+  resolvedNexusUrl,
+  headers,
+  fetchImpl,
+  timeoutMs,
+  circuitBreaker = null,
+  signal = null,
+  maxAttempts = 3
+}) {
   const availSet = new Set();
   const quarSet = new Set();
   const errors = [];
 
-  // 1. Nexus Repository REST API v1 search
+  // 1. Nexus Repository REST API v1 search (with transient 429/502/503/504 full-jitter retries)
   let searchUrl;
   if ((ecosystem === 'java-maven' || ecosystem === 'java-gradle') && pkg.includes(':')) {
     const [groupId, artifactId] = pkg.split(':');
@@ -125,14 +136,20 @@ async function querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl, header
   }
 
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    let resp;
-    try {
-      resp = await fetchImpl(searchUrl, { method: 'GET', headers, signal: controller.signal });
-    } finally {
-      clearTimeout(timer);
-    }
+    const resp = await fetchWithResilience(
+      searchUrl,
+      { method: 'GET', headers },
+      {
+        fetchImpl,
+        timeoutMs,
+        totalBudgetMs: Math.max(timeoutMs, 10_000),
+        maxAttempts,
+        baseDelayMs: 250,
+        maxDelayMs: 2500,
+        circuitBreaker,
+        signal
+      }
+    );
     if (resp.ok) {
       const json = JSON.parse(await resp.text());
       for (const item of json.items || []) {
@@ -159,6 +176,17 @@ async function querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl, header
     errors.push(`HTTP ${resp.status} from ${searchUrl}`);
   } catch (err) {
     errors.push(`${resolvedNexusUrl}: ${err.name === 'AbortError' ? 'timeout' : err.message}`);
+    if (err?.circuitOpen || err?.code === 'CIRCUIT_OPEN') {
+      return {
+        queried: false,
+        registryUrl: resolvedNexusUrl,
+        source: 'circuit-breaker-open',
+        availableVersions: [],
+        quarantinedVersions: [],
+        versionTimestamps: {},
+        errors
+      };
+    }
   }
 
   // 2. Standard registry protocols (Artifactory, Azure Artifacts, GitHub Packages, Maven/npm/PyPI mirrors)
@@ -178,14 +206,20 @@ async function querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl, header
 
   for (const target of fallbackTargets) {
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      let resp;
-      try {
-        resp = await fetchImpl(target.url, { method: 'GET', headers, signal: controller.signal });
-      } finally {
-        clearTimeout(timer);
-      }
+      const resp = await fetchWithResilience(
+        target.url,
+        { method: 'GET', headers },
+        {
+          fetchImpl,
+          timeoutMs,
+          totalBudgetMs: Math.max(timeoutMs, 10_000),
+          maxAttempts,
+          baseDelayMs: 250,
+          maxDelayMs: 2500,
+          circuitBreaker,
+          signal
+        }
+      );
       if (!resp.ok) {
         errors.push(`HTTP ${resp.status} from ${target.url}`);
         continue;
@@ -209,6 +243,7 @@ async function querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl, header
       }
     } catch (err) {
       errors.push(`${resolvedNexusUrl} (${target.kind}): ${err.name === 'AbortError' ? 'timeout' : err.message}`);
+      if (err?.circuitOpen || err?.code === 'CIRCUIT_OPEN') break;
     }
   }
 
@@ -239,6 +274,9 @@ export async function queryNexusAvailableVersions({
   baseDir = process.cwd(),
   fetchImpl = globalThis.fetch,
   timeoutMs = 8000,
+  maxAttempts = 3,
+  circuitBreaker = null,
+  signal = null,
   env = process.env,
   cache = null
 } = {}) {
@@ -285,7 +323,7 @@ export async function queryNexusAvailableVersions({
     const headers = buildNexusAuthHeaders(env);
     const perRegistry = await Promise.all(
       resolvedUrls.map((url) =>
-        querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl: url, headers, fetchImpl, timeoutMs })
+        querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl: url, headers, fetchImpl, timeoutMs, circuitBreaker, signal, maxAttempts })
       )
     );
 

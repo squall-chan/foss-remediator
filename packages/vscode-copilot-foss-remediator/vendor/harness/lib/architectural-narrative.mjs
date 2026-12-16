@@ -22,6 +22,196 @@ function classifyRiskTier(score, callSiteCount, reachabilityStatus) {
   return 'CRITICAL';
 }
 
+export function explainBlastTierPlainEnglish(riskTier) {
+  const tier = String(riskTier || 'LOW').toUpperCase();
+  if (tier === 'CRITICAL') {
+    return 'Core shared path across many callers or public API endpoints — review carefully with a senior engineer and test in UAT/Staging before release.';
+  }
+  if (tier === 'HIGH') {
+    return 'Touches multiple callers or public API endpoints — run all generated confidence tests locally and check API responses before merging.';
+  }
+  if (tier === 'MEDIUM') {
+    return 'Localized to a small part of the codebase — straightforward to verify with targeted unit/regression tests.';
+  }
+  return 'Minimal risk — either unused/unreachable or isolated to a single safe spot.';
+}
+
+export const JUNIOR_GLOSSARY = Object.freeze([
+  { term: 'Quick Win (Tracks A / B / C)', meaning: 'Safe, low-risk fix with no breaking API changes (removing an unused library, applying a minor/patch bump, or proving the buggy function is never called).' },
+  { term: 'Scrutiny Item (Tracks D / E)', meaning: 'Higher-risk change needing human review: either a major version jump that changes method signatures (Track D) or an abandoned library with no fix yet (Track E).' },
+  { term: 'Reachable vs. OpenVEX', meaning: '"Reachable" means your code actually calls the vulnerable library. "OpenVEX" is a signed compliance note proving your app never calls the buggy function so 0 code edits are needed.' },
+  { term: 'Blast Risk (LOW -> CRITICAL)', meaning: 'How many files, callers, and HTTP endpoints could be affected if this library behaves differently after a change.' },
+  { term: 'Parent BOM / Subsumed', meaning: 'A Maven Parent POM/BOM controls dependency versions centrally. "Subsumed" means upgrading the Parent fixed this child CVE automatically — no extra override needed.' },
+  { term: 'Mock Object', meaning: 'A fake stand-in for an external database, API, or file system used in tests so tests run fast offline while still running the REAL library being upgraded.' },
+  { term: 'KEV / EPSS', meaning: 'KEV = attackers are actively exploiting this bug in the real world (fix urgently). EPSS = estimated probability (0–100%) of exploitation in the next 30 days.' },
+  { term: 'Guardrails GR-002 / GR-008', meaning: 'Safety locks: GR-002 stops AI from weakening existing tests to fake a pass; GR-008 pauses code edits automatically when no safe fix exists so humans decide.' }
+]);
+
+/**
+ * Generates a plain-English, step-by-step developer walkthrough so junior engineers can immediately
+ * understand: (1) what is wrong, (2) whether our code is actually affected, (3) what the tool already
+ * did, (4) exact next 1-2-3 steps, and (5) whether this can break the app.
+ */
+export function buildJuniorDeveloperGuide({
+  cveId = 'CVE',
+  packageKey = 'unknown-package',
+  installedVersion = '?',
+  targetVersion = null,
+  track = null,
+  severity = null,
+  kev = false,
+  epss = null,
+  reachability = null,
+  impact = null,
+  bomContext = null,
+  quarantineInfo = null,
+  remPlan = null,
+  buildStatus = null,
+  buildVerified = null,
+  bankApprovedAlt = null
+} = {}) {
+  const sev = String(severity || 'UNKNOWN').toUpperCase();
+  const urgency = kev
+    ? 'Urgent — this vulnerability is on CISA KEV (actively exploited in the wild).'
+    : sev === 'CRITICAL' || sev === 'HIGH'
+      ? `High priority (${sev} severity${epss != null ? `, ~${Math.round(Number(epss) * 100)}% 30-day exploit likelihood` : ''}).`
+      : `Standard maintenance priority (${sev} severity).`;
+
+  const whatIsWrong =
+    track === TRACKS.NO_FIX_REMEDIATION_PLAN
+      ? `Our project uses \`${packageKey}\` version \`${installedVersion}\`, which has security issue \`${cveId}\`, and the library maintainers have NOT released a safe patched version (or the only fix is near End-of-Life). ${urgency}`
+      : `Our project uses \`${packageKey}\` version \`${installedVersion}\`, which has a known security issue (\`${cveId}\`). ${urgency}`;
+
+  const sinkFiles = impact?.sinkFiles || [];
+  const endpoints = impact?.reachingEndpoints || [];
+  const firstCall = impact?.callPaths?.[0] || null;
+  const reachStatus = reachability?.status || impact?.reachabilityStatus || 'UNKNOWN';
+
+  let doesItAffectOurCode;
+  if (track === TRACKS.DEAD_DEPENDENCY_REMOVAL) {
+    doesItAffectOurCode = `Good news: **0 files in this repository import or use \`${packageKey}\`**, and no other library needs it. It is an unused ("dead") dependency sitting in the manifest.`;
+  } else if (track === TRACKS.OPENVEX_NOT_AFFECTED) {
+    doesItAffectOurCode = `Good news: \`${packageKey}\` is installed, but our reachability check confirmed **no code path in this app calls the vulnerable function** (status: \`${reachStatus}\`).`;
+  } else if (sinkFiles.length > 0) {
+    const whereStr = firstCall
+      ? `starting from \`${firstCall.entryPoint}\` into \`${shortName(firstCall.sinkFile)}:${firstCall.sinkLine || '?'}\``
+      : `in ${sinkFiles.slice(0, 3).map((f) => `\`${shortName(f)}\``).join(', ')}`;
+    doesItAffectOurCode = `**Yes** — our code references \`${packageKey}\` across **${sinkFiles.length} file(s)**${endpoints.length > 0 ? ` (reachable from **${endpoints.length} HTTP endpoint(s)**)` : ''}, ${whereStr}.`;
+  } else {
+    doesItAffectOurCode = `Possibly (fail-closed status: \`${reachStatus}\`) — even without a direct import match, the library may be loaded by the framework or a transitive dependency, so we treat it conservatively to stay safe.`;
+  }
+
+  let whatTheToolDid;
+  let yourNextSteps = [];
+  let canThisBreakMyApp;
+
+  if (bomContext?.subsumedByParent) {
+    const p = bomContext.subsumedByParent;
+    whatTheToolDid = `Automatically fixed this CVE by upgrading the parent BOM \`${p.packageKey}\` (\`${p.fromVersion} -> ${p.targetVersion}\`), which brought \`${packageKey}\` to \`${p.resolvedChildVersion}\` without adding messy overrides.`;
+    yourNextSteps = [
+      'Confirm the Parent BOM upgrade builds and passes tests cleanly.',
+      'No manual version override is needed for this child library — review and merge the quick-win PR.'
+    ];
+    canThisBreakMyApp = 'Very low risk — the Parent BOM keeps all related libraries on matching, tested versions.';
+  } else if (track === TRACKS.DEAD_DEPENDENCY_REMOVAL) {
+    whatTheToolDid = `Removed the unused dependency \`${packageKey}\` from the build manifest and checked that the app still compiles and passes tests.`;
+    yourNextSteps = [
+      'Check the 1-file manifest diff to confirm nothing dynamic/external expects this library.',
+      buildVerified === false
+        ? `Fix the build/test issue noted under Build Status (\`${buildStatus}\`) before merging.`
+        : 'Run the test suite once in CI and merge this quick-win cleanup.'
+    ];
+    canThisBreakMyApp = 'Very low risk — zero source files import it, and our build/test check verified the app still starts cleanly.';
+  } else if (track === TRACKS.OPENVEX_NOT_AFFECTED) {
+    whatTheToolDid = `Made **0 code or dependency edits** and generated a machine-readable OpenVEX compliance file (\`${cveId}.openvex.json\`) explaining why our app is not affected.`;
+    yourNextSteps = [
+      'Skim the Reachability section below to verify our app truly does not call the vulnerable method.',
+      'Attach the generated OpenVEX file to your AppSec/Sonatype IQ waiver or ticket (no code merge required).'
+    ];
+    canThisBreakMyApp = 'Zero risk — no code or library versions were changed.';
+  } else if (track === TRACKS.MINOR_OR_PATCH_UPGRADE) {
+    whatTheToolDid = `Bumped \`${packageKey}\` inside the **same major version** (\`${installedVersion} -> ${targetVersion}\`, at least 3+ months of OSS support left) and ran the real build & tests to verify nothing broke.`;
+    yourNextSteps = [
+      'Review the small manifest change (no big refactoring was done).',
+      ...(bomContext?.upstreamWaveOutcome?.plannedReleaseVersion
+        ? [`Wait for upstream parent \`${bomContext.upstreamWaveOutcome.upstreamAppName}\` (\`${bomContext.upstreamWaveOutcome.plannedReleaseVersion}\`) to publish to Nexus first, then merge this PR.`]
+        : []),
+      buildVerified === false
+        ? `Check the build log (\`${buildStatus}\`) — resolve the failure or Nexus quarantine before merging.`
+        : 'Verify CI passes and merge this Quick Win PR.'
+    ];
+    canThisBreakMyApp =
+      'Low risk — same-major minor/patch upgrades keep existing method names and behavior compatible. Existing tests stayed locked (GR-002) and verified the change.';
+  } else if (track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
+    whatTheToolDid = `Analyzed every file calling \`${packageKey}\`, checked existing test coverage, and generated a tailored test plan & starter test cases in \`generated-tests/\` **without rushing a risky major jump**.`;
+    yourNextSteps = [
+      'Open `COVERAGE_IMPACT_AND_TEST_PROPOSAL.md` and `TEST_GENERATION_PLAN.md` to see which method calls change between major versions.',
+      'Copy/adapt the generated tests from `generated-tests/` into your test folder and run them BEFORE changing the library version (they must pass on the current code first!).',
+      `Update \`${packageKey}\` from \`${installedVersion}\` to \`${targetVersion}\`, fix any compile errors in the affected file(s), re-run all tests, and request a senior review.`
+    ];
+    canThisBreakMyApp = `Moderate to high risk if done blindly — jumping from \`${installedVersion}\` to \`${targetVersion}\` crosses a **major version**, which can rename/remove methods or change defaults. Running the generated baseline tests first catches any breakage locally before production.`;
+  } else {
+    const recTitle =
+      bankApprovedAlt?.approvedPkg
+        ? `replace with bank-approved \`${bankApprovedAlt.approvedPkg}\``
+        : remPlan?.options?.[0]?.title || 'swap behind a small local helper wrapper (Option 1)';
+    whatTheToolDid = `**Automatically paused all code edits (Guardrail GR-008)** so nothing breaks, analyzed the exact files using \`${packageKey}\`, and drafted a 5-option remediation plan + isolation test guide.`;
+    yourNextSteps = [
+      ...(bomContext?.corporateParentEscalation
+        ? ['Do **NOT** remove your bank corporate `<parent>` POM — escalate this CVE to the Platform Engineering team using the generated report.']
+        : []),
+      `Share \`REMEDIATION_PLAN_PROPOSAL.md\` with your Tech Lead / Architect and AppSec to pick Option 1–5 (recommended: ${recTitle}).`,
+      'Once approved, add the mock-isolated boundary tests from `generated-tests/` first, then implement the chosen option inside a tiny local helper (no big MVC rewrite).'
+    ];
+    canThisBreakMyApp =
+      'Nothing was changed yet (paused safely). Swapping an EOL library can subtly change edge-case formatting or HTTP error behavior, which is why we lock behavior with boundary seam tests first.';
+  }
+
+  if (quarantineInfo) {
+    yourNextSteps.push('Note: Internal Nexus Firewall quarantined the old version (`403 Forbidden`) — follow the Nexus Quarantine section below if your local build cannot download dependencies.');
+  }
+
+  const headline =
+    track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+      ? `Safe Quick Win: Remove unused library \`${packageKey}\` (0 code references).`
+      : track === TRACKS.OPENVEX_NOT_AFFECTED
+        ? `Safe Quick Win: Not affected — submit OpenVEX attestation (0 code edits).`
+        : track === TRACKS.MINOR_OR_PATCH_UPGRADE
+          ? `Safe Quick Win: Minor/patch upgrade \`${packageKey}\` (\`${installedVersion} -> ${targetVersion}\`).`
+          : track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE
+            ? `Needs Review (Major Upgrade): Lock tests first, then upgrade \`${packageKey}\` (\`${installedVersion} -> ${targetVersion}\`).`
+            : `Needs Architect/AppSec Decision: No upstream fix for \`${packageKey}@${installedVersion}\` — code edits paused safely.`;
+
+  return {
+    cveId,
+    headline,
+    whatIsWrong,
+    doesItAffectOurCode,
+    whatTheToolDid,
+    yourNextSteps,
+    canThisBreakMyApp,
+    blastTierPlainEnglish: explainBlastTierPlainEnglish(impact?.riskTier)
+  };
+}
+
+export function renderJuniorDeveloperGuideMarkdown(guide, { headingOffset = 0 } = {}) {
+  if (!guide) return [];
+  const lines = [
+    '## Plain-English Walkthrough (Start Here — Junior-Friendly Guide)',
+    '',
+    `> **TL;DR:** ${guide.headline}`,
+    '',
+    `- **1. What is wrong?** ${guide.whatIsWrong}`,
+    `- **2. Does this actually affect our code?** ${guide.doesItAffectOurCode}`,
+    `- **3. What did the tool already do?** ${guide.whatTheToolDid}`,
+    `- **4. Could this break our app?** ${guide.canThisBreakMyApp}`,
+    '- **5. Your Exact Next Steps:**',
+    ...(guide.yourNextSteps || []).map((step, idx) => `  ${idx + 1}. ${step}`),
+    ''
+  ];
+  return shiftHeadings(lines, headingOffset);
+}
+
 /**
  * Traverses repoMap reverse references to compute architect/engineer-grade
  * structural blast radius, concrete execution call paths, Mermaid call-graph slice,
@@ -534,6 +724,7 @@ export function renderArchitecturalImpactMarkdown(impact, { headingOffset = 0 } 
     '## Architectural Blast Radius & Why',
     `- **Reachability Status:** \`${impact.reachabilityStatus}\``,
     `- **Structural Blast Score:** **${impact.structuralBlastScore}** → Risk Tier: **${impact.riskTier}** *(Formula: \`4×DirectCallers + 1×TransitiveCallers + 2×Endpoints + 2×CoConsumers + SinkBase\`)*`,
+    `- **In Plain English:** ${explainBlastTierPlainEnglish(impact.riskTier)}`,
     `- **Direct Sink Files:** ${impact.sinkFiles.length} (${impact.sinkFiles.map((f) => `\`${shortName(f)}\``).join(', ') || 'None'})`,
     `- **1st-Degree Direct Callers:** ${impact.directCallers.length} (${impact.directCallers.map((f) => `\`${shortName(f)}\``).join(', ') || 'None'})`,
     `- **Nth-Degree Transitive Callers:** ${impact.transitiveCallers.length} (${impact.transitiveCallers.map((f) => `\`${shortName(f)}\``).join(', ') || 'None'})`,

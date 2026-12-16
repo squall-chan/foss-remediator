@@ -1,9 +1,18 @@
 {
   "name": "@hkbank/cyber-core-harness",
-  "version": "3.0.0",
+  "version": "4.1.0",
   "private": true,
+  "license": "UNLICENSED",
   "type": "module",
-  "description": "Private versatile Cyber Core Harness (DAG scheduler, build-time Sonatype IQ discovery, SQLite WAL daily ledger, cross-agent query MCP) equipped by external pure-Markdown cyber skills.",
+  "description": "Private proprietary Cyber Core Harness (Operational Cyber Ontology + Delta-Edge Knowledge Graph intelligence engine, 5-lane pipelined DAG scheduler, build-time Sonatype IQ discovery, SQLite WAL daily ledger, cross-agent query MCP) equipped by external thin pure-Markdown cyber skills.",
+  "proprietaryCoreModules": [
+    "harness/core/intelligence/index.mjs",
+    "harness/core/intelligence/cyber-ontology.mjs",
+    "harness/core/intelligence/graph-advisor.mjs",
+    "harness/core/intelligence/ontology-bootstrap.mjs",
+    "harness/core/intelligence/data/ontology-core.json",
+    "harness/core/intelligence/data/regulatory-packs.json"
+  ],
   "bin": {
     "cyber-harness": "./cli.mjs",
     "cyber-harness-mcp": "./mcp-server.mjs"

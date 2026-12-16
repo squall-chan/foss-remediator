@@ -10,6 +10,10 @@ const HEADER_ALIASES = {
   subpath: ['subpath', 'sub_path', 'module_dir', 'module_path', 'subdir', 'working_dir'],
   orgUnit: ['org_unit', 'organization', 'org', 'bu', 'business_unit', 'division'],
   ownerTeam: ['owner_team', 'team', 'squad', 'owner'],
+  region: ['region', 'country', 'hub', 'geo', 'location'],
+  legalEntity: ['legal_entity', 'entity', 'booking_entity'],
+  jurisdictions: ['jurisdictions', 'regulatory_packs', 'regulations', 'compliance_packs'],
+  tier: ['tier', 'criticality_tier', 'business_tier', 'or2_tier'],
   appName: ['app_name', 'application', 'service', 'service_name', 'app'],
   packageKey: ['package_key', 'package_name', 'package', 'dependency', 'component', 'purl'],
   installedVersion: ['installed_version', 'current_version', 'version'],
@@ -191,7 +195,11 @@ export function parseOrgRepoCatalog(rawText, { format = 'auto' } = {}) {
         branch: item.branch || item.default_branch || 'main',
         subpath: item.subpath || item.module_dir || null,
         orgUnit: item.org_unit || item.orgUnit || null,
-        ownerTeam: item.owner_team || item.ownerTeam || null
+        ownerTeam: item.owner_team || item.ownerTeam || null,
+        region: item.region || 'HK',
+        legalEntity: item.legal_entity || item.legalEntity || null,
+        jurisdictions: item.jurisdictions || item.regulatory_packs || null,
+        tier: item.tier ?? 2
       });
     });
   } else {
@@ -214,7 +222,11 @@ export function parseOrgRepoCatalog(rawText, { format = 'auto' } = {}) {
         branch: obj.branch || 'main',
         subpath: obj.subpath || null,
         orgUnit: obj.orgUnit || null,
-        ownerTeam: obj.ownerTeam || null
+        ownerTeam: obj.ownerTeam || null,
+        region: obj.region || 'HK',
+        legalEntity: obj.legalEntity || null,
+        jurisdictions: obj.jurisdictions || null,
+        tier: obj.tier ? Number(obj.tier) : 2
       });
     }
   }
@@ -234,6 +246,14 @@ export function parseOrgRepoCatalog(rawText, { format = 'auto' } = {}) {
       continue;
     }
     seenAppIds.add(normId);
+    const region = String(item.region || 'HK').trim().toUpperCase() || 'HK';
+    const rawJur = Array.isArray(item.jurisdictions)
+      ? item.jurisdictions
+      : String(item.jurisdictions || '')
+          .split(/[;,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+    const jurisdictions = rawJur.length > 0 ? Array.from(new Set(['GLOBAL-CORE', ...rawJur])) : region === 'HK' ? ['GLOBAL-CORE', 'HK-HKMA'] : ['GLOBAL-CORE'];
     apps.push({
       rowNumber: item.rowNumber,
       repoUrl,
@@ -242,7 +262,11 @@ export function parseOrgRepoCatalog(rawText, { format = 'auto' } = {}) {
       branch: String(item.branch || 'main').trim() || 'main',
       subpath: item.subpath ? String(item.subpath).trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '') : null,
       orgUnit: item.orgUnit || null,
-      ownerTeam: item.ownerTeam || null
+      ownerTeam: item.ownerTeam || null,
+      region,
+      legalEntity: item.legalEntity || null,
+      jurisdictions,
+      tier: Number.isFinite(Number(item.tier)) && Number(item.tier) > 0 ? Number(item.tier) : 2
     });
   }
   return { apps, warnings };

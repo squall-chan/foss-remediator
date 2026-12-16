@@ -198,13 +198,21 @@ export function createPortfolioProgressTracker({
         entry.stage = stage;
         entry.stageStartedAt = now;
       }
-      // Log key slow stages (builds, triage, remediation) immediately so users see live progress
-      if (['BASELINE_BUILD', 'POST_REMEDIATION_BUILD', 'BUILD_RESULT', 'INTEL_TRIAGE'].includes(stage)) {
+      // Log key slow stages (builds, triage, post-remediation scan) immediately so users see live progress
+      if (['BASELINE_BUILD', 'POST_REMEDIATION_BUILD', 'POST_REMEDIATION_SCAN', 'BUILD_RESULT', 'INTEL_TRIAGE'].includes(stage)) {
         writeLine(
           `${progressBadge()} [STAGE] ${appName} -> ${stage}${detail ? ` (${detail})` : ''}`,
           { type: 'APP_STAGE', appName, stage, detail }
         );
       }
+    },
+
+    appDeferredRetry({ appName, attempt = 1, maxRetries = 2, delayMs = 0, reason = '' } = {}) {
+      activeWorkers.delete(appName);
+      writeLine(
+        `${progressBadge()} [RETRY_QUEUED] ${appName} attempt=${attempt}/${maxRetries} backoff=${formatDuration(delayMs)} (${String(reason || 'transient infra error').slice(0, 140)})`,
+        { type: 'APP_DEFERRED_RETRY', appName, attempt, maxRetries, delayMs, reason }
+      );
     },
 
     appCasHit({ appName, durationMs = 0 } = {}) {

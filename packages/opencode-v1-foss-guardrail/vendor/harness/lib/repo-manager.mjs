@@ -3,6 +3,28 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createKeyedMutex, execFileAsync } from './exec-async.mjs';
+import { computeJitterBackoffMs, defaultSleep, TRANSIENT_SUBPROCESS_RE } from './resilience.mjs';
+
+async function execGitWithTransientRetry(args, options = {}, { maxRetries = 2, baseDelayMs = 400 } = {}) {
+  const attempts = Math.max(1, maxRetries + 1);
+  let lastErr = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await execFileAsync('git', args, options);
+    } catch (err) {
+      lastErr = err;
+      if (options?.signal?.aborted) throw err;
+      const combined = `${err.stderr || ''} ${err.stdout || ''} ${err.message || ''}`;
+      if (attempt < attempts && TRANSIENT_SUBPROCESS_RE.test(combined)) {
+        const delayMs = computeJitterBackoffMs(attempt, { baseDelayMs, maxDelayMs: 3000 });
+        await defaultSleep(delayMs, options?.signal || null);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
 
 const IGNORE_COPY_NAMES = new Set(['.git', 'target', 'node_modules', '.foss-remediator']);
 const mirrorInFlight = new Map();
@@ -101,7 +123,7 @@ async function resolveGitBaseRefAsync(repoDir, preferredBranch = 'main') {
   return 'HEAD';
 }
 
-async function ensureBareMirrorAsync(repoUrl, mirrorRoot) {
+async function ensureBareMirrorAsync(repoUrl, mirrorRoot, { signal = null } = {}) {
   const slug = slugifyRepoUrl(repoUrl);
   const mirrorPath = path.join(path.resolve(mirrorRoot), `${slug}.git`);
   const key = `${mirrorPath}::${repoUrl}`;
@@ -112,12 +134,12 @@ async function ensureBareMirrorAsync(repoUrl, mirrorRoot) {
     await fsp.mkdir(path.dirname(mirrorPath), { recursive: true });
     if (fs.existsSync(mirrorPath)) {
       try {
-        await execFileAsync('git', ['fetch', '--prune', 'origin'], { cwd: mirrorPath });
+        await execGitWithTransientRetry(['fetch', '--prune', 'origin'], { cwd: mirrorPath, signal });
       } catch {
         // Offline or unreachable remote: reuse existing mirror snapshot cleanly
       }
     } else {
-      await execFileAsync('git', ['clone', '--mirror', repoUrl, mirrorPath]);
+      await execGitWithTransientRetry(['clone', '--mirror', repoUrl, mirrorPath], { signal });
     }
     return mirrorPath;
   });
@@ -293,7 +315,8 @@ export async function acquireRepoAsync(
     branchPrefix = 'foss-remediate',
     initGitForCopy = false,
     useWorktree = false,
-    mirrorDir = process.env.FOSS_GIT_MIRROR_DIR || null
+    mirrorDir = process.env.FOSS_GIT_MIRROR_DIR || null,
+    signal = null
   }
 ) {
   const slug = slugifyRepoUrl(repoUrl);
@@ -349,11 +372,11 @@ export async function acquireRepoAsync(
   // Serializes `git worktree add` per bare mirror via mutex to eliminate `.git/config.lock` collisions!
   if (mirrorDir) {
     try {
-      const mirrorPath = await ensureBareMirrorAsync(repoUrl, mirrorDir);
+      const mirrorPath = await ensureBareMirrorAsync(repoUrl, mirrorDir, { signal });
       const { baseRef, wtBranch } = await mirrorMutex.withLock(mirrorPath, async () => {
         const ref = await resolveGitBaseRefAsync(mirrorPath, effectiveBaseBranch);
         const wtb = `${branch}-${Math.random().toString(36).slice(2, 6)}`;
-        await execFileAsync('git', ['worktree', 'add', '-b', wtb, repoDir, ref], { cwd: mirrorPath });
+        await execFileAsync('git', ['worktree', 'add', '-b', wtb, repoDir, ref], { cwd: mirrorPath, signal });
         return { baseRef: ref, wtBranch: wtb };
       });
       return {
@@ -371,27 +394,31 @@ export async function acquireRepoAsync(
 
   let clonedBaseBranch = effectiveBaseBranch;
   try {
-    await execFileAsync('git', [
-      'clone',
-      '--depth',
-      '1',
-      '--branch',
-      effectiveBaseBranch,
-      '--single-branch',
-      repoUrl,
-      repoDir
-    ]);
-  } catch {
+    await execGitWithTransientRetry(
+      [
+        'clone',
+        '--depth',
+        '1',
+        '--branch',
+        effectiveBaseBranch,
+        '--single-branch',
+        repoUrl,
+        repoDir
+      ],
+      { signal }
+    );
+  } catch (cloneErr) {
+    if (signal?.aborted) throw cloneErr;
     await fsp.rm(repoDir, { recursive: true, force: true });
-    await execFileAsync('git', ['clone', '--depth', '1', repoUrl, repoDir]);
+    await execGitWithTransientRetry(['clone', '--depth', '1', repoUrl, repoDir], { signal });
     try {
-      const { stdout } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoDir });
+      const { stdout } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoDir, signal });
       clonedBaseBranch = stdout.trim() || 'HEAD';
     } catch {
       clonedBaseBranch = 'HEAD';
     }
   }
-  await execFileAsync('git', ['checkout', '-b', branch], { cwd: repoDir });
+  await execFileAsync('git', ['checkout', '-b', branch], { cwd: repoDir, signal });
   return {
     repoUrl,
     repoDir,

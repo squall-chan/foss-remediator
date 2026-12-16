@@ -2,10 +2,345 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { atomicWriteFileSync } from './perf-cache.mjs';
 import { computeDailyDiff, renderDailyDiffMarkdown } from './daily-diff.mjs';
+import {
+  canonicalizeGitUrl,
+  canonicalizePurl,
+  hydrateOntologyFromMountedDir,
+  initOntologyAndGraphSchema,
+  loadOntologyCore,
+  persistCertifiedOntology,
+  queryBlastGraph,
+  queryBomLeverage,
+  queryOntologySchema,
+  queryRegulatoryPosture,
+  queryToxicCombos,
+  registerEntityAlias,
+  searchKnowledgeIndex,
+  syncEdgesForSource,
+  upsertCurrentEdge,
+  upsertGraphNode,
+  upsertKnowledgeDoc,
+  validateOntologyConstraints
+} from '../core/intelligence/cyber-ontology.mjs';
+import {
+  queryEndpointExposure,
+  selectCanaryCohortPlan,
+  simulateUpgradeImpact
+} from '../core/intelligence/graph-advisor.mjs';
 
 const SEVERITY_RANK = { UNKNOWN: 0, LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
+const QUICK_WIN_TRACKS = new Set(['DEAD_DEPENDENCY_REMOVAL', 'MINOR_OR_PATCH_UPGRADE', 'OPENVEX_NOT_AFFECTED']);
+const SCRUTINY_TRACKS = new Set(['MAJOR_UPGRADE_DEEP_DIVE', 'NO_FIX_REMEDIATION_PLAN']);
+const CANONICAL_TRACKS = [
+  'DEAD_DEPENDENCY_REMOVAL',
+  'MINOR_OR_PATCH_UPGRADE',
+  'OPENVEX_NOT_AFFECTED',
+  'MAJOR_UPGRADE_DEEP_DIVE',
+  'NO_FIX_REMEDIATION_PLAN'
+];
+
+function emptySeverityCounts() {
+  return { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, UNKNOWN: 0 };
+}
+
+function emptyBlastCounts() {
+  return { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, UNKNOWN: 0 };
+}
+
+function normalizeSeverityKey(sev) {
+  const s = String(sev || 'UNKNOWN').toUpperCase();
+  return SEVERITY_RANK[s] !== undefined ? s : 'UNKNOWN';
+}
+
+function normalizeBlastKey(tier) {
+  const t = String(tier || 'UNKNOWN').toUpperCase();
+  return ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].includes(t) ? t : 'UNKNOWN';
+}
+
+function buildSingleAppBreakdown(app, { includeFindings = true } = {}) {
+  const findings = app.findings || [];
+  const sevTotal = emptySeverityCounts();
+  const sevOpen = emptySeverityCounts();
+  const sevCleared = emptySeverityCounts();
+  const blastCounts = emptyBlastCounts();
+  const byTrack = {};
+  for (const t of CANONICAL_TRACKS) {
+    byTrack[t] = { total: 0, open: 0, cleared: 0 };
+  }
+  const byStatus = {};
+  const byReachability = {};
+  const pkgMap = new Map();
+
+  let clearedFindings = 0;
+  let prReadyCount = 0;
+  let kevTotal = 0;
+  let kevOpen = 0;
+  let quickWinsTotal = 0;
+  let scrutinyTotal = 0;
+  let maxCvss = null;
+  let maxAgeDays = 0;
+  const iqUrlSet = new Set();
+  if (app.iqReportUrl) iqUrlSet.add(app.iqReportUrl);
+  if (app.postIqReportUrl) iqUrlSet.add(app.postIqReportUrl);
+  for (const u of app.iqSummary?.reportUrls || []) {
+    if (u) iqUrlSet.add(u);
+  }
+
+  for (const f of findings) {
+    const sev = normalizeSeverityKey(f.severity);
+    const isCleared = Boolean(f.cleared);
+    const trackKey = CANONICAL_TRACKS.includes(f.track) ? f.track : f.track || 'OTHER';
+    const statusKey = f.status || 'UNKNOWN';
+    const reachKey = f.reachability || 'UNKNOWN';
+    const blastKey = normalizeBlastKey(f.blastRiskTier);
+
+    sevTotal[sev] += 1;
+    if (isCleared) {
+      clearedFindings += 1;
+      sevCleared[sev] += 1;
+    } else {
+      sevOpen[sev] += 1;
+    }
+    if (f.prReady) prReadyCount += 1;
+    if (f.kev) {
+      kevTotal += 1;
+      if (!isCleared) kevOpen += 1;
+    }
+    if (QUICK_WIN_TRACKS.has(trackKey)) quickWinsTotal += 1;
+    if (SCRUTINY_TRACKS.has(trackKey)) scrutinyTotal += 1;
+    if (f.cvss != null && !Number.isNaN(Number(f.cvss))) {
+      maxCvss = maxCvss == null ? Number(f.cvss) : Math.max(maxCvss, Number(f.cvss));
+    }
+    if (f.ageDays != null && Number(f.ageDays) > maxAgeDays) {
+      maxAgeDays = Number(f.ageDays);
+    }
+    if (f.iqReportUrl) iqUrlSet.add(f.iqReportUrl);
+
+    if (!byTrack[trackKey]) byTrack[trackKey] = { total: 0, open: 0, cleared: 0 };
+    byTrack[trackKey].total += 1;
+    if (isCleared) byTrack[trackKey].cleared += 1;
+    else byTrack[trackKey].open += 1;
+
+    byStatus[statusKey] = (byStatus[statusKey] || 0) + 1;
+    byReachability[reachKey] = (byReachability[reachKey] || 0) + 1;
+    blastCounts[blastKey] += 1;
+
+    const pkgKey = f.packageKey || f.resourceKey || 'unknown';
+    let pkgRec = pkgMap.get(pkgKey);
+    if (!pkgRec) {
+      pkgRec = {
+        packageKey: pkgKey,
+        installedVersion: f.installedVersion || null,
+        targetVersion: f.targetVersion || null,
+        totalCves: 0,
+        openCves: 0,
+        clearedCves: 0,
+        highestSeverity: 'UNKNOWN',
+        tracks: new Set(),
+        cves: []
+      };
+      pkgMap.set(pkgKey, pkgRec);
+    }
+    pkgRec.totalCves += 1;
+    if (isCleared) pkgRec.clearedCves += 1;
+    else pkgRec.openCves += 1;
+    if (!pkgRec.targetVersion && f.targetVersion) pkgRec.targetVersion = f.targetVersion;
+    if (SEVERITY_RANK[sev] > SEVERITY_RANK[pkgRec.highestSeverity]) pkgRec.highestSeverity = sev;
+    pkgRec.tracks.add(trackKey);
+    pkgRec.cves.push(f.cveId || f.findingId);
+  }
+
+  const totalFindings = findings.length;
+  const openFindings = totalFindings - clearedFindings;
+  const clearanceRatePct = totalFindings > 0 ? Math.round((clearedFindings / totalFindings) * 100) : 100;
+
+  const byPackage = Array.from(pkgMap.values())
+    .map((p) => ({
+      packageKey: p.packageKey,
+      installedVersion: p.installedVersion,
+      targetVersion: p.targetVersion,
+      totalCves: p.totalCves,
+      openCves: p.openCves,
+      clearedCves: p.clearedCves,
+      highestSeverity: p.highestSeverity,
+      tracks: Array.from(p.tracks),
+      cves: p.cves
+    }))
+    .sort(
+      (a, b) =>
+        SEVERITY_RANK[b.highestSeverity] - SEVERITY_RANK[a.highestSeverity] ||
+        b.openCves - a.openCves ||
+        a.packageKey.localeCompare(b.packageKey)
+    );
+
+  const sortedFindings = [...findings].sort(
+    (a, b) =>
+      Number(Boolean(a.cleared)) - Number(Boolean(b.cleared)) ||
+      Number(Boolean(b.kev)) - Number(Boolean(a.kev)) ||
+      SEVERITY_RANK[normalizeSeverityKey(b.severity)] - SEVERITY_RANK[normalizeSeverityKey(a.severity)] ||
+      String(a.cveId || a.findingId).localeCompare(String(b.cveId || b.findingId))
+  );
+
+  return {
+    applicationId: app.applicationId,
+    appName: app.appName || app.applicationId,
+    gitRepoUrl: app.gitRepoUrl || '',
+    subpath: app.subpath || null,
+    ecosystem: app.ecosystem || 'unknown',
+    orgUnit: app.orgUnit || null,
+    ownerTeam: app.ownerTeam || null,
+    commitSha: app.commitSha || null,
+    buildStatus: app.buildStatus || null,
+    buildVerified: Boolean(app.buildVerified),
+    iqServerUrl: app.iqServerUrl || null,
+    iqReportId: app.iqReportId || null,
+    iqReportUrl: app.iqReportUrl || Array.from(iqUrlSet)[0] || null,
+    postIqReportUrl: app.postIqReportUrl || null,
+    iqReportUrls: Array.from(iqUrlSet),
+    evidenceBundleDir: app.evidenceBundleDir || null,
+    reviewReportPath: app.reviewReportPath || null,
+    totals: {
+      totalFindings,
+      clearedFindings,
+      openFindings,
+      prReadyCount,
+      clearanceRatePct,
+      kevTotal,
+      kevOpen,
+      quickWinsTotal,
+      scrutinyTotal,
+      maxCvss,
+      maxAgeDays
+    },
+    bySeverity: {
+      total: sevTotal,
+      open: sevOpen,
+      cleared: sevCleared
+    },
+    byTrack,
+    byStatus,
+    byReachability,
+    byBlastRiskTier: blastCounts,
+    byPackage,
+    ...(includeFindings
+      ? {
+          findings: sortedFindings.map((f) => ({
+            cveId: f.cveId || f.findingId,
+            packageKey: f.packageKey || f.resourceKey || null,
+            installedVersion: f.installedVersion || null,
+            targetVersion: f.targetVersion || null,
+            severity: normalizeSeverityKey(f.severity),
+            cvss: f.cvss ?? null,
+            kev: Boolean(f.kev),
+            epss: f.epss ?? null,
+            cwe: f.cwe || null,
+            reachability: f.reachability || null,
+            track: f.track || null,
+            status: f.status || null,
+            cleared: Boolean(f.cleared),
+            prReady: Boolean(f.prReady),
+            blastRiskTier: f.blastRiskTier || null,
+            blastScore: f.blastScore ?? null,
+            confidenceScore: f.confidenceScore ?? null,
+            firstSeenDate: f.firstSeenDate || null,
+            ageDays: f.ageDays ?? 0,
+            iqPolicyAction: f.iqPolicyAction || null,
+            iqReportUrl: f.iqReportUrl || app.iqReportUrl || null,
+            recommendedAction: f.recommendedAction || null,
+            plainEnglishSummary: f.plainEnglishSummary || null,
+            deepDivePath: f.deepDivePath || null,
+            proposalPath: f.proposalPath || null,
+            vexPath: f.vexPath || null
+          }))
+        }
+      : {})
+  };
+}
+
+/**
+ * Renders a per-application vulnerability breakdown query result as clean, junior-friendly GFM Markdown
+ * with clickable Sonatype IQ Report URLs, severity/track matrices, and per-app CVE breakdowns.
+ */
+export function renderAppVulnerabilityBreakdownMarkdown(result) {
+  const apps = result?.applications || [];
+  const pt = result?.portfolioTotals || {};
+  const lines = [
+    `# Per-Application Vulnerability Breakdown (\`${result?.snapshotDate || 'N/A'}\`)`,
+    '',
+    `- **Task:** \`${result?.taskType || 'foss-remediation'}\` · **Applications:** **${apps.length}** · **Findings:** **${pt.clearedFindings ?? 0}/${pt.totalFindings ?? 0}** cleared (**${pt.openFindings ?? 0}** open, **${pt.clearanceRatePct ?? 100}%** clearance rate)`,
+    `- **Open by Severity:** CRITICAL **${pt.bySeverity?.open?.CRITICAL ?? 0}** · HIGH **${pt.bySeverity?.open?.HIGH ?? 0}** · MEDIUM **${pt.bySeverity?.open?.MEDIUM ?? 0}** · LOW **${pt.bySeverity?.open?.LOW ?? 0}** · Open KEV **${pt.kevOpen ?? 0}**`,
+    '',
+    '## 1. Application Summary Matrix',
+    ''
+  ];
+
+  if (apps.length === 0) {
+    lines.push('- No matching application snapshots found in the SQLite ledger.', '');
+    return normalizeMarkdown(lines.join('\n'));
+  }
+
+  lines.push(
+    '| Application | Ecosystem | Build | Open (C / H / M / L) | Cleared / Total | Quick Wins / Scrutiny | Sonatype IQ Report |',
+    '| :--- | :--- | :---: | :---: | :---: | :---: | :--- |'
+  );
+  for (const a of apps) {
+    const sevOpen = a.bySeverity?.open || {};
+    const iqCell = a.iqReportUrl
+      ? /^https?:\/\//i.test(a.iqReportUrl)
+        ? `[IQ Report](${a.iqReportUrl})${a.postIqReportUrl && /^https?:\/\//i.test(a.postIqReportUrl) ? ` · [Post-Scan](${a.postIqReportUrl})` : ''}`
+        : `\`${a.iqReportUrl}\``
+      : '-';
+    lines.push(
+      mdTableRow([
+        `**${a.applicationId}**`,
+        `\`${a.ecosystem}\``,
+        `${a.buildVerified ? 'PASS' : 'CHECK'} (${a.buildStatus || 'N/A'})`,
+        `${sevOpen.CRITICAL || 0} / ${sevOpen.HIGH || 0} / ${sevOpen.MEDIUM || 0} / ${sevOpen.LOW || 0}`,
+        `${a.totals.clearedFindings} / ${a.totals.totalFindings} (${a.totals.clearanceRatePct}%)`,
+        `${a.totals.quickWinsTotal} / ${a.totals.scrutinyTotal}`,
+        iqCell
+      ])
+    );
+  }
+
+  lines.push('', '## 2. Detailed Breakdown by Application', '');
+  for (const a of apps) {
+    lines.push(`### \`${a.applicationId}\` (${a.appName})`, '');
+    lines.push(
+      `- **Git Repo:** \`${a.gitRepoUrl || 'N/A'}\`${a.subpath ? ` (subpath \`${a.subpath}\`)` : ''} · **Ecosystem:** \`${a.ecosystem}\` · **Build:** **${a.buildStatus || 'N/A'}** (verified=${a.buildVerified ? 'YES' : 'NO'})`,
+      `- **Sonatype IQ Report URL:** ${a.iqReportUrl ? (/^https?:\/\//i.test(a.iqReportUrl) ? `[${a.iqReportUrl}](${a.iqReportUrl})` : `\`${a.iqReportUrl}\``) : 'Not recorded'}${a.postIqReportUrl ? ` · **Post-Remediation IQ URL:** ${/^https?:\/\//i.test(a.postIqReportUrl) ? `[${a.postIqReportUrl}](${a.postIqReportUrl})` : `\`${a.postIqReportUrl}\``}` : ''}`,
+      `- **Track Breakdown:** Dead Removal **${a.byTrack.DEAD_DEPENDENCY_REMOVAL?.total || 0}** · Minor/Patch **${a.byTrack.MINOR_OR_PATCH_UPGRADE?.total || 0}** · OpenVEX **${a.byTrack.OPENVEX_NOT_AFFECTED?.total || 0}** · Major Upgrade **${a.byTrack.MAJOR_UPGRADE_DEEP_DIVE?.total || 0}** · No-Fix/EOL **${a.byTrack.NO_FIX_REMEDIATION_PLAN?.total || 0}**`,
+      ''
+    );
+    if (Array.isArray(a.findings) && a.findings.length > 0) {
+      lines.push(
+        '| CVE | Package & Version | Severity | Blast | Track | Status | Next Step |',
+        '| :--- | :--- | :---: | :---: | :--- | :---: | :--- |'
+      );
+      for (const f of a.findings) {
+        lines.push(
+          mdTableRow([
+            `\`${f.cveId}\``,
+            `\`${f.packageKey || '-'}\` (\`${f.installedVersion || '-'} -> ${f.targetVersion || 'N/A'}\`)`,
+            `**${f.severity}**${f.kev ? ' (KEV)' : ''}`,
+            f.blastRiskTier ? `**${f.blastRiskTier}**` : '-',
+            `\`${f.track || '-'}\``,
+            f.cleared ? `CLEARED (${f.status || 'DONE'})` : `OPEN (${f.status || 'PENDING'})`,
+            f.plainEnglishSummary || f.recommendedAction || '-'
+          ])
+        );
+      }
+      lines.push('');
+    } else {
+      lines.push('- Zero vulnerabilities matching current filters.', '');
+    }
+  }
+
+  return normalizeMarkdown(lines.join('\n'));
+}
 
 function safeSlug(id) {
   return String(id || 'app').replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 100);
@@ -21,6 +356,22 @@ function diffDays(dateA, dateB) {
 
 function sha256Text(text) {
   return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
+}
+
+function safeJsonParse(raw, fallback = null) {
+  if (!raw || typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function ensureColumn(db, tableName, colName, colDef) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+  if (!cols.some((c) => c.name === colName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef};`);
+  }
 }
 
 function initSchema(db) {
@@ -123,12 +474,183 @@ function initSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_findings_id_date ON findings (finding_id, snapshot_date);
     CREATE INDEX IF NOT EXISTS idx_app_snapshots_date ON app_snapshots (snapshot_date, task_type);
     CREATE INDEX IF NOT EXISTS idx_daily_diffs_date ON daily_diffs (snapshot_date, task_type);
+
+    CREATE TABLE IF NOT EXISTS repo_evidence_bundles (
+      snapshot_date TEXT NOT NULL,
+      task_type TEXT NOT NULL DEFAULT 'foss-remediation',
+      repo_slug TEXT NOT NULL,
+      git_repo_url TEXT NOT NULL,
+      bundle_dir TEXT NOT NULL,
+      manifest_sha256_path TEXT,
+      structured_report_path TEXT,
+      human_report_path TEXT,
+      app_ids_json TEXT,
+      summary_json TEXT,
+      file_count INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (snapshot_date, task_type, repo_slug)
+    );
+    CREATE INDEX IF NOT EXISTS idx_repo_bundles_date ON repo_evidence_bundles (snapshot_date, task_type);
+  `);
+
+  // Backward-compatible additive migrations so every scanned report field & IQ report URL is persisted in structured form!
+  ensureColumn(db, 'applications', 'latest_iq_report_url', 'TEXT');
+
+  ensureColumn(db, 'app_snapshots', 'post_iq_report_url', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'evidence_bundle_dir', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'build_evidence_json', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'post_scan_json', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'bom_summary_json', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'iq_summary_json', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'sdlc_context_json', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'quarantine_info_json', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'structured_report_json', 'TEXT');
+
+  ensureColumn(db, 'findings', 'iq_report_url', 'TEXT');
+  ensureColumn(db, 'findings', 'blast_risk_tier', 'TEXT');
+  ensureColumn(db, 'findings', 'blast_score', 'INTEGER');
+  ensureColumn(db, 'findings', 'confidence_score', 'REAL');
+  ensureColumn(db, 'findings', 'recommended_action', 'TEXT');
+  ensureColumn(db, 'findings', 'plain_english_summary', 'TEXT');
+  ensureColumn(db, 'findings', 'deep_dive_path', 'TEXT');
+  ensureColumn(db, 'findings', 'proposal_path', 'TEXT');
+  ensureColumn(db, 'findings', 'vex_path', 'TEXT');
+  ensureColumn(db, 'findings', 'advisory_status', 'TEXT');
+  ensureColumn(db, 'findings', 'nexus_status', 'TEXT');
+  ensureColumn(db, 'findings', 'cwe', 'TEXT');
+  ensureColumn(db, 'findings', 'detail_json', 'TEXT');
+
+  // Native SQLite views for instant 1-line SQL querying of per-application vulnerability breakdowns & IQ report URLs
+  db.exec(`
+    DROP VIEW IF EXISTS v_latest_app_vulnerability_breakdown;
+    DROP VIEW IF EXISTS v_app_vulnerability_breakdown;
+    DROP VIEW IF EXISTS v_latest_app_findings;
+
+    CREATE VIEW v_app_vulnerability_breakdown AS
+    SELECT
+      s.snapshot_date,
+      s.task_type,
+      s.application_id,
+      COALESCE(a.app_name, s.application_id) AS app_name,
+      a.git_repo_url,
+      a.subpath,
+      COALESCE(a.ecosystem, 'unknown') AS ecosystem,
+      a.org_unit,
+      a.owner_team,
+      a.iq_server_url,
+      s.commit_sha,
+      s.discovery_source,
+      s.iq_report_id,
+      COALESCE(s.iq_report_url, a.latest_iq_report_url) AS iq_report_url,
+      s.post_iq_report_url,
+      s.build_status,
+      s.build_verified,
+      s.evidence_bundle_dir,
+      s.review_report_path,
+      s.total_findings,
+      s.cleared_findings,
+      (s.total_findings - s.cleared_findings) AS open_findings,
+      s.open_critical,
+      s.open_high,
+      s.open_medium,
+      s.open_low,
+      COALESCE(SUM(CASE WHEN UPPER(f.severity) = 'CRITICAL' THEN 1 ELSE 0 END), 0) AS total_critical,
+      COALESCE(SUM(CASE WHEN UPPER(f.severity) = 'HIGH' THEN 1 ELSE 0 END), 0) AS total_high,
+      COALESCE(SUM(CASE WHEN UPPER(f.severity) = 'MEDIUM' THEN 1 ELSE 0 END), 0) AS total_medium,
+      COALESCE(SUM(CASE WHEN UPPER(f.severity) = 'LOW' THEN 1 ELSE 0 END), 0) AS total_low,
+      COALESCE(SUM(CASE WHEN f.kev = 1 THEN 1 ELSE 0 END), 0) AS kev_total,
+      COALESCE(SUM(CASE WHEN f.kev = 1 AND f.cleared = 0 THEN 1 ELSE 0 END), 0) AS kev_open,
+      COALESCE(SUM(CASE WHEN f.track = 'DEAD_DEPENDENCY_REMOVAL' THEN 1 ELSE 0 END), 0) AS track_dead_removal,
+      COALESCE(SUM(CASE WHEN f.track = 'MINOR_OR_PATCH_UPGRADE' THEN 1 ELSE 0 END), 0) AS track_minor_upgrade,
+      COALESCE(SUM(CASE WHEN f.track = 'OPENVEX_NOT_AFFECTED' THEN 1 ELSE 0 END), 0) AS track_openvex,
+      COALESCE(SUM(CASE WHEN f.track = 'MAJOR_UPGRADE_DEEP_DIVE' THEN 1 ELSE 0 END), 0) AS track_major_upgrade,
+      COALESCE(SUM(CASE WHEN f.track = 'NO_FIX_REMEDIATION_PLAN' THEN 1 ELSE 0 END), 0) AS track_no_fix,
+      COALESCE(SUM(CASE WHEN UPPER(COALESCE(f.blast_risk_tier, '')) = 'CRITICAL' THEN 1 ELSE 0 END), 0) AS blast_critical,
+      COALESCE(SUM(CASE WHEN UPPER(COALESCE(f.blast_risk_tier, '')) = 'HIGH' THEN 1 ELSE 0 END), 0) AS blast_high,
+      COALESCE(SUM(CASE WHEN UPPER(COALESCE(f.blast_risk_tier, '')) = 'MEDIUM' THEN 1 ELSE 0 END), 0) AS blast_medium,
+      COALESCE(SUM(CASE WHEN UPPER(COALESCE(f.blast_risk_tier, '')) = 'LOW' THEN 1 ELSE 0 END), 0) AS blast_low,
+      COALESCE(SUM(CASE WHEN f.pr_ready = 1 THEN 1 ELSE 0 END), 0) AS pr_ready_count,
+      MAX(f.cvss) AS max_cvss,
+      COALESCE(MAX(f.age_days), 0) AS max_age_days
+    FROM app_snapshots s
+    LEFT JOIN applications a ON a.application_id = s.application_id
+    LEFT JOIN findings f
+      ON f.snapshot_date = s.snapshot_date
+     AND f.task_type = s.task_type
+     AND f.application_id = s.application_id
+    GROUP BY s.snapshot_date, s.task_type, s.application_id;
+
+    CREATE VIEW v_latest_app_vulnerability_breakdown AS
+    SELECT b.*
+    FROM v_app_vulnerability_breakdown b
+    INNER JOIN (
+      SELECT task_type, MAX(snapshot_date) AS max_date
+      FROM app_snapshots
+      GROUP BY task_type
+    ) latest
+      ON latest.task_type = b.task_type
+     AND latest.max_date = b.snapshot_date;
+
+    CREATE VIEW v_latest_app_findings AS
+    SELECT
+      f.snapshot_date,
+      f.task_type,
+      f.application_id,
+      COALESCE(a.app_name, f.application_id) AS app_name,
+      a.git_repo_url,
+      a.ecosystem,
+      a.org_unit,
+      a.owner_team,
+      f.finding_id,
+      f.resource_key,
+      f.package_key,
+      f.installed_version,
+      f.target_version,
+      f.severity,
+      f.cvss,
+      f.kev,
+      f.epss,
+      f.cwe,
+      f.reachability,
+      f.track,
+      f.status,
+      f.cleared,
+      f.pr_ready,
+      f.first_seen_date,
+      f.age_days,
+      f.iq_policy_action,
+      COALESCE(f.iq_report_url, s.iq_report_url, a.latest_iq_report_url) AS iq_report_url,
+      s.post_iq_report_url,
+      f.blast_risk_tier,
+      f.blast_score,
+      f.confidence_score,
+      f.recommended_action,
+      f.plain_english_summary,
+      f.deep_dive_path,
+      f.proposal_path,
+      f.vex_path,
+      s.build_status,
+      s.build_verified,
+      s.evidence_bundle_dir
+    FROM findings f
+    INNER JOIN (
+      SELECT task_type, MAX(snapshot_date) AS max_date
+      FROM app_snapshots
+      GROUP BY task_type
+    ) latest
+      ON latest.task_type = f.task_type
+     AND latest.max_date = f.snapshot_date
+    LEFT JOIN applications a ON a.application_id = f.application_id
+    LEFT JOIN app_snapshots s
+      ON s.snapshot_date = f.snapshot_date
+     AND s.task_type = f.task_type
+     AND s.application_id = f.application_id;
   `);
 }
 
 /**
- * Resolves persistent ledger paths so sandboxed OpenCode / CI runners can mount an external
- * persistent folder for both the SQLite database file and immutable daily snapshots.
+ * Resolves persistent ledger & co-located ontology paths so sandboxed OpenCode / CI runners can mount
+ * ONE external persistent folder for the SQLite DB file, persisted ontology files, and daily snapshots.
  *
  * Precedence for SQLite DB file:
  *   1. Explicit `dbPath` (`--db-path`)
@@ -140,10 +662,16 @@ function initSchema(db) {
  *   2. `CYBER_DATA_DIR` or `FOSS_DATA_DIR` env var
  *   3. Parent directory of explicit `dbPath` (when provided)
  *   4. `.foss-remediator/cyber-ledger`
+ *
+ * Precedence for Co-Located Persisted Ontology Directory:
+ *   1. Explicit `ontologyDir` (`--ontology-dir`)
+ *   2. `CYBER_ONTOLOGY_DIR` or `FOSS_ONTOLOGY_DIR` env var
+ *   3. `<dirname(resolvedDbPath)>/ontology` (always co-located alongside the mounted SQLite DB file!)
  */
-export function resolveLedgerPaths({ dataDir = null, dbPath = null, env = process.env } = {}) {
+export function resolveLedgerPaths({ dataDir = null, dbPath = null, ontologyDir = null, env = process.env } = {}) {
   const rawDb = dbPath || env?.CYBER_LEDGER_DB_PATH || env?.FOSS_LEDGER_DB_PATH || null;
   const rawDir = dataDir || env?.CYBER_DATA_DIR || env?.FOSS_DATA_DIR || null;
+  const rawOnt = ontologyDir || env?.CYBER_ONTOLOGY_DIR || env?.FOSS_ONTOLOGY_DIR || null;
 
   let resolvedDbPath = null;
   if (rawDb) {
@@ -162,33 +690,37 @@ export function resolveLedgerPaths({ dataDir = null, dbPath = null, env = proces
     resolvedDbPath = path.join(resolvedDataDir, 'foss-ledger.sqlite');
   }
 
+  const resolvedOntologyDir = rawOnt
+    ? path.resolve(String(rawOnt))
+    : path.join(path.dirname(resolvedDbPath), 'ontology');
+
   return {
     dataDir: resolvedDataDir,
-    dbPath: resolvedDbPath
+    dbPath: resolvedDbPath,
+    ontologyDir: resolvedOntologyDir
   };
 }
 
 /**
- * Structured, queryable SQLite WAL Cyber Ledger + Immutable Daily Snapshot Manager.
- * - Zero external dependencies (uses Node 22+ built-in `node:sqlite` in WAL mode for concurrent readers).
- * - Supports configurable SQLite file location (`dbPath` / `FOSS_LEDGER_DB_PATH` / `CYBER_LEDGER_DB_PATH`)
- *   for sandboxed environments with externally mounted persistent volumes.
- * - Supports idempotent daily UPSERT per `(snapshot_date, task_type, application_id)`.
- * - Works identically for FOSS CVE remediation AND any other equipped cyber skill (`secret-hygiene`, `sast`, etc.).
- * - Writes immutable `snapshots/YYYY-MM-DD/` (`snapshot.json`, `findings.ndjson`, `daily-diff.json`,
- *   `DAILY_DIFF_SUMMARY.md`, `manifest.sha256`) and atomically updates `latest/` for external apps/agents.
+ * Structured, queryable SQLite WAL Cyber Ledger + Operational Ontology + Delta-Edge Knowledge Graph +
+ * Built-in FTS5 Index + Immutable Daily Snapshot Manager.
  */
-export function openCyberLedger(dataDir = null, { readonly = false, dbPath = null, env = process.env } = {}) {
-  const resolved = resolveLedgerPaths({ dataDir, dbPath, env });
+export function openCyberLedger(dataDir = null, { readonly = false, dbPath = null, ontologyDir = null, env = process.env } = {}) {
+  const resolved = resolveLedgerPaths({ dataDir, dbPath, ontologyDir, env });
   const absDir = resolved.dataDir;
   const finalDbPath = resolved.dbPath;
+  const finalOntologyDir = resolved.ontologyDir;
   if (!readonly) {
     fs.mkdirSync(absDir, { recursive: true });
     fs.mkdirSync(path.dirname(finalDbPath), { recursive: true });
+    fs.mkdirSync(finalOntologyDir, { recursive: true });
   }
   const db = new DatabaseSync(finalDbPath, readonly ? { readOnly: true } : {});
+  let ontologyHydration = null;
   if (!readonly) {
     initSchema(db);
+    initOntologyAndGraphSchema(db);
+    ontologyHydration = hydrateOntologyFromMountedDir(db, finalOntologyDir, { readonly: false });
   } else {
     try {
       db.exec('PRAGMA busy_timeout = 5000;');
@@ -200,7 +732,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
   const getAppSnapshotWithFindings = (snapshotDate, taskType) => {
     const appRows = db
       .prepare(
-        `SELECT s.*, a.app_name, a.git_repo_url, a.subpath, a.default_branch, a.ecosystem, a.org_unit, a.owner_team, a.iq_server_url
+        `SELECT s.*, a.app_name, a.git_repo_url, a.subpath, a.default_branch, a.ecosystem, a.org_unit, a.owner_team, a.iq_server_url, a.latest_iq_report_url
          FROM app_snapshots s
          LEFT JOIN applications a ON a.application_id = s.application_id
          WHERE s.snapshot_date = ? AND s.task_type = ?
@@ -214,6 +746,16 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
 
     return appRows.map((row) => {
       const fRows = findingStmt.all(snapshotDate, taskType, row.application_id);
+      const iqSummaryObj = safeJsonParse(row.iq_summary_json, null);
+      const postScanObj = safeJsonParse(row.post_scan_json, null);
+      const effectiveIqReportUrl =
+        row.iq_report_url ||
+        row.latest_iq_report_url ||
+        iqSummaryObj?.primaryReportUrl ||
+        iqSummaryObj?.reportUrls?.[0] ||
+        fRows.find((f) => f.iq_report_url)?.iq_report_url ||
+        null;
+      const effectivePostIqReportUrl = row.post_iq_report_url || postScanObj?.reportUrl || null;
       return {
         applicationId: row.application_id,
         appName: row.app_name || row.application_id,
@@ -230,12 +772,21 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         commitSha: row.commit_sha || null,
         discoverySource: row.discovery_source || null,
         iqReportId: row.iq_report_id || null,
-        iqReportUrl: row.iq_report_url || null,
+        iqReportUrl: effectiveIqReportUrl,
+        postIqReportUrl: effectivePostIqReportUrl,
         buildStatus: row.build_status,
         buildVerified: Boolean(row.build_verified),
         buildExitCode: row.build_exit_code,
         buildLogPath: row.build_log_path || null,
         reviewReportPath: row.review_report_path || null,
+        evidenceBundleDir: row.evidence_bundle_dir || null,
+        buildEvidence: safeJsonParse(row.build_evidence_json, null),
+        postRemediationScan: postScanObj,
+        bomSummary: safeJsonParse(row.bom_summary_json, null),
+        iqSummary: iqSummaryObj,
+        sdlcContextSummary: safeJsonParse(row.sdlc_context_json, null),
+        quarantineInfo: safeJsonParse(row.quarantine_info_json, null),
+        structuredReport: safeJsonParse(row.structured_report_json, null),
         totalFindings: row.total_findings,
         clearedFindings: row.cleared_findings,
         openByCriticality: {
@@ -257,6 +808,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
           cvss: f.cvss,
           kev: Boolean(f.kev),
           epss: f.epss,
+          cwe: f.cwe || null,
           reachability: f.reachability,
           track: f.track,
           status: f.status,
@@ -265,7 +817,19 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
           firstSeenDate: f.first_seen_date,
           ageDays: f.age_days,
           iqPolicyAction: f.iq_policy_action,
-          evidencePath: f.evidence_path
+          iqReportUrl: f.iq_report_url || effectiveIqReportUrl || null,
+          blastRiskTier: f.blast_risk_tier || null,
+          blastScore: f.blast_score ?? null,
+          confidenceScore: f.confidence_score ?? null,
+          advisoryStatus: f.advisory_status || null,
+          nexusComparisonStatus: f.nexus_status || null,
+          recommendedAction: f.recommended_action || null,
+          plainEnglishSummary: f.plain_english_summary || null,
+          evidencePath: f.evidence_path || null,
+          deepDivePath: f.deep_dive_path || null,
+          proposalPath: f.proposal_path || null,
+          vexPath: f.vex_path || null,
+          detail: safeJsonParse(f.detail_json, null)
         }))
       };
     });
@@ -274,7 +838,25 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
   return {
     dataDir: absDir,
     dbPath: finalDbPath,
+    ontologyDir: finalOntologyDir,
+    ontologyHydration,
     db,
+
+    /**
+     * Crash-safe `--resume` lookup: returns application_ids already persisted in SQLite WAL for
+     * `(snapshotDate, taskType)` that did NOT fail with a retryable infra/timeout status.
+     */
+    getCompletedAppIdsForDate({ snapshotDate, taskType = 'foss-remediation' } = {}) {
+      if (!snapshotDate) return new Set();
+      const rows = db
+        .prepare(
+          `SELECT application_id FROM app_snapshots
+           WHERE snapshot_date = ? AND task_type = ?
+             AND COALESCE(build_status, '') NOT IN ('TIMED_OUT_RETRYABLE', 'INFRA_ERROR_RETRYABLE')`
+        )
+        .all(snapshotDate, taskType);
+      return new Set(rows.map((r) => r.application_id));
+    },
 
     close() {
       try {
@@ -297,10 +879,20 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
       const nowIso = new Date().toISOString();
       const appId = String(app.applicationId || app.appName || app.repoUrl);
       const findings = app.findings || app.cves || [];
+      const resolvedIqReportUrl =
+        app.iqReportUrl ||
+        app.sonatypeIqReportUrl ||
+        app.sonatypeIqReport ||
+        app.iqSummary?.primaryReportUrl ||
+        app.iqSummary?.reportUrls?.[0] ||
+        findings.find((f) => f.iqReportUrl)?.iqReportUrl ||
+        findings.find((f) => f.sonatypeIqReport)?.sonatypeIqReport ||
+        null;
+      const resolvedPostIqReportUrl = app.postIqReportUrl || app.postRemediationScan?.reportUrl || null;
 
       db.prepare(
-        `INSERT INTO applications (application_id, app_name, git_repo_url, subpath, default_branch, ecosystem, org_unit, owner_team, iq_server_url, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO applications (application_id, app_name, git_repo_url, subpath, default_branch, ecosystem, org_unit, owner_team, iq_server_url, latest_iq_report_url, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(application_id) DO UPDATE SET
            app_name = excluded.app_name,
            git_repo_url = excluded.git_repo_url,
@@ -310,6 +902,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
            org_unit = COALESCE(excluded.org_unit, applications.org_unit),
            owner_team = COALESCE(excluded.owner_team, applications.owner_team),
            iq_server_url = COALESCE(excluded.iq_server_url, applications.iq_server_url),
+           latest_iq_report_url = COALESCE(excluded.latest_iq_report_url, applications.latest_iq_report_url),
            updated_at = excluded.updated_at`
       ).run(
         appId,
@@ -321,6 +914,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         app.orgUnit || null,
         app.ownerTeam || null,
         app.iqServerUrl || null,
+        resolvedIqReportUrl,
         nowIso
       );
 
@@ -341,24 +935,50 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         else if (s === 'LOW') openL++;
       }
 
+      const structuredReportObj = {
+        quickWinCount: app.quickWinCount ?? 0,
+        scrutinyCount: app.scrutinyCount ?? 0,
+        iqReportUrl: resolvedIqReportUrl,
+        postIqReportUrl: resolvedPostIqReportUrl,
+        buildDetail: app.buildDetail || null,
+        repoEvidencePackagePath: app.repoEvidencePackagePath || null,
+        repoReviewReportPath: app.repoReviewReportPath || null,
+        manifestSha256Path: app.manifestSha256Path || null,
+        parallelTelemetry: app.parallelTelemetry || null,
+        buildRepairHints: app.buildRepairHints || [],
+        learnedPlaybooks: app.learnedPlaybooks || []
+      };
+
       db.prepare(
         `INSERT INTO app_snapshots (
            snapshot_date, task_type, application_id, run_id, commit_sha, discovery_source,
-           iq_report_id, iq_report_url, build_status, build_verified, build_exit_code,
-           build_log_path, review_report_path, total_findings, cleared_findings,
+           iq_report_id, iq_report_url, post_iq_report_url, build_status, build_verified, build_exit_code,
+           build_log_path, review_report_path, evidence_bundle_dir,
+           build_evidence_json, post_scan_json, bom_summary_json, iq_summary_json,
+           sdlc_context_json, quarantine_info_json, structured_report_json,
+           total_findings, cleared_findings,
            open_critical, open_high, open_medium, open_low, duration_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(snapshot_date, task_type, application_id) DO UPDATE SET
            run_id = excluded.run_id,
            commit_sha = excluded.commit_sha,
            discovery_source = excluded.discovery_source,
            iq_report_id = excluded.iq_report_id,
            iq_report_url = excluded.iq_report_url,
+           post_iq_report_url = excluded.post_iq_report_url,
            build_status = excluded.build_status,
            build_verified = excluded.build_verified,
            build_exit_code = excluded.build_exit_code,
            build_log_path = excluded.build_log_path,
            review_report_path = excluded.review_report_path,
+           evidence_bundle_dir = excluded.evidence_bundle_dir,
+           build_evidence_json = excluded.build_evidence_json,
+           post_scan_json = excluded.post_scan_json,
+           bom_summary_json = excluded.bom_summary_json,
+           iq_summary_json = excluded.iq_summary_json,
+           sdlc_context_json = excluded.sdlc_context_json,
+           quarantine_info_json = excluded.quarantine_info_json,
+           structured_report_json = excluded.structured_report_json,
            total_findings = excluded.total_findings,
            cleared_findings = excluded.cleared_findings,
            open_critical = excluded.open_critical,
@@ -374,12 +994,21 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         app.commitSha || null,
         app.discoverySource || 'SONATYPE_IQ_BUILD',
         app.iqReportId || null,
-        app.iqReportUrl || null,
+        resolvedIqReportUrl,
+        resolvedPostIqReportUrl,
         app.buildStatus || 'BUILD_NOT_EXECUTED_UNVERIFIED',
         app.buildVerified ? 1 : 0,
         app.buildEvidence?.exitCode ?? null,
         app.buildEvidence?.logPath || null,
         app.reviewReportPath || null,
+        app.evidenceBundleDir || null,
+        app.buildEvidence ? JSON.stringify(app.buildEvidence) : null,
+        app.postRemediationScan ? JSON.stringify(app.postRemediationScan) : null,
+        app.bomSummary ? JSON.stringify(app.bomSummary) : null,
+        app.iqSummary ? JSON.stringify(app.iqSummary) : null,
+        app.sdlcContextSummary ? JSON.stringify(app.sdlcContextSummary) : null,
+        app.quarantineInfo ? JSON.stringify(app.quarantineInfo) : null,
+        JSON.stringify(structuredReportObj),
         findings.length,
         clearedCount,
         openC,
@@ -406,8 +1035,11 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
            snapshot_date, task_type, application_id, finding_id, resource_key,
            package_key, installed_version, target_version, severity, cvss, kev, epss,
            reachability, track, status, cleared, pr_ready, first_seen_date, age_days,
-           iq_policy_action, evidence_path
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           iq_policy_action, iq_report_url, evidence_path,
+           blast_risk_tier, blast_score, confidence_score, recommended_action,
+           plain_english_summary, deep_dive_path, proposal_path, vex_path,
+           advisory_status, nexus_status, cwe, detail_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
       for (const f of findings) {
@@ -416,6 +1048,14 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         const prior = priorFirstSeenStmt.get(taskType, appId, findingId, resourceKey, snapshotDate);
         const firstSeenDate = prior?.first_seen || snapshotDate;
         const ageDays = diffDays(firstSeenDate, snapshotDate);
+        const findingIqReportUrl = f.iqReportUrl || f.sonatypeIqReport || resolvedIqReportUrl || null;
+        const detailPayload = f.detail || (f.juniorGuide || f.graphIntelligence || f.iqDetail
+          ? {
+              juniorGuide: f.juniorGuide || null,
+              graphIntelligence: f.graphIntelligence || null,
+              iqDetail: f.iqDetail || null
+            }
+          : null);
         insertFindingStmt.run(
           snapshotDate,
           taskType,
@@ -437,8 +1077,243 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
           firstSeenDate,
           ageDays,
           f.iqPolicyAction || null,
-          f.evidencePath || f.deepDivePath || null
+          findingIqReportUrl,
+          f.evidencePath || f.deepDivePath || null,
+          f.blastRiskTier || f.detail?.architecturalImpact?.riskTier || null,
+          f.blastScore ?? f.detail?.architecturalImpact?.structuralBlastScore ?? null,
+          f.confidenceScore ?? null,
+          f.recommendedAction || null,
+          f.plainEnglishSummary || f.juniorGuide?.headline || f.recommendedAction || null,
+          f.deepDivePath || null,
+          f.proposalPath || null,
+          f.vexPath || null,
+          f.advisoryStatus || null,
+          f.nexusComparisonStatus || null,
+          f.cwe || f.iqDetail?.cwe || null,
+          detailPayload ? JSON.stringify(detailPayload) : null
         );
+      }
+
+      // Synchronize Operational Ontology & Delta-Edge Knowledge Graph (`graph_nodes`, `entity_aliases`, `graph_edges_current`, `graph_edge_history`)
+      const appNodeId = `app:${appId}`;
+      const appTier = Number(app.tier ?? 2);
+      const appRegion = String(app.region || 'HK').toUpperCase();
+      const appJurisdictions = Array.isArray(app.jurisdictions) && app.jurisdictions.length > 0
+        ? app.jurisdictions
+        : appRegion === 'HK'
+          ? ['GLOBAL-CORE', 'HK-HKMA']
+          : ['GLOBAL-CORE'];
+      const appNodeType = appTier === 1 ? 'CriticalOperationAsset' : 'Application';
+
+      upsertGraphNode(db, {
+        nodeId: appNodeId,
+        nodeType: appNodeType,
+        label: app.appName || appId,
+        props: {
+          applicationId: appId,
+          gitRepoUrl: app.gitRepoUrl || app.repoUrl || '',
+          subpath: app.subpath || null,
+          ecosystem: app.ecosystem || 'unknown',
+          orgUnit: app.orgUnit || null,
+          ownerTeam: app.ownerTeam || null,
+          region: appRegion,
+          legalEntity: app.legalEntity || null,
+          jurisdictions: appJurisdictions,
+          tier: appTier,
+          testFileCount: app.reachabilitySubgraph?.testFileCount ?? app.testFileCount ?? 0,
+          lastIndexedCommitSha: app.commitSha || null,
+          buildVerified: Boolean(app.buildVerified),
+          buildStatus: app.buildStatus || 'BUILD_NOT_EXECUTED_UNVERIFIED'
+        },
+        updatedAt: nowIso
+      });
+
+      // Canonical entity aliases (Git URL + subpath -> appNodeId)
+      const gitAlias = canonicalizeGitUrl(app.gitRepoUrl || app.repoUrl, app.subpath);
+      if (gitAlias) {
+        registerEntityAlias(db, { aliasKey: gitAlias, canonicalNodeId: appNodeId, sourceSystem: 'catalog', updatedAt: nowIso });
+      }
+      registerEntityAlias(db, { aliasKey: `appid:${appId.toLowerCase()}`, canonicalNodeId: appNodeId, sourceSystem: 'sonatype-iq', updatedAt: nowIso });
+
+      const appEdges = [];
+
+      // Region & OwnerTeam edges
+      const regionNodeId = `region:${appRegion.toLowerCase()}`;
+      upsertGraphNode(db, { nodeId: regionNodeId, nodeType: 'Region', label: appRegion, props: { region: appRegion }, updatedAt: nowIso });
+      appEdges.push({ srcId: appNodeId, dstId: regionNodeId, relType: 'IN_REGION', props: { region: appRegion } });
+
+      if (app.ownerTeam) {
+        const teamNodeId = `team:${String(app.ownerTeam).toLowerCase()}`;
+        upsertGraphNode(db, { nodeId: teamNodeId, nodeType: 'OwnerTeam', label: app.ownerTeam, props: { orgUnit: app.orgUnit || null }, updatedAt: nowIso });
+        appEdges.push({ srcId: appNodeId, dstId: teamNodeId, relType: 'OWNED_BY', props: {} });
+      }
+
+      // Parent POM / Imported BOM edges (enables multi-tier `bom-leverage` & `blast-graph`!)
+      const bomParentList = [];
+      if (app.bomGraph?.parent?.packageKey) {
+        bomParentList.push({
+          packageKey: app.bomGraph.parent.packageKey,
+          version: app.bomGraph.parent.version || null,
+          relType: 'INHERITS_PARENT',
+          ownership: app.bomGraph.parent.ownership || 'OSS'
+        });
+      }
+      for (const imp of app.bomGraph?.importedBoms || []) {
+        if (imp?.packageKey) {
+          bomParentList.push({
+            packageKey: imp.packageKey,
+            version: imp.version || null,
+            relType: 'IMPORTS_BOM',
+            ownership: imp.ownership || 'OSS'
+          });
+        }
+      }
+      for (const pb of app.parentBoms || []) {
+        if (pb?.packageKey) {
+          bomParentList.push({
+            packageKey: pb.packageKey,
+            version: pb.version || null,
+            relType: pb.relType || 'INHERITS_PARENT',
+            ownership: pb.ownership || 'CORPORATE'
+          });
+        }
+      }
+      for (const bp of bomParentList) {
+        const bomPurl = canonicalizePurl(bp.packageKey, app.ecosystem || 'java-maven', bp.version);
+        const bomNodeId = `comp:${bomPurl}`;
+        const bomClass = String(bp.ownership || '').toUpperCase() === 'CORPORATE' ? 'CorpParentBOM' : 'OSSParentBOM';
+        upsertGraphNode(db, {
+          nodeId: bomNodeId,
+          nodeType: bomClass,
+          label: bp.version ? `${bp.packageKey}@${bp.version}` : bp.packageKey,
+          props: { packageKey: bp.packageKey, version: bp.version, ownership: bp.ownership, purl: bomPurl },
+          updatedAt: nowIso
+        });
+        appEdges.push({ srcId: appNodeId, dstId: bomNodeId, relType: bp.relType, props: { version: bp.version } });
+      }
+
+      // BuildLogEvidence node (STOP-003)
+      const buildEvNodeId = `evidence:build:${appId}:${snapshotDate}`;
+      upsertGraphNode(db, {
+        nodeId: buildEvNodeId,
+        nodeType: 'BuildLogEvidence',
+        label: `${app.appName || appId} build (${app.buildStatus || 'UNVERIFIED'})`,
+        props: {
+          passed: Boolean(app.buildVerified),
+          buildStatus: app.buildStatus || 'BUILD_NOT_EXECUTED_UNVERIFIED',
+          exitCode: app.buildEvidence?.exitCode ?? null,
+          logPath: app.buildEvidence?.logPath || null
+        },
+        updatedAt: nowIso
+      });
+
+      // Findings + Component + CWE Weakness + Evidence edges
+      const coreOntology = loadOntologyCore();
+      const findingClass =
+        taskType === 'secret-hygiene' ? 'SecretFinding' : taskType === 'sast' ? 'SastFinding' : 'VulnerabilityFinding';
+
+      for (const f of findings) {
+        const fid = String(f.findingId || f.cveId || 'UNKNOWN').toUpperCase();
+        const findingNodeId = `finding:${appId}:${fid}`;
+        const sev = String(f.severity || 'UNKNOWN').toUpperCase();
+        upsertGraphNode(db, {
+          nodeId: findingNodeId,
+          nodeType: findingClass,
+          label: fid,
+          props: {
+            findingId: fid,
+            applicationId: appId,
+            taskType,
+            severity: sev,
+            cvss: f.cvss ?? null,
+            kev: Boolean(f.kev),
+            track: f.track || null,
+            status: f.status || null,
+            cleared: Boolean(f.cleared)
+          },
+          updatedAt: nowIso
+        });
+        appEdges.push({
+          srcId: appNodeId,
+          dstId: findingNodeId,
+          relType: 'HAS_FINDING',
+          props: { severity: sev, cleared: f.cleared ? 1 : 0, track: f.track || null }
+        });
+
+        const pkgKey = f.packageKey || f.resourceKey || null;
+        if (pkgKey && taskType === 'foss-remediation') {
+          const purl = canonicalizePurl(f.packageUrl || pkgKey, app.ecosystem, f.installedVersion);
+          const compNodeId = `comp:${purl}`;
+          const compClass =
+            f.bomRole === 'PARENT_POM' || f.bomRole === 'IMPORTED_BOM'
+              ? f.parentOwnership === 'CORPORATE'
+                ? 'CorpParentBOM'
+                : 'OSSParentBOM'
+              : f.iqDetail?.directDependency === false
+                ? 'TransitiveDependency'
+                : 'DirectDependency';
+          upsertGraphNode(db, {
+            nodeId: compNodeId,
+            nodeType: compClass,
+            label: f.installedVersion ? `${pkgKey}@${f.installedVersion}` : pkgKey,
+            props: { packageKey: pkgKey, version: f.installedVersion || null, purl },
+            updatedAt: nowIso
+          });
+          registerEntityAlias(db, { aliasKey: `purl:${purl}`, canonicalNodeId: compNodeId, sourceSystem: 'sonatype-iq', updatedAt: nowIso });
+          appEdges.push({ srcId: appNodeId, dstId: compNodeId, relType: 'DEPENDS_DIRECT', props: { version: f.installedVersion || null } });
+          upsertCurrentEdge(db, {
+            srcId: findingNodeId,
+            dstId: compNodeId,
+            relType: 'AFFECTS',
+            taskType,
+            snapshotDate,
+            props: { installedVersion: f.installedVersion || null }
+          });
+        }
+
+        // Link CWE Weakness if present (enables O(1) taxonomy reasoning!)
+        const rawCwe = f.iqDetail?.cwe || (taskType === 'secret-hygiene' ? 'CWE-798' : null);
+        if (rawCwe) {
+          const normCwe = String(rawCwe).toUpperCase().startsWith('CWE-') ? String(rawCwe).toUpperCase() : `CWE-${rawCwe}`;
+          if (coreOntology.cweToWeaknessClass?.[normCwe]) {
+            upsertCurrentEdge(db, {
+              srcId: findingNodeId,
+              dstId: `cwe:${normCwe}`,
+              relType: 'INSTANCE_OF',
+              taskType,
+              snapshotDate,
+              props: {}
+            });
+          }
+        }
+
+        // Link BuildLogEvidence when cleared
+        if (f.cleared) {
+          upsertCurrentEdge(db, {
+            srcId: findingNodeId,
+            dstId: buildEvNodeId,
+            relType: 'VERIFIED_BY',
+            taskType,
+            snapshotDate,
+            props: { buildVerified: Boolean(app.buildVerified) }
+          });
+        }
+      }
+
+      syncEdgesForSource(db, { srcId: appNodeId, taskType, snapshotDate, edges: appEdges });
+
+      // Index build-failure error excerpts into FTS5 for cross-app root-cause search
+      if (app.buildStatus === 'BUILD_FAILED' && (app.buildDetail || app.buildEvidence?.outputExcerpt)) {
+        upsertKnowledgeDoc(db, {
+          docId: `build-err:${appId}:${snapshotDate}`,
+          docType: 'BUILD_ERROR_SIG',
+          ecosystem: app.ecosystem || null,
+          jurisdiction: appRegion,
+          title: `Build failure in ${app.appName || appId} (${app.ecosystem || 'unknown'})`,
+          content: String(app.buildDetail || app.buildEvidence?.outputExcerpt || '').slice(0, 900),
+          provenance: { applicationId: appId, snapshotDate, buildStatus: app.buildStatus },
+          updatedAt: nowIso
+        });
       }
     },
 
@@ -551,6 +1426,8 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
               ecosystem: app.ecosystem,
               commitSha: app.commitSha,
               buildVerified: app.buildVerified,
+              appIqReportUrl: app.iqReportUrl || null,
+              postIqReportUrl: app.postIqReportUrl || null,
               ...f
             })
           );
@@ -598,6 +1475,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         diffReport,
         paths: {
           dbPath: finalDbPath,
+          ontologyDir: finalOntologyDir,
           snapDir,
           snapshotJsonPath,
           findingsNdjsonPath,
@@ -638,6 +1516,142 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         }));
       }
       return { snapshotDate: latestDate, taskType, totalApps: apps.length, applications: apps };
+    },
+
+    /**
+     * Read-only query: rich per-application vulnerability breakdown (severity, track, status, reachability,
+     * blast risk tier, affected packages, and persisted Sonatype IQ report URLs) for dashboards, CLI, and agents.
+     */
+    queryAppVulnerabilityBreakdown({
+      snapshotDate = null,
+      taskType = 'foss-remediation',
+      applicationId = null,
+      orgUnit = null,
+      ecosystem = null,
+      minSeverity = null,
+      onlyOpen = false,
+      includeFindings = true
+    } = {}) {
+      const targetDate =
+        snapshotDate ||
+        db.prepare(`SELECT MAX(snapshot_date) AS d FROM app_snapshots WHERE task_type = ?`).get(taskType)?.d ||
+        null;
+      if (!targetDate) {
+        return {
+          snapshotDate: null,
+          taskType,
+          totalApps: 0,
+          portfolioTotals: {
+            totalFindings: 0,
+            clearedFindings: 0,
+            openFindings: 0,
+            clearanceRatePct: 100,
+            kevTotal: 0,
+            kevOpen: 0,
+            quickWinsTotal: 0,
+            scrutinyTotal: 0,
+            bySeverity: { total: emptySeverityCounts(), open: emptySeverityCounts(), cleared: emptySeverityCounts() },
+            byTrack: Object.fromEntries(CANONICAL_TRACKS.map((t) => [t, { total: 0, open: 0, cleared: 0 }])),
+            byStatus: {},
+            byReachability: {},
+            byBlastRiskTier: emptyBlastCounts()
+          },
+          applications: []
+        };
+      }
+
+      let apps = getAppSnapshotWithFindings(targetDate, taskType);
+      if (applicationId) {
+        const needle = String(applicationId).trim().toLowerCase();
+        apps = apps.filter(
+          (a) =>
+            a.applicationId.toLowerCase() === needle ||
+            String(a.appName || '').toLowerCase() === needle
+        );
+      }
+      if (orgUnit) {
+        apps = apps.filter((a) => String(a.orgUnit || '').toLowerCase() === String(orgUnit).trim().toLowerCase());
+      }
+      if (ecosystem) {
+        apps = apps.filter((a) => String(a.ecosystem || '').toLowerCase() === String(ecosystem).trim().toLowerCase());
+      }
+      const minRank = minSeverity ? SEVERITY_RANK[String(minSeverity).toUpperCase()] ?? 0 : 0;
+      if (onlyOpen || minRank > 0) {
+        apps = apps.map((a) => ({
+          ...a,
+          findings: a.findings.filter(
+            (f) => (!onlyOpen || !f.cleared) && (SEVERITY_RANK[normalizeSeverityKey(f.severity)] ?? 0) >= minRank
+          )
+        }));
+      }
+
+      const breakdowns = apps
+        .map((a) => buildSingleAppBreakdown(a, { includeFindings }))
+        .sort(
+          (a, b) =>
+            b.bySeverity.open.CRITICAL - a.bySeverity.open.CRITICAL ||
+            b.bySeverity.open.HIGH - a.bySeverity.open.HIGH ||
+            b.totals.openFindings - a.totals.openFindings ||
+            a.applicationId.localeCompare(b.applicationId)
+        );
+
+      const portfolioTotals = {
+        totalFindings: 0,
+        clearedFindings: 0,
+        openFindings: 0,
+        clearanceRatePct: 100,
+        kevTotal: 0,
+        kevOpen: 0,
+        quickWinsTotal: 0,
+        scrutinyTotal: 0,
+        bySeverity: { total: emptySeverityCounts(), open: emptySeverityCounts(), cleared: emptySeverityCounts() },
+        byTrack: Object.fromEntries(CANONICAL_TRACKS.map((t) => [t, { total: 0, open: 0, cleared: 0 }])),
+        byStatus: {},
+        byReachability: {},
+        byBlastRiskTier: emptyBlastCounts()
+      };
+
+      for (const b of breakdowns) {
+        portfolioTotals.totalFindings += b.totals.totalFindings;
+        portfolioTotals.clearedFindings += b.totals.clearedFindings;
+        portfolioTotals.openFindings += b.totals.openFindings;
+        portfolioTotals.kevTotal += b.totals.kevTotal;
+        portfolioTotals.kevOpen += b.totals.kevOpen;
+        portfolioTotals.quickWinsTotal += b.totals.quickWinsTotal;
+        portfolioTotals.scrutinyTotal += b.totals.scrutinyTotal;
+        for (const sev of Object.keys(portfolioTotals.bySeverity.total)) {
+          portfolioTotals.bySeverity.total[sev] += b.bySeverity.total[sev] || 0;
+          portfolioTotals.bySeverity.open[sev] += b.bySeverity.open[sev] || 0;
+          portfolioTotals.bySeverity.cleared[sev] += b.bySeverity.cleared[sev] || 0;
+        }
+        for (const [trk, counts] of Object.entries(b.byTrack)) {
+          if (!portfolioTotals.byTrack[trk]) portfolioTotals.byTrack[trk] = { total: 0, open: 0, cleared: 0 };
+          portfolioTotals.byTrack[trk].total += counts.total || 0;
+          portfolioTotals.byTrack[trk].open += counts.open || 0;
+          portfolioTotals.byTrack[trk].cleared += counts.cleared || 0;
+        }
+        for (const [st, cnt] of Object.entries(b.byStatus)) {
+          portfolioTotals.byStatus[st] = (portfolioTotals.byStatus[st] || 0) + cnt;
+        }
+        for (const [rc, cnt] of Object.entries(b.byReachability)) {
+          portfolioTotals.byReachability[rc] = (portfolioTotals.byReachability[rc] || 0) + cnt;
+        }
+        for (const bk of Object.keys(portfolioTotals.byBlastRiskTier)) {
+          portfolioTotals.byBlastRiskTier[bk] += b.byBlastRiskTier[bk] || 0;
+        }
+      }
+      portfolioTotals.clearanceRatePct =
+        portfolioTotals.totalFindings > 0
+          ? Math.round((portfolioTotals.clearedFindings / portfolioTotals.totalFindings) * 100)
+          : 100;
+
+      return {
+        snapshotDate: targetDate,
+        taskType,
+        totalApps: breakdowns.length,
+        portfolioTotals,
+        applications: breakdowns
+      };
     },
 
     /**
@@ -760,7 +1774,8 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
       if (!targetDate || !findingId) return { snapshotDate: targetDate, findingId, matches: [] };
       const rows = db
         .prepare(
-          `SELECT f.*, a.app_name, a.git_repo_url, a.org_unit, a.owner_team, s.build_status, s.build_verified
+          `SELECT f.*, a.app_name, a.git_repo_url, a.org_unit, a.owner_team, s.build_status, s.build_verified,
+                  s.iq_report_url AS app_iq_report_url, s.post_iq_report_url
            FROM findings f
            LEFT JOIN applications a ON a.application_id = f.application_id
            LEFT JOIN app_snapshots s ON s.snapshot_date = f.snapshot_date AND s.task_type = f.task_type AND s.application_id = f.application_id
@@ -790,9 +1805,210 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
           firstSeenDate: r.first_seen_date,
           ageDays: r.age_days,
           buildVerified: Boolean(r.build_verified),
+          iqReportUrl: r.iq_report_url || r.app_iq_report_url || null,
+          postIqReportUrl: r.post_iq_report_url || null,
           evidencePath: r.evidence_path
         }))
       };
+    },
+
+    // =========================================================================
+    // v4 Operational Cyber Ontology, Delta-Edge Graph & Built-in FTS5 Query API
+    // =========================================================================
+
+    /**
+     * Persists a per-Git-repo evidence package bundle record into SQLite WAL so external apps,
+     * CI portals, and AI agents can retrieve every repo's structured evidence bundle directly.
+     */
+    upsertRepoEvidenceBundle({
+      snapshotDate,
+      taskType = 'foss-remediation',
+      bundle
+    }) {
+      if (!bundle?.repoSlug) return;
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO repo_evidence_bundles (
+           snapshot_date, task_type, repo_slug, git_repo_url, bundle_dir,
+           manifest_sha256_path, structured_report_path, human_report_path,
+           app_ids_json, summary_json, file_count, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(snapshot_date, task_type, repo_slug) DO UPDATE SET
+           git_repo_url = excluded.git_repo_url,
+           bundle_dir = excluded.bundle_dir,
+           manifest_sha256_path = excluded.manifest_sha256_path,
+           structured_report_path = excluded.structured_report_path,
+           human_report_path = excluded.human_report_path,
+           app_ids_json = excluded.app_ids_json,
+           summary_json = excluded.summary_json,
+           file_count = excluded.file_count,
+           updated_at = excluded.updated_at`
+      ).run(
+        snapshotDate,
+        taskType,
+        bundle.repoSlug,
+        bundle.gitRepoUrl || '',
+        bundle.bundleDir,
+        bundle.manifestSha256Path || null,
+        bundle.structuredReportPath || null,
+        bundle.humanReviewReportPath || bundle.repoReviewReportPath || null,
+        JSON.stringify(bundle.applicationIds || []),
+        JSON.stringify(bundle.summary || {}),
+        bundle.fileCount || 0,
+        nowIso
+      );
+    },
+
+    /**
+     * Read-only query: lists persisted per-Git-repo evidence package bundles (filterable by repoSlug or gitRepoUrl).
+     */
+    queryRepoBundles({ snapshotDate = null, taskType = 'foss-remediation', repoSlug = null, gitRepoUrl = null } = {}) {
+      const targetDate =
+        snapshotDate ||
+        db.prepare(`SELECT MAX(snapshot_date) AS d FROM repo_evidence_bundles WHERE task_type = ?`).get(taskType)?.d ||
+        null;
+      if (!targetDate) return { snapshotDate: null, taskType, repositories: [] };
+      let sql = `SELECT * FROM repo_evidence_bundles WHERE snapshot_date = ? AND task_type = ?`;
+      const params = [targetDate, taskType];
+      if (repoSlug) {
+        sql += ` AND LOWER(repo_slug) = LOWER(?)`;
+        params.push(String(repoSlug));
+      }
+      if (gitRepoUrl) {
+        sql += ` AND LOWER(git_repo_url) LIKE LOWER(?)`;
+        params.push(`%${String(gitRepoUrl).replace(/\.git$/i, '')}%`);
+      }
+      sql += ` ORDER BY repo_slug`;
+      const rows = db.prepare(sql).all(...params);
+      return {
+        snapshotDate: targetDate,
+        taskType,
+        totalRepos: rows.length,
+        repositories: rows.map((r) => ({
+          repoSlug: r.repo_slug,
+          gitRepoUrl: r.git_repo_url,
+          bundleDir: r.bundle_dir,
+          manifestSha256Path: r.manifest_sha256_path,
+          structuredReportPath: r.structured_report_path,
+          humanReviewReportPath: r.human_report_path,
+          applicationIds: safeJsonParse(r.app_ids_json, []),
+          summary: safeJsonParse(r.summary_json, {}),
+          fileCount: r.file_count,
+          updatedAt: r.updated_at
+        }))
+      };
+    },
+
+    queryOntologySchema() {
+      return queryOntologySchema(db, finalOntologyDir);
+    },
+
+    validateOntology({ snapshotDate = null, jurisdiction = 'HK-HKMA' } = {}) {
+      return validateOntologyConstraints(db, { snapshotDate, jurisdiction, ontologyDir: finalOntologyDir });
+    },
+
+    queryBomLeverage({ limit = 20 } = {}) {
+      return queryBomLeverage(db, { limit });
+    },
+
+    queryBlastGraph({ findingId = null, packageKey = null, maxDepth = 6 } = {}) {
+      return queryBlastGraph(db, { findingId, packageKey, maxDepth });
+    },
+
+    queryToxicCombos({ snapshotDate = null } = {}) {
+      return queryToxicCombos(db, { snapshotDate });
+    },
+
+    queryRegulatoryPosture({ jurisdiction = 'HK-HKMA', snapshotDate = null } = {}) {
+      return queryRegulatoryPosture(db, { jurisdiction, snapshotDate, ontologyDir: finalOntologyDir });
+    },
+
+    searchKnowledge({ query, docType = null, ecosystem = null, jurisdiction = null, limit = 10 } = {}) {
+      return searchKnowledgeIndex(db, { query, docType, ecosystem, jurisdiction, limit });
+    },
+
+    queryCanaryPlan({ snapshotDate = null, onlyTrack = null } = {}) {
+      return selectCanaryCohortPlan({ db, ontologyDir: finalOntologyDir }, { snapshotDate, onlyTrack });
+    },
+
+    queryEndpointExposure({ findingId = null, packageKey = null } = {}) {
+      return queryEndpointExposure({ db, ontologyDir: finalOntologyDir }, { findingId, packageKey });
+    },
+
+    simulateUpgrade({ packageKey, targetVersion = null, snapshotDate = null, jurisdiction = 'HK-HKMA' } = {}) {
+      return simulateUpgradeImpact({ db, ontologyDir: finalOntologyDir }, { packageKey, targetVersion, snapshotDate, jurisdiction });
+    },
+
+    certifyOntology(draftOrDoc, opts = {}) {
+      return persistCertifiedOntology(db, finalOntologyDir, draftOrDoc, opts);
+    },
+
+    indexKnowledgeDoc(doc) {
+      return upsertKnowledgeDoc(db, doc);
+    },
+
+    /**
+     * Records thin, non-sensitive federated SDLC pointers (`JiraIssue`, `PullRequest`, `ExceptionWaiver`)
+     * into the Knowledge Graph without bulk-crawling raw Jira/Confluence prose.
+     */
+    recordSdlcLink({
+      applicationId,
+      findingId,
+      jiraKey = null,
+      jiraStatus = null,
+      slaDueDate = null,
+      prUrl = null,
+      prState = null,
+      prAuthor = null,
+      prApprover = null,
+      waiverId = null,
+      waiverExpiryDate = null,
+      snapshotDate = new Date().toISOString().slice(0, 10)
+    } = {}) {
+      const ts = new Date().toISOString();
+      const findingNodeId = `finding:${applicationId}:${String(findingId || '').toUpperCase()}`;
+      const recorded = [];
+
+      if (jiraKey) {
+        const jNode = `jira:${String(jiraKey).toUpperCase()}`;
+        upsertGraphNode(db, {
+          nodeId: jNode,
+          nodeType: 'JiraIssue',
+          label: String(jiraKey).toUpperCase(),
+          props: { jiraKey: String(jiraKey).toUpperCase(), status: jiraStatus || 'OPEN', slaDueDate: slaDueDate || null, syncedAt: ts },
+          updatedAt: ts
+        });
+        upsertCurrentEdge(db, { srcId: findingNodeId, dstId: jNode, relType: 'TRACKED_BY', taskType: 'sdlc', snapshotDate, props: {} });
+        recorded.push(jNode);
+      }
+
+      if (prUrl) {
+        const prNode = `pr:${String(prUrl).trim().toLowerCase()}`;
+        upsertGraphNode(db, {
+          nodeId: prNode,
+          nodeType: 'PullRequest',
+          label: prUrl,
+          props: { url: prUrl, state: String(prState || 'OPEN').toUpperCase(), author: prAuthor || null, approver: prApprover || null, syncedAt: ts },
+          updatedAt: ts
+        });
+        upsertCurrentEdge(db, { srcId: findingNodeId, dstId: prNode, relType: 'ADDRESSED_BY', taskType: 'sdlc', snapshotDate, props: {} });
+        recorded.push(prNode);
+      }
+
+      if (waiverId) {
+        const wNode = `waiver:${String(waiverId).toUpperCase()}`;
+        upsertGraphNode(db, {
+          nodeId: wNode,
+          nodeType: 'ExceptionWaiver',
+          label: String(waiverId).toUpperCase(),
+          props: { waiverId: String(waiverId).toUpperCase(), expiryDate: waiverExpiryDate || null, syncedAt: ts },
+          updatedAt: ts
+        });
+        upsertCurrentEdge(db, { srcId: findingNodeId, dstId: wNode, relType: 'WAIVED_BY', taskType: 'sdlc', snapshotDate, props: {} });
+        recorded.push(wNode);
+      }
+
+      return { findingNodeId, recorded };
     }
   };
 }

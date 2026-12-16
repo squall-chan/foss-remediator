@@ -34,8 +34,13 @@ import {
   summarizeSonatypeIqReport
 } from './sonatype-iq.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
-import { openCyberLedger } from './ledger-store.mjs';
+import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown } from './ledger-store.mjs';
 import { discoverMarkdownSkills, listCyberTasks } from './cyber-core.mjs';
+import {
+  certifyOntologyDraft,
+  checkOntologyDrift,
+  runOntologyBootstrap
+} from '../core/intelligence/ontology-bootstrap.mjs';
 import {
   PHASES,
   TRACKS,
@@ -185,7 +190,21 @@ export const FOSS_TOOL_SCHEMAS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['preflight', 'sdlc-context', 'check-completion', 'checkpoint', 'rollback', 'blast-radius', 'bundle-evidence', 'session-summary', 'human-review-report']
+          enum: [
+            'preflight',
+            'sdlc-context',
+            'check-completion',
+            'checkpoint',
+            'rollback',
+            'blast-radius',
+            'bundle-evidence',
+            'session-summary',
+            'human-review-report',
+            'ontology-bootstrap',
+            'ontology-certify',
+            'ontology-check-drift',
+            'record-sdlc-link'
+          ]
         },
         targetDir: { type: 'string' },
         cveId: { type: 'string' },
@@ -193,6 +212,9 @@ export const FOSS_TOOL_SCHEMAS = [
         confluenceMapPath: { type: 'string' },
         fetchConfluence: { type: 'boolean' },
         checkpointPath: { type: 'string' },
+        dataDir: { type: 'string' },
+        dbPath: { type: 'string' },
+        ontologyDir: { type: 'string' },
         payloadJson: { type: 'string' }
       },
       required: ['action', 'targetDir']
@@ -222,19 +244,55 @@ export const FOSS_TOOL_SCHEMAS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['latest-by-app', 'daily-diff', 'trend', 'search-cve', 'list-tasks', 'list-skills'] },
+        action: {
+          type: 'string',
+          enum: [
+            'app-breakdown',
+            'latest-by-app',
+            'daily-diff',
+            'trend',
+            'search-cve',
+            'list-tasks',
+            'list-skills',
+            'ontology-schema',
+            'ontology-validate',
+            'bom-leverage',
+            'blast-graph',
+            'toxic-combos',
+            'regulatory-posture',
+            'search-knowledge',
+            'canary-plan',
+            'endpoint-exposure',
+            'simulate-upgrade',
+            'repo-bundles'
+          ]
+        },
         dataDir: { type: 'string', description: 'Path to mounted persistent Cyber Ledger data directory (or CYBER_DATA_DIR / FOSS_DATA_DIR)' },
         dbPath: { type: 'string', description: 'Explicit path to SQLite ledger file on mounted external folder (or CYBER_LEDGER_DB_PATH / FOSS_LEDGER_DB_PATH)' },
+        ontologyDir: { type: 'string', description: 'Optional override for co-located persisted ontology directory (defaults to <dirname(dbPath)>/ontology)' },
         taskType: { type: 'string', description: 'Cyber task namespace (default: foss-remediation)' },
         applicationId: { type: 'string' },
+        repoSlug: { type: 'string' },
+        gitRepoUrl: { type: 'string' },
         orgUnit: { type: 'string' },
         cveId: { type: 'string' },
         findingId: { type: 'string' },
+        packageKey: { type: 'string' },
+        targetVersion: { type: 'string' },
+        track: { type: 'string' },
+        jurisdiction: { type: 'string', description: 'Regulatory pack (default HK-HKMA; supports GLOBAL-CORE, PCI-DSS-4, EU-DORA, UK-PRA-FCA, US-FFIEC-NYDFS-SOX, SG-MAS-TRM, AU-APRA-CPS234, CH-FINMA, ALL)' },
+        query: { type: 'string', description: 'BM25 FTS5 query string for search-knowledge' },
+        docType: { type: 'string' },
+        ecosystem: { type: 'string' },
+        maxDepth: { type: 'number' },
+        limit: { type: 'number' },
         snapshotDate: { type: 'string' },
         compareDate: { type: 'string' },
         diffType: { type: 'string' },
         minSeverity: { type: 'string' },
         onlyOpen: { type: 'boolean' },
+        includeFindings: { type: 'boolean', description: 'Include per-CVE rows in app-breakdown (default true)' },
+        format: { type: 'string', enum: ['json', 'markdown'], description: 'Optional output format for app-breakdown (default json)' },
         days: { type: 'number' },
         skillDirs: { type: 'array', items: { type: 'string' } }
       },
@@ -243,24 +301,76 @@ export const FOSS_TOOL_SCHEMAS = [
   }
 ];
 
+export const PROPRIETARY_CORE_ONLY_ACTIONS = Object.freeze({
+  foss_audit: new Set(['ontology-bootstrap', 'ontology-certify', 'ontology-check-drift', 'record-sdlc-link']),
+  foss_query: new Set([
+    'ontology-schema',
+    'ontology-validate',
+    'bom-leverage',
+    'blast-graph',
+    'toxic-combos',
+    'regulatory-posture',
+    'search-knowledge',
+    'canary-plan',
+    'endpoint-exposure',
+    'simulate-upgrade'
+  ])
+});
+
+export function isProprietaryCoreAction(toolName, action) {
+  const blocked = PROPRIETARY_CORE_ONLY_ACTIONS[toolName];
+  return Boolean(blocked && action && blocked.has(String(action)));
+}
+
 const ROLE_TOOL_ALLOWLIST = {
   triage: new Set(['foss_sca', 'foss_repo_map', 'foss_state', 'foss_vex']),
   remediator: new Set(['foss_state', 'foss_repo_map', 'foss_impact', 'foss_audit']),
   'test-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_test_gen', 'foss_golden_master', 'foss_state']),
   verifier: new Set(['foss_state', 'foss_sca', 'foss_golden_master', 'foss_audit']),
   reviewer: new Set(['foss_audit', 'foss_repo_map', 'foss_state']),
-  reader: new Set(['foss_query'])
+  reader: new Set(['foss_query']),
+  'thin-reader': new Set(['foss_query'])
 };
+
+function stripProprietaryActionsFromSchema(toolSchema) {
+  const blocked = PROPRIETARY_CORE_ONLY_ACTIONS[toolSchema.name];
+  if (!blocked) return toolSchema;
+  const props = { ...(toolSchema.inputSchema?.properties || {}) };
+  if (props.action?.enum) {
+    props.action = {
+      ...props.action,
+      enum: props.action.enum.filter((a) => !blocked.has(a))
+    };
+  }
+  delete props.ontologyDir;
+  return {
+    ...toolSchema,
+    inputSchema: {
+      ...toolSchema.inputSchema,
+      properties: props
+    }
+  };
+}
 
 /**
  * Role-scoped tool schema filter (saves ~1,200-2,000 input tokens per subagent turn
- * by exposing only the subset of tools relevant to that agent's phase/role).
+ * by exposing only the subset of tools relevant to that agent's phase/role) AND
+ * enforces the proprietary Core vs. Thin-Skill exposure boundary when
+ * `exposure === 'thin-skill'` or `role` is `'thin-skill'` / `'thin-reader'`.
  */
-export function filterToolsForRole(schemas = FOSS_TOOL_SCHEMAS, role = 'all') {
+export function filterToolsForRole(
+  schemas = FOSS_TOOL_SCHEMAS,
+  role = 'all',
+  { exposure = process.env.CYBER_CORE_EXPOSURE || 'core' } = {}
+) {
   const normalized = String(role || 'all').trim().toLowerCase();
+  const isThinExposure =
+    String(exposure || 'core').trim().toLowerCase() === 'thin-skill' ||
+    normalized === 'thin-skill' ||
+    normalized === 'thin-reader';
   const allow = ROLE_TOOL_ALLOWLIST[normalized];
-  if (!allow) return schemas;
-  return schemas.filter((s) => allow.has(s.name));
+  const filtered = allow ? schemas.filter((s) => allow.has(s.name)) : schemas;
+  return isThinExposure ? filtered.map(stripProprietaryActionsFromSchema) : filtered;
 }
 
 /**
@@ -856,6 +966,62 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         testVerificationSummary: payload.testVerificationSummary || null
       });
     }
+    if (['ontology-bootstrap', 'ontology-certify', 'ontology-check-drift', 'record-sdlc-link'].includes(input.action)) {
+      const payload = JSON.parse(input.payloadJson || '{}');
+      const storeDir = input.dataDir ? resolveDir(input.dataDir) : payload.dataDir ? resolveDir(payload.dataDir) : null;
+      const explicitDbPath = input.dbPath ? resolveDir(input.dbPath) : payload.dbPath ? resolveDir(payload.dbPath) : null;
+      const explicitOntDir = input.ontologyDir ? resolveDir(input.ontologyDir) : payload.ontologyDir ? resolveDir(payload.ontologyDir) : null;
+      const ledger = openCyberLedger(storeDir, { readonly: false, dbPath: explicitDbPath, ontologyDir: explicitOntDir });
+      try {
+        if (input.action === 'ontology-bootstrap') {
+          const confluenceMap = input.confluenceMapPath
+            ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.confluenceMapPath), 'utf8'))
+            : payload.confluenceMap || {};
+          return await runOntologyBootstrap({
+            ledger,
+            ontologyDir: ledger.ontologyDir,
+            agentMdPath: input.agentMdPath ? path.resolve(workspaceDir, input.agentMdPath) : null,
+            repoDir: dir,
+            seedUrls: payload.seedUrls || [],
+            seedPageIds: payload.seedPageIds || [],
+            allowedSpaces: payload.allowedSpaces || [],
+            region: payload.region || null,
+            activePacks: payload.activePacks || null,
+            ontologyVersion: payload.ontologyVersion || null,
+            confluenceMcpCmd: payload.confluenceMcpCmd || process.env.CONFLUENCE_MCP_CMD || null,
+            confluenceMap,
+            llmCandidates: payload.llmCandidates || null,
+            autoCertify: Boolean(payload.autoCertify),
+            certifiedBy: payload.certifiedBy || 'opencode-scoped-bootstrap'
+          });
+        }
+        if (input.action === 'ontology-certify') {
+          return certifyOntologyDraft({
+            ledger,
+            ontologyDir: ledger.ontologyDir,
+            draftPath: payload.draftPath ? path.resolve(workspaceDir, payload.draftPath) : null,
+            certifiedBy: payload.certifiedBy || 'architect',
+            gitCommit: payload.gitCommit || null
+          });
+        }
+        if (input.action === 'ontology-check-drift') {
+          const confluenceMap = input.confluenceMapPath
+            ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.confluenceMapPath), 'utf8'))
+            : payload.confluenceMap || {};
+          return await checkOntologyDrift({
+            ledger,
+            ontologyDir: ledger.ontologyDir,
+            confluenceMcpCmd: payload.confluenceMcpCmd || process.env.CONFLUENCE_MCP_CMD || null,
+            confluenceMap
+          });
+        }
+        if (input.action === 'record-sdlc-link') {
+          return ledger.recordSdlcLink(payload);
+        }
+      } finally {
+        ledger.close();
+      }
+    }
     throw new Error(`Unsupported action: ${input.action}`);
   }
 
@@ -914,9 +1080,26 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     }
     const storeDir = input.dataDir ? resolveDir(input.dataDir) : null;
     const explicitDbPath = input.dbPath ? resolveDir(input.dbPath) : null;
-    const ledger = openCyberLedger(storeDir, { readonly: true, dbPath: explicitDbPath });
+    const explicitOntDir = input.ontologyDir ? resolveDir(input.ontologyDir) : null;
+    const ledger = openCyberLedger(storeDir, { readonly: true, dbPath: explicitDbPath, ontologyDir: explicitOntDir });
     try {
       const taskType = input.taskType || 'foss-remediation';
+      if (input.action === 'app-breakdown') {
+        const res = ledger.queryAppVulnerabilityBreakdown({
+          snapshotDate: input.snapshotDate || null,
+          taskType,
+          applicationId: input.applicationId || null,
+          orgUnit: input.orgUnit || null,
+          ecosystem: input.ecosystem || null,
+          minSeverity: input.minSeverity || null,
+          onlyOpen: Boolean(input.onlyOpen),
+          includeFindings: input.includeFindings !== false
+        });
+        if (String(input.format || '').toLowerCase() === 'markdown') {
+          return { ...res, markdown: renderAppVulnerabilityBreakdownMarkdown(res) };
+        }
+        return res;
+      }
       if (input.action === 'latest-by-app') {
         return ledger.queryLatestByApp({
           taskType,
@@ -949,6 +1132,71 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           snapshotDate: input.snapshotDate || null,
           taskType,
           onlyOpen: input.onlyOpen !== false
+        });
+      }
+      if (input.action === 'ontology-schema') {
+        return ledger.queryOntologySchema();
+      }
+      if (input.action === 'ontology-validate') {
+        return ledger.validateOntology({
+          snapshotDate: input.snapshotDate || null,
+          jurisdiction: input.jurisdiction || 'HK-HKMA'
+        });
+      }
+      if (input.action === 'bom-leverage') {
+        return ledger.queryBomLeverage({ limit: Number(input.limit || 20) });
+      }
+      if (input.action === 'blast-graph') {
+        return ledger.queryBlastGraph({
+          findingId: input.findingId || input.cveId || null,
+          packageKey: input.packageKey || null,
+          maxDepth: Number(input.maxDepth || 6)
+        });
+      }
+      if (input.action === 'toxic-combos') {
+        return ledger.queryToxicCombos({ snapshotDate: input.snapshotDate || null });
+      }
+      if (input.action === 'regulatory-posture') {
+        return ledger.queryRegulatoryPosture({
+          jurisdiction: input.jurisdiction || 'HK-HKMA',
+          snapshotDate: input.snapshotDate || null
+        });
+      }
+      if (input.action === 'search-knowledge') {
+        return ledger.searchKnowledge({
+          query: input.query || '',
+          docType: input.docType || null,
+          ecosystem: input.ecosystem || null,
+          jurisdiction: input.jurisdiction || null,
+          limit: Number(input.limit || 10)
+        });
+      }
+      if (input.action === 'canary-plan') {
+        return ledger.queryCanaryPlan({
+          snapshotDate: input.snapshotDate || null,
+          onlyTrack: input.track || null
+        });
+      }
+      if (input.action === 'endpoint-exposure') {
+        return ledger.queryEndpointExposure({
+          findingId: input.findingId || input.cveId || null,
+          packageKey: input.packageKey || null
+        });
+      }
+      if (input.action === 'simulate-upgrade') {
+        return ledger.simulateUpgrade({
+          packageKey: input.packageKey,
+          targetVersion: input.targetVersion || null,
+          snapshotDate: input.snapshotDate || null,
+          jurisdiction: input.jurisdiction || 'HK-HKMA'
+        });
+      }
+      if (input.action === 'repo-bundles') {
+        return ledger.queryRepoBundles({
+          snapshotDate: input.snapshotDate || null,
+          taskType,
+          repoSlug: input.repoSlug || null,
+          gitRepoUrl: input.gitRepoUrl || null
         });
       }
       throw new Error(`Unsupported foss_query action: ${input.action}`);

@@ -3,8 +3,11 @@ import path from 'node:path';
 import { getStateDir, loadState } from './state-machine.mjs';
 import {
   CONFIDENCE_DIMENSION_GUIDE,
+  JUNIOR_GLOSSARY,
+  buildJuniorDeveloperGuide,
   buildTestConfidenceNarrative,
   renderArchitecturalImpactMarkdown,
+  renderJuniorDeveloperGuideMarkdown,
   renderTestConfidenceMarkdown
 } from './architectural-narrative.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
@@ -37,8 +40,28 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
     siblingTestPlan?.confidenceNarrative ||
     (siblingTestPlan ? buildTestConfidenceNarrative({ plan: siblingTestPlan, architecturalImpact }) : null);
 
+  const juniorGuide =
+    payload.juniorGuide ||
+    buildJuniorDeveloperGuide({
+      cveId,
+      packageKey: payload.packageKey,
+      installedVersion: payload.installedVersion,
+      targetVersion: payload.targetVersion,
+      track: payload.track,
+      severity: payload.severity,
+      kev: Boolean(payload.advisoryInfo?.kev),
+      epss: payload.advisoryInfo?.epss ?? null,
+      reachability: payload.reachability,
+      impact: architecturalImpact,
+      bomContext: payload.bomContext || null,
+      quarantineInfo: payload.quarantineInfo || null,
+      remPlan: siblingRemediationPlan,
+      buildStatus: payload.buildStatus || null,
+      buildVerified: payload.buildVerified ?? null
+    });
+
   const bundle = {
-    schemaVersion: '1.1.0',
+    schemaVersion: '1.2.0',
     generatedAt: new Date().toISOString(),
     cveId,
     hkmaAlignment: {
@@ -46,6 +69,7 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
       cRaf: 'SBOM inventory, reachability proof, OpenVEX/evidence trail, and mandatory HITL sign-off'
     },
     ...payload,
+    juniorGuide,
     ...(architecturalImpact ? { architecturalImpact } : {}),
     ...(testConfidenceNarrative ? { testConfidencePrinciples: testConfidenceNarrative.principles } : {})
   };
@@ -73,6 +97,7 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
         ]
       : []),
     '',
+    ...renderJuniorDeveloperGuideMarkdown(juniorGuide),
     ...(architecturalImpact
       ? renderArchitecturalImpactMarkdown(architecturalImpact)
       : [
@@ -297,6 +322,26 @@ export function writeHumanReviewReport(
     const narrative = testPlan
       ? buildTestConfidenceNarrative({ plan: testPlan, architecturalImpact: impact, confidence })
       : null;
+
+    const juniorGuide =
+      bundle?.juniorGuide ||
+      buildJuniorDeveloperGuide({
+        cveId: cve.cveId,
+        packageKey: cve.packageKey,
+        installedVersion: cve.installedVersion,
+        targetVersion: cve.targetVersion,
+        track: cve.track,
+        severity: cve.severity,
+        kev: Boolean(cve.kev || cve.advisoryInfo?.kev),
+        epss: cve.epss ?? cve.advisoryInfo?.epss ?? null,
+        reachability: { status: cve.reachability },
+        impact,
+        bomContext: cve.bomContext || bundle?.bomContext || null,
+        quarantineInfo: cve.quarantineInfo || bundle?.quarantineInfo || null,
+        remPlan,
+        buildStatus,
+        buildVerified: buildEvidence?.verified ?? null
+      });
 
     // Write dedicated deep-dive Markdown file for this CVE so the main report stays crisp and scannable
     const deepDivePath = path.join(cveDir, 'DEEP_DIVE.md');
@@ -525,6 +570,7 @@ export function writeHumanReviewReport(
       ...(relatedLinks.length > 0 ? [`- **Related Artifacts:** ${relatedLinks.join(' · ')}`] : []),
       ...(bundle?.summary ? [`- **Summary:** ${bundle.summary}`] : []),
       '',
+      ...renderJuniorDeveloperGuideMarkdown(juniorGuide),
       ...bomSection,
       ...reachProofSection,
       ...advisoryNexusSection,
@@ -660,6 +706,27 @@ export function writeHumanReviewReport(
         ]
       : []),
     '',
+    '## 0. Start Here — Action Plan for Developers (Plain English)',
+    '',
+    ...(quickWinCount > 0
+      ? [
+          `1. **Approve & Merge Quick Wins First (${quickWinCount} item(s)):** Check **Section 1** below. These are non-breaking minor updates, unused library removals, or unreachable libraries (0 code edits).${buildEvidence && !buildEvidence.verified ? ' *(Note: fix the build/quarantine warning above before merging!)*' : ' They are safe to merge once CI is green.'}`
+        ]
+      : ['1. **Quick Wins:** None in this scan — move straight to Section 2 below.']),
+    ...(buckets.major.length > 0
+      ? [
+          `2. **Review Major Upgrades Carefully (${buckets.major.length} item(s)):** Check **Section 2A**. Because major versions can break old method calls, open each CVE's **Deep Dive** and run the starter tests in \`generated-tests/\` **before** changing production code.`
+        ]
+      : []),
+    ...(buckets.noFix.length > 0
+      ? [
+          `3. **Escalate No-Fix Libraries to Tech Lead / Architect (${buckets.noFix.length} item(s)):** Check **Section 2B**. No safe patched version exists yet, so the tool **paused code edits automatically (GR-008)**. Share the linked **5-Option Plan** to pick the best replacement or mitigation.`
+        ]
+      : []),
+    ...(quickWinCount === 0 && buckets.major.length === 0 && buckets.noFix.length === 0
+      ? ['- No open vulnerabilities found in this scan!']
+      : []),
+    '',
     '## 1. Quick Wins — Safe to Review & Merge First',
     '',
     'These changes carry minimal regression risk (no breaking API changes, unused libraries, or unreachable code). Junior and senior engineers can verify and approve these quickly.',
@@ -761,6 +828,12 @@ export function writeHumanReviewReport(
     '- [ ] **Major Upgrades (Section 2A):** Reviewer checked linked `DEEP_DIVE.md`, breaking-API patch, and test confidence score (`>= 80%`).',
     '- [ ] **No-Fix / EOL Items (Section 2B):** Application Architect & AppSec recorded chosen option (`Option 1–5`) from `REMEDIATION_PLAN_PROPOSAL.md`.',
     '- [ ] **Release / CAB Gate:** Staging smoke checks (live TLS/CA, timeouts, canary rollout) confirmed before production merge.',
+    '',
+    `## ${sdlcContext && (sdlcContext.agentFiles?.length > 0 || sdlcContext.confluencePages?.length > 0) ? '7' : '6'}. Quick Glossary for Developers (Plain English)`,
+    '',
+    '| Term | Plain-English Meaning |',
+    '| :--- | :--- |',
+    ...JUNIOR_GLOSSARY.map((g) => mdTableRow([`**${g.term}**`, g.meaning])),
     ''
   ].join('\n');
 

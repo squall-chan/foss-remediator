@@ -9,11 +9,26 @@ export function killProcessTree(child) {
   const pid = child.pid;
   try {
     if (process.platform === 'win32') {
-      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore'
-      });
-      killer.unref?.();
+      try {
+        const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore'
+        });
+        killer.on('error', () => {});
+        killer.unref?.();
+      } catch {
+        // ignore taskkill spawn failure in restricted sandboxes
+      }
+      // Also terminate the direct child immediately via Win32 TerminateProcess
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+      }
     } else {
       try {
         process.kill(-pid, 'SIGKILL');
@@ -27,6 +42,13 @@ export function killProcessTree(child) {
     } catch {
       // ignore
     }
+  }
+  try {
+    child.stdout?.destroy?.();
+    child.stderr?.destroy?.();
+    child.unref?.();
+  } catch {
+    // ignore
   }
 }
 
@@ -44,7 +66,8 @@ export function spawnAsync(
     env = process.env,
     timeoutMs = 0,
     maxBuffer = 15 * 1024 * 1024,
-    windowsHide = true
+    windowsHide = true,
+    signal = null
   } = {}
 ) {
   return new Promise((resolve) => {
@@ -52,21 +75,41 @@ export function spawnAsync(
     let stderr = '';
     let settled = false;
     let timedOut = false;
+    let aborted = false;
+
+    if (signal?.aborted) {
+      const err = new Error(`Process aborted before start: ${command}`);
+      err.name = 'AbortError';
+      resolve({ status: 130, stdout: '', stderr: '', timedOut: false, aborted: true, error: err });
+      return;
+    }
+
+    let child = null;
+    let timer = null;
+
+    const onAbort = () => {
+      aborted = true;
+      if (child) killProcessTree(child);
+      const err = new Error(`Process aborted by deadline/signal: ${command}`);
+      err.name = 'AbortError';
+      finish(130, err);
+    };
 
     const finish = (status, error = null) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener?.('abort', onAbort);
       resolve({
         status: status ?? (error ? 1 : 0),
         stdout,
         stderr,
         timedOut,
+        aborted,
         error
       });
     };
 
-    let child;
     try {
       child = spawn(command, args, {
         cwd,
@@ -80,7 +123,11 @@ export function spawnAsync(
       return;
     }
 
-    const timer =
+    if (signal) {
+      signal.addEventListener?.('abort', onAbort, { once: true });
+    }
+
+    timer =
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
@@ -114,19 +161,31 @@ export function spawnAsync(
 
 /**
  * Non-blocking async execFile wrapper that rejects on non-zero exit (matching execFileSync ergonomics).
+ * Supports `signal` (AbortSignal) with full process-tree termination on abort.
  */
 export function execFileAsync(command, args = [], options = {}) {
+  const { signal, ...rest } = options || {};
   return new Promise((resolve, reject) => {
-    execFile(
+    if (signal?.aborted) {
+      const err = new Error(`Command aborted before start: ${command}`);
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+    let settled = false;
+    const child = execFile(
       command,
       args,
       {
         encoding: 'utf8',
         windowsHide: true,
         maxBuffer: 15 * 1024 * 1024,
-        ...options
+        ...rest
       },
       (err, stdout, stderr) => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener?.('abort', onAbort);
         if (err) {
           err.stdout = stdout;
           err.stderr = stderr;
@@ -136,6 +195,17 @@ export function execFileAsync(command, args = [], options = {}) {
         resolve({ stdout: stdout || '', stderr: stderr || '' });
       }
     );
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      killProcessTree(child);
+      const err = new Error(`Command aborted by signal: ${command}`);
+      err.name = 'AbortError';
+      reject(err);
+    };
+    if (signal) {
+      signal.addEventListener?.('abort', onAbort, { once: true });
+    }
   });
 }
 

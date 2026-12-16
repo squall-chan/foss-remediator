@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parsePomHierarchy } from './maven-bom-resolver.mjs';
+import { classifyFailureKind, createBackgroundPool } from './resilience.mjs';
 
 /**
  * Estimates per-worker RAM footprint based on repo ecosystem and whether native builds run.
@@ -23,7 +24,8 @@ export function computeAdaptiveConcurrencyFromHeadroom({
   verifyBuild = false,
   hasJvmRepos = false,
   requestedConcurrency = 'auto',
-  hardCeiling = 16,
+  hardCeiling = 32,
+  reserveRatio = null,
   systemProbe = null
 } = {}) {
   const sample =
@@ -41,19 +43,29 @@ export function computeAdaptiveConcurrencyFromHeadroom({
   const freeMemMb = Math.max(0, Number(sample.freeMemMb) || Math.round(totalMemMb * 0.5));
   const loadAvg1m = Math.max(0, Number(sample.loadAvg1m) || 0);
 
-  // Reserve >= 15% of total RAM (min 1024 MB, capped at 40% of total RAM on tiny VMs) for OS/IDE stability
-  const reserveMemMb = Math.min(Math.round(totalMemMb * 0.4), Math.max(1024, Math.round(totalMemMb * 0.15)));
+  // Eager default: reserve only 10% of RAM & CPU (min 512 MB, capped at 25% on tiny VMs) so 90% drives parallel speed!
+  const rawReserve = reserveRatio ?? process.env.FOSS_RESERVE_RATIO ?? 0.1;
+  const effectiveReserveRatio = Math.min(0.5, Math.max(0.05, Number(rawReserve) || 0.1));
+  const reserveMemMb = Math.min(
+    Math.round(totalMemMb * 0.25),
+    Math.max(512, Math.round(totalMemMb * effectiveReserveRatio))
+  );
   const availableForWorkersMb = Math.max(0, freeMemMb - reserveMemMb);
 
   // Per-worker memory footprint depends on whether native builds (especially JVM/Maven) are executing
   const perWorkerMb = !verifyBuild ? 256 : hasJvmRepos ? 1536 : 768;
 
-  // CPU headroom: keep 1 core free for OS/coordinator; for I/O-bound static triage allow 2x oversubscription
-  const idleCores = loadAvg1m > 0 ? Math.max(1, Math.floor(cpuCount - Math.min(loadAvg1m, cpuCount - 1))) : Math.max(1, cpuCount - 1);
+  // CPU headroom: reserve ~10% of cores (min 1 core on >=4-core hosts); avoid double-penalizing light OS load.
+  // For I/O-bound static triage allow 2x oversubscription.
+  const reserveCores = Math.floor(cpuCount * effectiveReserveRatio);
+  const targetCores = Math.max(1, cpuCount - Math.max(cpuCount >= 4 ? 1 : 0, reserveCores));
+  const effectiveLoadPenalty = Math.max(0, Math.floor(loadAvg1m - reserveCores));
+  const idleCores = Math.max(1, targetCores - Math.min(effectiveLoadPenalty, targetCores - 1));
   const cpuBound = !verifyBuild ? Math.max(2, idleCores * 2) : idleCores;
   const memBound = Math.max(1, Math.floor(availableForWorkersMb / perWorkerMb));
 
-  const headroomMax = Math.max(1, Math.min(cpuBound, memBound, Math.max(1, Number(hardCeiling) || 16)));
+  const effectiveCeiling = Math.max(1, Number(hardCeiling) || 32);
+  const headroomMax = Math.max(1, Math.min(cpuBound, memBound, effectiveCeiling));
   const isAuto =
     requestedConcurrency === 'auto' ||
     requestedConcurrency === null ||
@@ -65,7 +77,9 @@ export function computeAdaptiveConcurrencyFromHeadroom({
 
   return {
     mode: isAuto ? 'AUTO_HEADROOM' : 'USER_CAPPED_WITH_HEADROOM_GUARD',
+    reserveRatio: effectiveReserveRatio,
     cpuCount,
+    reserveCores: Math.max(cpuCount >= 4 ? 1 : 0, reserveCores),
     loadAvg1m: Number(loadAvg1m.toFixed(2)),
     totalMemMb,
     freeMemMb,
@@ -74,6 +88,7 @@ export function computeAdaptiveConcurrencyFromHeadroom({
     perWorkerMb,
     cpuBound,
     memBound,
+    hardCeiling: effectiveCeiling,
     headroomMax,
     requestedConcurrency: explicitCap,
     computedConcurrency
@@ -239,7 +254,10 @@ export function buildPortfolioExecutionPlan(
     repoMap = {},
     maxConcurrency = 'auto',
     verifyBuild = false,
-    systemProbe = null
+    reserveRatio = null,
+    hardCeiling = 32,
+    systemProbe = null,
+    graphSeed = null
   } = {}
 ) {
   const nodes = new Map();
@@ -305,6 +323,27 @@ export function buildPortfolioExecutionPlan(
       node.upstreamDeps.push(edge);
       nodes.get(edge.upstreamRepoUrl).downstreamConsumers.push(edge);
     }
+  }
+
+  // Closed-Loop Graph Opportunity #4: merge persisted SQLite Parent-BOM edges (solves remote-DAG blindness before cloning!)
+  for (const pe of graphSeed?.persistedEdges || []) {
+    if (!nodes.has(pe.fromRepo) || !nodes.has(pe.toRepo) || pe.fromRepo === pe.toRepo) continue;
+    const consumer = nodes.get(pe.toRepo);
+    const producer = nodes.get(pe.fromRepo);
+    if (consumer.upstreamDeps.some((u) => u.upstreamRepoUrl === pe.fromRepo)) continue;
+    const edge = {
+      upstreamRepoUrl: pe.fromRepo,
+      downstreamRepoUrl: pe.toRepo,
+      artifactKey: pe.viaPackage || 'persisted-bom',
+      edgeType: pe.type === 'IMPORTS_BOM' ? 'IMPORTED_BOM' : 'PARENT_POM',
+      version: null,
+      priority: pe.type === 'IMPORTS_BOM' ? 2 : 1,
+      source: 'sqlite-graph'
+    };
+    edges.push(edge);
+    consumer.upstreamDeps.push(edge);
+    producer.downstreamConsumers.push(edge);
+    producer.isParentOrBomRepo = true;
   }
 
   // Kahn's topological layering into waves, with deterministic cycle-breaking fallback
@@ -381,11 +420,14 @@ export function buildPortfolioExecutionPlan(
       }
     }
 
-    // Within a wave, prioritize critical-path length first (HEFT), then fan-out (downstreamConsumers),
-    // so multi-tier Parent/BOM chains launch earliest and finish fastest!
+    // Within a wave, prioritize critical-path length first (HEFT), then SQLite Graph Risk Priority
+    // (Tier-1 HKMA OR-2 CriticalOperationAsset + Toxic Combos + BOM Leverage), then fan-out!
     ready.sort((a, b) => {
       const cpDiff = (criticalPathMemo.get(b) || 0) - (criticalPathMemo.get(a) || 0);
       if (cpDiff !== 0) return cpDiff;
+      const gpA = graphSeed?.priorityByApp?.[a]?.score || 0;
+      const gpB = graphSeed?.priorityByApp?.[b]?.score || 0;
+      if (gpB !== gpA) return gpB - gpA;
       const na = nodes.get(a);
       const nb = nodes.get(b);
       if (nb.downstreamConsumers.length !== na.downstreamConsumers.length) {
@@ -401,6 +443,8 @@ export function buildPortfolioExecutionPlan(
       verifyBuild,
       hasJvmRepos: hasJvmInWave,
       requestedConcurrency: maxConcurrency,
+      reserveRatio,
+      hardCeiling,
       systemProbe
     });
     const recommendedConcurrency = Math.max(1, Math.min(waveHeadroom.computedConcurrency, ready.length));
@@ -435,6 +479,7 @@ export function buildPortfolioExecutionPlan(
         })),
         downstreamCount: n.downstreamConsumers.length,
         criticalPathDepth: criticalPathMemo.get(n.repoUrl) || 0,
+        graphPriorityScore: graphSeed?.priorityByApp?.[n.repoUrl]?.score || 0,
         estimatedMemoryMb: estimateWorkerMemoryMb(n.ecosystem, verifyBuild)
       }))
     });
@@ -455,6 +500,8 @@ export function buildPortfolioExecutionPlan(
     verifyBuild,
     hasJvmRepos: hasAnyJvm,
     requestedConcurrency: maxConcurrency,
+    reserveRatio,
+    hardCeiling,
     systemProbe
   });
 
@@ -493,11 +540,15 @@ export class AdaptiveConcurrencyController {
     minConcurrency = 1,
     verifyBuild = false,
     hasJvmRepos = false,
+    reserveRatio = null,
+    hardCeiling = 32,
     systemProbe = null,
     onEvent = null
   } = {}) {
     this.verifyBuild = Boolean(verifyBuild);
     this.hasJvmRepos = Boolean(hasJvmRepos);
+    this.reserveRatio = reserveRatio;
+    this.hardCeiling = hardCeiling;
     this.systemProbe = systemProbe;
     this.onEvent = typeof onEvent === 'function' ? onEvent : null;
     this.requestedConcurrency = maxConcurrency;
@@ -505,6 +556,8 @@ export class AdaptiveConcurrencyController {
       verifyBuild: this.verifyBuild,
       hasJvmRepos: this.hasJvmRepos,
       requestedConcurrency: maxConcurrency,
+      reserveRatio: this.reserveRatio,
+      hardCeiling: this.hardCeiling,
       systemProbe: this.systemProbe
     });
     this.maxConcurrency = this.initialHeadroom.computedConcurrency;
@@ -519,14 +572,16 @@ export class AdaptiveConcurrencyController {
 
   /**
    * Re-samples live CPU & memory headroom mid-wave:
-   * - Scales down immediately if free RAM drops below headroom budget (prevents OOM).
-   * - Allows scaling ceiling back up when RAM/CPU frees up so waves finish at maximum safe speed.
+   * - Scales down immediately if free RAM drops below 10% headroom reserve (prevents OOM).
+   * - Allows scaling ceiling back up eagerly when RAM/CPU frees up so waves finish at maximum speed.
    */
   refreshFromHeadroom() {
     const sample = computeAdaptiveConcurrencyFromHeadroom({
       verifyBuild: this.verifyBuild,
       hasJvmRepos: this.hasJvmRepos,
       requestedConcurrency: this.requestedConcurrency,
+      reserveRatio: this.reserveRatio,
+      hardCeiling: this.hardCeiling,
       systemProbe: this.systemProbe
     });
     this.maxConcurrency = sample.computedConcurrency;
@@ -548,8 +603,8 @@ export class AdaptiveConcurrencyController {
   recordSuccess({ appName, durationMs = 0 } = {}) {
     this.consecutiveSuccesses += 1;
     const sample = this.refreshFromHeadroom();
-    // Additive increase after 2 consecutive healthy completions if below live headroom ceiling
-    if (this.consecutiveSuccesses >= 2 && this.currentLimit < sample.computedConcurrency) {
+    // Eager AIMD recovery: step up +1 on every healthy completion until back at the 90% live headroom ceiling
+    if (this.consecutiveSuccesses >= 1 && this.currentLimit < sample.computedConcurrency) {
       const prev = this.currentLimit;
       this.currentLimit = Math.min(sample.computedConcurrency, this.currentLimit + 1);
       this.consecutiveSuccesses = 0;
@@ -557,14 +612,24 @@ export class AdaptiveConcurrencyController {
         type: 'RAMP_UP',
         from: prev,
         to: this.currentLimit,
-        reason: `Healthy completions (${appName || 'worker'}, ${durationMs}ms) with headroom (freeMem=${sample.freeMemMb}MB); increasing concurrency`
+        reason: `Healthy completion (${appName || 'worker'}, ${durationMs}ms) with headroom (freeMem=${sample.freeMemMb}MB); eagerly increasing concurrency`
       };
       this.events.push(ev);
       if (this.onEvent) this.onEvent(ev);
     }
   }
 
-  recordFailureOrThrottle({ appName, reason = 'worker failure or registry throttle' } = {}) {
+  recordFailureOrThrottle({ appName, reason = 'worker failure or registry throttle', failureCategory = 'INFRA_PRESSURE' } = {}) {
+    if (failureCategory === 'APP_DETERMINISTIC') {
+      const ev = {
+        type: 'DETERMINISTIC_FAILURE_IGNORED',
+        from: this.currentLimit,
+        to: this.currentLimit,
+        reason: `Deterministic app failure (${appName || 'worker'}): ${reason}; keeping concurrency at ${this.currentLimit}`
+      };
+      this.events.push(ev);
+      return;
+    }
     this.consecutiveSuccesses = 0;
     if (this.currentLimit > this.minConcurrency) {
       const prev = this.currentLimit;
@@ -573,7 +638,7 @@ export class AdaptiveConcurrencyController {
         type: 'THROTTLE_DOWN',
         from: prev,
         to: this.currentLimit,
-        reason: `Backoff triggered by ${appName || 'worker'}: ${reason}`
+        reason: `Infra pressure backoff triggered by ${appName || 'worker'}: ${reason}`
       };
       this.events.push(ev);
       if (this.onEvent) this.onEvent(ev);
@@ -588,6 +653,7 @@ export class AdaptiveConcurrencyController {
       headroom: this.initialHeadroom,
       throttleDownCount: this.events.filter((e) => e.type === 'THROTTLE_DOWN' || e.type === 'HEADROOM_THROTTLE_DOWN').length,
       headroomThrottleCount: this.events.filter((e) => e.type === 'HEADROOM_THROTTLE_DOWN').length,
+      deterministicFailuresIgnored: this.events.filter((e) => e.type === 'DETERMINISTIC_FAILURE_IGNORED').length,
       rampUpCount: this.events.filter((e) => e.type === 'RAMP_UP').length,
       events: this.events
     };
@@ -685,19 +751,29 @@ export async function executeWaveWithAdaptiveConcurrency(items, workerFn, contro
           .then(() => workerFn(item, idx))
           .then((res) => {
             results[idx] = res;
-            if (res?.status === 'COMPLETED' && res?.buildStatus !== 'BUILD_BLOCKED_QUARANTINE') {
-              controller.recordSuccess({ appName: res.appName, durationMs: res.durationMs });
-            } else if (res?.status !== 'COMPLETED' || /429|throttle|timeout|quarantine/i.test(String(res?.error || res?.buildDetail || ''))) {
+            const cls = classifyFailureKind(res || {});
+            if (cls.category === 'INFRA_PRESSURE') {
               controller.recordFailureOrThrottle({
                 appName: res?.appName || item?.appName,
-                reason: res?.error || res?.buildStatus || 'worker error'
+                reason: cls.reason,
+                failureCategory: 'INFRA_PRESSURE'
               });
+            } else if (cls.category === 'APP_DETERMINISTIC') {
+              controller.recordFailureOrThrottle({
+                appName: res?.appName || item?.appName,
+                reason: cls.reason,
+                failureCategory: 'APP_DETERMINISTIC'
+              });
+            } else {
+              controller.recordSuccess({ appName: res?.appName || item?.appName, durationMs: res?.durationMs });
             }
           })
           .catch((err) => {
+            const cls = classifyFailureKind({ status: 'FAILED', error: err?.message });
             controller.recordFailureOrThrottle({
               appName: item?.appName,
-              reason: err.message
+              reason: err.message,
+              failureCategory: cls.category === 'INFRA_PRESSURE' ? 'INFRA_PRESSURE' : 'APP_DETERMINISTIC'
             });
             results[idx] = {
               repoUrl: item?.repoUrl,
@@ -723,23 +799,34 @@ export async function executeWaveWithAdaptiveConcurrency(items, workerFn, contro
 }
 
 /**
- * SOTA Event-Driven Ready-Queue DAG Scheduler (Bazel / Tokio work-stealing pattern):
- * - Eliminates coarse wave-barrier straggler stalls: the instant ANY upstream Parent BOM / library
- *   finishes, its outcome is synthesized and newly unblocked consumers (`inDegree === 0`) are
- *   immediately dispatched into the active ready queue even while unrelated Wave 0 monoliths still run.
- * - Uses Critical-Path priority (HEFT) + per-repo heterogeneous memory accounting (non-JVM repos
- *   consume 768 MB / 256 MB instead of 1,536 MB) + live CPU/RAM headroom & AIMD concurrency control.
- * - Optionally overlaps speculative background pre-acquisition (`speculativeAcquireFn`) for
- *   blocked downstream repos so they launch with 0ms checkout latency once unblocked.
+ * SOTA 5-Lane Out-of-Order Pipelined Event-Driven DAG Scheduler:
+ * - Lane 1 (`IO_ACQUIRE`): Speculatively pre-acquires BOTH lookahead Wave 0 queued repos AND blocked
+ *   downstream repos so heavy build slots start with 0ms checkout latency.
+ * - Lane 2 (`INTEL_DISCOVERY`): Overlapped with baseline builds or prefetched on bounded IQ/network lanes.
+ * - Lane 3 (`CPU_BUILD_PATCH`): Runs native builds & minimal patches under CPU/RAM headroom + fixed AIMD
+ *   (only INFRA_PRESSURE throttles concurrency; deterministic compile/quarantine failures never collapse throughput!),
+ *   guarded by a per-app wall-clock `AbortController` watchdog (`appTimeoutMs`) and in-run deferred tail re-queue (`maxAppRetries`).
+ * - Lane 4 (`POST_REMEDIATION_SCAN`): Decoupled concurrent lane (`postScanConcurrency`) that runs post-remediation
+ *   SCA/Sonatype IQ scans, Track D/E deep dives, and report generation AFTER Lane 3 frees its heavy CPU/RAM build slot!
+ * - Lane 5 (`PERSIST_AND_CLEANUP`): Persists results and runs workspace deletion in a non-blocking background pool
+ *   (`cleanupConcurrency: 2`, cleanly drained before returning).
  */
 export async function executeDagWithAdaptiveConcurrency({
   executionPlan,
   itemsByRepoUrl,
   workerFn,
+  postScanFn = null,
+  persistFn = null,
+  cleanupFn = null,
   controller,
   verifyBuild = true,
   speculativeAcquireFn = null,
-  maxSpeculativeIo = 2,
+  maxSpeculativeIo = null,
+  postScanConcurrency = null,
+  cleanupConcurrency = 4,
+  appTimeoutMs = 0,
+  maxAppRetries = 0,
+  retryBackoffMs = 2000,
   progress = null
 }) {
   const allNodes = [];
@@ -759,8 +846,13 @@ export async function executeDagWithAdaptiveConcurrency({
       upstreamOutcomes: {},
       waveTelemetry: [],
       schedulingMode: 'EVENT_DRIVEN_DAG',
+      pipelineMode: typeof postScanFn === 'function' ? 'FIVE_LANE_PIPELINED_DAG' : 'EVENT_DRIVEN_DAG',
       barrierStallsAvoided: 0,
-      speculativePrefetchedCount: 0
+      speculativePrefetchedCount: 0,
+      postScanOverlaps: 0,
+      deferredRetriesAttempted: 0,
+      deferredRetriesRecovered: 0,
+      appTimeouts: 0
     };
   }
 
@@ -794,6 +886,8 @@ export async function executeDagWithAdaptiveConcurrency({
     readyQueue.sort((a, b) => {
       const cpDiff = (b.planNode.criticalPathDepth || 0) - (a.planNode.criticalPathDepth || 0);
       if (cpDiff !== 0) return cpDiff;
+      const gpDiff = (b.planNode.graphPriorityScore || 0) - (a.planNode.graphPriorityScore || 0);
+      if (gpDiff !== 0) return gpDiff;
       const dsDiff = (b.planNode.downstreamCount || 0) - (a.planNode.downstreamCount || 0);
       if (dsDiff !== 0) return dsDiff;
       return a.planNode.appName.localeCompare(b.planNode.appName);
@@ -801,35 +895,54 @@ export async function executeDagWithAdaptiveConcurrency({
   };
   sortReady();
 
-  // Optional Speculative I/O Pre-Acquisition for downstream repos while Wave 0 runs on CPU
+  // Lane 1 (IO_ACQUIRE): Eager speculative lookahead pre-acquisition for BOTH queued Wave 0 items AND blocked downstream repos!
   const speculativePromises = new Map();
   let speculativePrefetchedCount = 0;
-  if (typeof speculativeAcquireFn === 'function' && blockedDownstream.length > 0) {
-    let specIdx = 0;
-    const specWorker = async () => {
-      while (specIdx < blockedDownstream.length) {
-        const target = blockedDownstream[specIdx++];
-        const url = target.planNode.repoUrl;
-        if (speculativePromises.has(url)) continue;
-        const p = Promise.resolve()
-          .then(() => speculativeAcquireFn(target))
-          .then((acq) => {
-            if (acq) speculativePrefetchedCount++;
-            return acq;
-          })
-          .catch(() => null);
-        speculativePromises.set(url, p);
-        await p;
-      }
-    };
-    const specSlots = Math.min(Math.max(1, maxSpeculativeIo), blockedDownstream.length);
-    for (let i = 0; i < specSlots; i++) {
-      void specWorker();
+  const specLimit = Math.max(1, Number(maxSpeculativeIo) || Math.max(6, Math.min(16, controller.maxConcurrency || 6)));
+  let activeSpecIo = 0;
+
+  const pumpSpeculativeAcquire = () => {
+    if (typeof speculativeAcquireFn !== 'function') return;
+    // Prioritize readyQueue lookahead items first, then blockedDownstream consumers
+    const candidates = [...readyQueue, ...blockedDownstream];
+    for (const target of candidates) {
+      if (activeSpecIo >= specLimit) break;
+      const url = target.planNode.repoUrl;
+      if (speculativePromises.has(url)) continue;
+      activeSpecIo += 1;
+      const p = Promise.resolve()
+        .then(() => speculativeAcquireFn(target))
+        .then((acq) => {
+          if (acq) speculativePrefetchedCount += 1;
+          return acq;
+        })
+        .catch(() => null)
+        .finally(() => {
+          activeSpecIo = Math.max(0, activeSpecIo - 1);
+          pumpSpeculativeAcquire();
+        });
+      speculativePromises.set(url, p);
     }
-  }
+  };
+  pumpSpeculativeAcquire();
+
+  // Lane 4 (POST_REMEDIATION_SCAN): Eager decoupled concurrent lane that runs AFTER Lane 3 frees the heavy CPU/RAM slot
+  const effectivePostScanLimit = Math.max(
+    1,
+    Number(postScanConcurrency) || Math.max(6, Math.min(16, (controller.maxConcurrency || 4) * 2))
+  );
+  const postScanQueue = [];
+  let activePostScans = 0;
+  let peakPostScans = 0;
+  let postScanOverlaps = 0;
+
+  // Lane 5 (PERSIST_AND_CLEANUP): Non-blocking background workspace cleanup pool (drained cleanly on exit)
+  const cleanupPool = createBackgroundPool(cleanupConcurrency);
 
   const resultsByRepoUrl = new Map();
   const upstreamOutcomes = {};
+  const retryAttemptsByUrl = new Map();
+  const pendingRetryTimers = new Set();
   const waveStats = new Map();
   for (const w of executionPlan.waves || []) {
     waveStats.set(w.waveIndex, {
@@ -848,11 +961,152 @@ export async function executeDagWithAdaptiveConcurrency({
 
   let active = 0;
   let activeMemMb = 0;
-  let completedCount = 0;
+  let finalizedCount = 0;
   let activeWave0Count = 0;
   let barrierStallsAvoided = 0;
+  let deferredRetriesAttempted = 0;
+  let deferredRetriesRecovered = 0;
+  let appTimeouts = 0;
+  let resolved = false;
 
   return new Promise((resolve) => {
+    const checkAllDone = () => {
+      if (
+        !resolved &&
+        finalizedCount >= allNodes.length &&
+        active === 0 &&
+        activePostScans === 0 &&
+        postScanQueue.length === 0 &&
+        pendingRetryTimers.size === 0
+      ) {
+        resolved = true;
+        cleanupPool.drain().then(() => {
+          const orderedResults = allNodes.map((n) => resultsByRepoUrl.get(n.planNode.repoUrl));
+          const waveTelemetry = Array.from(waveStats.values())
+            .filter((w) => w.repoCount > 0)
+            .map((w) => ({
+              waveIndex: w.waveIndex,
+              label: w.label,
+              repoCount: w.repoCount,
+              apps: w.apps,
+              effectiveConcurrency: w.effectiveConcurrency,
+              durationMs: w.startTime != null && w.endTime != null ? Math.max(0, w.endTime - w.startTime) : 0,
+              succeeded: w.succeeded,
+              failed: w.failed,
+              propagatedArtifacts: w.propagatedArtifacts
+            }));
+          resolve({
+            results: orderedResults,
+            upstreamOutcomes,
+            waveTelemetry,
+            schedulingMode: 'EVENT_DRIVEN_DAG',
+            pipelineMode: typeof postScanFn === 'function' ? 'FIVE_LANE_PIPELINED_DAG' : 'EVENT_DRIVEN_DAG',
+            barrierStallsAvoided,
+            speculativePrefetchedCount,
+            postScanOverlaps,
+            peakPostScans,
+            deferredRetriesAttempted,
+            deferredRetriesRecovered,
+            appTimeouts,
+            cleanupPoolStats: cleanupPool.getStats()
+          });
+        });
+      }
+    };
+
+    const completeAppFinal = async (entry, ws, finalRes, cleanupPayload = null) => {
+      resultsByRepoUrl.set(entry.planNode.repoUrl, finalRes);
+      if (ws) {
+        ws.endTime = Date.now();
+        if (finalRes?.status === 'COMPLETED') ws.succeeded += 1;
+        else ws.failed += 1;
+      }
+      if (typeof persistFn === 'function') {
+        try {
+          await persistFn({ ...entry, result: finalRes });
+        } catch {
+          // Best-effort persist error should not deadlock DAG completion
+        }
+      }
+      if (typeof cleanupFn === 'function' && cleanupPayload) {
+        cleanupPool.submit(() => cleanupFn(cleanupPayload));
+      }
+      finalizedCount += 1;
+      checkAllDone();
+    };
+
+    const pumpPostScans = () => {
+      while (activePostScans < effectivePostScanLimit && postScanQueue.length > 0) {
+        const task = postScanQueue.shift();
+        activePostScans += 1;
+        peakPostScans = Math.max(peakPostScans, activePostScans);
+        // Track whenever a Lane 4 post-remediation scan overlaps concurrently with a Lane 3 CPU build!
+        if (active > 0) {
+          postScanOverlaps += 1;
+        }
+        Promise.resolve()
+          .then(() => postScanFn(task))
+          .then(
+            (finalRes) => ({ finalRes: finalRes || task.coreResult, err: null }),
+            (err) => ({
+              finalRes: {
+                ...(task.coreResult || {}),
+                postScanError: err.message
+              },
+              err
+            })
+          )
+          .then(({ finalRes }) => completeAppFinal(task.entry, task.ws, finalRes, task.cleanupPayload))
+          .finally(() => {
+            activePostScans = Math.max(0, activePostScans - 1);
+            pumpPostScans();
+            checkAllDone();
+          });
+      }
+    };
+
+    const unblockDownstream = (entry, coreResult, ws) => {
+      if (entry.planNode.downstreamCount > 0) {
+        const synthesized = synthesizeUpstreamOutcome(coreResult, entry.planNode);
+        for (const out of synthesized) {
+          upstreamOutcomes[out.artifactKey.toLowerCase()] = out;
+          if (ws) {
+            ws.propagatedArtifacts.push(
+              `${out.artifactKey}:${out.status}${out.plannedReleaseVersion ? `->${out.plannedReleaseVersion}` : ''}`
+            );
+          }
+        }
+      }
+
+      let unblockedAny = false;
+      const unblockedApps = [];
+      for (const dsUrl of downstreamAdj.get(entry.planNode.repoUrl) || []) {
+        const nextDeg = Math.max(0, (inDegree.get(dsUrl) || 1) - 1);
+        inDegree.set(dsUrl, nextDeg);
+        if (nextDeg === 0) {
+          const dsEntry = nodeByRepoUrl.get(dsUrl);
+          readyQueue.push(dsEntry);
+          unblockedApps.push(dsEntry.job.appName);
+          unblockedAny = true;
+        }
+      }
+      if (unblockedAny) {
+        sortReady();
+        pumpSpeculativeAcquire();
+        if (progress && unblockedApps.length > 0) {
+          const firstArtifact = (entry.planNode.produces || [])[0] || entry.job.appName;
+          const upOut = upstreamOutcomes[String(firstArtifact).toLowerCase()];
+          progress.dagUnblocked({
+            upstreamAppName: entry.job.appName,
+            artifactKey: firstArtifact,
+            status: upOut?.status || 'COMPLETED',
+            plannedReleaseVersion: upOut?.plannedReleaseVersion || null,
+            unblockedApps
+          });
+        }
+      }
+    };
+
     const launch = () => {
       const sample =
         typeof controller.refreshFromHeadroom === 'function' ? controller.refreshFromHeadroom() : null;
@@ -870,9 +1124,11 @@ export async function executeDagWithAdaptiveConcurrency({
         }
 
         const entry = readyQueue.splice(pickIdx, 1)[0];
+        const url = entry.planNode.repoUrl;
+        const attemptNum = (retryAttemptsByUrl.get(url) || 0) + 1;
         const needMemMb = entry.planNode.estimatedMemoryMb || estimateWorkerMemoryMb(entry.planNode.ecosystem, verifyBuild);
         const ws = waveStats.get(entry.waveIndex);
-        if (ws) {
+        if (ws && attemptNum === 1) {
           if (ws.startTime == null) ws.startTime = Date.now();
           ws.repoCount += 1;
           ws.apps.push(entry.job.appName);
@@ -880,139 +1136,178 @@ export async function executeDagWithAdaptiveConcurrency({
         if (entry.waveIndex === 0) {
           activeWave0Count += 1;
         } else if (activeWave0Count > 0) {
-          // A downstream wave consumer started BEFORE slow unrelated Wave 0 jobs finished!
           barrierStallsAvoided += 1;
         }
 
         active += 1;
         activeMemMb += needMemMb;
+        if (activePostScans > 0) {
+          postScanOverlaps += 1;
+        }
+        pumpSpeculativeAcquire();
 
-        const preAcquiredPromise = speculativePromises.get(entry.planNode.repoUrl) || null;
-        Promise.resolve()
-          .then(async () => {
+        const preAcquiredPromise = speculativePromises.get(url) || null;
+        const appAbortController = new AbortController();
+        let timeoutHandle = null;
+
+        const runWorkerWithDeadline = async () => {
+          const workPromise = Promise.resolve().then(async () => {
             const preAcquired = preAcquiredPromise ? await preAcquiredPromise : null;
             return workerFn({
               ...entry,
               upstreamOutcomes: { ...upstreamOutcomes },
-              preAcquired
+              preAcquired,
+              signal: appAbortController.signal,
+              attempt: attemptNum
             });
-          })
-          .then((res) => {
-            resultsByRepoUrl.set(entry.planNode.repoUrl, res);
-            if (ws) {
-              ws.endTime = Date.now();
-              if (res?.status === 'COMPLETED') ws.succeeded += 1;
-              else ws.failed += 1;
-            }
-            if (res?.status === 'COMPLETED' && res?.buildStatus !== 'BUILD_BLOCKED_QUARANTINE') {
-              controller.recordSuccess({ appName: res.appName, durationMs: res.durationMs });
-            } else if (
-              res?.status !== 'COMPLETED' ||
-              /429|throttle|timeout|quarantine/i.test(String(res?.error || res?.buildDetail || ''))
-            ) {
-              controller.recordFailureOrThrottle({
-                appName: res?.appName || entry.job.appName,
-                reason: res?.error || res?.buildStatus || 'worker error'
-              });
-            }
+          });
 
-            // Synthesize outcome immediately and unblock ready downstream consumers without waiting for wave barriers!
-            if (entry.planNode.downstreamCount > 0) {
-              const synthesized = synthesizeUpstreamOutcome(res, entry.planNode);
-              for (const out of synthesized) {
-                upstreamOutcomes[out.artifactKey.toLowerCase()] = out;
-                if (ws) {
-                  ws.propagatedArtifacts.push(
-                    `${out.artifactKey}:${out.status}${out.plannedReleaseVersion ? `->${out.plannedReleaseVersion}` : ''}`
-                  );
-                }
+          if (!(appTimeoutMs > 0)) {
+            return workPromise;
+          }
+
+          return new Promise((resWork, rejWork) => {
+            let settled = false;
+            timeoutHandle = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              appTimeouts += 1;
+              appAbortController.abort(new Error(`App execution exceeded deadline of ${appTimeoutMs}ms`));
+              const timeoutErr = new Error(`App '${entry.job.appName}' timed out after ${appTimeoutMs}ms`);
+              timeoutErr.code = 'APP_TIMEOUT';
+              timeoutErr.timedOut = true;
+              rejWork(timeoutErr);
+            }, appTimeoutMs);
+
+            workPromise.then(
+              (val) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeoutHandle);
+                resWork(val);
+              },
+              (err) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeoutHandle);
+                rejWork(err);
               }
-            }
-          })
-          .catch((err) => {
-            controller.recordFailureOrThrottle({
-              appName: entry.job.appName,
-              reason: err.message
-            });
-            const failRes = {
-              repoUrl: entry.planNode.repoUrl,
-              appName: entry.job.appName,
-              status: 'FAILED',
-              error: err.message,
-              cves: []
-            };
-            resultsByRepoUrl.set(entry.planNode.repoUrl, failRes);
-            if (ws) {
-              ws.endTime = Date.now();
-              ws.failed += 1;
-            }
-            if (entry.planNode.downstreamCount > 0) {
-              for (const out of synthesizeUpstreamOutcome(failRes, entry.planNode)) {
-                upstreamOutcomes[out.artifactKey.toLowerCase()] = out;
-              }
-            }
-          })
-          .finally(() => {
-            active -= 1;
+            );
+          });
+        };
+
+        runWorkerWithDeadline()
+          .then(
+            (coreResult) => ({ ok: true, coreResult, error: null }),
+            (err) => ({ ok: false, coreResult: null, error: err })
+          )
+          .then(({ ok, coreResult, error }) => {
+            // Release Lane 3 heavy CPU/RAM slot IMMEDIATELY so next queued app starts compiling with 0ms wait!
+            active = Math.max(0, active - 1);
             activeMemMb = Math.max(0, activeMemMb - needMemMb);
             if (entry.waveIndex === 0) activeWave0Count = Math.max(0, activeWave0Count - 1);
-            completedCount += 1;
 
-            let unblockedAny = false;
-            const unblockedApps = [];
-            for (const dsUrl of downstreamAdj.get(entry.planNode.repoUrl) || []) {
-              const nextDeg = Math.max(0, (inDegree.get(dsUrl) || 1) - 1);
-              inDegree.set(dsUrl, nextDeg);
-              if (nextDeg === 0) {
-                const dsEntry = nodeByRepoUrl.get(dsUrl);
-                readyQueue.push(dsEntry);
-                unblockedApps.push(dsEntry.job.appName);
-                unblockedAny = true;
-              }
-            }
-            if (unblockedAny) {
-              sortReady();
-              if (progress && unblockedApps.length > 0) {
-                const firstArtifact = (entry.planNode.produces || [])[0] || entry.job.appName;
-                const upOut = upstreamOutcomes[String(firstArtifact).toLowerCase()];
-                progress.dagUnblocked({
-                  upstreamAppName: entry.job.appName,
-                  artifactKey: firstArtifact,
-                  status: upOut?.status || 'COMPLETED',
-                  plannedReleaseVersion: upOut?.plannedReleaseVersion || null,
-                  unblockedApps
-                });
-              }
+            let normalizedRes = coreResult;
+            if (!ok || !normalizedRes) {
+              const isTimeout = Boolean(error?.timedOut || error?.code === 'APP_TIMEOUT' || appAbortController.signal.aborted);
+              const errCls = classifyFailureKind({
+                status: isTimeout ? 'TIMED_OUT_RETRYABLE' : 'FAILED',
+                error: error?.message || 'worker error',
+                timedOut: isTimeout
+              });
+              normalizedRes = {
+                repoUrl: url,
+                appName: entry.job.appName,
+                applicationId: entry.job.appEntry?.applicationId || entry.job.appName,
+                status: isTimeout
+                  ? 'TIMED_OUT_RETRYABLE'
+                  : errCls.category === 'INFRA_PRESSURE'
+                    ? 'INFRA_ERROR_RETRYABLE'
+                    : 'FAILED',
+                buildStatus: isTimeout
+                  ? 'TIMED_OUT_RETRYABLE'
+                  : errCls.category === 'INFRA_PRESSURE'
+                    ? 'INFRA_ERROR_RETRYABLE'
+                    : 'BUILD_FAILED',
+                buildVerified: false,
+                failureCategory: errCls.category,
+                error: error?.message || 'worker error',
+                cves: []
+              };
             }
 
-            if (completedCount >= allNodes.length && active === 0) {
-              const orderedResults = allNodes.map((n) => resultsByRepoUrl.get(n.planNode.repoUrl));
-              const waveTelemetry = Array.from(waveStats.values())
-                .filter((w) => w.repoCount > 0)
-                .map((w) => ({
-                  waveIndex: w.waveIndex,
-                  label: w.label,
-                  repoCount: w.repoCount,
-                  apps: w.apps,
-                  effectiveConcurrency: w.effectiveConcurrency,
-                  durationMs: w.startTime != null && w.endTime != null ? Math.max(0, w.endTime - w.startTime) : 0,
-                  succeeded: w.succeeded,
-                  failed: w.failed,
-                  propagatedArtifacts: w.propagatedArtifacts
-                }));
-              resolve({
-                results: orderedResults,
-                upstreamOutcomes,
-                waveTelemetry,
-                schedulingMode: 'EVENT_DRIVEN_DAG',
-                barrierStallsAvoided,
-                speculativePrefetchedCount
+            const failureCls = classifyFailureKind(normalizedRes);
+            const isInfraFailure = failureCls.category === 'INFRA_PRESSURE';
+            const isDeterministicFailure = failureCls.category === 'APP_DETERMINISTIC';
+
+            if (isInfraFailure) {
+              controller.recordFailureOrThrottle({
+                appName: normalizedRes.appName || entry.job.appName,
+                reason: failureCls.reason,
+                failureCategory: 'INFRA_PRESSURE'
+              });
+            } else if (isDeterministicFailure) {
+              controller.recordFailureOrThrottle({
+                appName: normalizedRes.appName || entry.job.appName,
+                reason: failureCls.reason,
+                failureCategory: 'APP_DETERMINISTIC'
               });
             } else {
+              controller.recordSuccess({ appName: normalizedRes.appName || entry.job.appName, durationMs: normalizedRes.durationMs });
+              if (attemptNum > 1) {
+                deferredRetriesRecovered += 1;
+              }
+            }
+
+            // In-Run Deferred Tail Re-Queue: transiently failed apps automatically retry inside the same run!
+            const priorRetries = retryAttemptsByUrl.get(url) || 0;
+            if (isInfraFailure && priorRetries < Math.max(0, Number(maxAppRetries) || 0)) {
+              const nextRetryNum = priorRetries + 1;
+              retryAttemptsByUrl.set(url, nextRetryNum);
+              deferredRetriesAttempted += 1;
+              speculativePromises.delete(url);
+              const delayMs = Math.max(0, Number(retryBackoffMs) || 0) * nextRetryNum;
+              progress?.appDeferredRetry?.({
+                appName: entry.job.appName,
+                attempt: nextRetryNum,
+                maxRetries: maxAppRetries,
+                delayMs,
+                reason: failureCls.reason
+              });
+              const t = setTimeout(() => {
+                pendingRetryTimers.delete(t);
+                readyQueue.push(entry);
+                sortReady();
+                launch();
+              }, delayMs);
+              pendingRetryTimers.add(t);
               launch();
+              return;
+            }
+
+            // Unblock downstream DAG consumers IMMEDIATELY (before Lane 4 post-remediation scan / reports finish!)
+            unblockDownstream(entry, normalizedRes, ws);
+
+            // Launch next queued app into the freshly freed Lane 3 heavy CPU/RAM build slot!
+            launch();
+
+            // Hand off to Lane 4 (POST_REMEDIATION_SCAN) if configured and app has post-scan context, else Lane 5 directly
+            const cleanupPayload = normalizedRes._cleanupPayload || (normalizedRes.repoDir ? { repoDir: normalizedRes.repoDir, mirrorPath: normalizedRes.mirrorPath || null } : null);
+            if (typeof postScanFn === 'function' && ok && normalizedRes._postScanContext) {
+              postScanQueue.push({
+                entry,
+                ws,
+                coreResult: normalizedRes,
+                postScanContext: normalizedRes._postScanContext,
+                cleanupPayload
+              });
+              pumpPostScans();
+            } else {
+              void completeAppFinal(entry, ws, normalizedRes, cleanupPayload);
             }
           });
       }
+      checkAllDone();
     };
     launch();
   });

@@ -511,7 +511,13 @@ export async function runDailyCyberOrgScan({
   heartbeatIntervalMs = 5000,
   onProgress = null,
   progressStream = process.stderr,
-  systemProbe = null
+  systemProbe = null,
+  enableWatchdog = true,
+  watchdogOptions = null,
+  watchdogSupervisor = null,
+  watchdogDiskProbe = null,
+  watchdogHealthProbe = null,
+  onWatchdogEvent = null
 }) {
   const driver = getCyberTask(taskId);
   if (!driver) {
@@ -733,6 +739,12 @@ export async function runDailyCyberOrgScan({
       maxAppRetries,
       retryBackoffMs,
       postScanConcurrency,
+      enableWatchdog,
+      watchdogOptions,
+      watchdogSupervisor,
+      watchdogDiskProbe,
+      watchdogHealthProbe,
+      onWatchdogEvent,
       onDeadLetter: ({ job, result, dlqRecord }) => {
         const appEntry = job.appEntry;
         ledger.durable.recordStepCheckpoint({
@@ -772,8 +784,12 @@ export async function runDailyCyberOrgScan({
       onAgentWakeEvent: (ev) => {
         dispatchWake({
           ...ev,
-          dedupKey: `${resolvedWorkflowId}:${ev.eventType}:${ev.applicationId || ''}`,
-          actionPrompt: `Inspect DLQ item via \`cli.mjs dlq inspect --id ${ev.applicationId} --db-path ${resolvedDbPath}\` and triage or redrive immediately.`
+          dedupKey: `${resolvedWorkflowId}:${ev.eventType}:${ev.applicationId || ev.failurePattern || ''}`,
+          actionPrompt:
+            ev.actionPrompt ||
+            (ev.applicationId
+              ? `Inspect DLQ item via \`cli.mjs dlq inspect --id ${ev.applicationId} --db-path ${resolvedDbPath}\` and triage or redrive immediately.`
+              : ev.suggestedAction || null)
         });
       },
       speculativeAcquireFn: speculativePrefetch
@@ -1043,6 +1059,7 @@ export async function runDailyCyberOrgScan({
       deadLetters: dagExec.deadLetters || [],
       dlqStats,
       retryStrategySummary: dagExec.retryStrategySummary || null,
+      watchdogSummary: dagExec.watchdogSummary || null,
       pipelineTelemetry: {
         schedulingMode: dagExec.schedulingMode,
         pipelineMode: dagExec.pipelineMode,

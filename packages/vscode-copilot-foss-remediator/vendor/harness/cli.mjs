@@ -953,7 +953,12 @@ Usage:
       shard: opts.shard || null,
       offline: Boolean(opts.offline),
       showProgress: !opts.quiet,
-      heartbeatIntervalMs: opts['no-heartbeat'] ? 0 : opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000
+      heartbeatIntervalMs: opts['no-heartbeat'] ? 0 : opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
+      enableWatchdog: !opts['no-watchdog'],
+      watchdogOptions: {
+        ...(opts['watchdog-interval-ms'] != null ? { tickIntervalMs: Number(opts['watchdog-interval-ms']) } : {}),
+        ...(opts['watchdog-disk-min-mb'] != null ? { diskMinFreeMb: Number(opts['watchdog-disk-min-mb']) } : {})
+      }
     });
     printJson({
       runId: res.runId,

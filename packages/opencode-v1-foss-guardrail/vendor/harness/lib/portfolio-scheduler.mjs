@@ -9,6 +9,11 @@ import {
   createBackgroundPool,
   FAILURE_PATTERNS
 } from './resilience.mjs';
+import {
+  RETRY_PROFILES,
+  SchedulerControlPlane,
+  createSchedulerWatchdog
+} from './scheduler-watchdog.mjs';
 
 /**
  * Estimates per-worker RAM footprint based on repo ecosystem and whether native builds run.
@@ -810,6 +815,7 @@ export async function executeWaveWithAdaptiveConcurrency(items, workerFn, contro
       }
       if (items.length === 0) resolve([]);
     };
+
     launch();
   });
 }
@@ -846,6 +852,14 @@ export async function executeDagWithAdaptiveConcurrency({
   retryStrategist = null,
   onDeadLetter = null,
   onAgentWakeEvent = null,
+  enableWatchdog = true,
+  watchdogOptions = null,
+  watchdogSupervisor = null,
+  watchdogDiskProbe = null,
+  watchdogHealthProbe = null,
+  watchdogNowFn = null,
+  onWatchdogEvent = null,
+  onWatchdogReady = null,
   progress = null
 }) {
   const allNodes = [];
@@ -901,16 +915,24 @@ export async function executeDagWithAdaptiveConcurrency({
     }
   }
 
+  const clockNow = typeof watchdogNowFn === 'function' ? watchdogNowFn : () => Date.now();
+  const controlPlane = new SchedulerControlPlane({
+    speculativePrefetchEnabled: typeof speculativeAcquireFn === 'function',
+    nowFn: clockNow
+  });
+
+  const defaultReadyCmp = (a, b) => {
+    const cpDiff = (b.planNode.criticalPathDepth || 0) - (a.planNode.criticalPathDepth || 0);
+    if (cpDiff !== 0) return cpDiff;
+    const gpDiff = (b.planNode.graphPriorityScore || 0) - (a.planNode.graphPriorityScore || 0);
+    if (gpDiff !== 0) return gpDiff;
+    const dsDiff = (b.planNode.downstreamCount || 0) - (a.planNode.downstreamCount || 0);
+    if (dsDiff !== 0) return dsDiff;
+    return a.planNode.appName.localeCompare(b.planNode.appName);
+  };
+
   const sortReady = () => {
-    readyQueue.sort((a, b) => {
-      const cpDiff = (b.planNode.criticalPathDepth || 0) - (a.planNode.criticalPathDepth || 0);
-      if (cpDiff !== 0) return cpDiff;
-      const gpDiff = (b.planNode.graphPriorityScore || 0) - (a.planNode.graphPriorityScore || 0);
-      if (gpDiff !== 0) return gpDiff;
-      const dsDiff = (b.planNode.downstreamCount || 0) - (a.planNode.downstreamCount || 0);
-      if (dsDiff !== 0) return dsDiff;
-      return a.planNode.appName.localeCompare(b.planNode.appName);
-    });
+    readyQueue.sort((a, b) => controlPlane.compareReadyEntries(a, b, defaultReadyCmp));
   };
   sortReady();
 
@@ -921,7 +943,7 @@ export async function executeDagWithAdaptiveConcurrency({
   let activeSpecIo = 0;
 
   const pumpSpeculativeAcquire = () => {
-    if (typeof speculativeAcquireFn !== 'function') return;
+    if (typeof speculativeAcquireFn !== 'function' || !controlPlane.speculativePrefetchEnabled) return;
     // Prioritize readyQueue lookahead items first, then blockedDownstream consumers
     const candidates = [...readyQueue, ...blockedDownstream];
     for (const target of candidates) {
@@ -990,6 +1012,9 @@ export async function executeDagWithAdaptiveConcurrency({
 
   let active = 0;
   let activeMemMb = 0;
+  const activeByEcosystem = new Map();
+  const activeStartByUrl = new Map();
+  const unblockedUpstreams = new Set();
   let finalizedCount = 0;
   let activeWave0Count = 0;
   let barrierStallsAvoided = 0;
@@ -997,6 +1022,7 @@ export async function executeDagWithAdaptiveConcurrency({
   let deferredRetriesRecovered = 0;
   let appTimeouts = 0;
   let resolved = false;
+  let watchdog = null;
 
   return new Promise((resolve) => {
     const checkAllDone = () => {
@@ -1009,6 +1035,7 @@ export async function executeDagWithAdaptiveConcurrency({
         pendingRetryTimers.size === 0
       ) {
         resolved = true;
+        const watchdogSummary = watchdog ? watchdog.stop() : null;
         cleanupPool.drain().then(() => {
           const orderedResults = allNodes.map((n) => resultsByRepoUrl.get(n.planNode.repoUrl));
           const waveTelemetry = Array.from(waveStats.values())
@@ -1040,6 +1067,7 @@ export async function executeDagWithAdaptiveConcurrency({
             deadLetterCount: deadLetters.length,
             deadLetters,
             retryStrategySummary: effectiveStrategist.getSummary(),
+            watchdogSummary,
             cleanupPoolStats: cleanupPool.getStats()
           });
         });
@@ -1110,6 +1138,10 @@ export async function executeDagWithAdaptiveConcurrency({
     };
 
     const unblockDownstream = (entry, coreResult, ws) => {
+      const upUrl = entry.planNode.repoUrl;
+      if (unblockedUpstreams.has(upUrl)) return;
+      unblockedUpstreams.add(upUrl);
+
       if (entry.planNode.downstreamCount > 0) {
         const synthesized = synthesizeUpstreamOutcome(coreResult, entry.planNode);
         for (const out of synthesized) {
@@ -1124,7 +1156,7 @@ export async function executeDagWithAdaptiveConcurrency({
 
       let unblockedAny = false;
       const unblockedApps = [];
-      for (const dsUrl of downstreamAdj.get(entry.planNode.repoUrl) || []) {
+      for (const dsUrl of downstreamAdj.get(upUrl) || []) {
         const nextDeg = Math.max(0, (inDegree.get(dsUrl) || 1) - 1);
         inDegree.set(dsUrl, nextDeg);
         if (nextDeg === 0) {
@@ -1151,32 +1183,56 @@ export async function executeDagWithAdaptiveConcurrency({
       }
     };
 
+    const forceUnblockStalledUpstream = ({ upstreamRepoUrl, fallbackStatus = 'BLOCKED_UPSTREAM_TACTICAL_OVERRIDE', rationale = '' }) => {
+      const entry = nodeByRepoUrl.get(upstreamRepoUrl);
+      if (!entry || unblockedUpstreams.has(upstreamRepoUrl)) return;
+      const syntheticRes = {
+        repoUrl: upstreamRepoUrl,
+        appName: entry.job.appName,
+        status: fallbackStatus,
+        buildStatus: fallbackStatus,
+        buildVerified: false,
+        cves: [],
+        watchdogUnblockRationale: rationale
+      };
+      const ws = waveStats.get(entry.waveIndex);
+      unblockDownstream(entry, syntheticRes, ws);
+    };
+
     const launch = () => {
+      if (controlPlane.isLaunchPaused()) return;
       const sample =
         typeof controller.refreshFromHeadroom === 'function' ? controller.refreshFromHeadroom() : null;
       const availMemMb = sample?.availableForWorkersMb ?? Infinity;
+      const effectiveGlobalLimit = controlPlane.getEffectiveGlobalLimit(controller.currentLimit);
 
-      while (active < controller.currentLimit && readyQueue.length > 0) {
-        // Pick the highest-priority ready item that fits in remaining RAM headroom (and respects OOM low-concurrency isolation)
-        let pickIdx = 0;
-        if (active > 0) {
-          const halfLimit = Math.max(1, Math.ceil(controller.currentLimit / 2));
-          pickIdx = readyQueue.findIndex((cand) => {
+      while (active < effectiveGlobalLimit && readyQueue.length > 0 && !controlPlane.isLaunchPaused()) {
+        // Pick the highest-priority ready item respecting per-ecosystem caps, OOM isolation, and remaining RAM headroom
+        const halfLimit = Math.max(1, Math.ceil(effectiveGlobalLimit / 2));
+        const pickIdx = readyQueue.findIndex((cand) => {
+          const eco = String(cand.planNode.ecosystem || 'unknown').toLowerCase();
+          const ecoCap = controlPlane.getEffectiveEcosystemCap(eco);
+          const ecoActive = activeByEcosystem.get(eco) || 0;
+          if (ecoActive >= ecoCap) return false;
+          if (active > 0) {
             if (preferLowConcurrencyByUrl.has(cand.planNode.repoUrl) && active >= halfLimit) {
               return false;
             }
-            if (!Number.isFinite(availMemMb)) return true;
-            const need = cand.planNode.estimatedMemoryMb || estimateWorkerMemoryMb(cand.planNode.ecosystem, verifyBuild);
-            return activeMemMb + need <= availMemMb;
-          });
-          if (pickIdx === -1) break;
-        }
+            if (Number.isFinite(availMemMb)) {
+              const need = cand.planNode.estimatedMemoryMb || estimateWorkerMemoryMb(cand.planNode.ecosystem, verifyBuild);
+              if (activeMemMb + need > availMemMb) return false;
+            }
+          }
+          return true;
+        });
+        if (pickIdx === -1) break;
 
         const entry = readyQueue.splice(pickIdx, 1)[0];
         const url = entry.planNode.repoUrl;
+        const ecoKey = String(entry.planNode.ecosystem || 'unknown').toLowerCase();
         const attemptNum = (retryAttemptsByUrl.get(url) || 0) + 1;
         effectiveStrategist.recordAttemptStart();
-        const effectiveAppTimeoutMs = timeoutOverrideByUrl.get(url) ?? appTimeoutMs;
+        const effectiveAppTimeoutMs = controlPlane.getEffectiveTimeoutMs(timeoutOverrideByUrl.get(url) ?? appTimeoutMs);
         const needMemMb = entry.planNode.estimatedMemoryMb || estimateWorkerMemoryMb(entry.planNode.ecosystem, verifyBuild);
         const ws = waveStats.get(entry.waveIndex);
         if (ws && attemptNum === 1) {
@@ -1192,6 +1248,8 @@ export async function executeDagWithAdaptiveConcurrency({
 
         active += 1;
         activeMemMb += needMemMb;
+        activeByEcosystem.set(ecoKey, (activeByEcosystem.get(ecoKey) || 0) + 1);
+        activeStartByUrl.set(url, clockNow());
         if (activePostScans > 0) {
           postScanOverlaps += 1;
         }
@@ -1257,6 +1315,8 @@ export async function executeDagWithAdaptiveConcurrency({
             // Release Lane 3 heavy CPU/RAM slot IMMEDIATELY so next queued app starts compiling with 0ms wait!
             active = Math.max(0, active - 1);
             activeMemMb = Math.max(0, activeMemMb - needMemMb);
+            activeByEcosystem.set(ecoKey, Math.max(0, (activeByEcosystem.get(ecoKey) || 1) - 1));
+            activeStartByUrl.delete(url);
             if (entry.waveIndex === 0) activeWave0Count = Math.max(0, activeWave0Count - 1);
 
             let normalizedRes = coreResult;
@@ -1305,6 +1365,13 @@ export async function executeDagWithAdaptiveConcurrency({
                 appName: normalizedRes.appName || entry.job.appName,
                 durationMs: normalizedRes.durationMs
               });
+              watchdog?.recordCompletion({
+                repoUrl: url,
+                appName: normalizedRes.appName || entry.job.appName,
+                ecosystem: ecoKey,
+                durationMs: normalizedRes.durationMs,
+                currentLimit: controller.currentLimit
+              });
               if (attemptNum > 1) {
                 deferredRetriesRecovered += 1;
               }
@@ -1325,6 +1392,15 @@ export async function executeDagWithAdaptiveConcurrency({
               retryHistoryByUrl.set(url, hist);
               normalizedRes.retryHistory = hist;
 
+              watchdog?.recordFailure({
+                repoUrl: url,
+                appName: normalizedRes.appName || entry.job.appName,
+                ecosystem: ecoKey,
+                pattern: retryPlan.pattern,
+                category: retryPlan.category,
+                error: normalizedRes.error || retryPlan.reason
+              });
+
               controller.recordFailureOrThrottle({
                 appName: normalizedRes.appName || entry.job.appName,
                 reason: `${retryPlan.pattern}: ${retryPlan.reason}`,
@@ -1333,8 +1409,10 @@ export async function executeDagWithAdaptiveConcurrency({
               });
             }
 
-            // Failure-Pattern Dynamically Adjusted Retry (with OOM low-concurrency slot & extended timeout support)
-            if (retryPlan.shouldRetry) {
+            // Failure-Pattern Dynamically Adjusted Retry (with Watchdog ControlPlane profile/delay override)
+            const fastFailCapHit = controlPlane.retryProfile === RETRY_PROFILES.FAST_FAIL && retryPlan.attemptNumber > 1;
+            if (retryPlan.shouldRetry && !fastFailCapHit) {
+              const adjustedDelayMs = controlPlane.getEffectiveRetryDelayMs(retryPlan.delayMs);
               retryAttemptsByUrl.set(url, retryPlan.attemptNumber);
               deferredRetriesAttempted += 1;
               speculativePromises.delete(url);
@@ -1348,7 +1426,7 @@ export async function executeDagWithAdaptiveConcurrency({
                 appName: entry.job.appName,
                 attempt: retryPlan.attemptNumber,
                 maxRetries: retryPlan.effectiveMaxRetries ?? maxAppRetries,
-                delayMs: retryPlan.delayMs,
+                delayMs: adjustedDelayMs,
                 pattern: retryPlan.pattern,
                 reason: retryPlan.decisionReason || retryPlan.reason
               });
@@ -1357,7 +1435,7 @@ export async function executeDagWithAdaptiveConcurrency({
                 readyQueue.push(entry);
                 sortReady();
                 launch();
-              }, retryPlan.delayMs);
+              }, adjustedDelayMs);
               pendingRetryTimers.add(t);
               launch();
               return;
@@ -1431,6 +1509,69 @@ export async function executeDagWithAdaptiveConcurrency({
       }
       checkAllDone();
     };
+    if (enableWatchdog) {
+      const origOnEvent = controller.onEvent;
+      controller.onEvent = (ev) => {
+        watchdog?.recordConcurrencyFlip(ev);
+        if (typeof origOnEvent === 'function') origOnEvent(ev);
+      };
+      watchdog = createSchedulerWatchdog({
+        controlPlane,
+        controller,
+        getSchedulerMetrics: () => {
+          const readyByEcosystem = {};
+          for (const item of readyQueue) {
+            const eco = String(item.planNode.ecosystem || 'unknown').toLowerCase();
+            readyByEcosystem[eco] = (readyByEcosystem[eco] || 0) + 1;
+          }
+          const waitingDagCount = Array.from(inDegree.values()).filter((d) => d > 0).length;
+          const nowMs = clockNow();
+          const stalledUpstreams = [];
+          for (const entry of allNodes) {
+            const u = entry.planNode.repoUrl;
+            if (entry.planNode.downstreamCount > 0 && !unblockedUpstreams.has(u)) {
+              const started = activeStartByUrl.get(u);
+              const retries = retryAttemptsByUrl.get(u) || 0;
+              if (retries > 0 || (started && nowMs - started >= Math.max(10_000, (watchdogOptions?.upstreamStallMs ?? 120_000)))) {
+                stalledUpstreams.push({
+                  repoUrl: u,
+                  appName: entry.job.appName,
+                  downstreamCount: entry.planNode.downstreamCount,
+                  retries,
+                  elapsedMs: started ? nowMs - started : 0
+                });
+              }
+            }
+          }
+          return {
+            activeCount: active,
+            readyCount: readyQueue.length,
+            waitingDagCount,
+            readyByEcosystem,
+            activeByEcosystem: Object.fromEntries(activeByEcosystem.entries()),
+            stalledUpstreams
+          };
+        },
+        onKickLaunch: () => {
+          sortReady();
+          launch();
+        },
+        onUnblockUpstream: forceUnblockStalledUpstream,
+        onFlushCleanup: () => {
+          void cleanupPool.drain();
+        },
+        onHealthProbe: watchdogHealthProbe,
+        onWatchdogEvent,
+        onWakeAgent: onAgentWakeEvent,
+        supervisorCallback: watchdogSupervisor,
+        diskProbe: watchdogDiskProbe,
+        nowFn: clockNow,
+        ...(watchdogOptions || {})
+      });
+      if (typeof onWatchdogReady === 'function') onWatchdogReady(watchdog);
+      watchdog.start();
+    }
+
     launch();
   });
 }

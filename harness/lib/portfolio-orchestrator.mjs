@@ -3323,6 +3323,12 @@ export async function runParallelPortfolio({
   appTimeoutMs = 600_000,
   maxAppRetries = 2,
   retryBackoffMs = 2000,
+  enableWatchdog = true,
+  watchdogOptions = null,
+  watchdogSupervisor = null,
+  watchdogDiskProbe = null,
+  watchdogHealthProbe = null,
+  onWatchdogEvent = null,
   evidenceDir = null,
   notifyWebhookUrl = process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
   notifyFormat = process.env.FOSS_NOTIFY_FORMAT || 'auto',
@@ -3650,6 +3656,12 @@ export async function runParallelPortfolio({
       maxAppRetries,
       retryBackoffMs,
       postScanConcurrency,
+      enableWatchdog,
+      watchdogOptions,
+      watchdogSupervisor,
+      watchdogDiskProbe,
+      watchdogHealthProbe,
+      onWatchdogEvent,
       onDeadLetter: ({ job, result, dlqRecord }) => {
         if (portfolioLedger?.durable) {
           portfolioLedger.durable.enqueueDeadLetter({
@@ -4004,6 +4016,7 @@ export async function runParallelPortfolio({
     evidenceBundlesDir: resolvedEvidenceRoot,
     perRepoEvidenceBundles,
     notifierStats: notifier.getStats(),
+    watchdogSummary: dagExec.watchdogSummary || null,
     runLogPath: progress.logPath,
     executionPlan: enrichedExecutionPlan,
     metrics,

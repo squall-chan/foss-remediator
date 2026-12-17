@@ -1,3 +1,4 @@
+import { createOpenCodeV1WakeController } from "../vendor/harness/lib/opencode-v1-wakeup.mjs";
 import { evaluateAfterTool, evaluateBeforeTool } from "../vendor/harness/lib/policy-engine.mjs";
 import { appendAuditLog, loadState } from "../vendor/harness/lib/state-machine.mjs";
 import { FOSS_TOOL_SCHEMAS, executeFossTool } from "../vendor/harness/lib/tool-dispatcher.mjs";
@@ -5,8 +6,12 @@ import { FOSS_TOOL_SCHEMAS, executeFossTool } from "../vendor/harness/lib/tool-d
 /**
  * OpenCode v1.19.x Compatible Plugin (@opencode-ai/plugin API).
  *
- * Enforces deterministic banking guardrails (GR-001..GR-009 + JSONL audit log) via
- * `tool.execute.before` and `tool.execute.after`, and registers all 8 polyglot `foss_*` tools.
+ * 1. Enforces deterministic banking guardrails (GR-001..GR-009 + JSONL audit log) via
+ *    `tool.execute.before` and `tool.execute.after`, and registers all 8 polyglot `foss_*` tools.
+ * 2. Provides a robust Automatic Wake-Up Notification Controller (`event` hook + doorbell `fs.watch`
+ *    + `client.session.promptAsync` / HTTP fallback) so OpenCode v1.19.x sessions automatically wake up
+ *    with ~0ms idle time when background scans complete, DLQ items arrive, or retries exhaust — without
+ *    ever polling in a loop or racing active tool calls!
  */
 async function buildV1Tools(workspaceDir: string) {
   let toolFactory: any = null;
@@ -55,10 +60,28 @@ export const FossGuardrailPlugin = async (ctx: any = {}) => {
   const workspaceDir = String(ctx.worktree || ctx.directory || process.cwd());
   const customTools = await buildV1Tools(workspaceDir);
 
+  // Automatic Wake-Up Notification Controller for OpenCode v1.19.x
+  const wakeController = createOpenCodeV1WakeController({
+    client: ctx.client || null,
+    workspaceDir,
+    wakeDir: ctx.wakeDir || process.env.FOSS_WAKE_DIR || process.env.OPENCODE_WAKE_DIR || null,
+    opencodeServerUrl: ctx.serverUrl || process.env.OPENCODE_SERVER_URL || null,
+    enableWatcher: process.env.FOSS_WAKE_DISABLE_WATCHER !== "1"
+  });
+
   return {
     ...(customTools ? { tool: customTools } : {}),
 
+    // Expose controller for diagnostics / graceful teardown in tests
+    _wakeController: wakeController,
+
+    event: async ({ event }: any = {}) => {
+      await wakeController.onPluginEvent(event);
+    },
+
     "tool.execute.before": async (input: any, output?: any) => {
+      const sessionID = String(input?.sessionID || "");
+      if (sessionID) wakeController.onToolStart(sessionID);
       const toolName = String(input?.tool || "");
       const args = (output?.args || input?.args || {}) as Record<string, any>;
       const decision = evaluateBeforeTool({
@@ -70,7 +93,7 @@ export const FossGuardrailPlugin = async (ctx: any = {}) => {
         try {
           if (loadState(workspaceDir)) {
             appendAuditLog(workspaceDir, {
-              sessionID: String(input?.sessionID || ""),
+              sessionID,
               agent: String(input?.agent || "opencode-v1"),
               tool: toolName,
               decision: "BLOCK",
@@ -86,6 +109,8 @@ export const FossGuardrailPlugin = async (ctx: any = {}) => {
     },
 
     "tool.execute.after": async (input: any, output?: any) => {
+      const sessionID = String(input?.sessionID || "");
+      if (sessionID) wakeController.onToolEnd(sessionID);
       const toolName = String(input?.tool || "");
       const args = (output?.args || input?.args || {}) as Record<string, any>;
       const post = evaluateAfterTool({
@@ -93,7 +118,7 @@ export const FossGuardrailPlugin = async (ctx: any = {}) => {
         args,
         cwd: workspaceDir,
         agent: String(input?.agent || "opencode-v1"),
-        sessionID: String(input?.sessionID || "")
+        sessionID
       });
       if (!post.allow && post.warning && output && typeof output.output === "string") {
         output.output = `${output.output}\n\n[FOSS-GUARDRAIL ${post.ruleId} WARNING] ${post.warning}`;

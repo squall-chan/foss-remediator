@@ -31,7 +31,7 @@ function mkTmp(prefix) {
 }
 
 test('SOTA-1: spawnAsync runs child processes truly concurrently without blocking the Node.js event loop', async () => {
-  const sleepScript = 'setTimeout(() => process.stdout.write("done"), 180)';
+  const sleepScript = 'setTimeout(() => process.stdout.write("done"), 260)';
   const t0 = Date.now();
   const results = await Promise.all([
     spawnAsync(process.execPath, ['-e', sleepScript]),
@@ -43,8 +43,8 @@ test('SOTA-1: spawnAsync runs child processes truly concurrently without blockin
     assert.equal(r.status, 0);
     assert.equal(r.stdout, 'done');
   }
-  // 3 x 180ms = 540ms if serialized; parallel should finish well under 480ms
-  assert.ok(elapsed < 480, `Expected parallel async execution < 480ms, got ${elapsed}ms`);
+  // 3 x 260ms = 780ms+ (plus process startup) if serialized; parallel finishes well under 680ms even under heavy test load
+  assert.ok(elapsed < 680, `Expected parallel async execution < 680ms, got ${elapsed}ms`);
 });
 
 test('SOTA-2: Event-driven DAG scheduler eliminates Wave-0 straggler barriers and speculatively pre-acquires downstream repos', async () => {

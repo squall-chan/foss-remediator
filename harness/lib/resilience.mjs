@@ -31,7 +31,7 @@ export const DETERMINISTIC_BUILD_ERROR_RE =
   /(?:compilation\s+error|cannot\s+find\s+symbol|assertionerror|syntaxerror|modulenotfounderror|importerror|typeerror|referenceerror|quarantin|403\s+forbidden|401\s+unauthorized|enoent|command\s+not\s+found|is\s+not\s+recognized\s+as\s+an\s+internal)/i;
 
 const INFRA_PRESSURE_RE =
-  /(?:timed_out_retryable|infra_error_retryable|app_timeout|\b(?:429|502|503|504)\b|rate\s*limit|too\s+many\s+requests|throttl|service\s+unavailable|bad\s+gateway|gateway\s+timeout|econnreset|etimedout|epipe|eai_again|socket\s+hang\s+up|connection\s+reset|read\s+timed?\s*out|could\s+not\s+transfer\s+artifact|rpc\s+failed|tls\s+handshake\s+timeout|enomem|out\s+of\s+memory|java\s+heap\s+space|timed?\s*out\s+after)/i;
+  /(?:timed_out_retryable|infra_error_retryable|app_timeout|\b(?:429|502|503|504)\b|rate\s*limit|too\s+many\s+requests|throttl|service\s+unavailable|bad\s+gateway|gateway\s+timeout|econnreset|etimedout|epipe|eai_again|socket\s+hang\s+up|connection\s+reset|read\s+timed?\s*out|could\s+not\s+transfer\s+artifact|rpc\s+failed|tls\s+handshake\s+timeout|enomem|outofmemoryerror|out\s+of\s+memory|java\s+heap\s+space|gc\s+overhead\s+limit|sqlite_busy|sqlite_locked|index\.lock|ebusy|elocked|database\s+is\s+locked|timed?\s*out\s+after)/i;
 
 export function extractOrigin(urlOrOrigin) {
   const raw = String(urlOrOrigin || '').trim();
@@ -845,4 +845,475 @@ export function createBackgroundPool(maxConcurrent = 2) {
       return { limit, submitted, completed, failed, active: inFlight.size, queued: queue.length };
     }
   };
+}
+
+// ============================================================================
+// Intelligent Dynamically Adjusted Failure-Pattern Retry Engine & Retry Budget
+// ============================================================================
+
+export const FAILURE_PATTERNS = Object.freeze({
+  LOCK_CONTENTION: 'LOCK_CONTENTION',
+  TRANSIENT_SOCKET_RESET: 'TRANSIENT_SOCKET_RESET',
+  RATE_LIMITED_429: 'RATE_LIMITED_429',
+  UPSTREAM_5XX_BURST: 'UPSTREAM_5XX_BURST',
+  RESOURCE_PRESSURE_OOM: 'RESOURCE_PRESSURE_OOM',
+  APP_TIMEOUT_HANG: 'APP_TIMEOUT_HANG',
+  POISON_PILL_DETERMINISTIC: 'POISON_PILL_DETERMINISTIC',
+  HEALTHY: 'HEALTHY'
+});
+
+const LOCK_CONTENTION_RE = /\b(?:SQLITE_BUSY|SQLITE_LOCKED|EBUSY|ELOCKED|index\.lock|cannot lock ref|maven-lock|lock file|database is locked|resource temporarily unavailable)\b/i;
+const OOM_PRESSURE_RE = /\b(?:ENOMEM|OutOfMemoryError|Java heap space|GC overhead limit|Allocation failed|heap out of memory|Cannot allocate memory|exit(?: code)?[=:\s]+137|killed by signal SIGKILL)\b/i;
+const RATE_LIMIT_RE = /\b(?:429|Too Many Requests|rate[\s_-]*limit(?:ed|ing)?|throttl(?:ed|ing)|Retry-After)\b/i;
+const UPSTREAM_5XX_RE = /\b(?:502|503|504|Bad Gateway|Service Unavailable|Gateway Timeout|upstream connect error)\b/i;
+const SOCKET_RESET_RE = /\b(?:ECONNRESET|EPIPE|ETIMEDOUT|EAI_AGAIN|socket hang up|connection reset|broken pipe|TLS handshake timeout|network timeout|fetch failed)\b/i;
+const POISON_PILL_RE = /\b(?:401|403|404|Unauthorized|Forbidden|quarantin(?:e|ed)|Repository not found|Authentication failed|COMPILATION ERROR|SyntaxError|ParseError|GR-00[1-9]|Cannot find module|NoClassDefFoundError)\b/i;
+
+function extractInlineRetryAfterMs(text) {
+  const m = String(text || '').match(/retry[-_\s]?after\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?/i);
+  if (!m) return 0;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  const unit = String(m[2] || 's').toLowerCase();
+  return unit === 'ms' ? Math.round(val) : Math.round(val * 1000);
+}
+
+/**
+ * Fine-grained failure-pattern classifier that drives dynamic backoff, concurrency adaptation,
+ * deadline extension, fast-fail poison-pill isolation, and immediate agent wake-up decisions.
+ */
+export function classifyFailurePattern({
+  status = null,
+  buildStatus = null,
+  error = null,
+  buildDetail = null,
+  stderr = null,
+  stdout = null,
+  timedOut = false,
+  failureCategory = null,
+  retryAfterMs = 0
+} = {}) {
+  const combined = [error, buildDetail, stderr, stdout].filter(Boolean).join(' ').trim();
+  const baseCls = classifyFailureKind({ status, buildStatus, error, buildDetail, stderr, stdout, timedOut, failureCategory });
+  const hasExplicitFailureSignal =
+    Boolean(error) ||
+    Boolean(timedOut) ||
+    baseCls.category !== 'HEALTHY' ||
+    LOCK_CONTENTION_RE.test(combined) ||
+    OOM_PRESSURE_RE.test(combined) ||
+    RATE_LIMIT_RE.test(combined) ||
+    UPSTREAM_5XX_RE.test(combined) ||
+    SOCKET_RESET_RE.test(combined) ||
+    POISON_PILL_RE.test(combined);
+  if (!hasExplicitFailureSignal) {
+    return {
+      pattern: FAILURE_PATTERNS.HEALTHY,
+      category: 'HEALTHY',
+      retryable: false,
+      maxRetries: 0,
+      baseDelayMs: 0,
+      maxDelayMs: 0,
+      deadlineMultiplier: 1,
+      concurrencyAction: 'KEEP',
+      preferLowConcurrency: false,
+      routeToDlqImmediately: false,
+      notifyAgentImmediately: false,
+      retryAfterMs: 0,
+      suggestedAction: 'None',
+      reason: 'ok'
+    };
+  }
+
+  // 1. Lock contention (SQLite WAL busy, git index.lock, maven file lock): ultra-short jitter, zero concurrency penalty
+  if (LOCK_CONTENTION_RE.test(combined)) {
+    return {
+      pattern: FAILURE_PATTERNS.LOCK_CONTENTION,
+      category: 'INFRA_PRESSURE',
+      retryable: true,
+      maxRetries: 4,
+      baseDelayMs: 120,
+      maxDelayMs: 600,
+      deadlineMultiplier: 1,
+      concurrencyAction: 'KEEP',
+      preferLowConcurrency: false,
+      routeToDlqImmediately: false,
+      notifyAgentImmediately: false,
+      retryAfterMs: 0,
+      suggestedAction: 'Re-try immediately after short randomized jitter; inspect lock holder only if exhausted.',
+      reason: combined.slice(0, 180)
+    };
+  }
+
+  // 2. Memory / OOM pressure: halve concurrency immediately and re-run with low-concurrency slot preference
+  if (OOM_PRESSURE_RE.test(combined)) {
+    return {
+      pattern: FAILURE_PATTERNS.RESOURCE_PRESSURE_OOM,
+      category: 'INFRA_PRESSURE',
+      retryable: true,
+      maxRetries: 2,
+      baseDelayMs: 1200,
+      maxDelayMs: 4000,
+      deadlineMultiplier: 1.25,
+      concurrencyAction: 'HALVE',
+      preferLowConcurrency: true,
+      routeToDlqImmediately: false,
+      notifyAgentImmediately: false,
+      retryAfterMs: 0,
+      suggestedAction: 'Reduce active build concurrency or raise container RAM/MAVEN_OPTS heap before redriving.',
+      reason: combined.slice(0, 180)
+    };
+  }
+
+  // 3. Rate-limited (HTTP 429 / Retry-After): honor Retry-After and smoothly trim concurrency
+  if (RATE_LIMIT_RE.test(combined) || retryAfterMs > 0) {
+    const effectiveRetryAfter = Math.max(Number(retryAfterMs) || 0, extractInlineRetryAfterMs(combined));
+    return {
+      pattern: FAILURE_PATTERNS.RATE_LIMITED_429,
+      category: 'INFRA_PRESSURE',
+      retryable: true,
+      maxRetries: 3,
+      baseDelayMs: Math.max(1500, effectiveRetryAfter),
+      maxDelayMs: Math.max(15000, effectiveRetryAfter),
+      deadlineMultiplier: 1,
+      concurrencyAction: 'TRIM',
+      preferLowConcurrency: false,
+      routeToDlqImmediately: false,
+      notifyAgentImmediately: false,
+      retryAfterMs: effectiveRetryAfter,
+      suggestedAction: 'Pause origin briefly per Retry-After header and lower --iq-concurrency if 429 persists.',
+      reason: combined.slice(0, 180)
+    };
+  }
+
+  // 4. Upstream 502/503/504 burst: decorrelated jitter scaled by sliding-window burst density + circuit breaker
+  if (UPSTREAM_5XX_RE.test(combined)) {
+    return {
+      pattern: FAILURE_PATTERNS.UPSTREAM_5XX_BURST,
+      category: 'INFRA_PRESSURE',
+      retryable: true,
+      maxRetries: 3,
+      baseDelayMs: 800,
+      maxDelayMs: 8000,
+      deadlineMultiplier: 1,
+      concurrencyAction: 'TRIM',
+      preferLowConcurrency: false,
+      routeToDlqImmediately: false,
+      notifyAgentImmediately: false,
+      retryAfterMs: 0,
+      suggestedAction: 'Check internal Sonatype IQ / Nexus health; redrive DLQ items once upstream 5xx clears.',
+      reason: combined.slice(0, 180)
+    };
+  }
+
+  // 5. Transient socket / network reset: fast jitter retry to minimize idle time
+  if (SOCKET_RESET_RE.test(combined) || status === 'INFRA_ERROR_RETRYABLE' || buildStatus === 'INFRA_ERROR_RETRYABLE') {
+    return {
+      pattern: FAILURE_PATTERNS.TRANSIENT_SOCKET_RESET,
+      category: 'INFRA_PRESSURE',
+      retryable: true,
+      maxRetries: 3,
+      baseDelayMs: 250,
+      maxDelayMs: 2500,
+      deadlineMultiplier: 1,
+      concurrencyAction: 'KEEP',
+      preferLowConcurrency: false,
+      routeToDlqImmediately: false,
+      notifyAgentImmediately: false,
+      retryAfterMs: 0,
+      suggestedAction: 'Retry swiftly on transient proxy/socket reset; check corporate proxy keep-alive if persistent.',
+      reason: combined.slice(0, 180)
+    };
+  }
+
+  // 6. Isolated per-app timeout hang: retry once swiftly with extended 1.5x deadline, zero global concurrency penalty
+  if (timedOut || status === 'TIMED_OUT_RETRYABLE' || buildStatus === 'TIMED_OUT_RETRYABLE' || /\bAPP_TIMEOUT\b|timed? ?out/i.test(combined)) {
+    return {
+      pattern: FAILURE_PATTERNS.APP_TIMEOUT_HANG,
+      category: 'INFRA_PRESSURE',
+      retryable: true,
+      maxRetries: 1,
+      baseDelayMs: 500,
+      maxDelayMs: 1500,
+      deadlineMultiplier: 1.5,
+      concurrencyAction: 'KEEP',
+      preferLowConcurrency: false,
+      routeToDlqImmediately: false,
+      notifyAgentImmediately: false,
+      retryAfterMs: 0,
+      suggestedAction: 'Inspect slow/hung test or increase --app-timeout-ms if build legitimately exceeds deadline.',
+      reason: combined.slice(0, 180) || 'App execution exceeded wall-clock timeout'
+    };
+  }
+
+  // 7. Poison pill / deterministic failure (401/403 quarantine, compile error, 404): 0 retries, immediate DLQ + agent wake-up!
+  const isQuarantine = buildStatus === 'BUILD_BLOCKED_QUARANTINE' || /quarantin/i.test(combined);
+  return {
+    pattern: FAILURE_PATTERNS.POISON_PILL_DETERMINISTIC,
+    category: 'APP_DETERMINISTIC',
+    retryable: false,
+    maxRetries: 0,
+    baseDelayMs: 0,
+    maxDelayMs: 0,
+    deadlineMultiplier: 1,
+    concurrencyAction: 'KEEP',
+    preferLowConcurrency: false,
+    routeToDlqImmediately: true,
+    notifyAgentImmediately: true,
+    retryAfterMs: 0,
+    suggestedAction: isQuarantine
+      ? 'Inspect Nexus Firewall quarantine report; apply safe unquarantined version or request AppSec waiver, then redrive.'
+      : POISON_PILL_RE.test(combined)
+        ? 'Deterministic auth/404/compile/test failure: fix repository/credentials/code and redrive from DLQ.'
+        : 'Review build log and HUMAN_REVIEW_REPORT.md, apply targeted fix, and redrive from DLQ.',
+    reason: combined.slice(0, 180) || String(buildStatus || status || 'deterministic failure')
+  };
+}
+
+/**
+ * Sliding-window Retry Budget (Google SRE / Envoy pattern):
+ * Caps retries to `maxRetryRatio` of recent traffic (with a `minRetriesPerWindow` floor so small runs
+ * still recover) — preventing retry storms from starving healthy applications during outages.
+ */
+export class RetryBudget {
+  constructor({
+    windowMs = 60_000,
+    maxRetryRatio = 0.25,
+    minRetriesPerWindow = 5,
+    nowFn = () => Date.now()
+  } = {}) {
+    this.windowMs = Math.max(1000, Number(windowMs) || 60_000);
+    this.maxRetryRatio = Math.min(1, Math.max(0.05, Number(maxRetryRatio) || 0.25));
+    this.minRetriesPerWindow = Math.max(1, Number(minRetriesPerWindow) || 5);
+    this.nowFn = nowFn;
+    this.requestTimestamps = [];
+    this.retryTimestamps = [];
+    this.totalDenied = 0;
+  }
+
+  _prune(now) {
+    const cutoff = now - this.windowMs;
+    while (this.requestTimestamps.length > 0 && this.requestTimestamps[0] < cutoff) {
+      this.requestTimestamps.shift();
+    }
+    while (this.retryTimestamps.length > 0 && this.retryTimestamps[0] < cutoff) {
+      this.retryTimestamps.shift();
+    }
+  }
+
+  recordRequest() {
+    const now = this.nowFn();
+    this._prune(now);
+    this.requestTimestamps.push(now);
+  }
+
+  canConsumeRetry() {
+    const now = this.nowFn();
+    this._prune(now);
+    const reqs = Math.max(1, this.requestTimestamps.length);
+    const retries = this.retryTimestamps.length;
+    const allowedLimit = Math.max(this.minRetriesPerWindow, Math.ceil(reqs * this.maxRetryRatio));
+    return {
+      allowed: retries < allowedLimit,
+      retriesInWindow: retries,
+      requestsInWindow: this.requestTimestamps.length,
+      allowedLimit,
+      ratio: Number((retries / reqs).toFixed(3))
+    };
+  }
+
+  consumeRetry() {
+    const check = this.canConsumeRetry();
+    if (!check.allowed) {
+      this.totalDenied += 1;
+      return check;
+    }
+    this.retryTimestamps.push(this.nowFn());
+    return { ...check, retriesInWindow: this.retryTimestamps.length };
+  }
+
+  getSummary() {
+    const state = this.canConsumeRetry();
+    return {
+      ...state,
+      maxRetryRatio: this.maxRetryRatio,
+      minRetriesPerWindow: this.minRetriesPerWindow,
+      totalDenied: this.totalDenied
+    };
+  }
+}
+
+/**
+ * Failure-pattern-driven Adaptive Retry Strategist:
+ * Dynamically tunes retry counts, decorrelated jitter delays, deadline extensions,
+ * concurrency hints, and Dead Letter Queue (DLQ) routing based on real-time failure patterns
+ * and sliding-window burst density.
+ */
+export class AdaptiveRetryStrategist {
+  constructor({
+    maxAppRetries = 2,
+    retryBackoffScale = 1,
+    budget = null,
+    nowFn = () => Date.now(),
+    randomFn = Math.random
+  } = {}) {
+    this.maxAppRetriesCap = Math.max(0, Number(maxAppRetries) || 0);
+    this.retryBackoffScale = Math.max(0.01, Number(retryBackoffScale) || 1);
+    this.budget = budget || new RetryBudget({ nowFn });
+    this.nowFn = nowFn;
+    this.randomFn = randomFn;
+    this.recentByPattern = new Map();
+    this.patternCounts = {};
+    this.dlqRoutedCount = 0;
+    this.retriesPlannedCount = 0;
+    this.budgetExhaustedCount = 0;
+  }
+
+  recordAttemptStart() {
+    this.budget.recordRequest();
+  }
+
+  _recordPatternHit(pattern) {
+    const now = this.nowFn();
+    this.patternCounts[pattern] = (this.patternCounts[pattern] || 0) + 1;
+    let arr = this.recentByPattern.get(pattern);
+    if (!arr) {
+      arr = [];
+      this.recentByPattern.set(pattern, arr);
+    }
+    arr.push(now);
+    const cutoff = now - 60_000;
+    while (arr.length > 0 && arr[0] < cutoff) arr.shift();
+    return arr.length;
+  }
+
+  planRetry({
+    appName = 'app',
+    failure = {},
+    priorAttempts = 0,
+    baseTimeoutMs = 0
+  } = {}) {
+    const cls = classifyFailurePattern(failure);
+    if (cls.pattern === FAILURE_PATTERNS.HEALTHY) {
+      return {
+        ...cls,
+        shouldRetry: false,
+        routeToDlq: false,
+        notifyAgentImmediately: false,
+        delayMs: 0,
+        nextTimeoutMs: baseTimeoutMs,
+        attemptNumber: priorAttempts
+      };
+    }
+
+    const recentHits = this._recordPatternHit(cls.pattern);
+
+    // Poison pills fail fast in 0ms -> straight to DLQ + immediate agent wake-up!
+    if (!cls.retryable || cls.routeToDlqImmediately) {
+      this.dlqRoutedCount += 1;
+      return {
+        ...cls,
+        shouldRetry: false,
+        routeToDlq: true,
+        notifyAgentImmediately: true,
+        delayMs: 0,
+        nextTimeoutMs: baseTimeoutMs,
+        recentPatternHits: recentHits,
+        attemptNumber: priorAttempts + 1,
+        decisionReason: `Poison-pill/deterministic failure (${cls.pattern}); fast-failing directly to DLQ with 0 retries.`
+      };
+    }
+
+    // Effective max retries for this pattern: lock contention allows up to pattern max if cap > 0
+    const effectiveMaxRetries =
+      this.maxAppRetriesCap === 0
+        ? 0
+        : cls.pattern === FAILURE_PATTERNS.LOCK_CONTENTION
+          ? Math.max(this.maxAppRetriesCap, cls.maxRetries)
+          : Math.min(this.maxAppRetriesCap, cls.maxRetries);
+
+    if (priorAttempts >= effectiveMaxRetries) {
+      this.dlqRoutedCount += 1;
+      return {
+        ...cls,
+        shouldRetry: false,
+        routeToDlq: true,
+        notifyAgentImmediately: true,
+        delayMs: 0,
+        nextTimeoutMs: baseTimeoutMs,
+        recentPatternHits: recentHits,
+        attemptNumber: priorAttempts + 1,
+        decisionReason: `Exhausted ${effectiveMaxRetries} adaptive retry attempt(s) for ${cls.pattern}; routing ${appName} to DLQ & waking agent immediately.`
+      };
+    }
+
+    // Consult sliding-window Retry Budget to prevent cascading retry storms
+    const budgetRes = this.budget.consumeRetry();
+    if (!budgetRes.allowed) {
+      this.budgetExhaustedCount += 1;
+      this.dlqRoutedCount += 1;
+      return {
+        ...cls,
+        shouldRetry: false,
+        budgetExhausted: true,
+        routeToDlq: true,
+        notifyAgentImmediately: true,
+        delayMs: 0,
+        nextTimeoutMs: baseTimeoutMs,
+        recentPatternHits: recentHits,
+        attemptNumber: priorAttempts + 1,
+        decisionReason: `Retry budget exhausted (${budgetRes.retriesInWindow}/${budgetRes.allowedLimit} retries in window); isolating ${appName} to DLQ to protect healthy apps.`
+      };
+    }
+
+    // Dynamic burst-aware decorrelated jitter backoff
+    const nextAttempt = priorAttempts + 1;
+    const burstMultiplier =
+      cls.pattern === FAILURE_PATTERNS.UPSTREAM_5XX_BURST || cls.pattern === FAILURE_PATTERNS.RATE_LIMITED_429
+        ? recentHits >= 4
+          ? 2.0
+          : recentHits >= 2
+            ? 1.4
+            : 1.0
+        : 1.0;
+
+    let rawDelay;
+    if (cls.retryAfterMs > 0) {
+      rawDelay = cls.retryAfterMs + Math.round(this.randomFn() * 250);
+    } else {
+      const expBase = cls.baseDelayMs * Math.pow(2, nextAttempt - 1) * burstMultiplier;
+      const capped = Math.min(cls.maxDelayMs, expBase);
+      // Decorrelated jitter between 50% and 100% of capped delay (keeps retries fast & desynchronized)
+      rawDelay = Math.round(capped * (0.5 + 0.5 * this.randomFn()));
+    }
+    const delayMs = Math.max(10, Math.round(rawDelay * this.retryBackoffScale));
+    const nextTimeoutMs =
+      baseTimeoutMs > 0 && cls.deadlineMultiplier > 1
+        ? Math.round(baseTimeoutMs * cls.deadlineMultiplier)
+        : baseTimeoutMs;
+
+    this.retriesPlannedCount += 1;
+    return {
+      ...cls,
+      shouldRetry: true,
+      budgetExhausted: false,
+      routeToDlq: false,
+      notifyAgentImmediately: false,
+      delayMs,
+      nextTimeoutMs,
+      recentPatternHits: recentHits,
+      attemptNumber: nextAttempt,
+      effectiveMaxRetries,
+      decisionReason: `Adaptive retry #${nextAttempt}/${effectiveMaxRetries} for ${cls.pattern} in ${delayMs}ms (burstHits=${recentHits}, concurrency=${cls.concurrencyAction}${nextTimeoutMs > baseTimeoutMs ? `, extendedTimeout=${nextTimeoutMs}ms` : ''}).`
+    };
+  }
+
+  getSummary() {
+    return {
+      patternCounts: { ...this.patternCounts },
+      retriesPlannedCount: this.retriesPlannedCount,
+      dlqRoutedCount: this.dlqRoutedCount,
+      budgetExhaustedCount: this.budgetExhaustedCount,
+      retryBudget: this.budget.getSummary()
+    };
+  }
 }

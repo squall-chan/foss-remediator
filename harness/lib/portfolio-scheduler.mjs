@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parsePomHierarchy } from './maven-bom-resolver.mjs';
-import { classifyFailureKind, createBackgroundPool } from './resilience.mjs';
+import {
+  AdaptiveRetryStrategist,
+  classifyFailureKind,
+  classifyFailurePattern,
+  createBackgroundPool,
+  FAILURE_PATTERNS
+} from './resilience.mjs';
 
 /**
  * Estimates per-worker RAM footprint based on repo ecosystem and whether native builds run.
@@ -619,13 +625,18 @@ export class AdaptiveConcurrencyController {
     }
   }
 
-  recordFailureOrThrottle({ appName, reason = 'worker failure or registry throttle', failureCategory = 'INFRA_PRESSURE' } = {}) {
-    if (failureCategory === 'APP_DETERMINISTIC') {
+  recordFailureOrThrottle({
+    appName,
+    reason = 'worker failure or registry throttle',
+    failureCategory = 'INFRA_PRESSURE',
+    concurrencyAction = null
+  } = {}) {
+    if (failureCategory === 'APP_DETERMINISTIC' || concurrencyAction === 'KEEP') {
       const ev = {
         type: 'DETERMINISTIC_FAILURE_IGNORED',
         from: this.currentLimit,
         to: this.currentLimit,
-        reason: `Deterministic app failure (${appName || 'worker'}): ${reason}; keeping concurrency at ${this.currentLimit}`
+        reason: `Non-global failure (${appName || 'worker'}): ${reason}; keeping concurrency at ${this.currentLimit}`
       };
       this.events.push(ev);
       return;
@@ -633,12 +644,17 @@ export class AdaptiveConcurrencyController {
     this.consecutiveSuccesses = 0;
     if (this.currentLimit > this.minConcurrency) {
       const prev = this.currentLimit;
-      this.currentLimit = Math.max(this.minConcurrency, Math.floor(this.currentLimit / 2));
+      const nextLimit =
+        concurrencyAction === 'TRIM'
+          ? Math.max(this.minConcurrency, Math.min(prev - 1, Math.floor(prev * 0.75)))
+          : Math.max(this.minConcurrency, Math.floor(prev / 2));
+      this.currentLimit = nextLimit;
       const ev = {
         type: 'THROTTLE_DOWN',
         from: prev,
         to: this.currentLimit,
-        reason: `Infra pressure backoff triggered by ${appName || 'worker'}: ${reason}`
+        action: concurrencyAction || 'HALVE',
+        reason: `Infra pressure backoff (${concurrencyAction || 'HALVE'}) triggered by ${appName || 'worker'}: ${reason}`
       };
       this.events.push(ev);
       if (this.onEvent) this.onEvent(ev);
@@ -827,6 +843,9 @@ export async function executeDagWithAdaptiveConcurrency({
   appTimeoutMs = 0,
   maxAppRetries = 0,
   retryBackoffMs = 2000,
+  retryStrategist = null,
+  onDeadLetter = null,
+  onAgentWakeEvent = null,
   progress = null
 }) {
   const allNodes = [];
@@ -942,7 +961,17 @@ export async function executeDagWithAdaptiveConcurrency({
   const resultsByRepoUrl = new Map();
   const upstreamOutcomes = {};
   const retryAttemptsByUrl = new Map();
+  const retryHistoryByUrl = new Map();
+  const timeoutOverrideByUrl = new Map();
+  const preferLowConcurrencyByUrl = new Set();
   const pendingRetryTimers = new Set();
+  const deadLetters = [];
+  const effectiveStrategist =
+    retryStrategist ||
+    new AdaptiveRetryStrategist({
+      maxAppRetries,
+      retryBackoffScale: retryBackoffMs < 500 ? Math.max(0.01, retryBackoffMs / 1000) : 1
+    });
   const waveStats = new Map();
   for (const w of executionPlan.waves || []) {
     waveStats.set(w.waveIndex, {
@@ -1008,6 +1037,9 @@ export async function executeDagWithAdaptiveConcurrency({
             deferredRetriesAttempted,
             deferredRetriesRecovered,
             appTimeouts,
+            deadLetterCount: deadLetters.length,
+            deadLetters,
+            retryStrategySummary: effectiveStrategist.getSummary(),
             cleanupPoolStats: cleanupPool.getStats()
           });
         });
@@ -1047,7 +1079,19 @@ export async function executeDagWithAdaptiveConcurrency({
         Promise.resolve()
           .then(() => postScanFn(task))
           .then(
-            (finalRes) => ({ finalRes: finalRes || task.coreResult, err: null }),
+            (finalRes) => {
+              const merged = finalRes || task.coreResult;
+              if (task.coreResult && merged && merged !== task.coreResult) {
+                if (task.coreResult.deadLettered) merged.deadLettered = true;
+                if (task.coreResult.dlqRecord && !merged.dlqRecord) merged.dlqRecord = task.coreResult.dlqRecord;
+                if (task.coreResult.failurePattern && !merged.failurePattern) merged.failurePattern = task.coreResult.failurePattern;
+                if (task.coreResult.retryAttempts != null && merged.retryAttempts == null) {
+                  merged.retryAttempts = task.coreResult.retryAttempts;
+                }
+                if (task.coreResult.retryHistory && !merged.retryHistory) merged.retryHistory = task.coreResult.retryHistory;
+              }
+              return { finalRes: merged, err: null };
+            },
             (err) => ({
               finalRes: {
                 ...(task.coreResult || {}),
@@ -1113,10 +1157,15 @@ export async function executeDagWithAdaptiveConcurrency({
       const availMemMb = sample?.availableForWorkersMb ?? Infinity;
 
       while (active < controller.currentLimit && readyQueue.length > 0) {
-        // Pick the highest-priority ready item that fits in remaining RAM headroom (always allow at least 1 active worker)
+        // Pick the highest-priority ready item that fits in remaining RAM headroom (and respects OOM low-concurrency isolation)
         let pickIdx = 0;
-        if (active > 0 && Number.isFinite(availMemMb)) {
+        if (active > 0) {
+          const halfLimit = Math.max(1, Math.ceil(controller.currentLimit / 2));
           pickIdx = readyQueue.findIndex((cand) => {
+            if (preferLowConcurrencyByUrl.has(cand.planNode.repoUrl) && active >= halfLimit) {
+              return false;
+            }
+            if (!Number.isFinite(availMemMb)) return true;
             const need = cand.planNode.estimatedMemoryMb || estimateWorkerMemoryMb(cand.planNode.ecosystem, verifyBuild);
             return activeMemMb + need <= availMemMb;
           });
@@ -1126,6 +1175,8 @@ export async function executeDagWithAdaptiveConcurrency({
         const entry = readyQueue.splice(pickIdx, 1)[0];
         const url = entry.planNode.repoUrl;
         const attemptNum = (retryAttemptsByUrl.get(url) || 0) + 1;
+        effectiveStrategist.recordAttemptStart();
+        const effectiveAppTimeoutMs = timeoutOverrideByUrl.get(url) ?? appTimeoutMs;
         const needMemMb = entry.planNode.estimatedMemoryMb || estimateWorkerMemoryMb(entry.planNode.ecosystem, verifyBuild);
         const ws = waveStats.get(entry.waveIndex);
         if (ws && attemptNum === 1) {
@@ -1158,11 +1209,12 @@ export async function executeDagWithAdaptiveConcurrency({
               upstreamOutcomes: { ...upstreamOutcomes },
               preAcquired,
               signal: appAbortController.signal,
-              attempt: attemptNum
+              attempt: attemptNum,
+              timeoutMs: effectiveAppTimeoutMs
             });
           });
 
-          if (!(appTimeoutMs > 0)) {
+          if (!(effectiveAppTimeoutMs > 0)) {
             return workPromise;
           }
 
@@ -1172,12 +1224,12 @@ export async function executeDagWithAdaptiveConcurrency({
               if (settled) return;
               settled = true;
               appTimeouts += 1;
-              appAbortController.abort(new Error(`App execution exceeded deadline of ${appTimeoutMs}ms`));
-              const timeoutErr = new Error(`App '${entry.job.appName}' timed out after ${appTimeoutMs}ms`);
+              appAbortController.abort(new Error(`App execution exceeded deadline of ${effectiveAppTimeoutMs}ms`));
+              const timeoutErr = new Error(`App '${entry.job.appName}' timed out after ${effectiveAppTimeoutMs}ms`);
               timeoutErr.code = 'APP_TIMEOUT';
               timeoutErr.timedOut = true;
               rejWork(timeoutErr);
-            }, appTimeoutMs);
+            }, effectiveAppTimeoutMs);
 
             workPromise.then(
               (val) => {
@@ -1210,7 +1262,7 @@ export async function executeDagWithAdaptiveConcurrency({
             let normalizedRes = coreResult;
             if (!ok || !normalizedRes) {
               const isTimeout = Boolean(error?.timedOut || error?.code === 'APP_TIMEOUT' || appAbortController.signal.aborted);
-              const errCls = classifyFailureKind({
+              const errCls = classifyFailurePattern({
                 status: isTimeout ? 'TIMED_OUT_RETRYABLE' : 'FAILED',
                 error: error?.message || 'worker error',
                 timedOut: isTimeout
@@ -1231,58 +1283,128 @@ export async function executeDagWithAdaptiveConcurrency({
                     : 'BUILD_FAILED',
                 buildVerified: false,
                 failureCategory: errCls.category,
+                failurePattern: errCls.pattern,
                 error: error?.message || 'worker error',
                 cves: []
               };
             }
 
-            const failureCls = classifyFailureKind(normalizedRes);
-            const isInfraFailure = failureCls.category === 'INFRA_PRESSURE';
-            const isDeterministicFailure = failureCls.category === 'APP_DETERMINISTIC';
+            const priorRetries = retryAttemptsByUrl.get(url) || 0;
+            const retryPlan = effectiveStrategist.planRetry({
+              appName: normalizedRes.appName || entry.job.appName,
+              failure: normalizedRes,
+              priorAttempts: priorRetries,
+              baseTimeoutMs: effectiveAppTimeoutMs
+            });
+            normalizedRes.failurePattern = retryPlan.pattern;
+            normalizedRes.retryAttempts = priorRetries;
 
-            if (isInfraFailure) {
-              controller.recordFailureOrThrottle({
+            if (retryPlan.pattern === FAILURE_PATTERNS.HEALTHY) {
+              preferLowConcurrencyByUrl.delete(url);
+              controller.recordSuccess({
                 appName: normalizedRes.appName || entry.job.appName,
-                reason: failureCls.reason,
-                failureCategory: 'INFRA_PRESSURE'
+                durationMs: normalizedRes.durationMs
               });
-            } else if (isDeterministicFailure) {
-              controller.recordFailureOrThrottle({
-                appName: normalizedRes.appName || entry.job.appName,
-                reason: failureCls.reason,
-                failureCategory: 'APP_DETERMINISTIC'
-              });
-            } else {
-              controller.recordSuccess({ appName: normalizedRes.appName || entry.job.appName, durationMs: normalizedRes.durationMs });
               if (attemptNum > 1) {
                 deferredRetriesRecovered += 1;
               }
+              if (retryHistoryByUrl.has(url)) {
+                normalizedRes.retryHistory = retryHistoryByUrl.get(url);
+              }
+            } else {
+              const hist = retryHistoryByUrl.get(url) || [];
+              hist.push({
+                attempt: attemptNum,
+                at: new Date().toISOString(),
+                pattern: retryPlan.pattern,
+                category: retryPlan.category,
+                reason: retryPlan.reason,
+                decision: retryPlan.shouldRetry ? `RETRY_IN_${retryPlan.delayMs}MS` : 'ROUTE_TO_DLQ',
+                concurrencyAction: retryPlan.concurrencyAction
+              });
+              retryHistoryByUrl.set(url, hist);
+              normalizedRes.retryHistory = hist;
+
+              controller.recordFailureOrThrottle({
+                appName: normalizedRes.appName || entry.job.appName,
+                reason: `${retryPlan.pattern}: ${retryPlan.reason}`,
+                failureCategory: retryPlan.category,
+                concurrencyAction: retryPlan.concurrencyAction
+              });
             }
 
-            // In-Run Deferred Tail Re-Queue: transiently failed apps automatically retry inside the same run!
-            const priorRetries = retryAttemptsByUrl.get(url) || 0;
-            if (isInfraFailure && priorRetries < Math.max(0, Number(maxAppRetries) || 0)) {
-              const nextRetryNum = priorRetries + 1;
-              retryAttemptsByUrl.set(url, nextRetryNum);
+            // Failure-Pattern Dynamically Adjusted Retry (with OOM low-concurrency slot & extended timeout support)
+            if (retryPlan.shouldRetry) {
+              retryAttemptsByUrl.set(url, retryPlan.attemptNumber);
               deferredRetriesAttempted += 1;
               speculativePromises.delete(url);
-              const delayMs = Math.max(0, Number(retryBackoffMs) || 0) * nextRetryNum;
+              if (retryPlan.preferLowConcurrency) {
+                preferLowConcurrencyByUrl.add(url);
+              }
+              if (retryPlan.nextTimeoutMs > effectiveAppTimeoutMs) {
+                timeoutOverrideByUrl.set(url, retryPlan.nextTimeoutMs);
+              }
               progress?.appDeferredRetry?.({
                 appName: entry.job.appName,
-                attempt: nextRetryNum,
-                maxRetries: maxAppRetries,
-                delayMs,
-                reason: failureCls.reason
+                attempt: retryPlan.attemptNumber,
+                maxRetries: retryPlan.effectiveMaxRetries ?? maxAppRetries,
+                delayMs: retryPlan.delayMs,
+                pattern: retryPlan.pattern,
+                reason: retryPlan.decisionReason || retryPlan.reason
               });
               const t = setTimeout(() => {
                 pendingRetryTimers.delete(t);
                 readyQueue.push(entry);
                 sortReady();
                 launch();
-              }, delayMs);
+              }, retryPlan.delayMs);
               pendingRetryTimers.add(t);
               launch();
               return;
+            }
+
+            // Route exhausted retries & fast-failed poison pills straight to DLQ + immediate agent wake-up!
+            if (retryPlan.routeToDlq) {
+              const dlqRecord = {
+                applicationId: normalizedRes.applicationId || entry.job.appEntry?.applicationId || entry.job.appName,
+                appName: normalizedRes.appName || entry.job.appName,
+                gitRepoUrl: url,
+                failurePattern: retryPlan.pattern,
+                failureCategory: retryPlan.category,
+                attempts: attemptNum,
+                budgetExhausted: Boolean(retryPlan.budgetExhausted),
+                reason: retryPlan.reason,
+                decisionReason: retryPlan.decisionReason,
+                suggestedAction: retryPlan.suggestedAction,
+                retryHistory: retryHistoryByUrl.get(url) || [],
+                failedAt: new Date().toISOString()
+              };
+              normalizedRes.deadLettered = true;
+              normalizedRes.dlqRecord = dlqRecord;
+              deadLetters.push(dlqRecord);
+              if (typeof onDeadLetter === 'function') {
+                try {
+                  onDeadLetter({ entry, job: entry.job, result: normalizedRes, retryPlan, dlqRecord });
+                } catch {
+                  // best-effort
+                }
+              }
+              if (retryPlan.notifyAgentImmediately && typeof onAgentWakeEvent === 'function') {
+                try {
+                  onAgentWakeEvent({
+                    eventType: retryPlan.routeToDlqImmediately ? 'DLQ_POISON_PILL_IMMEDIATE' : 'DLQ_RETRY_EXHAUSTED',
+                    priority: 'HIGH',
+                    applicationId: dlqRecord.applicationId,
+                    appName: dlqRecord.appName,
+                    gitRepoUrl: url,
+                    failurePattern: dlqRecord.failurePattern,
+                    summary: dlqRecord.decisionReason || `${dlqRecord.appName} routed to DLQ (${dlqRecord.failurePattern})`,
+                    suggestedAction: dlqRecord.suggestedAction
+                  });
+                } catch {
+                  // best-effort
+                }
+              }
             }
 
             // Unblock downstream DAG consumers IMMEDIATELY (before Lane 4 post-remediation scan / reports finish!)

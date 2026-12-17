@@ -1,11 +1,15 @@
 ---
-description: Run the complete end-to-end minimal-impact FOSS remediation workflow on a target repository.
+description: Run the complete end-to-end minimal-impact FOSS remediation workflow on a target repository (Computation-First, Inference-on-Top).
 agent: foss-orchestrator
 ---
 
-Execute the full 6-phase minimal-impact remediation workflow on `$ARGUMENTS`:
-1. Delegate Phase 1 to `@foss-triage` (build compact `repo-map.json`, triage CVEs, emit OpenVEX for Track A, deep-dive proposals for Track D/E).
-2. For each actionable CVE (Tracks B, C, D), delegate Phase 2 to `@foss-test-architect` to lock Golden Master + exploit PoC baseline (`BASELINE_LOCKED`).
-3. Delegate Phase 3 to `@foss-remediator` with a baseline checkpoint and <= 3 bounded repair attempts.
-4. Delegate Phase 4/5 to `@foss-verifier` to validate all 5 deterministic oracles and emit HKMA compliance evidence bundles.
-5. Stop at Phase 6 and present the diff summary, evidence paths, and HITL approval checklist.
+Execute minimal-impact remediation on `$ARGUMENTS` using the **Computation-First, Inference-on-Top** flow:
+1. **0-Token Deterministic Pass First:** Run `foss_sca` (`action: "single-run"`) (or `node harness/cli.mjs single-run --target $ARGUMENTS`) to execute Phase 0 SDLC context, Phase 1 repo-map/reachability/IQ-first + Nexus minor-ladder triage, Pass 1/2 BOM waves, Track A/B/C Quick Wins, mandatory native build + 4-stage best-effort build recovery, and HKMA evidence bundling in **one deterministic pass**.
+2. **Exit Early When Cleared:** If `allClearedWithoutLlm: true` and `skipAdversarialReview: true`, stop immediately and present the verified diff summary, evidence paths, and HITL approval checklist (0 subagent LLM calls needed).
+3. **Bounded Inferential Escalations ONLY:** For each item in `escalations[]`:
+   - `BUILD_FAILURE_RECOVERY` / `ISOLATED_POISON_PILL_CVE` -> delegate to `@foss-remediator` with `BUILD_FAILURE_PACKET.json` (<= 3 policy-fenced hypotheses using ONLY verified Nexus minor versions).
+   - `TRACK_D_TEST_AND_MIGRATION` / `TRACK_E_ARCHITECTURAL_DECISION`:
+     - Optional Layer 3.5 Semantic Reachability Triage on ambiguous findings using `REACHABILITY_TRIAGE_PACKET.json` (verbatim quotes required; never auto-closes OpenVEX; confirmed attack paths feed directly into test synthesis).
+     - For Track E, enrich proposal with bespoke side-by-side before/after snippets & gotchas using `TRACK_E_BLUEPRINT_PACKET.json` (paused under `GR-008`).
+     - Delegate to `@foss-test-architect` using **`test-synthesis-context.json`** (call-site slices + real repo test exemplar + `GR-010` + real baseline test pass -> `seal-baseline`), then `@foss-remediator` (try `foss_audit` `action: "codemod"` before bespoke edits).
+4. **Selective Adversarial Review:** Invoke `@foss-review-summarizer` ONLY when `skipAdversarialReview: false` (Track D/E, build failure, or `blastScore > 4`), then stop at Phase 6 for HITL sign-off.

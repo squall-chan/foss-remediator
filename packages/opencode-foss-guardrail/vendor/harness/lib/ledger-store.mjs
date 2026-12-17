@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { atomicWriteFileSync } from './perf-cache.mjs';
 import { computeDailyDiff, renderDailyDiffMarkdown } from './daily-diff.mjs';
+import { createDurableWorkflowStore, initDurableWorkflowSchema } from './durable-workflow.mjs';
 import {
   canonicalizeGitUrl,
   canonicalizePurl,
@@ -720,6 +721,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
   if (!readonly) {
     initSchema(db);
     initOntologyAndGraphSchema(db);
+    initDurableWorkflowSchema(db);
     ontologyHydration = hydrateOntologyFromMountedDir(db, finalOntologyDir, { readonly: false });
   } else {
     try {
@@ -728,6 +730,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
       // ignore on read-only
     }
   }
+  const durable = createDurableWorkflowStore(db);
 
   const getAppSnapshotWithFindings = (snapshotDate, taskType) => {
     const appRows = db
@@ -840,6 +843,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
     dbPath: finalDbPath,
     ontologyDir: finalOntologyDir,
     ontologyHydration,
+    durable,
     db,
 
     /**
@@ -2009,6 +2013,34 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
       }
 
       return { findingNodeId, recorded };
+    },
+
+    listDeadLetters(opts = {}) {
+      return durable.listDeadLetters(opts);
+    },
+
+    inspectDeadLetter(dlqId) {
+      return durable.inspectDeadLetter(dlqId);
+    },
+
+    getDeadLetterStats(opts = {}) {
+      return durable.getDeadLetterStats(opts);
+    },
+
+    resolveDeadLetter(dlqId, opts = {}) {
+      return durable.resolveDeadLetter(dlqId, opts);
+    },
+
+    dismissDeadLetter(dlqId, opts = {}) {
+      return durable.dismissDeadLetter(dlqId, opts);
+    },
+
+    listWorkflows(opts = {}) {
+      return durable.listWorkflows(opts);
+    },
+
+    getWorkflowStatus(workflowId = null) {
+      return durable.getWorkflowStatus(workflowId);
     }
   };
 }

@@ -97,8 +97,11 @@ export function resolveOntologyWeaknessSafety(db, { cweId = null } = {}) {
 }
 
 /**
- * Looks up a Confluence-certified `ApprovedReplacementLibrary -[REPLACES]-> Component` edge
+ * Looks up a Confluence/Ontology `ApprovedReplacementLibrary -[REPLACES]-> Component` SOP guidance hint
  * matching either exact versioned PURL or versionless package family (e.g., `pkg:maven/log4j/log4j`).
+ * IMPORTANT: Confluence entries are strictly non-authoritative SOP/guidance hints — callers MUST
+ * live-reconcile against **Internal Nexus as Golden Source of Truth** (`resolveGoldenApprovedReplacement`)
+ * before promoting any replacement library!
  */
 export function lookupBankApprovedReplacement(db, { packageUrl = null, packageKey = null, ecosystem = null } = {}) {
   if (!db) return null;
@@ -142,8 +145,11 @@ export function lookupBankApprovedReplacement(db, { packageUrl = null, packageKe
     deprecatedPkg: row.deprecated_pkg,
     approvedPkg: row.approved_pkg,
     purl: props.purl || row.approved_pkg,
-    notes: props.notes || edgeProps.notes || 'Bank-certified approved replacement library',
-    provenance: props.provenance || { source: 'ontology-certified' }
+    notes: props.notes || edgeProps.notes || 'Confluence SOP replacement guidance hint (verify live in Internal Nexus)',
+    provenance: props.provenance || { source: 'confluence-sop-guidance' },
+    sourceRole: 'CONFLUENCE_SOP_GUIDANCE_HINT',
+    authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+    requiresNexusVerification: true
   };
 }
 
@@ -451,7 +457,43 @@ export function lookupBuildRepairHint(ledger, { ecosystem = null, errorExcerpt =
 
   const playbooks = searchKnowledgeIndex(db, { query: interesting, docType: 'VERIFIED_PLAYBOOK', ecosystem, limit: 2 }).results;
   const errSigs = searchKnowledgeIndex(db, { query: interesting, docType: 'BUILD_ERROR_SIG', ecosystem, limit: 2 }).results;
-  return [...playbooks, ...errSigs].slice(0, 3);
+  return [...errSigs, ...playbooks].slice(0, 3);
+}
+
+/**
+ * Persists a verified build-failure recovery recipe (e.g., companion minor alignment or quarantined
+ * transitive unblock proven by a real green build) into `knowledge_docs` (`BUILD_ERROR_SIG`) + FTS5
+ * so future repositories encountering the same compiler/linker error solve it at 0 LLM tokens.
+ */
+export function recordBuildErrorRecoveryRecipe(
+  ledger,
+  { signatureId, ecosystem = null, errorSignature = '', archetype = 'UNKNOWN', recipe, summaryText = '', applicationId = null } = {}
+) {
+  const db = ledger?.db || null;
+  if (!db || !signatureId || !recipe) return null;
+  const docId = `build-recovery:${ecosystem || 'generic'}:${signatureId}`.toLowerCase();
+  const content = [
+    `Verified build-failure recovery [${archetype}] (${signatureId}): ${summaryText}.`,
+    `Error signature: ${errorSignature}.`,
+    `RECOVERY_RECIPE_JSON:${JSON.stringify(recipe)}`
+  ].join(' ');
+  upsertKnowledgeDoc(db, {
+    docId,
+    docType: 'BUILD_ERROR_SIG',
+    ecosystem: ecosystem || null,
+    weaknessClass: null,
+    jurisdiction: null,
+    title: `Build recovery ${signatureId}: ${recipe.action || 'ALIGN'}`,
+    content,
+    provenance: {
+      source: 'verified-build-recovery-flywheel',
+      applicationId: applicationId || null,
+      signatureId,
+      archetype,
+      buildVerified: true
+    }
+  });
+  return { docId, signatureId };
 }
 
 /**

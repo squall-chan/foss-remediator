@@ -418,12 +418,104 @@ export async function queryNexusAvailableVersionsBatch(
   return { resultsByKey, cache, queriedCount: uniqueEntries.length };
 }
 
+function isPrereleaseVersion(ver) {
+  return /-(?:alpha|beta|rc|cr|m\d+|snapshot|preview|dev|pre)/i.test(String(ver || ''));
+}
+
 /**
- * Compares reliable external CVE fix versions against available (non-quarantined) internal Nexus versions
+ * Builds a verified, deterministic, newest-first candidate ladder of non-quarantined,
+ * EOL-safe (>= minEolMonths) same-major versions available in internal Nexus for ANY package
+ * (both direct CVE targets and implicated companion/transitive packages during build recovery).
+ */
+export function buildNexusMinorCandidateLadder({
+  packageKey,
+  installedVersion = null,
+  minSafeVersion = null,
+  nexusInfo = null,
+  quarantinedVersions = [],
+  minEolMonths = 3,
+  minReleaseAgeHours = 72,
+  enforceCooldown = false,
+  referenceDate = null,
+  eolCatalog = null,
+  allowPrerelease = false
+} = {}) {
+  const installed = installedVersion ? parseVersion(installedVersion) : null;
+  const minFloor = minSafeVersion || installedVersion || null;
+  const floorMajor = minFloor ? parseVersion(minFloor).major : installed?.major ?? null;
+  const allowPre = allowPrerelease || (installedVersion ? isPrereleaseVersion(installedVersion) : false);
+  const nexusAvail = Array.from(new Set((nexusInfo?.availableVersions || []).map(String))).sort(compareVersions);
+  const nexusQuarSet = new Set([
+    ...(nexusInfo?.quarantinedVersions || []).map(String),
+    ...(quarantinedVersions || []).map(String)
+  ]);
+  const versionTimestamps = nexusInfo?.versionTimestamps || {};
+  const nowMs = referenceDate ? new Date(`${referenceDate}T23:59:59Z`).getTime() : Date.now();
+
+  const ladder = [];
+  const rejected = [];
+
+  for (const ver of nexusAvail) {
+    if (!allowPre && isPrereleaseVersion(ver)) continue;
+    if (nexusQuarSet.has(ver)) {
+      rejected.push({ version: ver, reason: 'quarantined-in-nexus' });
+      continue;
+    }
+    const pv = parseVersion(ver);
+    if (floorMajor !== null && pv.major !== floorMajor) continue;
+    if (minFloor && compareVersions(ver, minFloor) < 0) continue;
+    if (installedVersion && !minSafeVersion && compareVersions(ver, installedVersion) <= 0) continue;
+
+    const eol = evaluateEolHorizon(packageKey, ver, { referenceDate, minEolMonths, eolCatalog });
+    if (!eol.safe) {
+      rejected.push({ version: ver, reason: 'imminent-eol', eolDate: eol.eolDate, remainingDays: eol.remainingDays });
+      continue;
+    }
+
+    const iso = versionTimestamps[ver];
+    let ageHours = null;
+    if (iso) {
+      const pubMs = Date.parse(iso);
+      if (!Number.isNaN(pubMs)) {
+        ageHours = Math.max(0, Math.round((nowMs - pubMs) / (1000 * 60 * 60)));
+        if (enforceCooldown && ageHours < minReleaseAgeHours) {
+          rejected.push({ version: ver, reason: `cooldown-lt-${minReleaseAgeHours}h`, ageHours });
+          continue;
+        }
+      }
+    }
+
+    ladder.push({
+      version: ver,
+      eolDate: eol.eolDate,
+      remainingDays: eol.remainingDays,
+      releaseAgeHours: ageHours
+    });
+  }
+
+  // Sort newest-first so index 0 is the latest available non-quarantined minor/patch,
+  // and subsequent indices provide safe step-down fallbacks still >= minFloor.
+  ladder.sort((a, b) => compareVersions(b.version, a.version));
+  return {
+    packageKey,
+    installedVersion,
+    minSafeVersion: minFloor,
+    latestSafeMinor: ladder[0]?.version || null,
+    candidates: ladder,
+    versions: ladder.map((c) => c.version),
+    rejected
+  };
+}
+
+/**
+ * Compares reliable external/IQ CVE fix versions against available (non-quarantined) internal Nexus versions
  * using the strict remediation priority:
- *   1. Minor / Patch Quick Win (same-major, EOL-safe >= 3m, verified in reliable source AND available in Nexus)
- *   2. Major Upgrade (lowest EOL-safe major verified in reliable source AND available in Nexus)
- *   3. No Available Fix (either no upstream fix exists OR reliable fix is missing/quarantined in internal Nexus)
+ *   1. Minor / Patch Quick Win (same-major, EOL-safe >= 3m, >= min reliable fix floor, available & non-quarantined in Nexus)
+ *   2. Major Upgrade (lowest EOL-safe major >= min reliable major fix floor, available & non-quarantined in Nexus)
+ *   3. No Available Fix (either no upstream fix exists OR no non-quarantined fix >= floor exists in internal Nexus)
+ *
+ * Also returns `sameMajorCandidateLadder` & `majorCandidateLadder` (newest-first) so build-failure recovery
+ * can deterministically step up/down across verified non-quarantined Nexus versions without hallucination.
  */
 export function reconcileFixWithNexus({
   packageKey,
@@ -447,6 +539,7 @@ export function reconcileFixWithNexus({
   ]);
   const versionTimestamps = nexusInfo?.versionTimestamps || {};
   const nowMs = referenceDate ? new Date(`${referenceDate}T23:59:59Z`).getTime() : Date.now();
+  const allowPre = isPrereleaseVersion(installedVersion) || reliableSorted.some(isPrereleaseVersion);
 
   const checkReleaseAge = (ver) => {
     const iso = versionTimestamps[ver];
@@ -459,8 +552,17 @@ export function reconcileFixWithNexus({
 
   const eolSafeReliable = [];
   const rejectedImminentEol = [];
+  let minSameMajorFixFloor = null;
+  const minMajorFixFloorByMajor = new Map();
+
   for (const ver of reliableSorted) {
     if (installedVersion && compareVersions(ver, installedVersion) <= 0) continue;
+    const pv = parseVersion(ver);
+    if (pv.major === installed.major && !minSameMajorFixFloor) {
+      minSameMajorFixFloor = ver;
+    } else if (pv.major > installed.major && !minMajorFixFloorByMajor.has(pv.major)) {
+      minMajorFixFloorByMajor.set(pv.major, ver);
+    }
     const eol = evaluateEolHorizon(packageKey, ver, { referenceDate, minEolMonths, eolCatalog });
     if (!eol.safe) {
       rejectedImminentEol.push({ version: ver, eolDate: eol.eolDate, remainingDays: eol.remainingDays });
@@ -469,8 +571,9 @@ export function reconcileFixWithNexus({
     }
   }
 
-  // Filter against Nexus availability/quarantine & optional supply-chain release-age cooldown
+  // Filter explicitly listed reliable fixes against Nexus availability/quarantine & cooldown
   const nexusMatched = [];
+  const matchedVersionSet = new Set();
   const unavailableOrQuarantinedInNexus = [];
   const supplyChainWarnings = [];
   for (const cand of eolSafeReliable) {
@@ -497,9 +600,58 @@ export function reconcileFixWithNexus({
         reason: `cooldown-lt-${minReleaseAgeHours}h`
       });
     } else {
-      nexusMatched.push({ ...cand, releaseAgeHours: ageCheck.ageHours });
+      nexusMatched.push({ ...cand, releaseAgeHours: ageCheck.ageHours, source: 'reliable-exact' });
+      matchedVersionSet.add(cand.version);
     }
   }
+
+  // Range-aware Nexus expansion: include ANY non-quarantined, EOL-safe Nexus release >= min fix floor
+  // within the same major (or >= min major fix floor for higher majors) so pruned/quarantined floor
+  // versions do NOT falsely fail when newer safe minor/patch versions sit in internal Nexus!
+  const nexusExpandedCandidates = [];
+  if (nexusQueried && (minSameMajorFixFloor || minMajorFixFloorByMajor.size > 0)) {
+    const sortedAvail = Array.from(nexusAvailSet).sort(compareVersions);
+    for (const ver of sortedAvail) {
+      if (matchedVersionSet.has(ver) || nexusQuarSet.has(ver)) continue;
+      if (!allowPre && isPrereleaseVersion(ver)) continue;
+      if (installedVersion && compareVersions(ver, installedVersion) <= 0) continue;
+
+      const pv = parseVersion(ver);
+      const qualifiesSameMajor =
+        Boolean(minSameMajorFixFloor) &&
+        pv.major === installed.major &&
+        compareVersions(ver, minSameMajorFixFloor) >= 0;
+      const majorFloor = minMajorFixFloorByMajor.get(pv.major);
+      const qualifiesHigherMajor = Boolean(majorFloor) && compareVersions(ver, majorFloor) >= 0;
+      if (!qualifiesSameMajor && !qualifiesHigherMajor) continue;
+
+      const eol = evaluateEolHorizon(packageKey, ver, { referenceDate, minEolMonths, eolCatalog });
+      if (!eol.safe) continue;
+      const ageCheck = checkReleaseAge(ver);
+      if (enforceCooldown && ageCheck.known && !ageCheck.mature) continue;
+
+      const entry = {
+        version: ver,
+        eolDate: eol.eolDate,
+        remainingDays: eol.remainingDays,
+        releaseAgeHours: ageCheck.ageHours,
+        source: qualifiesSameMajor ? 'nexus-expanded-same-major' : 'nexus-expanded-major'
+      };
+      nexusMatched.push(entry);
+      matchedVersionSet.add(ver);
+      nexusExpandedCandidates.push(ver);
+    }
+    nexusMatched.sort((a, b) => compareVersions(a.version, b.version));
+  }
+
+  const sameMajorCandidateLadder = nexusMatched
+    .filter((c) => parseVersion(c.version).major === installed.major)
+    .sort((a, b) => compareVersions(b.version, a.version))
+    .map((c) => c.version);
+  const majorCandidateLadder = nexusMatched
+    .filter((c) => parseVersion(c.version).major > installed.major)
+    .sort((a, b) => compareVersions(a.version, b.version))
+    .map((c) => c.version);
 
   const pickBest = (candidates) => {
     const sameMajor = candidates.filter((c) => parseVersion(c.version).major === installed.major);
@@ -520,12 +672,16 @@ export function reconcileFixWithNexus({
 
   if (matchedPick.chosen) {
     const highestReliable = reliableOnlyPick.chosen?.version || matchedPick.chosen.version;
-    const downgradedForNexus = nexusQueried && highestReliable !== matchedPick.chosen.version;
+    const expandedToNewer = nexusQueried && matchedPick.chosen.source?.startsWith('nexus-expanded');
+    const downgradedForNexus =
+      nexusQueried && !expandedToNewer && compareVersions(matchedPick.chosen.version, highestReliable) < 0;
     return {
       status: nexusQueried
-        ? downgradedForNexus
-          ? 'MATCHED_OLDER_NEXUS_VERSION'
-          : 'MATCHED_RELIABLE_AND_NEXUS'
+        ? expandedToNewer
+          ? 'MATCHED_NEWER_NEXUS_MINOR'
+          : downgradedForNexus
+            ? 'MATCHED_OLDER_NEXUS_VERSION'
+            : 'MATCHED_RELIABLE_AND_NEXUS'
         : 'RELIABLE_SOURCE_ONLY',
       selectedVersion: matchedPick.chosen.version,
       upgradeKind: matchedPick.upgradeKind,
@@ -533,18 +689,24 @@ export function reconcileFixWithNexus({
       reliableCandidateVersions: eolSafeReliable.map((c) => c.version),
       nexusAvailableVersions: nexusInfo?.availableVersions || [],
       nexusQuarantinedVersions: Array.from(nexusQuarSet),
+      nexusExpandedCandidates,
+      sameMajorCandidateLadder,
+      majorCandidateLadder,
+      minSameMajorFixFloor,
       unavailableOrQuarantinedInNexus,
       supplyChainWarnings,
       rejectedImminentEol,
-      note: downgradedForNexus
-        ? `Reliable source recommends ${highestReliable}, which is unavailable/quarantined in internal Nexus; selected best available non-quarantined Nexus fix ${matchedPick.chosen.version}.`
-        : nexusQueried
-          ? `Confirmed ${matchedPick.chosen.version} in both external reliable advisory source and internal Nexus (non-quarantined).`
-          : `Selected ${matchedPick.chosen.version} from reliable advisory source (internal Nexus search not configured/offline).`
+      note: expandedToNewer
+        ? `Minimum reliable fix ${minSameMajorFixFloor || highestReliable} was superseded/unavailable in Nexus; sourced latest non-quarantined EOL-safe Nexus release ${matchedPick.chosen.version} (ladder: ${sameMajorCandidateLadder.join(', ') || majorCandidateLadder.join(', ')}).`
+        : downgradedForNexus
+          ? `Reliable source recommends ${highestReliable}, which is unavailable/quarantined in internal Nexus; selected best available non-quarantined Nexus fix ${matchedPick.chosen.version}.`
+          : nexusQueried
+            ? `Confirmed ${matchedPick.chosen.version} in both reliable advisory source and internal Nexus (non-quarantined).`
+            : `Selected ${matchedPick.chosen.version} from reliable advisory source (internal Nexus search not configured/offline).`
     };
   }
 
-  // No reliable fix is available in internal Nexus (either no upstream fix OR all external fixes are missing/quarantined in Nexus)
+  // No reliable fix is available in internal Nexus (either no upstream fix OR all fixed versions >= floor are missing/quarantined in Nexus)
   const blockedByNexusGap = nexusQueried && eolSafeReliable.length > 0;
   return {
     status: blockedByNexusGap ? 'RELIABLE_FIX_MISSING_IN_NEXUS' : 'NO_FIX_AVAILABLE',
@@ -554,10 +716,390 @@ export function reconcileFixWithNexus({
     reliableCandidateVersions: eolSafeReliable.map((c) => c.version),
     nexusAvailableVersions: nexusInfo?.availableVersions || [],
     nexusQuarantinedVersions: Array.from(nexusQuarSet),
+    nexusExpandedCandidates,
+    sameMajorCandidateLadder,
+    majorCandidateLadder,
+    minSameMajorFixFloor,
     unavailableOrQuarantinedInNexus,
     rejectedImminentEol,
     note: blockedByNexusGap
-      ? `External reliable source has fix(es) (${eolSafeReliable.map((c) => c.version).join(', ')}), but none are currently available/unquarantined in internal Nexus — escalate to Track E / request Nexus mirror sync or quarantine review.`
-      : 'No upstream EOL-safe fix exists in external reliable sources or internal Nexus — route to Track E remediation plan + seam tests.'
+      ? `Reliable source has fix(es) (${eolSafeReliable.map((c) => c.version).join(', ')}), but none (nor any newer non-quarantined same-major release) are available in internal Nexus — escalate to Track E / request Nexus mirror sync or quarantine review.`
+      : 'No upstream EOL-safe fix exists in reliable sources or internal Nexus — route to Track E remediation plan + seam tests.'
+  };
+}
+
+const STDLIB_REPLACEMENT_PATTERNS = [
+  /^java\.(?:net|util|io|nio|security|time|text)\./i,
+  /^javax\.(?:net\.ssl|crypto)\./i,
+  /^node:/i,
+  /^(?:urllib(?:\.parse|\.request)?|http\.client|ssl|hashlib|hmac|secrets|json|re|pathlib)$/i,
+  /^(?:net\/http|crypto\/[a-z0-9]+|encoding\/json|net\/url)$/i,
+  /^System\.(?:Net\.Http|Text\.Json|Security\.Cryptography)/i,
+  /\b(?:standard\s+library|stdlib|built-in|native\s+URL)\b/i
+];
+
+export function isRuntimeStdlibReplacement(pkg) {
+  const s = String(pkg || '').trim();
+  if (!s) return false;
+  return STDLIB_REPLACEMENT_PATTERNS.some((re) => re.test(s));
+}
+
+export function normalizeReplacementPackageKey(rawPkg) {
+  const raw = String(rawPkg || '').trim();
+  if (!raw) return { raw: '', packageKey: '', requestedVersion: null, purlType: null };
+
+  // Strip trailing parenthetical notes like "(Confluence page:123)"
+  const cleaned = raw.replace(/\s*\([^)]*\)\s*$/, '').trim();
+
+  if (cleaned.startsWith('pkg:')) {
+    const m = cleaned.match(/^pkg:([^/]+)\/([^@#?]+)(?:@([^#?]+))?/i);
+    if (m) {
+      const purlType = m[1].toLowerCase();
+      const body = decodeURIComponent(m[2]);
+      const requestedVersion = m[3] ? decodeURIComponent(m[3]) : null;
+      if (purlType === 'maven') {
+        const parts = body.split('/').filter(Boolean);
+        const packageKey = parts.length >= 2 ? `${parts[0]}:${parts.slice(1).join(':')}` : body;
+        return { raw: cleaned, packageKey, requestedVersion, purlType };
+      }
+      return { raw: cleaned, packageKey: body, requestedVersion, purlType };
+    }
+  }
+
+  // Maven group:artifact:version
+  const mvn3 = cleaned.match(/^([a-z0-9_.-]+:[a-z0-9_.-]+):([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9.]+)?)$/i);
+  if (mvn3) {
+    return { raw: cleaned, packageKey: mvn3[1], requestedVersion: mvn3[2], purlType: 'maven' };
+  }
+
+  // Scoped or unscoped package@version
+  const atIdx = cleaned.lastIndexOf('@');
+  if (atIdx > 0 && /^[0-9]/.test(cleaned.slice(atIdx + 1))) {
+    return {
+      raw: cleaned,
+      packageKey: cleaned.slice(0, atIdx),
+      requestedVersion: cleaned.slice(atIdx + 1),
+      purlType: null
+    };
+  }
+
+  return { raw: cleaned, packageKey: cleaned, requestedVersion: null, purlType: null };
+}
+
+/**
+ * Treats Internal Nexus as the GOLDEN SOURCE OF TRUTH for `ApprovedReplacementLibrary`
+ * availability, quarantine state, and latest EOL-safe version.
+ * Confluence wiki entries are treated strictly as non-authoritative SOP/guidance hints
+ * and are rejected/demoted whenever Nexus shows them quarantined or absent!
+ */
+export async function verifyReplacementLibraryAgainstNexus({
+  replacement,
+  ecosystem = null,
+  nexusInfo = null,
+  nexusUrl = null,
+  nexusUrls = null,
+  nexusVersionMap = {},
+  nexusFetchImpl = undefined,
+  nexusCache = null,
+  strictNexusCatalog = false,
+  minEolMonths = 3,
+  referenceDate = null,
+  eolCatalog = null,
+  offline = false,
+  baseDir = process.cwd(),
+  circuitBreaker = null,
+  signal = null
+} = {}) {
+  const norm = normalizeReplacementPackageKey(replacement);
+  if (!norm.packageKey) {
+    return {
+      replacement: '',
+      packageKey: '',
+      nexusVerificationStatus: 'INVALID_CANDIDATE',
+      verifiedInNexus: false,
+      goldenVersion: null,
+      availableVersions: [],
+      quarantinedVersions: [],
+      authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+      note: 'Empty replacement candidate.'
+    };
+  }
+
+  if (isRuntimeStdlibReplacement(norm.packageKey) || isRuntimeStdlibReplacement(norm.raw)) {
+    return {
+      replacement: norm.raw,
+      packageKey: norm.packageKey,
+      nexusVerificationStatus: 'STDLIB_BUILTIN',
+      verifiedInNexus: true,
+      goldenVersion: 'runtime-stdlib',
+      availableVersions: ['runtime-stdlib'],
+      quarantinedVersions: [],
+      authoritativeSource: 'LANGUAGE_RUNTIME_STDLIB',
+      note: `${norm.packageKey} is built into the language standard library (zero external Nexus artifact required).`
+    };
+  }
+
+  let info = nexusInfo;
+  if (!info) {
+    // Check offline map by normalized packageKey OR raw PURL string first
+    const directMap = {};
+    if (nexusVersionMap && typeof nexusVersionMap === 'object') {
+      const hit =
+        nexusVersionMap[norm.packageKey] ||
+        nexusVersionMap[norm.packageKey.toLowerCase()] ||
+        nexusVersionMap[norm.raw] ||
+        nexusVersionMap[norm.raw.toLowerCase()];
+      if (hit !== undefined) {
+        directMap[norm.packageKey] = hit;
+      }
+    }
+    const effectiveEco =
+      ecosystem ||
+      (norm.purlType === 'maven' ? 'java-maven' : norm.purlType === 'npm' ? 'node-npm' : norm.purlType === 'pypi' ? 'python-pip' : null);
+
+    info = await queryNexusAvailableVersions({
+      ecosystem: effectiveEco,
+      packageKey: norm.packageKey,
+      nexusUrl: offline ? null : nexusUrl,
+      nexusUrls: offline ? null : nexusUrls,
+      nexusVersionMap: directMap,
+      baseDir,
+      circuitBreaker,
+      signal,
+      ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {}),
+      cache: nexusCache || new Map()
+    });
+    if (!info.queried && strictNexusCatalog) {
+      info = { queried: true, source: 'strict-nexus-catalog', availableVersions: [], quarantinedVersions: [], versionTimestamps: {} };
+    }
+  }
+
+  if (!info?.queried) {
+    return {
+      replacement: norm.raw,
+      packageKey: norm.packageKey,
+      requestedVersion: norm.requestedVersion,
+      nexusVerificationStatus: 'NEXUS_UNVERIFIED_OFFLINE',
+      verifiedInNexus: false,
+      goldenVersion: null,
+      availableVersions: [],
+      quarantinedVersions: [],
+      authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+      note: `Internal Nexus was not queried/reachable for ${norm.packageKey}; treat any Confluence entry strictly as non-authoritative SOP guidance until verified against internal Nexus.`
+    };
+  }
+
+  const quarSet = new Set((info.quarantinedVersions || []).map(String));
+  const nonQuarAvail = Array.from(new Set((info.availableVersions || []).map(String)))
+    .filter((v) => !quarSet.has(v) && !isPrereleaseVersion(v))
+    .sort(compareVersions);
+
+  // If Confluence pinned a specific version and Nexus quarantined it -> explicitly flag stale/quarantined!
+  if (norm.requestedVersion && quarSet.has(norm.requestedVersion)) {
+    const eolSafeNonQuar = nonQuarAvail.filter((v) => evaluateEolHorizon(norm.packageKey, v, { referenceDate, minEolMonths, eolCatalog }).safe);
+    if (eolSafeNonQuar.length === 0) {
+      return {
+        replacement: norm.raw,
+        packageKey: norm.packageKey,
+        requestedVersion: norm.requestedVersion,
+        nexusVerificationStatus: 'STALE_OR_QUARANTINED_IN_NEXUS',
+        verifiedInNexus: false,
+        goldenVersion: null,
+        availableVersions: [],
+        quarantinedVersions: Array.from(quarSet),
+        authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+        note: `STALE GUIDANCE: ${norm.packageKey}@${norm.requestedVersion} is QUARANTINED in internal Nexus and no non-quarantined EOL-safe version is available.`
+      };
+    }
+    const golden = eolSafeNonQuar[eolSafeNonQuar.length - 1];
+    return {
+      replacement: norm.raw,
+      packageKey: norm.packageKey,
+      requestedVersion: norm.requestedVersion,
+      nexusVerificationStatus: 'NEXUS_VERIFIED_GOLDEN',
+      verifiedInNexus: true,
+      supersededStalePin: true,
+      goldenVersion: golden,
+      availableVersions: eolSafeNonQuar.reverse(),
+      quarantinedVersions: Array.from(quarSet),
+      authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+      note: `Internal Nexus Golden Source superseded stale quarantined pin ${norm.requestedVersion} with latest non-quarantined EOL-safe release ${norm.packageKey}@${golden}.`
+    };
+  }
+
+  const eolSafeAvail = nonQuarAvail.filter((v) =>
+    evaluateEolHorizon(norm.packageKey, v, { referenceDate, minEolMonths, eolCatalog }).safe
+  );
+
+  if (eolSafeAvail.length > 0) {
+    const newestFirst = [...eolSafeAvail].reverse();
+    const golden = newestFirst[0];
+    return {
+      replacement: norm.raw,
+      packageKey: norm.packageKey,
+      requestedVersion: norm.requestedVersion,
+      nexusVerificationStatus: 'NEXUS_VERIFIED_GOLDEN',
+      verifiedInNexus: true,
+      goldenVersion: golden,
+      availableVersions: newestFirst,
+      quarantinedVersions: Array.from(quarSet),
+      authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+      note: `Confirmed in Internal Nexus Golden Source: ${norm.packageKey}@${golden} is available, non-quarantined, and EOL-safe (>= ${minEolMonths}m).`
+    };
+  }
+
+  if (quarSet.size > 0) {
+    return {
+      replacement: norm.raw,
+      packageKey: norm.packageKey,
+      requestedVersion: norm.requestedVersion,
+      nexusVerificationStatus: 'STALE_OR_QUARANTINED_IN_NEXUS',
+      verifiedInNexus: false,
+      goldenVersion: null,
+      availableVersions: [],
+      quarantinedVersions: Array.from(quarSet),
+      authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+      note: `STALE GUIDANCE REJECTED BY NEXUS: ${norm.packageKey} has only quarantined/EOL versions in internal Nexus (${Array.from(quarSet).join(', ')}) — do NOT adopt.`
+    };
+  }
+
+  return {
+    replacement: norm.raw,
+    packageKey: norm.packageKey,
+    requestedVersion: norm.requestedVersion,
+    nexusVerificationStatus: 'MISSING_IN_NEXUS_UNVERIFIED',
+    verifiedInNexus: false,
+    goldenVersion: null,
+    availableVersions: [],
+    quarantinedVersions: [],
+    authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+    note: `STALE GUIDANCE REJECTED BY NEXUS: ${norm.packageKey} has 0 non-quarantined EOL-safe versions in internal Nexus — update stale Confluence guidance or select a Nexus-verified alternative.`
+  };
+}
+
+/**
+ * Resolves the authoritative Track E `ApprovedReplacementLibrary` by treating **Internal Nexus as
+ * the Golden Source of Truth** and **Confluence as non-authoritative SOP/guidance hints only**:
+ *   1. Live-checks Confluence guidance hint (if present) against Internal Nexus.
+ *   2. If Confluence hint is QUARANTINED or MISSING in Nexus, flags `staleConfluenceWarning`, rejects
+ *      the stale entry, and scans `candidateAlternatives` to promote the highest-ranked Nexus-verified
+ *      golden replacement (or runtime stdlib built-in) to Option 1 instead!
+ *   3. If Nexus is offline/unconfigured, preserves Confluence hint strictly as `ADVISORY_GUIDANCE_ONLY`
+ *      (`NEXUS_UNVERIFIED_OFFLINE`) requiring live Nexus verification before adoption.
+ */
+export async function resolveGoldenApprovedReplacement({
+  confluenceHint = null,
+  candidateAlternatives = [],
+  ecosystem = null,
+  nexusUrl = null,
+  nexusUrls = null,
+  nexusVersionMap = {},
+  nexusFetchImpl = undefined,
+  nexusCache = null,
+  strictNexusCatalog = false,
+  minEolMonths = 3,
+  referenceDate = null,
+  eolCatalog = null,
+  offline = false,
+  baseDir = process.cwd(),
+  circuitBreaker = null,
+  signal = null
+} = {}) {
+  const evaluatedCandidates = [];
+  let staleConfluenceWarning = null;
+  let selected = null;
+
+  const verifyOpts = {
+    ecosystem,
+    nexusUrl,
+    nexusUrls,
+    nexusVersionMap,
+    nexusFetchImpl,
+    nexusCache: nexusCache || new Map(),
+    strictNexusCatalog,
+    minEolMonths,
+    referenceDate,
+    eolCatalog,
+    offline,
+    baseDir,
+    circuitBreaker,
+    signal
+  };
+
+  if (confluenceHint?.approvedPkg) {
+    const check = await verifyReplacementLibraryAgainstNexus({
+      ...verifyOpts,
+      replacement: confluenceHint.approvedPkg
+    });
+    const entry = {
+      ...confluenceHint,
+      sourceRole: 'CONFLUENCE_SOP_GUIDANCE_HINT',
+      authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+      nexusVerificationStatus: check.nexusVerificationStatus,
+      verifiedInNexus: check.verifiedInNexus,
+      goldenVersion: check.goldenVersion,
+      availableVersions: check.availableVersions,
+      quarantinedVersions: check.quarantinedVersions,
+      nexusNote: check.note,
+      supersededStalePin: Boolean(check.supersededStalePin)
+    };
+    evaluatedCandidates.push(entry);
+
+    if (check.verifiedInNexus) {
+      selected = entry;
+    } else if (
+      check.nexusVerificationStatus === 'STALE_OR_QUARANTINED_IN_NEXUS' ||
+      check.nexusVerificationStatus === 'MISSING_IN_NEXUS_UNVERIFIED'
+    ) {
+      staleConfluenceWarning = {
+        deprecatedPkg: confluenceHint.deprecatedPkg || null,
+        staleConfluencePkg: confluenceHint.approvedPkg,
+        confluencePageId: confluenceHint.provenance?.pageId || null,
+        confluencePageVersion: confluenceHint.provenance?.pageVersion || null,
+        nexusStatus: check.nexusVerificationStatus,
+        reason: check.note
+      };
+    } else if (check.nexusVerificationStatus === 'NEXUS_UNVERIFIED_OFFLINE') {
+      // Nexus could not be queried (offline); keep as advisory SOP hint ONLY if no stdlib/Nexus-verified alternative wins
+      selected = { ...entry, advisoryOnly: true };
+    }
+  }
+
+  // If Confluence hint was absent, stale/quarantined, missing in Nexus, or unverified offline, evaluate candidate alternatives against Nexus!
+  if (!selected || !selected.verifiedInNexus) {
+    for (const alt of candidateAlternatives || []) {
+      const altStr = String(alt || '').trim();
+      if (!altStr) continue;
+      if (confluenceHint?.approvedPkg && altStr.toLowerCase() === String(confluenceHint.approvedPkg).toLowerCase()) continue;
+      const check = await verifyReplacementLibraryAgainstNexus({
+        ...verifyOpts,
+        replacement: altStr
+      });
+      const entry = {
+        approvedPkg: check.packageKey || altStr,
+        purl: altStr,
+        notes: check.note,
+        sourceRole: check.nexusVerificationStatus === 'STDLIB_BUILTIN' ? 'LANGUAGE_RUNTIME_STDLIB' : 'NEXUS_GOLDEN_CANDIDATE',
+        authoritativeSource: check.authoritativeSource,
+        nexusVerificationStatus: check.nexusVerificationStatus,
+        verifiedInNexus: check.verifiedInNexus,
+        goldenVersion: check.goldenVersion,
+        availableVersions: check.availableVersions,
+        quarantinedVersions: check.quarantinedVersions,
+        nexusNote: check.note
+      };
+      evaluatedCandidates.push(entry);
+      if (check.verifiedInNexus) {
+        selected = entry;
+        break;
+      }
+    }
+  }
+
+  return {
+    authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+    selected,
+    staleConfluenceWarning,
+    evaluatedCandidates
   };
 }

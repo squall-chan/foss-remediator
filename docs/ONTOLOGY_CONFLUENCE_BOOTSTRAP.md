@@ -129,16 +129,16 @@ Detected automatically when headers match `(severity|criticality)` + `(sla|days|
 | Tier 2 | CRITICAL | 14 days | HKMA-TM-G-1 |
 | Tier 2 | HIGH | 30 days | HKMA-TM-G-1 |
 
-### B. Approved Replacement Library Catalog (Auto-Injected as Track E Option 1!)
+### B. Candidate Replacement Library Guidance Hints (Live-Verified Against Internal Nexus Golden Source!)
 Detected automatically when headers match `(deprecated|sunset|eol|banned|vulnerable|legacy)` + `(approved|replacement|recommended|standard|target)`:
 
-| Deprecated / EOL Library | Approved Replacement Library | Notes |
+| Deprecated / EOL Library | Candidate Replacement Hint | Notes |
 | :--- | :--- | :--- |
 | `commons-httpclient:commons-httpclient` | `org.apache.httpcomponents.client5:httpclient5` | Mandatory TLS 1.3 + HKMA standard |
 | `log4j:log4j` | `ch.qos.logback:logback-classic` | Approved logging baseline |
 | `request` | `undici` | Node.js approved HTTP client |
 
-> **Closed-Loop Effect:** Once certified, whenever any application hits Track E (No Upstream Fix / EOL) for `commons-httpclient:commons-httpclient`, the Cyber Core automatically promotes `httpclient5` as **Option 1 (Bank-Certified Replacement)** inside `REMEDIATION_PLAN_PROPOSAL.md` with Confluence citation provenance!
+> **Golden-Source Rule (Nexus Wins Over Stale Confluence):** Confluence is used strictly for **SOPs, SLAs, CAB/waiver governance, and candidate replacement guidance hints** — because wiki pages can become stale! At remediation time, **Internal Nexus is the authoritative Golden Source of Truth** (`resolveGoldenApprovedReplacement` in `nexus-registry.mjs`): every Confluence hint is verified live against internal Nexus. If Nexus confirms the library is available and non-quarantined, it is promoted as Option 1 with its exact **Nexus golden version** + Confluence SOP citation. If internal Nexus shows the Confluence hint is **quarantined or absent** (`STALE_OR_QUARANTINED_IN_NEXUS` / `MISSING_IN_NEXUS_UNVERIFIED`), the Core automatically **rejects the stale Confluence hint**, flags a **`STALE CONFLUENCE GUIDANCE REJECTED BY NEXUS`** warning in `REMEDIATION_PLAN_PROPOSAL.md`, and promotes a Nexus-verified alternative (or runtime standard library) instead!
 
 ### C. Corporate Parent BOM & Namespace Ownership Table
 Detected automatically when headers match `(parent|bom|group|prefix|namespace)` + `(owner|team|platform|squad|repo)`:

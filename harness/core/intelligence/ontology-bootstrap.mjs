@@ -949,7 +949,15 @@ export function renderOntologyBootstrapReviewMarkdown(draft) {
     }
   }
 
-  lines.push('', '## 3. Approved Track E Replacement Libraries (`approvedReplacements`)', '', '| Deprecated / Sunset Library | Bank-Approved Replacement | Notes | Source Page |', '| :--- | :--- | :--- | :--- |');
+  lines.push(
+    '',
+    '## 3. Candidate Track E Replacement Library Guidance Hints (`approvedReplacements` — Non-Authoritative SOP Hints)',
+    '',
+    '> **Golden-Source Rule:** Confluence replacement tables are treated strictly as **SOP guidance hints** because wiki pages can become stale. At remediation time, **Internal Nexus is the authoritative Golden Source of Truth** — any Confluence hint that is quarantined or missing in Nexus is automatically rejected and flagged.',
+    '',
+    '| Deprecated / Sunset Library | Candidate Replacement Hint (Verified Live vs. Nexus) | Notes | Source Page |',
+    '| :--- | :--- | :--- | :--- |'
+  );
   if ((draft.approvedReplacements || []).length === 0) {
     lines.push('| *(none extracted)* | - | - | - |');
   } else {

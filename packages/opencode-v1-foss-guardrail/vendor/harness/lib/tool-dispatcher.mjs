@@ -6,13 +6,19 @@ import { groupByRepo, parseCiCsvFile } from './csv-intake.mjs';
 import { acquireRepo } from './repo-manager.mjs';
 import { buildRepoMap, getCoverageMap, queryDependencySlice } from './repo-map.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
-import { analyzeMajorUpgradeImpact, generateNoFixProposal } from './impact-analyzer.mjs';
+import {
+  analyzeMajorUpgradeImpact,
+  buildTrackEBlueprintPacket,
+  generateNoFixProposal
+} from './impact-analyzer.mjs';
+import { buildReachabilityTriagePacket } from './semantic-reachability.mjs';
 import { createOpenVexDocument, writeOpenVexFile } from './openvex.mjs';
-import { captureGoldenMaster, diffGoldenMaster } from './golden-master.mjs';
+import { captureGoldenMaster, diffGoldenMaster, triageGoldenMasterDiff } from './golden-master.mjs';
 import { createCheckpoint, measureBlastRadius, rollbackCheckpoint } from './blast-radius.mjs';
 import { writeEvidenceBundle, writeHumanReviewReport, writeSessionSummary } from './evidence-bundler.mjs';
 import { computeArchitecturalImpact } from './architectural-narrative.mjs';
-import { evaluateTestConfidence, generateTestPlan, scaffoldTestCases } from './test-generator.mjs';
+import { evaluateTestConfidence, generateTestPlan, scaffoldTestCases, auditTestSuiteQuality } from './test-generator.mjs';
+import { executeDeterministicCodemod } from './codemod-executor.mjs';
 import { runEnvPreflight } from './env-preflight.mjs';
 import {
   aggregatePortfolioResults,
@@ -20,6 +26,7 @@ import {
   collectAppResultsFromWorkspaces,
   retryFailedPortfolioApps,
   runParallelPortfolio,
+  runSingleRepoDeterministicPipeline,
   writeExecutivePortfolioSummary
 } from './portfolio-orchestrator.mjs';
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
@@ -100,7 +107,7 @@ export const FOSS_TOOL_SCHEMAS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['batch-csv', 'portfolio-run', 'portfolio-retry', 'portfolio-aggregate', 'iq-query', 'advisory-lookup', 'nexus-check', 'triage-repo', 'rescan'] },
+        action: { type: 'string', enum: ['batch-csv', 'portfolio-run', 'portfolio-retry', 'portfolio-aggregate', 'single-run', 'iq-query', 'advisory-lookup', 'nexus-check', 'triage-repo', 'rescan'] },
         csvPath: { type: 'string' },
         repoMapPath: { type: 'string' },
         iqReport: { type: 'string', description: 'Sonatype IQ report URL or local JSON path (for iq-query)' },
@@ -141,6 +148,7 @@ export const FOSS_TOOL_SCHEMAS = [
       properties: {
         targetDir: { type: 'string' },
         cveId: { type: 'string' },
+        action: { type: 'string', enum: ['analyze', 'reachability-packet', 'track-e-blueprint'] },
         skipMavenExec: { type: 'boolean' },
         apiDiffReport: { type: 'string' },
         failureDiagnostics: { type: 'string' }
@@ -171,8 +179,9 @@ export const FOSS_TOOL_SCHEMAS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['capture', 'diff'] },
+        action: { type: 'string', enum: ['capture', 'diff', 'triage-diff'] },
         targetDir: { type: 'string' },
+        cveId: { type: 'string' },
         label: { type: 'string' },
         recordsJson: { type: 'string' },
         baselinePath: { type: 'string' },
@@ -197,6 +206,7 @@ export const FOSS_TOOL_SCHEMAS = [
             'checkpoint',
             'rollback',
             'blast-radius',
+            'codemod',
             'bundle-evidence',
             'session-summary',
             'human-review-report',
@@ -227,7 +237,7 @@ export const FOSS_TOOL_SCHEMAS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['plan', 'scaffold', 'confidence'] },
+        action: { type: 'string', enum: ['plan', 'scaffold', 'synthesis-context', 'confidence', 'audit-quality'] },
         targetDir: { type: 'string' },
         cveId: { type: 'string' },
         writeToTestDir: { type: 'boolean' },
@@ -264,7 +274,10 @@ export const FOSS_TOOL_SCHEMAS = [
             'canary-plan',
             'endpoint-exposure',
             'simulate-upgrade',
-            'repo-bundles'
+            'repo-bundles',
+            'dlq-list',
+            'dlq-stats',
+            'workflow-status'
           ]
         },
         dataDir: { type: 'string', description: 'Path to mounted persistent Cyber Ledger data directory (or CYBER_DATA_DIR / FOSS_DATA_DIR)' },
@@ -294,6 +307,9 @@ export const FOSS_TOOL_SCHEMAS = [
         includeFindings: { type: 'boolean', description: 'Include per-CVE rows in app-breakdown (default true)' },
         format: { type: 'string', enum: ['json', 'markdown'], description: 'Optional output format for app-breakdown (default json)' },
         days: { type: 'number' },
+        status: { type: 'string' },
+        failurePattern: { type: 'string' },
+        workflowId: { type: 'string' },
         skillDirs: { type: 'array', items: { type: 'string' } }
       },
       required: ['action']
@@ -323,7 +339,7 @@ export function isProprietaryCoreAction(toolName, action) {
 }
 
 const ROLE_TOOL_ALLOWLIST = {
-  triage: new Set(['foss_sca', 'foss_repo_map', 'foss_state', 'foss_vex']),
+  triage: new Set(['foss_sca', 'foss_repo_map', 'foss_state', 'foss_vex', 'foss_impact']),
   remediator: new Set(['foss_state', 'foss_repo_map', 'foss_impact', 'foss_audit']),
   'test-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_test_gen', 'foss_golden_master', 'foss_state']),
   verifier: new Set(['foss_state', 'foss_sca', 'foss_golden_master', 'foss_audit']),
@@ -424,7 +440,31 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     }
     if (input.action === 'seal-baseline') {
       if (!input.files?.length) throw new Error('files array is required for seal-baseline');
-      return sealBaselineFiles(dir, input.files);
+      const state = loadState(dir);
+      const activeCveId = input.cveId || state?.activeCve || state?.activeCveId || null;
+      let plan = null;
+      if (activeCveId) {
+        const planPath = path.join(getStateDir(dir), 'evidence', activeCveId, 'test-plan.json');
+        if (fs.existsSync(planPath)) {
+          try {
+            plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
+          } catch {
+            plan = null;
+          }
+        }
+        if (!plan && state?.cves?.[activeCveId]) {
+          plan = {
+            cveId: activeCveId,
+            packageKey: state.cves[activeCveId].packageKey,
+            importPrefixes: state.cves[activeCveId].importPrefixes || []
+          };
+        }
+      }
+      const quality = auditTestSuiteQuality({ repoDir: dir, plan, testFiles: input.files });
+      if (!quality.passed) {
+        throw new Error(`GR-010 BLOCKED seal-baseline: ${quality.summary}`);
+      }
+      return { ...sealBaselineFiles(dir, activeCveId, input.files), qualityAudit: quality };
     }
     if (input.action === 'approve-plan') {
       if (!input.cveId) throw new Error('cveId is required for approve-plan');
@@ -691,6 +731,31 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       };
     }
 
+    if (input.action === 'single-run') {
+      const dir = resolveDir(input.targetDir);
+      const iqReportMap = input.iqReportMapPath
+        ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.iqReportMapPath), 'utf8'))
+        : {};
+      const advisoryMap = input.advisoryMapPath
+        ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.advisoryMapPath), 'utf8'))
+        : {};
+      const nexusVersionMap = input.nexusMapPath
+        ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.nexusMapPath), 'utf8'))
+        : {};
+      return await runSingleRepoDeterministicPipeline({
+        repoDir: dir,
+        csvPath: input.csvPath ? path.resolve(workspaceDir, input.csvPath) : null,
+        verifyBuild: input.verifyBuild !== false,
+        applyQuickWins: input.applyQuickWins !== false,
+        allowAutoCodemod: Boolean(input.allowAutoCodemod),
+        iqReportMap,
+        advisoryMap,
+        nexusVersionMap,
+        nexusUrl: input.nexusUrl || null,
+        minEolMonths: Number(input.minEolMonths || 3)
+      });
+    }
+
     const dir = resolveDir(input.targetDir);
     const det = await detectAdapter(dir);
     if (input.action === 'rescan') {
@@ -808,6 +873,25 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     const route = classifyTrack(finding, reach, { minEolMonths: state?.policy?.minEolMonths ?? 3 });
     finding.targetVersion = persisted.targetVersion || route.targetVersion;
 
+    if (input.action === 'reachability-packet') {
+      return buildReachabilityTriagePacket({
+        repoDir: dir,
+        repoMap,
+        ecosystem: det.ecosystem,
+        finding,
+        reachability: reach
+      });
+    }
+    if (input.action === 'track-e-blueprint') {
+      return buildTrackEBlueprintPacket({
+        repoDir: dir,
+        repoMap,
+        ecosystem: det.ecosystem,
+        finding,
+        reachability: reach
+      });
+    }
+
     if (persisted.track === TRACKS.NO_FIX_REMEDIATION_PLAN || route.track === TRACKS.NO_FIX_REMEDIATION_PLAN) {
       const prop = generateNoFixProposal({
         repoDir: dir,
@@ -858,6 +942,20 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     }
     const basePath = path.resolve(dir, input.baselinePath || '.foss-remediator/golden-master/baseline.json');
     const candPath = path.resolve(dir, input.candidatePath || '.foss-remediator/golden-master/candidate.json');
+    if (input.action === 'triage-diff') {
+      const state = loadState(dir);
+      const cveId = input.cveId ? String(input.cveId).toUpperCase() : state?.activeCveId || null;
+      const persisted = cveId ? state?.cves?.[cveId] || {} : {};
+      return await triageGoldenMasterDiff({
+        baselinePath: basePath,
+        candidatePath: candPath,
+        cveId,
+        packageKey: persisted.packageKey || null,
+        installedVersion: persisted.installedVersion || null,
+        targetVersion: persisted.targetVersion || null,
+        repoDir: dir
+      });
+    }
     return diffGoldenMaster(basePath, candPath);
   }
 
@@ -907,6 +1005,21 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         baselineSnapshot: cp ? cp.files : null,
         policy: state?.policy || { maxNonTestFiles: 5, maxNetLines: 150 },
         sealedBaselineFiles: state?.sealedBaselineFiles || []
+      });
+    }
+    if (input.action === 'codemod') {
+      const payload = input.payloadJson ? JSON.parse(input.payloadJson) : {};
+      const det = await detectAdapter(dir);
+      const cveEntry = input.cveId ? state?.cves?.[String(input.cveId).toUpperCase()] : null;
+      return await executeDeterministicCodemod({
+        repoDir: dir,
+        ecosystem: payload.ecosystem || det.ecosystem,
+        packageKey: payload.packageKey || cveEntry?.packageKey,
+        installedVersion: payload.installedVersion || cveEntry?.installedVersion,
+        targetVersion: payload.targetVersion || cveEntry?.targetVersion,
+        cveId: input.cveId || payload.cveId || null,
+        dryRun: Boolean(payload.dryRun),
+        playbookDir: payload.playbookDir ? resolveDir(payload.playbookDir) : null
       });
     }
     if (input.action === 'bundle-evidence') {
@@ -1051,6 +1164,13 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       apiDiffReport: input.apiDiffReport || null
     });
     if (input.action === 'plan') return plan;
+    if (input.action === 'synthesis-context') {
+      return {
+        cveId,
+        synthesisContextPath: plan.synthesisContextPath,
+        synthesisContext: plan.synthesisContext
+      };
+    }
     if (input.action === 'scaffold') {
       const scaf = scaffoldTestCases({
         repoDir: dir,
@@ -1064,6 +1184,9 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     }
     if (input.action === 'confidence') {
       return evaluateTestConfidence({ repoDir: dir, repoMap, plan, threshold: Number(input.threshold || 80) });
+    }
+    if (input.action === 'audit-quality') {
+      return auditTestSuiteQuality({ repoDir: dir, repoMap, plan });
     }
     throw new Error(`Unsupported action: ${input.action}`);
   }
@@ -1198,6 +1321,23 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           repoSlug: input.repoSlug || null,
           gitRepoUrl: input.gitRepoUrl || null
         });
+      }
+      if (input.action === 'dlq-list') {
+        return {
+          items: ledger.listDeadLetters({
+            status: input.status || 'PENDING_TRIAGE',
+            taskType,
+            snapshotDate: input.snapshotDate || null,
+            failurePattern: input.failurePattern || null,
+            applicationId: input.applicationId || null
+          })
+        };
+      }
+      if (input.action === 'dlq-stats') {
+        return ledger.getDeadLetterStats({ taskType });
+      }
+      if (input.action === 'workflow-status') {
+        return ledger.getWorkflowStatus(input.workflowId || null) || { workflows: ledger.listWorkflows({ taskType }) };
       }
       throw new Error(`Unsupported foss_query action: ${input.action}`);
     } finally {

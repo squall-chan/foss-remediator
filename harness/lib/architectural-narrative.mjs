@@ -153,7 +153,9 @@ export function buildJuniorDeveloperGuide({
   } else {
     const recTitle =
       bankApprovedAlt?.approvedPkg
-        ? `replace with bank-approved \`${bankApprovedAlt.approvedPkg}\``
+        ? bankApprovedAlt.verifiedInNexus
+          ? `replace with Nexus-verified \`${bankApprovedAlt.approvedPkg}${bankApprovedAlt.goldenVersion && bankApprovedAlt.goldenVersion !== 'runtime-stdlib' ? `@${bankApprovedAlt.goldenVersion}` : ''}\``
+          : `verify SOP guidance hint \`${bankApprovedAlt.approvedPkg}\` in Internal Nexus before replacing`
         : remPlan?.options?.[0]?.title || 'swap behind a small local helper wrapper (Option 1)';
     whatTheToolDid = `**Automatically paused all code edits (Guardrail GR-008)** so nothing breaks, analyzed the exact files using \`${packageKey}\`, and drafted a 5-option remediation plan + isolation test guide.`;
     yourNextSteps = [

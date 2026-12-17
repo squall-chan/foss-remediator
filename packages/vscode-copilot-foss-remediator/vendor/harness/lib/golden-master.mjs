@@ -111,3 +111,328 @@ export function diffGoldenMaster(baselinePath, candidatePath, scrubRules = {}) {
     diffs
   };
 }
+
+export const GOLDEN_DIFF_CLASSES = Object.freeze({
+  BENIGN_COSMETIC_OR_WORDING: 'BENIGN_COSMETIC_OR_WORDING',
+  INTENTIONAL_SECURITY_HARDENING: 'INTENTIONAL_SECURITY_HARDENING',
+  BREAKING_SCHEMA_OR_PRECISION_REGRESSION: 'BREAKING_SCHEMA_OR_PRECISION_REGRESSION'
+});
+
+const DECIMAL_STRING_RE = /^-?\d+(?:\.\d+)?$/;
+const STATUS_KEY_RE = /(?:^|\.)(?:status|statusCode|httpStatus|code)$/i;
+
+/**
+ * Deterministic Computational Safety Fence (0 LLM tokens):
+ * Immediately hard-blocks Golden Master diffs involving financial/numeric precision drift,
+ * primitive type changes, schema field removals, or HTTP status regressions — an inferential
+ * model can NEVER talk its way past these invariants!
+ */
+export function classifyDeterministicHardBlockDiff(diff) {
+  const p = String(diff?.path || '');
+  const exp = diff?.expected;
+  const act = diff?.actual;
+
+  // 1. Field removal or structural container break
+  if (exp !== undefined && act === undefined) {
+    return {
+      hardBlocked: true,
+      code: 'HARD_BLOCK_SCHEMA_REMOVAL',
+      reason: `Field removed at ${p} (expected ${JSON.stringify(exp)}, got undefined).`
+    };
+  }
+  if (
+    (exp !== null && typeof exp === 'object') !== (act !== null && typeof act === 'object') ||
+    Array.isArray(exp) !== Array.isArray(act)
+  ) {
+    return {
+      hardBlocked: true,
+      code: 'HARD_BLOCK_SCHEMA_TYPE_BREAK',
+      reason: `Structural schema mismatch at ${p}.`
+    };
+  }
+
+  // 2. HTTP status code regression (e.g. 200 -> 500, 400 -> 500, 200 -> 404)
+  if (STATUS_KEY_RE.test(p)) {
+    const expNum = Number(exp);
+    const actNum = Number(act);
+    if (!Number.isNaN(expNum) && !Number.isNaN(actNum)) {
+      const isSecurityRejection = /exploit|malicious|attack|xss|injection|payload/i.test(p) && actNum >= 400 && actNum < 500;
+      if (!isSecurityRejection) {
+        return {
+          hardBlocked: true,
+          code: 'HARD_BLOCK_STATUS_REGRESSION',
+          reason: `HTTP/response status changed at ${p} (${expNum} -> ${actNum}).`
+        };
+      }
+    }
+  }
+
+  // 3. Numeric / financial precision drift or primitive type flip (e.g. "100.50" -> 100.5, "0.1280" -> "0.128", boolean flip)
+  if (typeof exp === 'number' || typeof act === 'number' || typeof exp === 'boolean' || typeof act === 'boolean') {
+    return {
+      hardBlocked: true,
+      code: 'HARD_BLOCK_NUMERIC_OR_TYPE_REGRESSION',
+      reason: `Numeric/boolean/type change at ${p} (${JSON.stringify(exp)} -> ${JSON.stringify(act)}).`
+    };
+  }
+  if (typeof exp === 'string' && typeof act === 'string') {
+    if (DECIMAL_STRING_RE.test(exp.trim()) || DECIMAL_STRING_RE.test(act.trim())) {
+      return {
+        hardBlocked: true,
+        code: 'HARD_BLOCK_FINANCIAL_PRECISION_DRIFT',
+        reason: `Numeric/decimal string changed at ${p} ("${exp}" -> "${act}").`
+      };
+    }
+  }
+
+  return { hardBlocked: false, code: null, reason: null };
+}
+
+/**
+ * Builds a bounded computational Golden-Master Diff Triage Packet (<= 1,500 tokens)
+ * ONLY when `diffResult.matched === false`, separating deterministic hard-blocks from
+ * ambiguous text/wording diffs where semantic judgment adds genuine ROI.
+ */
+export function buildGoldenDiffTriagePacket({
+  diffResult,
+  cveId = null,
+  packageKey = null,
+  installedVersion = null,
+  targetVersion = null,
+  repoDir = null
+} = {}) {
+  const diffs = Array.isArray(diffResult?.diffs) ? diffResult.diffs : [];
+  const hardBlockedDiffs = [];
+  const ambiguousStringDiffs = [];
+
+  for (const d of diffs) {
+    const check = classifyDeterministicHardBlockDiff(d);
+    if (check.hardBlocked) {
+      hardBlockedDiffs.push({ ...d, hardBlockCode: check.code, hardBlockReason: check.reason });
+    } else {
+      ambiguousStringDiffs.push(d);
+    }
+  }
+
+  const compactPromptDigest = [
+    `[GOLDEN-MASTER SEMANTIC DIFF TRIAGE | ${cveId || 'UNKNOWN'} | ${packageKey || 'pkg'} ${installedVersion || '?'} -> ${targetVersion || '?'}]`,
+    `Total Diffs: ${diffs.length} | Deterministic Hard-Blocks: ${hardBlockedDiffs.length} | Ambiguous Text Diffs: ${ambiguousStringDiffs.length}`,
+    ...ambiguousStringDiffs.slice(0, 12).map(
+      (d) => `  - ${d.path}: expected=${JSON.stringify(d.expected).slice(0, 120)} | actual=${JSON.stringify(d.actual).slice(0, 120)}`
+    ),
+    `Classify each diff strictly as: ${Object.values(GOLDEN_DIFF_CLASSES).join(' | ')}.`,
+    `Hard Policy: Numeric/precision, HTTP status, and schema removals are ALWAYS hard-blocked; benign/hardening diffs still require human sign-off checkbox.`
+  ].join('\n');
+
+  const packet = {
+    schemaVersion: '1.0',
+    generatedAt: new Date().toISOString(),
+    cveId,
+    packageKey,
+    installedVersion,
+    targetVersion,
+    matched: Boolean(diffResult?.matched),
+    totalDiffs: diffs.length,
+    hardBlockedDiffs,
+    ambiguousStringDiffs,
+    allowedClasses: Object.values(GOLDEN_DIFF_CLASSES),
+    compactPromptDigest
+  };
+
+  if (repoDir && cveId) {
+    try {
+      const outPath = path.join(path.resolve(repoDir), '.foss-remediator', 'evidence', cveId, 'GOLDEN_DIFF_TRIAGE_PACKET.json');
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, JSON.stringify(packet, null, 2) + '\n', 'utf8');
+      packet.packetPath = outPath;
+    } catch {
+      packet.packetPath = null;
+    }
+  }
+  return packet;
+}
+
+/**
+ * Deterministic Computational Verification Sensor for Golden-Master Semantic Diff Triage:
+ *   - Confirms every diff path is classified.
+ *   - OVERRIDES & REJECTS any inferential attempt to mark a numeric/precision/status/schema
+ *     hard-blocked diff as benign!
+ *   - Requires explicit human review sign-off checkbox even when all diffs are benign/hardening.
+ */
+export function verifyGoldenMasterDiffTriage({ diffResult, triage } = {}) {
+  const diffs = Array.isArray(diffResult?.diffs) ? diffResult.diffs : [];
+  const violations = [];
+  if (!triage || typeof triage !== 'object' || !Array.isArray(triage.classifications)) {
+    return {
+      verified: false,
+      allowProceedWithReviewNote: false,
+      requiresHumanApprovalCheckbox: true,
+      violations: ['Triage must include a classifications[] array covering every diff path.']
+    };
+  }
+
+  const byPath = new Map(triage.classifications.map((c) => [String(c?.path || ''), c]));
+  const verifiedClassifications = [];
+  let breakingCount = 0;
+
+  for (const d of diffs) {
+    const hard = classifyDeterministicHardBlockDiff(d);
+    const entry = byPath.get(String(d.path || ''));
+    const cls = String(entry?.classification || '').trim();
+
+    if (!entry || !Object.values(GOLDEN_DIFF_CLASSES).includes(cls)) {
+      violations.push(`Missing or invalid classification for diff path ${d.path}.`);
+      breakingCount += 1;
+      continue;
+    }
+
+    if (hard.hardBlocked && cls !== GOLDEN_DIFF_CLASSES.BREAKING_SCHEMA_OR_PRECISION_REGRESSION) {
+      violations.push(
+        `Deterministic safety override at ${d.path}: ${hard.hardBlockCode} (${hard.reason}) CANNOT be classified as ${cls}.`
+      );
+      breakingCount += 1;
+      verifiedClassifications.push({
+        path: d.path,
+        classification: GOLDEN_DIFF_CLASSES.BREAKING_SCHEMA_OR_PRECISION_REGRESSION,
+        overriddenByDeterministicFence: true,
+        rationale: hard.reason
+      });
+      continue;
+    }
+
+    if (cls === GOLDEN_DIFF_CLASSES.BREAKING_SCHEMA_OR_PRECISION_REGRESSION) {
+      breakingCount += 1;
+    }
+    verifiedClassifications.push({
+      path: d.path,
+      classification: cls,
+      overriddenByDeterministicFence: false,
+      rationale: String(entry.rationale || '').trim()
+    });
+  }
+
+  const verified = violations.length === 0;
+  const allowProceedWithReviewNote = verified && breakingCount === 0;
+
+  return {
+    verified,
+    breakingCount,
+    allowProceedWithReviewNote,
+    requiresHumanApprovalCheckbox: diffs.length > 0,
+    verifiedClassifications,
+    summary: triage.summary || '',
+    violations
+  };
+}
+
+/**
+ * Full Hybrid Golden-Master Diff Triage:
+ *   1. Runs deterministic `diffGoldenMaster()`. If `matched === true` -> returns immediately (`0` tokens!).
+ *   2. Runs deterministic hard-block safety fence. If any numeric/financial/status/schema regression
+ *      exists -> fast-fails (`HARD_BLOCKED_REGRESSION`) at `0` LLM tokens without waking an agent!
+ *   3. If ONLY ambiguous string/wording diffs remain -> builds `GOLDEN_DIFF_TRIAGE_PACKET.json`,
+ *      invokes optional `reasonerCallback(packet)`, verifies via `verifyGoldenMasterDiffTriage()`,
+ *      and writes `GOLDEN_DIFF_TRIAGE.json` & `.md` with mandatory human sign-off checkbox!
+ */
+export async function triageGoldenMasterDiff({
+  baselinePath,
+  candidatePath,
+  scrubRules = {},
+  cveId = null,
+  packageKey = null,
+  installedVersion = null,
+  targetVersion = null,
+  repoDir = null,
+  reasonerCallback = null
+} = {}) {
+  const diffResult = diffGoldenMaster(baselinePath, candidatePath, scrubRules);
+  if (diffResult.matched) {
+    return {
+      matched: true,
+      tokensUsed: 0,
+      verdict: 'EXACT_MATCH',
+      allowProceedWithReviewNote: true,
+      requiresHumanApprovalCheckbox: false,
+      diffResult
+    };
+  }
+
+  const packet = buildGoldenDiffTriagePacket({
+    diffResult,
+    cveId,
+    packageKey,
+    installedVersion,
+    targetVersion,
+    repoDir
+  });
+
+  // Fast-fail at 0 LLM tokens whenever a deterministic numeric/financial/status/schema hard-block exists!
+  if (packet.hardBlockedDiffs.length > 0) {
+    return {
+      matched: false,
+      tokensUsed: 0,
+      verdict: 'HARD_BLOCKED_REGRESSION',
+      allowProceedWithReviewNote: false,
+      requiresHumanApprovalCheckbox: true,
+      hardBlockedDiffs: packet.hardBlockedDiffs,
+      packet,
+      diffResult
+    };
+  }
+
+  if (typeof reasonerCallback !== 'function') {
+    return {
+      matched: false,
+      tokensUsed: 0,
+      verdict: 'NEEDS_SEMANTIC_DIFF_TRIAGE',
+      allowProceedWithReviewNote: false,
+      requiresHumanApprovalCheckbox: true,
+      packetPath: packet.packetPath || null,
+      compactPromptDigest: packet.compactPromptDigest,
+      packet,
+      diffResult
+    };
+  }
+
+  const rawTriage = await reasonerCallback(packet);
+  const verifiedRes = verifyGoldenMasterDiffTriage({ diffResult, triage: rawTriage });
+
+  let jsonPath = null;
+  let mdPath = null;
+  if (repoDir && cveId) {
+    const outDir = path.join(path.resolve(repoDir), '.foss-remediator', 'evidence', cveId);
+    fs.mkdirSync(outDir, { recursive: true });
+    jsonPath = path.join(outDir, 'GOLDEN_DIFF_TRIAGE.json');
+    mdPath = path.join(outDir, 'GOLDEN_DIFF_TRIAGE.md');
+    fs.writeFileSync(jsonPath, JSON.stringify({ cveId, ...verifiedRes, diffResult }, null, 2) + '\n', 'utf8');
+    const md = [
+      `# Golden-Master Semantic Diff Triage — ${cveId}`,
+      '',
+      `- **Package:** \`${packageKey || 'unknown'}\` (\`${installedVersion || '?'}\` -> \`${targetVersion || '?'}\`)`,
+      `- **Verdict:** \`${verifiedRes.allowProceedWithReviewNote ? 'BENIGN_OR_SECURITY_HARDENING_PENDING_SIGNOFF' : 'BREAKING_REGRESSION_BLOCKED'}\``,
+      `- **Deterministic Fence Verified:** \`${verifiedRes.verified}\` | **Breaking Regressions:** \`${verifiedRes.breakingCount}\``,
+      '',
+      '## Classified Diffs',
+      ...verifiedRes.verifiedClassifications.map(
+        (c) => `- \`${c.path}\` — **\`${c.classification}\`**: ${c.rationale || 'Classified'}`
+      ),
+      '',
+      '## Mandatory Human Review Checkbox',
+      '- [ ] Engineer confirmed benign wording / intentional security hardening diffs above do not affect downstream consumers.',
+      ''
+    ].join('\n');
+    fs.writeFileSync(mdPath, md, 'utf8');
+  }
+
+  return {
+    matched: false,
+    verdict: verifiedRes.allowProceedWithReviewNote
+      ? 'BENIGN_OR_SECURITY_HARDENING_PENDING_SIGNOFF'
+      : 'BREAKING_REGRESSION_BLOCKED',
+    ...verifiedRes,
+    jsonPath,
+    mdPath,
+    packet,
+    diffResult
+  };
+}

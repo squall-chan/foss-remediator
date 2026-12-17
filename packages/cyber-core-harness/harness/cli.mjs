@@ -6,9 +6,14 @@ import { parseCiCsvFile, groupByRepo } from './lib/csv-intake.mjs';
 import { acquireRepo } from './lib/repo-manager.mjs';
 import { buildRepoMap, queryDependencySlice } from './lib/repo-map.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './lib/sca-normalizer.mjs';
-import { analyzeMajorUpgradeImpact, generateNoFixProposal } from './lib/impact-analyzer.mjs';
+import {
+  analyzeMajorUpgradeImpact,
+  buildTrackEBlueprintPacket,
+  generateNoFixProposal
+} from './lib/impact-analyzer.mjs';
+import { buildReachabilityTriagePacket } from './lib/semantic-reachability.mjs';
 import { createOpenVexDocument, writeOpenVexFile } from './lib/openvex.mjs';
-import { diffGoldenMaster } from './lib/golden-master.mjs';
+import { diffGoldenMaster, triageGoldenMasterDiff } from './lib/golden-master.mjs';
 import { writeEvidenceBundle, writeHumanReviewReport } from './lib/evidence-bundler.mjs';
 import { computeArchitecturalImpact } from './lib/architectural-narrative.mjs';
 import { measureBlastRadius } from './lib/blast-radius.mjs';
@@ -19,8 +24,10 @@ import {
   collectAppResultsFromWorkspaces,
   retryFailedPortfolioApps,
   runParallelPortfolio,
+  runSingleRepoDeterministicPipeline,
   writeExecutivePortfolioSummary
 } from './lib/portfolio-orchestrator.mjs';
+import { executeDeterministicCodemod } from './lib/codemod-executor.mjs';
 import { buildPortfolioExecutionPlan } from './lib/portfolio-scheduler.mjs';
 import { loadIntelBundle, prefetchIntelBundle } from './lib/intel-prefetch.mjs';
 import {
@@ -39,13 +46,23 @@ import {
 } from './lib/sonatype-iq.mjs';
 import { loadSdlcContext } from './lib/sdlc-context.mjs';
 import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown } from './lib/ledger-store.mjs';
-import { discoverMarkdownSkills, listCyberTasks, runDailyCyberOrgScan } from './lib/cyber-core.mjs';
+import { discoverMarkdownSkills, listCyberTasks, redriveDeadLetters, runDailyCyberOrgScan } from './lib/cyber-core.mjs';
+import {
+  ackWakeQueueEvents,
+  createOpenCodeV1WakeController,
+  emitWakeUpEvent,
+  formatCoalescedWakePrompt,
+  pushWakeUpViaOpenCodeHttp,
+  readPendingWakeQueue,
+  resolveWakeBusDir
+} from './lib/opencode-v1-wakeup.mjs';
 import {
   certifyOntologyDraft,
   checkOntologyDrift,
   runOntologyBootstrap
 } from './core/intelligence/ontology-bootstrap.mjs';
 import {
+  auditTestSuiteQuality,
   evaluateTestConfidence,
   generateTestPlan,
   scaffoldTestCases
@@ -98,9 +115,19 @@ Usage:
   node harness/cli.mjs advisory-lookup --cve <CVE-ID> [--pkg <pkgKey>] [--ecosystem <eco>] [--live] [--advisory-map <map.json>]
   node harness/cli.mjs nexus-check --cve <CVE-ID> --pkg <pkgKey> --installed <ver> [--ecosystem <eco>] [--nexus-url <url>] [--nexus-map <map.json>] [--live]
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
+  node harness/cli.mjs single-run --target <repoDir> [--csv <scan.csv>] [--nexus-url <url>] [--nexus-map <map.json>] [--auto-codemod] [--no-verify-build]
+  node harness/cli.mjs codemod --target <repoDir> --pkg <pkgKey> --from <ver> --to <ver> [--cve <CVE-ID>] [--dry-run]
+  node harness/cli.mjs test-audit --target <repoDir> [--cve <CVE-ID>]
+  node harness/cli.mjs test-context --target <repoDir> --cve <CVE-ID>
+  node harness/cli.mjs reachability-packet --target <repoDir> --cve <CVE-ID>
+  node harness/cli.mjs track-e-blueprint --target <repoDir> --cve <CVE-ID>
+  node harness/cli.mjs golden-diff-triage --target <repoDir> [--baseline <file>] [--candidate <file>] [--cve <CVE-ID>]
   node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--db-path <sqlite-file>] [--data-dir <dir>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--prefer-minor-over-vex] [--runtime-trace <file>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
-  node harness/cli.mjs daily-run --catalog <org-repos.csv> [--db-path <sqlite-file>] [--data-dir <dir>] [--notify-webhook <url>] [--post-scan-iq] [--resume]
-  node harness/cli.mjs query <app-breakdown|latest-by-app|daily-diff|trend|search-cve|repo-bundles|bom-leverage|blast-graph|toxic-combos|regulatory-posture|canary-plan|endpoint-exposure|simulate-upgrade> [--db-path <sqlite-file>] [--app-id <id>] [--org-unit <unit>] [--ecosystem <eco>] [--min-severity <HIGH|CRITICAL>] [--only-open] [--format <json|markdown>]
+  node harness/cli.mjs daily-run --catalog <org-repos.csv> [--db-path <sqlite-file>] [--data-dir <dir>] [--notify-webhook <url>] [--wake-dir <dir>] [--opencode-url <url>] [--post-scan-iq] [--resume]
+  node harness/cli.mjs dlq <list|inspect|stats|redrive|resolve|dismiss> [--db-path <sqlite-file>] [--id <dlqId|appId>] [--pattern <PATTERN>] [--catalog <org-repos.csv>]
+  node harness/cli.mjs workflow <list|status> [--db-path <sqlite-file>] [--id <workflowId>]
+  node harness/cli.mjs wakeup <emit|pending|ack|push|watch> [--wake-dir <dir>] [--opencode-url <url>] [--session-id <id>]
+  node harness/cli.mjs query <app-breakdown|latest-by-app|daily-diff|trend|search-cve|repo-bundles|dlq-list|dlq-stats|workflow-status|bom-leverage|blast-graph|toxic-combos|regulatory-posture|canary-plan|endpoint-exposure|simulate-upgrade> [--db-path <sqlite-file>] [--app-id <id>] [--org-unit <unit>] [--ecosystem <eco>] [--min-severity <HIGH|CRITICAL>] [--only-open] [--format <json|markdown>]
   node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--verify-build] [--concurrency 4] [--no-aggregate]
   node harness/cli.mjs portfolio-aggregate --out-dir <dir> [--repos <dir1,dir2,...>] [--run-id <id>]
   node harness/cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <build-error-log-or-text> [--seal <file1,file2>]
@@ -321,6 +348,9 @@ Usage:
       notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
       notifyFormat: opts['notify-format'] || process.env.FOSS_NOTIFY_FORMAT || 'auto',
       notifyEvents: opts['notify-events'] || process.env.FOSS_NOTIFY_EVENTS || null,
+      wakeDir: opts['wake-dir'] ? path.resolve(opts['wake-dir']) : process.env.FOSS_WAKE_DIR || null,
+      opencodeServerUrl: opts['opencode-url'] || process.env.OPENCODE_SERVER_URL || null,
+      opencodeSessionId: opts['opencode-session'] || opts['session-id'] || process.env.OPENCODE_SESSION_ID || null,
       showProgress: !opts.quiet,
       heartbeatIntervalMs: opts['no-heartbeat'] ? 0 : opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
       minEolMonths: Number(opts['min-eol-months'] || 3),
@@ -424,6 +454,9 @@ Usage:
       notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
       notifyFormat: opts['notify-format'] || process.env.FOSS_NOTIFY_FORMAT || 'auto',
       notifyEvents: opts['notify-events'] || process.env.FOSS_NOTIFY_EVENTS || null,
+      wakeDir: opts['wake-dir'] ? path.resolve(opts['wake-dir']) : process.env.FOSS_WAKE_DIR || null,
+      opencodeServerUrl: opts['opencode-url'] || process.env.OPENCODE_SERVER_URL || null,
+      opencodeSessionId: opts['opencode-session'] || opts['session-id'] || process.env.OPENCODE_SESSION_ID || null,
       showProgress: !opts.quiet,
       heartbeatIntervalMs: opts['no-heartbeat'] ? 0 : opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
       minEolMonths: Number(opts['min-eol-months'] || 3),
@@ -888,7 +921,6 @@ Usage:
       orgAgentMdPath: opts['org-agent-md'] ? path.resolve(opts['org-agent-md']) : null,
       iqEvalMap,
       maxIqConcurrency: Number(opts['iq-concurrency'] || 6),
-      reserveRatio: opts['reserve-ratio'] != null ? Number(opts['reserve-ratio']) : null,
       advisoryMap,
       allowLiveAdvisory: Boolean(opts['live-advisory']),
       nexusUrl: opts['nexus-url'] || null,
@@ -905,6 +937,9 @@ Usage:
       notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
       notifyFormat: opts['notify-format'] || process.env.FOSS_NOTIFY_FORMAT || 'auto',
       notifyEvents: opts['notify-events'] || process.env.FOSS_NOTIFY_EVENTS || null,
+      wakeDir: opts['wake-dir'] ? path.resolve(opts['wake-dir']) : process.env.FOSS_WAKE_DIR || null,
+      opencodeServerUrl: opts['opencode-url'] || process.env.OPENCODE_SERVER_URL || null,
+      opencodeSessionId: opts['opencode-session'] || opts['session-id'] || process.env.OPENCODE_SESSION_ID || null,
       applyQuickWins: !opts['dry-run'],
       useWorktree: Boolean(opts['use-worktree']),
       mirrorDir: opts['mirror-dir'] ? path.resolve(opts['mirror-dir']) : process.env.FOSS_GIT_MIRROR_DIR || null,
@@ -922,12 +957,16 @@ Usage:
     });
     printJson({
       runId: res.runId,
+      workflowId: res.workflowId,
       snapshotDate: res.snapshotDate,
       prevSnapshotDate: res.prevSnapshotDate,
       taskId: res.taskId,
       equippedSkills: res.equippedSkills,
       warnings: res.warnings,
       resumedSkippedCount: res.resumedSkippedCount || 0,
+      deadLetterCount: res.deadLetterCount || 0,
+      dlqStats: res.dlqStats || null,
+      retryStrategySummary: res.retryStrategySummary || null,
       perRepoEvidenceBundles: res.perRepoEvidenceBundles || [],
       notifierStats: res.notifierStats || null,
       pipelineTelemetry: res.pipelineTelemetry || null,
@@ -1109,6 +1148,26 @@ Usage:
         );
         return;
       }
+      if (action === 'dlq-list') {
+        printJson({
+          items: ledger.listDeadLetters({
+            status: opts.status || 'PENDING_TRIAGE',
+            taskType,
+            snapshotDate: opts.date || null,
+            failurePattern: opts.pattern || null,
+            applicationId: opts['app-id'] || opts.app || null
+          })
+        });
+        return;
+      }
+      if (action === 'dlq-stats') {
+        printJson(ledger.getDeadLetterStats({ taskType }));
+        return;
+      }
+      if (action === 'workflow-status') {
+        printJson(ledger.getWorkflowStatus(opts.id || opts['workflow-id'] || null) || { workflows: ledger.listWorkflows({ taskType }) });
+        return;
+      }
       throw new Error(`Unknown query action: ${action}`);
     } finally {
       ledger.close();
@@ -1181,6 +1240,298 @@ Usage:
     } finally {
       ledger.close();
     }
+  }
+
+  if (cmd === 'dlq') {
+    const sub = opts.action || positional[0] || 'list';
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const explicitOntDir = opts['ontology-dir'] ? path.resolve(opts['ontology-dir']) : null;
+    const taskType = opts.task || 'foss-remediation';
+
+    if (sub === 'redrive') {
+      const repoMap = opts['repo-map'] ? JSON.parse(fs.readFileSync(path.resolve(opts['repo-map']), 'utf8')) : {};
+      const iqEvalMap = opts['iq-eval-map'] ? JSON.parse(fs.readFileSync(path.resolve(opts['iq-eval-map']), 'utf8')) : {};
+      const ids = opts.ids
+        ? String(opts.ids).split(',').map((s) => s.trim()).filter(Boolean)
+        : opts.id
+          ? [String(opts.id)]
+          : null;
+      const res = await redriveDeadLetters({
+        dataDir: storeDir,
+        dbPath: explicitDbPath,
+        ontologyDir: explicitOntDir,
+        taskId: taskType,
+        dlqIds: ids,
+        failurePattern: opts.pattern || null,
+        catalogPath: opts.catalog ? path.resolve(opts.catalog) : null,
+        repoMap,
+        iqEvalMap,
+        offline: Boolean(opts.offline),
+        verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
+        showProgress: !opts.quiet,
+        wakeDir: opts['wake-dir'] ? path.resolve(opts['wake-dir']) : process.env.FOSS_WAKE_DIR || null,
+        opencodeServerUrl: opts['opencode-url'] || process.env.OPENCODE_SERVER_URL || null,
+        opencodeSessionId: opts['opencode-session'] || opts['session-id'] || process.env.OPENCODE_SESSION_ID || null
+      });
+      printJson(res);
+      return;
+    }
+
+    const readonly = sub === 'list' || sub === 'inspect' || sub === 'stats';
+    const ledger = openCyberLedger(storeDir, { readonly, dbPath: explicitDbPath, ontologyDir: explicitOntDir });
+    try {
+      if (sub === 'list') {
+        printJson({
+          items: ledger.listDeadLetters({
+            status: opts.status || 'PENDING_TRIAGE',
+            taskType,
+            snapshotDate: opts.date || null,
+            failurePattern: opts.pattern || null,
+            applicationId: opts['app-id'] || opts.app || null
+          })
+        });
+        return;
+      }
+      if (sub === 'inspect') {
+        const id = opts.id || positional[1];
+        if (!id) throw new Error('--id <dlqId|applicationId> is required');
+        printJson(ledger.inspectDeadLetter(id) || { found: false, id });
+        return;
+      }
+      if (sub === 'stats') {
+        printJson(ledger.getDeadLetterStats({ taskType }));
+        return;
+      }
+      if (sub === 'resolve') {
+        const id = opts.id || positional[1];
+        if (!id) throw new Error('--id <dlqId|applicationId> is required');
+        printJson(ledger.resolveDeadLetter(id, { note: opts.note || 'Resolved via CLI' }));
+        return;
+      }
+      if (sub === 'dismiss') {
+        const id = opts.id || positional[1];
+        if (!id) throw new Error('--id <dlqId|applicationId> is required');
+        printJson(ledger.dismissDeadLetter(id, { note: opts.note || 'Dismissed via CLI' }));
+        return;
+      }
+      throw new Error(`Unknown dlq subcommand: ${sub}`);
+    } finally {
+      ledger.close();
+    }
+  }
+
+  if (cmd === 'workflow') {
+    const sub = opts.action || positional[0] || 'list';
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const ledger = openCyberLedger(storeDir, { readonly: true, dbPath: explicitDbPath });
+    try {
+      if (sub === 'list') {
+        printJson({
+          workflows: ledger.listWorkflows({
+            taskType: opts.task || null,
+            status: opts.status || null,
+            limit: Number(opts.limit || 20)
+          })
+        });
+        return;
+      }
+      if (sub === 'status') {
+        printJson(ledger.getWorkflowStatus(opts.id || positional[1] || null) || { found: false });
+        return;
+      }
+      throw new Error(`Unknown workflow subcommand: ${sub}`);
+    } finally {
+      ledger.close();
+    }
+  }
+
+  if (cmd === 'wakeup') {
+    const sub = opts.action || positional[0] || 'pending';
+    const wakeDir = resolveWakeBusDir({
+      wakeDir: opts['wake-dir'] ? path.resolve(opts['wake-dir']) : null,
+      workspaceDir: opts.target ? path.resolve(opts.target) : process.cwd()
+    });
+    const opencodeServerUrl = opts['opencode-url'] || process.env.OPENCODE_SERVER_URL || null;
+    const sessionId = opts['session-id'] || opts['opencode-session'] || process.env.OPENCODE_SESSION_ID || null;
+
+    if (sub === 'emit') {
+      const summary = opts.summary || positional[1];
+      if (!summary) throw new Error('--summary "<message>" is required');
+      const res = await emitWakeUpEvent({
+        wakeDir,
+        eventType: opts.type || 'AGENT_PICKUP_READY',
+        priority: opts.priority || 'HIGH',
+        targetSessionId: sessionId,
+        applicationId: opts['app-id'] || opts.app || null,
+        failurePattern: opts.pattern || null,
+        summary,
+        suggestedAction: opts['suggested-action'] || null,
+        actionPrompt: opts.prompt || null,
+        dedupKey: opts['dedup-key'] || null,
+        opencodeServerUrl
+      });
+      printJson(res);
+      return;
+    }
+    if (sub === 'pending') {
+      const pending = readPendingWakeQueue(wakeDir, { targetSessionId: sessionId });
+      printJson({ wakeDir, count: pending.length, events: pending });
+      return;
+    }
+    if (sub === 'ack') {
+      const ids = String(opts.ids || opts.id || positional[1] || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const cursor = ackWakeQueueEvents(wakeDir, ids);
+      printJson({ wakeDir, ackedCount: ids.length, cursor });
+      return;
+    }
+    if (sub === 'push') {
+      if (!opencodeServerUrl) throw new Error('--opencode-url <http://127.0.0.1:4096> (or OPENCODE_SERVER_URL) is required');
+      const pending = readPendingWakeQueue(wakeDir, { targetSessionId: sessionId });
+      if (pending.length === 0) {
+        printJson({ wakeDir, delivered: false, reason: 'no-pending-events', count: 0 });
+        return;
+      }
+      const prompt = formatCoalescedWakePrompt(pending);
+      const delivery = await pushWakeUpViaOpenCodeHttp({ serverUrl: opencodeServerUrl, sessionId, prompt });
+      if (delivery.delivered) {
+        ackWakeQueueEvents(wakeDir, pending, { ackedBy: delivery.transport });
+      }
+      printJson({ wakeDir, count: pending.length, ...delivery });
+      return;
+    }
+    if (sub === 'watch') {
+      if (!opencodeServerUrl) throw new Error('--opencode-url <http://127.0.0.1:4096> (or OPENCODE_SERVER_URL) is required');
+      const controller = createOpenCodeV1WakeController({
+        wakeDir,
+        opencodeServerUrl,
+        sweepIntervalMs: Number(opts['interval-ms'] || 1500),
+        onWakeDelivered: (info) => {
+          process.stderr.write(`[foss-wakeup] Delivered ${info.events.length} event(s) to OpenCode session ${info.sessionId} via ${info.transport}\n`);
+        }
+      });
+      if (sessionId) controller.registerSession(sessionId, 'IDLE');
+      process.stderr.write(`[foss-wakeup] Watching ${wakeDir} -> OpenCode v1.19.x server ${opencodeServerUrl} (Ctrl+C to stop)\n`);
+      await controller.flushNow();
+      await new Promise((resolve) => {
+        process.on('SIGINT', () => {
+          controller.dispose();
+          resolve();
+        });
+        process.on('SIGTERM', () => {
+          controller.dispose();
+          resolve();
+        });
+      });
+      return;
+    }
+    throw new Error(`Unknown wakeup subcommand: ${sub}`);
+  }
+
+  if (cmd === 'single-run') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    const iqReportMap = opts['iq-map'] ? JSON.parse(fs.readFileSync(path.resolve(opts['iq-map']), 'utf8')) : {};
+    const advisoryMap = opts['advisory-map'] ? JSON.parse(fs.readFileSync(path.resolve(opts['advisory-map']), 'utf8')) : {};
+    const nexusVersionMap = opts['nexus-map'] ? JSON.parse(fs.readFileSync(path.resolve(opts['nexus-map']), 'utf8')) : {};
+    const out = await runSingleRepoDeterministicPipeline({
+      repoDir: target,
+      csvPath: opts.csv ? path.resolve(opts.csv) : null,
+      verifyBuild: !opts['no-verify-build'],
+      applyQuickWins: !opts['dry-run'],
+      allowAutoCodemod: Boolean(opts['auto-codemod']),
+      iqReportMap,
+      advisoryMap,
+      nexusVersionMap,
+      nexusUrl: opts['nexus-url'] || null,
+      minEolMonths: Number(opts['min-eol-months'] || 3)
+    });
+    printJson(out);
+    return;
+  }
+
+  if (cmd === 'codemod') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    const det = await detectAdapter(target);
+    const out = await executeDeterministicCodemod({
+      repoDir: target,
+      ecosystem: opts.ecosystem || det.ecosystem,
+      packageKey: opts.pkg || opts.package,
+      installedVersion: opts.from || opts.installed,
+      targetVersion: opts.to || opts.targetVersion,
+      cveId: opts.cve || null,
+      dryRun: Boolean(opts['dry-run']),
+      playbookDir: opts['playbook-dir'] ? path.resolve(opts['playbook-dir']) : null
+    });
+    printJson(out);
+    return;
+  }
+
+  if (cmd === 'test-audit') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    const det = await detectAdapter(target);
+    const repoMap = buildRepoMap(target, { ecosystem: det.ecosystem, profile: det.profile });
+    const cveId = opts.cve ? String(opts.cve).toUpperCase() : null;
+    let plan = null;
+    if (cveId) {
+      const planPath = path.join(getStateDir(target), 'evidence', cveId, 'test-plan.json');
+      if (fs.existsSync(planPath)) plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
+    }
+    printJson(auditTestSuiteQuality({ repoDir: target, repoMap, plan }));
+    return;
+  }
+
+  if (cmd === 'test-context' || cmd === 'reachability-packet' || cmd === 'track-e-blueprint') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    const cveId = String(opts.cve || '').toUpperCase();
+    if (!cveId) throw new Error('--cve <CVE-ID> is required');
+    const det = await detectAdapter(target);
+    const repoMap = buildRepoMap(target, { ecosystem: det.ecosystem, profile: det.profile });
+    const inv = await det.adapter.inventory(target, { skipMavenExec: true });
+    const state = loadState(target);
+    const persisted = state?.cves?.[cveId] || {};
+    const finding = normalizeScaInput(
+      [{ cveId, packageKey: opts.pkg || persisted.packageKey, installedVersion: persisted.installedVersion }],
+      { format: 'csv', repoInventory: inv, overlayDir: getStateDir(target) }
+    )[0];
+    const reach = await det.adapter.reachability(target, finding, { coConsumers: inv.coConsumers });
+    const route = classifyTrack(finding, reach, { minEolMonths: state?.policy?.minEolMonths ?? 3 });
+    finding.targetVersion = persisted.targetVersion || route.targetVersion;
+    if (cmd === 'reachability-packet') {
+      printJson(buildReachabilityTriagePacket({ repoDir: target, repoMap, ecosystem: det.ecosystem, finding, reachability: reach }));
+      return;
+    }
+    if (cmd === 'track-e-blueprint') {
+      printJson(buildTrackEBlueprintPacket({ repoDir: target, repoMap, ecosystem: det.ecosystem, finding, reachability: reach }));
+      return;
+    }
+    const plan = generateTestPlan({ repoDir: target, repoMap, ecosystem: det.ecosystem, track: persisted.track || route.track, finding });
+    printJson({ cveId, synthesisContextPath: plan.synthesisContextPath, synthesisContext: plan.synthesisContext });
+    return;
+  }
+
+  if (cmd === 'golden-diff-triage') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    const basePath = path.resolve(target, opts.baseline || '.foss-remediator/golden-master/baseline.json');
+    const candPath = path.resolve(target, opts.candidate || '.foss-remediator/golden-master/candidate.json');
+    const state = loadState(target);
+    const cveId = opts.cve ? String(opts.cve).toUpperCase() : state?.activeCveId || null;
+    const persisted = cveId ? state?.cves?.[cveId] || {} : {};
+    printJson(
+      await triageGoldenMasterDiff({
+        baselinePath: basePath,
+        candidatePath: candPath,
+        cveId,
+        packageKey: persisted.packageKey || null,
+        installedVersion: persisted.installedVersion || null,
+        targetVersion: persisted.targetVersion || null,
+        repoDir: target
+      })
+    );
+    return;
   }
 
   if (cmd === 'skills') {

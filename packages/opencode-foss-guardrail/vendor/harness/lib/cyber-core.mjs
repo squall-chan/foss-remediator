@@ -8,6 +8,7 @@ import { execFileAsync } from './exec-async.mjs';
 import { openCyberLedger, resolveLedgerPaths } from './ledger-store.mjs';
 import { seedSchedulerFromGraph } from '../core/intelligence/graph-advisor.mjs';
 import { createRunNotifier } from './notifier.mjs';
+import { emitWakeUpEvent } from './opencode-v1-wakeup.mjs';
 import {
   defaultAppWorker,
   finalizeAppPostRemediationPhase,
@@ -488,6 +489,11 @@ export async function runDailyCyberOrgScan({
   notifyEvents = null,
   notifyFetchImpl = globalThis.fetch,
   onNotifyEvent = null,
+  wakeDir = process.env.FOSS_WAKE_DIR || process.env.OPENCODE_WAKE_DIR || null,
+  opencodeServerUrl = process.env.OPENCODE_SERVER_URL || null,
+  opencodeSessionId = process.env.OPENCODE_SESSION_ID || null,
+  wakeFetchImpl = globalThis.fetch,
+  workflowId = null,
   applyQuickWins = true,
   skipBuildExec = true,
   useWorktree = false,
@@ -587,7 +593,35 @@ export async function runDailyCyberOrgScan({
   });
   let resumedSkippedAppIds = [];
 
+  const resolvedWorkflowId = workflowId || `daily:${snapshotDate}:${driver.id}`;
+  const effectiveWakeDir = wakeDir || path.join(resolvedDataDir, 'wake-bus');
+  const pendingWakePromises = [];
+  const dispatchWake = (ev) => {
+    const p = emitWakeUpEvent({
+      wakeDir: effectiveWakeDir,
+      ledger,
+      workflowId: resolvedWorkflowId,
+      targetSessionId: opencodeSessionId,
+      opencodeServerUrl,
+      fetchImpl: wakeFetchImpl,
+      ...ev
+    }).catch(() => null);
+    pendingWakePromises.push(p);
+    return p;
+  };
+
   try {
+    // Durable Workflow start + crashed-worker lease reclamation
+    const reclaimedLeases = ledger.durable.reclaimExpiredLeases({ workflowId: resolvedWorkflowId });
+    ledger.durable.startWorkflow({
+      workflowId: resolvedWorkflowId,
+      runId: resolvedRunId,
+      snapshotDate,
+      taskType: driver.id,
+      totalApps: planEntries.length,
+      metadata: { resume: Boolean(resume), reclaimedLeases }
+    });
+
     // Crash-Safe `--resume` via SQLite WAL: skip apps already persisted cleanly for (snapshotDate, taskType) in <5ms!
     let activePlanEntries = planEntries;
     if (resume) {
@@ -699,6 +733,49 @@ export async function runDailyCyberOrgScan({
       maxAppRetries,
       retryBackoffMs,
       postScanConcurrency,
+      onDeadLetter: ({ job, result, dlqRecord }) => {
+        const appEntry = job.appEntry;
+        ledger.durable.recordStepCheckpoint({
+          workflowId: resolvedWorkflowId,
+          applicationId: appEntry.applicationId,
+          stepName: 'BUILD_PATCH',
+          status: 'DEAD_LETTERED',
+          attempt: dlqRecord.attempts,
+          failurePattern: dlqRecord.failurePattern,
+          lastError: dlqRecord.reason
+        });
+        ledger.durable.enqueueDeadLetter({
+          workflowId: resolvedWorkflowId,
+          runId: resolvedRunId,
+          snapshotDate,
+          taskType: driver.id,
+          applicationId: appEntry.applicationId,
+          appName: appEntry.appName || appEntry.applicationId,
+          gitRepoUrl: appEntry.repoUrl,
+          subpath: appEntry.subpath || null,
+          stepName: 'BUILD_PATCH',
+          failurePattern: dlqRecord.failurePattern,
+          failureCategory: dlqRecord.failureCategory,
+          attempts: dlqRecord.attempts,
+          budgetExhausted: dlqRecord.budgetExhausted,
+          reason: dlqRecord.reason,
+          decisionReason: dlqRecord.decisionReason,
+          suggestedAction: dlqRecord.suggestedAction,
+          retryHistory: dlqRecord.retryHistory,
+          payload: {
+            buildStatus: result.buildStatus || null,
+            reviewReportPath: result.reviewReportPath || null,
+            iqReportUrl: result.iqReportUrl || null
+          }
+        });
+      },
+      onAgentWakeEvent: (ev) => {
+        dispatchWake({
+          ...ev,
+          dedupKey: `${resolvedWorkflowId}:${ev.eventType}:${ev.applicationId || ''}`,
+          actionPrompt: `Inspect DLQ item via \`cli.mjs dlq inspect --id ${ev.applicationId} --db-path ${resolvedDbPath}\` and triage or redrive immediately.`
+        });
+      },
       speculativeAcquireFn: speculativePrefetch
         ? ({ job }) => acquireAppForDaily(job.appEntry)
         : null,
@@ -834,6 +911,34 @@ export async function runDailyCyberOrgScan({
           taskType: driver.id,
           app: result
         });
+        ledger.durable.recordStepCheckpoint({
+          workflowId: resolvedWorkflowId,
+          applicationId: appEntry.applicationId,
+          stepName: 'PERSIST',
+          status: result.deadLettered ? 'DEAD_LETTERED' : 'COMPLETED',
+          attempt: (result.retryAttempts || 0) + 1,
+          failurePattern: result.failurePattern && result.failurePattern !== 'HEALTHY' ? result.failurePattern : null,
+          lastError: result.error || null,
+          output: {
+            buildStatus: result.buildStatus || null,
+            buildVerified: Boolean(result.buildVerified),
+            evidenceBundleDir: result.evidenceBundleDir || null
+          }
+        });
+        if (
+          !result.deadLettered &&
+          result.status === 'COMPLETED' &&
+          result.buildStatus !== 'BUILD_FAILED' &&
+          result.buildStatus !== 'BUILD_BLOCKED_QUARANTINE'
+        ) {
+          // If this app was previously in DLQ (e.g., redrive succeeded), auto-resolve its DLQ entry!
+          const existingDlq = ledger.durable.inspectDeadLetter(appEntry.applicationId);
+          if (existingDlq && (existingDlq.status === 'PENDING_TRIAGE' || existingDlq.status === 'REDRIVING')) {
+            ledger.durable.resolveDeadLetter(existingDlq.dlqId, {
+              note: `Auto-resolved on clean completion in run ${resolvedRunId}`
+            });
+          }
+        }
         const findings = result.findings || result.cves || [];
         progress.appDone({
           appName: appEntry.applicationId,
@@ -875,13 +980,27 @@ export async function runDailyCyberOrgScan({
     });
 
     const perRepoEvidenceBundles = Array.from(exportedRepoBundles.values());
+    const dlqStats = ledger.durable.getDeadLetterStats({ taskType: driver.id });
+    const completedCleanCount = (dagExec.results || []).filter((a) => !a.deadLettered).length + resumedSkippedAppIds.length;
+    ledger.durable.completeWorkflow({
+      workflowId: resolvedWorkflowId,
+      status: 'COMPLETED',
+      completedApps: completedCleanCount,
+      deadLetteredApps: dagExec.deadLetterCount || 0,
+      metadata: {
+        retryStrategySummary: dagExec.retryStrategySummary || null,
+        dlqPending: dlqStats.pendingTriage
+      }
+    });
+
     const fullPaths = {
       ...finalized.paths,
       evidenceBundlesDir: evidenceBundlesRoot,
       latestEvidenceBundlesDir: latestEvidenceBundlesRoot,
       runStatusPath: notifier.paths.statusJsonPath,
       eventsNdjsonPath: notifier.paths.eventsNdjsonPath,
-      completionSentinelPath: notifier.paths.completionSentinelPath
+      completionSentinelPath: notifier.paths.completionSentinelPath,
+      wakeBusDir: effectiveWakeDir
     };
     await notifier.notifyComplete({
       status: 'COMPLETED',
@@ -890,8 +1009,23 @@ export async function runDailyCyberOrgScan({
       perRepoEvidenceBundles
     });
 
+    // Emit RUN_COMPLETE automatic wake-up event for OpenCode v1.19.x sessions (0 idle wait!)
+    dispatchWake({
+      eventType: 'RUN_COMPLETE',
+      priority: (dagExec.deadLetterCount || 0) > 0 ? 'HIGH' : 'NORMAL',
+      dedupKey: `${resolvedWorkflowId}:RUN_COMPLETE:${resolvedRunId}`,
+      summary: `Daily scan ${resolvedRunId} finished: ${completedCleanCount}/${planEntries.length} apps completed, ${finalized.snapshotDoc.summary.clearedFindings}/${finalized.snapshotDoc.summary.totalFindings} CVEs cleared, ${dagExec.deadLetterCount || 0} DLQ item(s).`,
+      suggestedAction:
+        (dagExec.deadLetterCount || 0) > 0
+          ? `Run \`cli.mjs dlq list --db-path ${resolvedDbPath}\` and \`cli.mjs query app-breakdown --db-path ${resolvedDbPath} --format markdown\`.`
+          : `Run \`cli.mjs query app-breakdown --db-path ${resolvedDbPath} --format markdown\` to review results.`,
+      evidencePaths: [fullPaths.dailyDiffMdPath, fullPaths.evidenceBundlesDir].filter(Boolean)
+    });
+    await Promise.allSettled(pendingWakePromises);
+
     return {
       runId: resolvedRunId,
+      workflowId: resolvedWorkflowId,
       snapshotDate,
       prevSnapshotDate: finalized.prevSnapshotDate,
       taskId: driver.id,
@@ -905,6 +1039,10 @@ export async function runDailyCyberOrgScan({
       resumedSkippedAppIds,
       perRepoEvidenceBundles,
       notifierStats: notifier.getStats(),
+      deadLetterCount: dagExec.deadLetterCount || 0,
+      deadLetters: dagExec.deadLetters || [],
+      dlqStats,
+      retryStrategySummary: dagExec.retryStrategySummary || null,
       pipelineTelemetry: {
         schedulingMode: dagExec.schedulingMode,
         pipelineMode: dagExec.pipelineMode,
@@ -915,6 +1053,7 @@ export async function runDailyCyberOrgScan({
         deferredRetriesAttempted: dagExec.deferredRetriesAttempted || 0,
         deferredRetriesRecovered: dagExec.deferredRetriesRecovered || 0,
         appTimeouts: dagExec.appTimeouts || 0,
+        deadLetterCount: dagExec.deadLetterCount || 0,
         cleanupPoolStats: dagExec.cleanupPoolStats || null,
         concurrencyControl: controller.getSummary()
       },
@@ -929,4 +1068,86 @@ export async function runDailyCyberOrgScan({
     progress.stop();
     ledger.close();
   }
+}
+
+/**
+ * Redrives pending Dead Letter Queue (DLQ) applications selectively without re-running healthy apps.
+ * Marks selected items `REDRIVING`, executes them via `runDailyCyberOrgScan()`, and auto-resolves
+ * every item that succeeds cleanly!
+ */
+export async function redriveDeadLetters({
+  dataDir = null,
+  dbPath = null,
+  ontologyDir = null,
+  taskId = 'foss-remediation',
+  dlqIds = null,
+  failurePattern = null,
+  catalogPath = null,
+  ...runOptions
+} = {}) {
+  const ledger = openCyberLedger(dataDir, { dbPath, ontologyDir });
+  let targets = [];
+  try {
+    const pending = ledger.durable.listDeadLetters({
+      status: 'PENDING_TRIAGE',
+      taskType: taskId,
+      failurePattern: failurePattern || null
+    });
+    const filterSet = Array.isArray(dlqIds) && dlqIds.length > 0
+      ? new Set(dlqIds.map((x) => String(x).toLowerCase()))
+      : null;
+    targets = filterSet
+      ? pending.filter((r) => filterSet.has(r.dlqId.toLowerCase()) || filterSet.has(r.applicationId.toLowerCase()))
+      : pending;
+
+    for (const item of targets) {
+      ledger.durable.markDeadLetterRedriving(item.dlqId);
+    }
+  } finally {
+    ledger.close();
+  }
+
+  if (targets.length === 0) {
+    return { redrivenCount: 0, resolvedCount: 0, stillDeadLetteredCount: 0, targets: [] };
+  }
+
+  // Enrich with catalog metadata if catalogPath is provided
+  let catalogById = new Map();
+  if (catalogPath && fs.existsSync(catalogPath)) {
+    const parsed = parseOrgRepoCatalogFile(catalogPath);
+    catalogById = new Map(parsed.apps.map((a) => [a.applicationId.toLowerCase(), a]));
+  }
+
+  const appsToRun = targets.map((t) => {
+    const fromCat = catalogById.get(t.applicationId.toLowerCase()) || {};
+    return {
+      ...fromCat,
+      applicationId: t.applicationId,
+      appName: t.appName || fromCat.appName || t.applicationId,
+      repoUrl: t.gitRepoUrl || fromCat.repoUrl,
+      subpath: t.subpath || fromCat.subpath || null
+    };
+  });
+
+  const runRes = await runDailyCyberOrgScan({
+    ...runOptions,
+    apps: appsToRun,
+    taskId,
+    dataDir,
+    dbPath,
+    ontologyDir,
+    resume: false
+  });
+
+  const resolvedApps = (runRes.apps || []).filter((a) => !a.deadLettered && a.status === 'COMPLETED').map((a) => a.applicationId);
+  const stillDlqApps = (runRes.apps || []).filter((a) => a.deadLettered).map((a) => a.applicationId);
+
+  return {
+    redrivenCount: targets.length,
+    resolvedCount: resolvedApps.length,
+    stillDeadLetteredCount: stillDlqApps.length,
+    resolvedApps,
+    stillDlqApps,
+    runResult: runRes
+  };
 }

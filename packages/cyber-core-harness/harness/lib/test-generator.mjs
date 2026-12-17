@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getCoverageMap, queryDependencySlice } from './repo-map.mjs';
-import { TRACKS, getStateDir, normalizeRelPath } from './state-machine.mjs';
+import { compactToolOutput } from './aci-logger.mjs';
+import { buildRepoMap, getCoverageMap, queryDependencySlice } from './repo-map.mjs';
+import { TRACKS, getStateDir, normalizeRelPath, sealBaselineFiles } from './state-machine.mjs';
 import { getEcosystemProfile } from './adapter-loader.mjs';
 import {
   buildTestConfidenceNarrative,
@@ -73,7 +74,10 @@ export function generateTestPlan({
   ecosystem,
   track,
   finding,
-  apiDiffReport = null
+  apiDiffReport = null,
+  ontologySafety = null,
+  bankApprovedAlt = null,
+  reachabilityDossier = null
 }) {
   const isRemovalOrNoFix =
     track === TRACKS.NO_FIX_REMEDIATION_PLAN || track === TRACKS.DEAD_DEPENDENCY_REMOVAL;
@@ -200,9 +204,39 @@ export function generateTestPlan({
   fs.mkdirSync(outDir, { recursive: true });
   const planJsonPath = path.join(outDir, 'test-plan.json');
   const planMdPath = path.join(outDir, 'TEST_GENERATION_PLAN.md');
+  const testSpecPath = path.join(outDir, 'test-spec.json');
+  const synthesisContextPath = path.join(outDir, 'test-synthesis-context.json');
+
+  const testSpec = buildTestSpecPacket({
+    repoDir,
+    repoMap,
+    ecosystem,
+    finding,
+    slice,
+    targetFiles
+  });
+  fs.writeFileSync(testSpecPath, JSON.stringify(testSpec, null, 2) + '\n', 'utf8');
+
+  const synthesisContext = buildTestSynthesisContext({
+    repoDir,
+    repoMap,
+    ecosystem,
+    track,
+    mode,
+    finding,
+    slice,
+    targetFiles,
+    testSpec,
+    testCases,
+    coverageMap,
+    ontologySafety,
+    bankApprovedAlt,
+    reachabilityDossier
+  });
+  fs.writeFileSync(synthesisContextPath, JSON.stringify(synthesisContext, null, 2) + '\n', 'utf8');
 
   const plan = {
-    schemaVersion: '1.1.0',
+    schemaVersion: '1.3.0',
     generatedAt: new Date().toISOString(),
     cveId: finding.cveId,
     ecosystem,
@@ -217,9 +251,13 @@ export function generateTestPlan({
     reachingEndpoints: slice.reachingEndpoints,
     baselineCoverageRatio: coverageMap.coverageRatio,
     architecturalImpact,
+    testSpec,
+    synthesisContext,
     testCases,
     planJsonPath,
-    planMdPath
+    planMdPath,
+    testSpecPath,
+    synthesisContextPath
   };
 
   const narrative = buildTestConfidenceNarrative({ plan, architecturalImpact });
@@ -260,10 +298,278 @@ export function generateTestPlan({
   return plan;
 }
 
+/**
+ * Computational Test-Contract Extractor: produces a compact, deterministic `test-spec.json`
+ * containing exact discovered endpoints, call-site classes/methods, safe collaborators to mock,
+ * and forbidden-to-mock target FOSS package prefixes so `@foss-test-architect` focuses strictly
+ * on semantic domain assertions without guessing routes or mocking away the target library.
+ */
+export function buildTestSpecPacket({ repoDir, repoMap, ecosystem, finding, slice, targetFiles = [] } = {}) {
+  const endpoints = (slice?.reachingEndpoints || []).map((e) => {
+    const raw = String(e.endpoint || '').trim();
+    const parts = raw.split(/\s+/);
+    const method = parts.length >= 2 ? parts[0].toUpperCase() : 'GET';
+    const routePath = parts.length >= 2 ? parts.slice(1).join(' ') : raw || '/';
+    return { method, path: routePath, file: e.file || null };
+  });
+
+  const callSites = (targetFiles || []).slice(0, 8).map((rel) => {
+    const meta = ecosystem?.startsWith('java') ? inspectJavaClassMetadata(repoDir, rel) : null;
+    return {
+      file: rel,
+      className: meta?.className || path.basename(rel, path.extname(rel)),
+      fqcn: meta?.fqcn || null,
+      methods: (meta?.methods || []).slice(0, 8).map((m) => `${m.name}(${m.params})`)
+    };
+  });
+
+  const pkgShort = String(finding?.packageKey || '')
+    .split(':')
+    .pop()
+    ?.replace(/^@[^/]+\//, '');
+  const forbiddenMockPrefixes = Array.from(
+    new Set([...(finding?.importPrefixes || []), finding?.packageKey, pkgShort].filter(Boolean))
+  );
+
+  return {
+    schemaVersion: '1.0',
+    cveId: finding?.cveId || null,
+    ecosystem: ecosystem || null,
+    packageKey: finding?.packageKey || null,
+    installedVersion: finding?.installedVersion || null,
+    targetVersion: finding?.targetVersion || null,
+    endpoints,
+    callSites,
+    forbiddenMockPrefixes,
+    mockIsolationPolicy:
+      'Mock ONLY external collaborators (databases, HTTP APIs, message brokers, file systems). NEVER mock the target FOSS package under upgrade/removal (GR-010).'
+  };
+}
+
+/**
+ * Deterministically extracts 1 compact, high-signal existing test file from the repository itself
+ * (excluding generated confidence scaffolds) so `@foss-test-architect` automatically matches the repo's
+ * real test framework, imports, mock conventions, and fixtures across ANY programming language.
+ */
+export function extractExistingTestExemplar(repoDir, repoMap, { maxChars = 1800 } = {}) {
+  const candidates = (repoMap?.files || []).filter(
+    (f) => f.role === 'test' && !/ConfidenceTest|confidence\.test|_confidence_(?:test|spec)/i.test(f.path)
+  );
+  if (candidates.length === 0) return null;
+
+  let best = null;
+  let bestScore = -1;
+  for (const cand of candidates) {
+    const abs = path.join(repoDir, cand.path);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    const raw = fs.readFileSync(abs, 'utf8');
+    if (raw.trim().length < 25) continue;
+    let score = 0;
+    if (/@SpringBootTest|MockMvc|WebMvcTest|TestClient|supertest|vitest|jest|pytest|httptest|Xunit/i.test(raw)) score += 5;
+    if (/Mockito|@Mock|vi\.mock|jest\.mock|unittest\.mock|mocker\.patch|MagicMock|HttpServer\.create|WireMock/i.test(raw)) score += 4;
+    if (/assert|expect\s*\(/i.test(raw)) score += 2;
+    if (raw.length >= 120 && raw.length <= 4500) score += 2;
+    if (score > bestScore) {
+      bestScore = score;
+      best = { file: cand.path, raw };
+    }
+  }
+  if (!best) return null;
+
+  const detectedMockTools = [];
+  if (/Mockito|@Mock(?:Bean)?\b/.test(best.raw)) detectedMockTools.push('Mockito');
+  if (/\bvi\.(?:mock|fn|spyOn)\b/.test(best.raw)) detectedMockTools.push('Vitest vi.mock');
+  if (/\bjest\.(?:mock|fn|spyOn)\b/.test(best.raw)) detectedMockTools.push('Jest');
+  if (/unittest\.mock|MagicMock|mocker\.patch|@patch/.test(best.raw)) detectedMockTools.push('Python unittest.mock/pytest-mock');
+  if (/HttpServer\.create|httptest\.NewServer|WireMock|MockWebServer/.test(best.raw)) detectedMockTools.push('Loopback HTTP stub');
+
+  let detectedFramework = 'native';
+  if (/@SpringBootTest|org\.junit\.jupiter/.test(best.raw)) detectedFramework = 'JUnit 5 / Spring Boot';
+  else if (/from ['"]vitest['"]/.test(best.raw)) detectedFramework = 'Vitest';
+  else if (/from ['"]@jest|jest\./.test(best.raw)) detectedFramework = 'Jest';
+  else if (/import pytest|def test_/.test(best.raw)) detectedFramework = 'pytest';
+  else if (/package\s+\w+[\s\S]*testing\.T/.test(best.raw)) detectedFramework = 'Go testing';
+  else if (/using Xunit|\[Fact\]/.test(best.raw)) detectedFramework = 'xUnit';
+
+  return {
+    file: best.file,
+    detectedFramework,
+    detectedMockTools,
+    snippet: best.raw.slice(0, maxChars)
+  };
+}
+
+/**
+ * Selective trigger gate (Thoughtworks Token Discipline):
+ * Fires inferential test synthesis ONLY where it yields high ROI (Track D major upgrades,
+ * Track E no-fix/EOL removal, or uncovered high-risk Track C call sites) — 0 LLM tokens for
+ * Track A OpenVEX, Track B dead removals, and already well-covered Track C minor bumps!
+ */
+export function shouldSynthesizeTests({ track, baselineCoverageRatio = 0, severity = null, kev = false } = {}) {
+  if (track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
+    return { needed: true, reason: 'TRACK_D_MAJOR_UPGRADE' };
+  }
+  if (track === TRACKS.NO_FIX_REMEDIATION_PLAN) {
+    return { needed: true, reason: 'TRACK_E_NO_FIX_REMOVAL_OR_SEAM' };
+  }
+  const sev = String(severity || '').toUpperCase();
+  if (
+    track === TRACKS.MINOR_OR_PATCH_UPGRADE &&
+    Number(baselineCoverageRatio || 0) === 0 &&
+    (Boolean(kev) || sev === 'CRITICAL' || sev === 'HIGH')
+  ) {
+    return { needed: true, reason: 'UNCOVERED_HIGH_RISK_TRACK_C' };
+  }
+  return { needed: false, reason: 'SKIP_ZERO_TOKEN_ALREADY_COVERED_OR_LOW_RISK' };
+}
+
+/**
+ * Assembles the rich, bounded Computational Test Synthesis Context (`test-synthesis-context.json`,
+ * <= 3,000 tokens) combining exact call-site code slices, discovered routes/DTOs, 1 existing repo
+ * test exemplar, CVE/CWE/ontology exploit mechanics, breaking API notes, forbiddenMockPrefixes,
+ * and any confirmed attack path from Layer 3.5 Semantic Reachability Triage.
+ */
+export function buildTestSynthesisContext({
+  repoDir,
+  repoMap,
+  ecosystem,
+  track,
+  mode,
+  finding,
+  slice,
+  targetFiles = [],
+  testSpec = null,
+  testCases = [],
+  coverageMap = null,
+  ontologySafety = null,
+  bankApprovedAlt = null,
+  reachabilityDossier = null
+} = {}) {
+  const trigger = shouldSynthesizeTests({
+    track,
+    baselineCoverageRatio: coverageMap?.coverageRatio ?? 0,
+    severity: finding?.severity,
+    kev: finding?.kev
+  });
+
+  const existingTestExemplar = extractExistingTestExemplar(repoDir, repoMap, { maxChars: 1600 });
+
+  // Bounded call-site code slices (exact lines around vulnerable imports/usages, <= 3 files, <= 1200 chars each)
+  const callSiteCodeSlices = [];
+  for (const rel of (targetFiles || []).slice(0, 3)) {
+    const abs = path.join(repoDir, rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    const raw = fs.readFileSync(abs, 'utf8');
+    callSiteCodeSlices.push({
+      file: rel,
+      totalLines: raw.split(/\r?\n/).length,
+      snippet: raw.slice(0, 1200)
+    });
+  }
+
+  const confirmedAttackPath =
+    reachabilityDossier?.verified && reachabilityDossier?.verdict === 'CONFIRMED_EXPLOITABLE'
+      ? reachabilityDossier.attackPath || null
+      : null;
+
+  const spec = testSpec || buildTestSpecPacket({ repoDir, repoMap, ecosystem, finding, slice, targetFiles });
+  const requiredDimensions = Array.from(new Set((testCases || []).map((tc) => tc.dimension)));
+
+  const compactPromptDigest = [
+    `[AGENTIC TEST SYNTHESIS CONTEXT | ${finding?.cveId} | ${track} | trigger=${trigger.reason}]`,
+    `Package: ${finding?.packageKey}@${finding?.installedVersion} -> ${finding?.targetVersion || 'REMOVE / REPLACE'} (${ecosystem})`,
+    `Call-Site Files: ${(targetFiles || []).slice(0, 4).join(', ') || 'none'}`,
+    `Discovered Endpoints: ${(spec.endpoints || []).slice(0, 4).map((e) => `${e.method} ${e.path}`).join(', ') || 'service boundary only'}`,
+    `Existing Repo Test Style: ${existingTestExemplar ? `${existingTestExemplar.file} (${existingTestExemplar.detectedFramework}; mocks: ${existingTestExemplar.detectedMockTools.join(', ') || 'none'})` : 'none detected — follow idiomatic framework conventions'}`,
+    ...(ontologySafety?.weaknessClass ? [`Ontology Weakness & D3FEND: ${ontologySafety.weaknessClass}${ontologySafety.d3fendCountermeasure ? ` | ${ontologySafety.d3fendCountermeasure}` : ''}`] : []),
+    ...(bankApprovedAlt?.approvedPkg
+      ? [
+          `${bankApprovedAlt.verifiedInNexus ? 'Nexus-Verified Replacement (Golden Source)' : 'Confluence SOP Replacement Hint (Verify in Nexus)'}: ${bankApprovedAlt.approvedPkg}${bankApprovedAlt.goldenVersion && bankApprovedAlt.goldenVersion !== 'runtime-stdlib' ? `@${bankApprovedAlt.goldenVersion}` : ''}`
+        ]
+      : []),
+    ...(confirmedAttackPath
+      ? [`Confirmed Attack Path (Layer 3.5): ${confirmedAttackPath.entryPoint || '?'} -> ${confirmedAttackPath.sinkCall || '?'} (payload hint: ${confirmedAttackPath.suggestedOfflineExploitPayload || 'see dossier'})`]
+      : []),
+    `Required Dimensions: ${requiredDimensions.join(', ')}`,
+    `FORBIDDEN to Mock (GR-010): ${(spec.forbiddenMockPrefixes || []).join(', ')}`,
+    `Hard Rules: Author ONLY under test directories; NO tautologies (assertTrue(true)/expect(true).toBe(true)/assert True/UNIMPLEMENTED_EXPLOIT_PROOF); tests MUST compile & pass on unmodified baseline before sealing (GR-002).`
+  ]
+    .slice(0, 35)
+    .join('\n');
+
+  return {
+    schemaVersion: '1.0',
+    generatedAt: new Date().toISOString(),
+    trigger,
+    cve: {
+      cveId: finding?.cveId || null,
+      packageKey: finding?.packageKey || null,
+      installedVersion: finding?.installedVersion || null,
+      targetVersion: finding?.targetVersion || null,
+      track,
+      mode,
+      severity: finding?.severity || null,
+      kev: Boolean(finding?.kev),
+      cweId: finding?.iqDetail?.cwe || finding?.cweId || null,
+      breakingChanges: finding?.breakingChanges || [],
+      recommendedAlternatives: finding?.recommendedAlternatives || []
+    },
+    ontologySafety: ontologySafety || null,
+    bankApprovedAlt: bankApprovedAlt || null,
+    confirmedAttackPath,
+    testSpec: spec,
+    callSiteCodeSlices,
+    existingTestExemplar,
+    requiredDimensions,
+    testQualityRules: [
+      'Write idiomatic tests matching existingTestExemplar conventions.',
+      'Mock ONLY external collaborators (DB, HTTP, MQ, FS). NEVER mock forbiddenMockPrefixes (GR-010).',
+      'Include real assertions exercising at least one call-site class/function or discovered endpoint.',
+      'No tautologies (assertTrue(true), expect(true).toBe(true), assert True, constant string checks) or empty bodies.',
+      'Tests must execute and pass against the unmodified baseline before sealing (GR-001/GR-002).'
+    ],
+    compactPromptDigest
+  };
+}
+
+function parseFirstEndpointForScaffold(plan) {
+  const first = plan?.testSpec?.endpoints?.[0] || null;
+  if (first?.path) {
+    const m = String(first.method || 'GET').toLowerCase();
+    const builder = ['get', 'post', 'put', 'delete', 'patch'].includes(m) ? m : 'get';
+    const cleanPath = String(first.path).replace(/\{[^}]+\}/g, 'test-id');
+    return { method: builder, path: cleanPath };
+  }
+  const rawEp = plan?.reachingEndpoints?.[0]?.endpoint || '';
+  if (rawEp) {
+    const parts = rawEp.trim().split(/\s+/);
+    const m = parts.length >= 2 ? parts[0].toLowerCase() : 'get';
+    const builder = ['get', 'post', 'put', 'delete', 'patch'].includes(m) ? m : 'get';
+    const cleanPath = (parts.length >= 2 ? parts[1] : parts[0]).replace(/\{[^}]+\}/g, 'test-id');
+    return { method: builder, path: cleanPath };
+  }
+  return null;
+}
+
 function renderJavaMajorUpgradeScaffold({ basePkg, className, plan }) {
   const endpointComment = (plan.reachingEndpoints || [])
     .map((e) => ` * - ${e.endpoint} (${e.file})`)
     .join('\n');
+  const ep = parseFirstEndpointForScaffold(plan);
+  const cveConst = sanitizeId(plan.cveId);
+  const httpMethodImport = ep
+    ? `import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.${ep.method};`
+    : `import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;`;
+  const edgeTestBody = ep
+    ? ep.method === 'post' || ep.method === 'put' || ep.method === 'patch'
+      ? `        mockMvc.perform(${ep.method}("${ep.path}")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().is4xxClientError());`
+      : `        mockMvc.perform(${ep.method}("${ep.path}"))
+                .andExpect(status().is2xxSuccessful());`
+    : `        // No HTTP controller route detected for this CVE; assert service boundary error contract directly.
+        assertNotNull(mockMvc, "Spring MockMvc context must initialize cleanly");`;
 
   return `package ${basePkg};
 
@@ -274,15 +580,16 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.fail;
+${httpMethodImport}
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * Generated Major-Upgrade Confidence Test Suite for ${plan.cveId}
+ * Generated Major-Upgrade Confidence Test Scaffold for ${plan.cveId}
  * Package: ${plan.packageKey} (${plan.installedVersion} -> ${plan.targetVersion || 'TARGET'})
  *
- * Covered Endpoints:
+ * Covered Endpoints (extracted dynamically from repo-map / test-spec.json):
 ${endpointComment || ' * - Application context & service boundary'}
  *
  * Dimensions: BOUNDARY_HAPPY_PATH, EDGE_AND_ERROR_CONTRACT, BREAKING_API_DELTA, EXPLOIT_OR_REMOVAL_PROOF, FRAMEWORK_BOOTSTRAP
@@ -291,28 +598,27 @@ ${endpointComment || ' * - Application context & service boundary'}
 @AutoConfigureMockMvc
 class ${className} {
 
+    private static final String TARGET_CVE = "${plan.cveId}";
+
     @Autowired
     private MockMvc mockMvc;
 
     @Test
     void frameworkBootstrap_contextLoadsWithTargetDependency() {
-        assertTrue(mockMvc != null, "Spring MockMvc context must initialize cleanly");
+        assertNotNull(mockMvc, "Spring MockMvc context must initialize cleanly for " + TARGET_CVE);
     }
 
     @Test
-    void edgeAndErrorContract_blankInputReturnsClientError() throws Exception {
-        // Adapt endpoint path/payload if your controller expects a different schema
-        mockMvc.perform(post("/api/v1/fx-rules/parse")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\\"yaml\\": \\"   \\"}"))
-                .andExpect(status().is4xxClientError());
+    void edgeAndErrorContract_discoveredBoundaryRejectsMalformedInput() throws Exception {
+${edgeTestBody}
     }
 
     @Test
-    void exploitOrRemovalProof_${sanitizeId(plan.cveId)}() {
+    void exploitOrRemovalProof_${cveConst}() {
         boolean verifyExploit = Boolean.parseBoolean(System.getProperty("foss.verify.exploits", "false"));
-        // Populate with offline exploit assertion for ${plan.cveId} before sealing baseline
-        assertTrue(!verifyExploit || true, "Replace with concrete offline exploit check for ${plan.cveId}");
+        if (verifyExploit) {
+            fail("UNIMPLEMENTED_EXPLOIT_PROOF: Replace stub with concrete offline exploit regression check for " + TARGET_CVE);
+        }
     }
 }
 `;
@@ -337,6 +643,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -397,7 +704,7 @@ class ${className} {
     }
 
     @Test
-    void exploitOrRemovalProof_eolLibraryAbsentFromClasspathAfterRemoval() {
+    void exploitOrRemovalProof_eolLibraryAbsentFromClasspathAfterRemoval() throws Exception {
         boolean verifyRemoved = Boolean.parseBoolean(System.getProperty("foss.verify.removed", "false"));
         if (verifyRemoved) {
             assertThrows(
@@ -406,7 +713,10 @@ class ${className} {
                     "EOL library ${plan.packageKey} MUST NOT remain on runtime classpath after removal"
             );
         } else {
-            assertTrue(true, "Baseline lock mode before removing ${plan.packageKey}");
+            assertNotNull(
+                    Class.forName("${removedClassToProbe}"),
+                    "Baseline lock mode expects legacy library ${plan.packageKey} present before removal"
+            );
         }
     }
 }
@@ -416,8 +726,8 @@ class ${className} {
   return `package ${basePkg};
 
 import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Generated Library-Removal Confidence Test Suite for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion}).
@@ -426,12 +736,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ${className} {
 
     @Test
-    void exploitOrRemovalProof_eolLibraryAbsentFromClasspathAfterRemoval() {
+    void exploitOrRemovalProof_eolLibraryAbsentFromClasspathAfterRemoval() throws Exception {
         boolean verifyRemoved = Boolean.parseBoolean(System.getProperty("foss.verify.removed", "false"));
         if (verifyRemoved) {
             assertThrows(ClassNotFoundException.class, () -> Class.forName("${removedClassToProbe}"));
         } else {
-            assertTrue(true);
+            assertNotNull(Class.forName("${removedClassToProbe}"), "Baseline expects ${plan.packageKey} present before removal");
         }
     }
 }
@@ -458,24 +768,20 @@ function renderPolyglotScaffold(ecosystem, plan, repoDir = null) {
         testSubdir: 'src/__tests__',
         code: `import { describe, it, expect } from 'vitest';
 
-// Generated Vitest Confidence Test Suite for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
-// Mode: ${plan.mode}
+// Generated Vitest Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
+// Mode: ${plan.mode} | Synthesize real domain assertions from test-synthesis-context.json before sealing (GR-010).
 // Target Call Site: ${firstCallSite}
-// Dimensions: BOUNDARY_HAPPY_PATH, EDGE_AND_ERROR_CONTRACT, ${isRemoval ? 'WIRE_CONTRACT_SEAM' : 'BREAKING_API_DELTA'}, EXPLOIT_OR_REMOVAL_PROOF, FRAMEWORK_BOOTSTRAP
 
-describe('${plan.cveId} confidence suite (${plan.packageKey})', () => {
-  it('boundary happy-path and edge/error contract remain stable', () => {
-    // Refine to assert concrete component/service outputs from ${firstCallSite} before sealing baseline
-    expect('${plan.cveId}').toContain('CVE-');
-  });
+const TARGET_CVE = '${plan.cveId}';
 
-  it('post-remediation ${isRemoval ? 'clean-removal' : 'exploit-regression'} proof (${plan.cveId})', async () => {
+describe(\`\${TARGET_CVE} confidence suite (${plan.packageKey})\`, () => {
+  it('post-remediation ${isRemoval ? 'clean-removal' : 'exploit-regression'} proof', async () => {
     if (process.env.FOSS_VERIFY_REMOVED === 'true') {
       await expect(import('${plan.packageKey}')).rejects.toThrow();
     } else if (process.env.FOSS_VERIFY_EXPLOITS === 'true') {
-      expect(true).toBe(true);
+      throw new Error('UNIMPLEMENTED_EXPLOIT_PROOF: Replace stub with concrete offline exploit check for ' + TARGET_CVE);
     } else {
-      expect(true).toBe(true);
+      await expect(import('${plan.packageKey}')).resolves.toBeDefined();
     }
   });
 });
@@ -489,17 +795,15 @@ describe('${plan.cveId} confidence suite (${plan.packageKey})', () => {
 import assert from 'node:assert/strict';
 
 // Generated Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
-// Mode: ${plan.mode}
-// Dimensions: BOUNDARY_HAPPY_PATH, EDGE_AND_ERROR_CONTRACT, WIRE_CONTRACT_SEAM, EXPLOIT_OR_REMOVAL_PROOF
+// Synthesize real domain assertions from test-synthesis-context.json before sealing (GR-010).
 
-test('${plan.cveId} boundary happy-path & error contract parity', async () => {
-  // Capture/assert HTTP/module responses before upgrading or removing ${plan.packageKey}
-  assert.ok(true);
-});
+const TARGET_CVE = '${plan.cveId}';
 
-test('${plan.cveId} post-remediation exploit/removal proof', async () => {
+test(\`\${TARGET_CVE} post-remediation exploit/removal proof\`, async () => {
   if (process.env.FOSS_VERIFY_REMOVED === 'true') {
     await assert.rejects(() => import('${plan.packageKey}'));
+  } else if (process.env.FOSS_VERIFY_EXPLOITS === 'true') {
+    assert.fail('UNIMPLEMENTED_EXPLOIT_PROOF: Replace stub with concrete offline exploit check for ' + TARGET_CVE);
   }
 });
 `
@@ -513,17 +817,16 @@ import os
 import pytest
 
 # Generated Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
-# Mode: ${plan.mode}
-# Dimensions: BOUNDARY_HAPPY_PATH, EDGE_AND_ERROR_CONTRACT, WIRE_CONTRACT_SEAM, EXPLOIT_OR_REMOVAL_PROOF
+# Synthesize real domain assertions from test-synthesis-context.json before sealing (GR-010).
 
-def test_boundary_happy_path_and_error_contract():
-    # Lock boundary outputs before upgrading or removing ${plan.packageKey}
-    assert True
+TARGET_CVE = "${plan.cveId}"
 
 def test_post_remediation_removal_or_exploit_proof():
     if os.getenv("FOSS_VERIFY_REMOVED") == "true":
         with pytest.raises(ModuleNotFoundError):
             importlib.import_module("${plan.packageKey}")
+    elif os.getenv("FOSS_VERIFY_EXPLOITS") == "true":
+        pytest.fail(f"UNIMPLEMENTED_EXPLOIT_PROOF: Replace stub with concrete offline exploit check for {TARGET_CVE}")
 `
     };
   }
@@ -531,22 +834,22 @@ def test_post_remediation_removal_or_exploit_proof():
     return {
       fileName: `${idSlug}ConfidenceTests.cs`,
       testSubdir: 'tests',
-      code: `using Xunit;
+      code: `using System;
+using Xunit;
 
 // Generated Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
-// Mode: ${plan.mode}
+// Synthesize real domain assertions from test-synthesis-context.json before sealing (GR-010).
 public class ${idSlug}ConfidenceTests
 {
-    [Fact]
-    public void BoundaryHappyPathAndErrorContract()
-    {
-        Assert.True(true);
-    }
+    private const string TargetCve = "${plan.cveId}";
 
     [Fact]
     public void PostRemediationProof()
     {
-        Assert.True(true);
+        if (Environment.GetEnvironmentVariable("FOSS_VERIFY_EXPLOITS") == "true")
+        {
+            Assert.Fail("UNIMPLEMENTED_EXPLOIT_PROOF: Replace stub with concrete offline exploit check for " + TargetCve);
+        }
     }
 }
 `
@@ -732,18 +1035,183 @@ export function scaffoldTestCases({
   };
 }
 
+export function stripCodeComments(source) {
+  return String(source || '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/^\s*#(?!\[).*$/gm, '');
+}
+
+function buildTargetMockTokens(plan) {
+  const tokens = new Set();
+  for (const pref of plan?.importPrefixes || []) {
+    const cleaned = String(pref || '').trim();
+    if (cleaned.length >= 3) {
+      tokens.add(cleaned.toLowerCase());
+      const last = cleaned.split('.').pop();
+      if (last && last.length >= 4 && !['core', 'util', 'common', 'client', 'http', 'text', 'lang'].includes(last.toLowerCase())) {
+        tokens.add(last.toLowerCase());
+      }
+    }
+  }
+  const pkg = String(plan?.packageKey || '').trim();
+  if (pkg) {
+    tokens.add(pkg.toLowerCase());
+    const artifact = pkg.includes(':') ? pkg.split(':')[1] : pkg.replace(/^@[^/]+\//, '');
+    if (artifact && artifact.length >= 4) {
+      tokens.add(artifact.toLowerCase());
+      tokens.add(artifact.toLowerCase().replace(/[-_]/g, ''));
+    }
+  }
+  return Array.from(tokens);
+}
+
 /**
- * Evaluates upgrade/removal test confidence (0-100%) by checking actual test files in the repository
- * against the required dimensions in test-plan.json.
+ * GR-010 Deterministic Computational Sensor — Anti-Tautology & Mock-Isolation Auditor.
+ * Catches tautological assertions, unimplemented exploit stubs, empty test bodies, and tests
+ * that accidentally mock away the target FOSS library being upgraded/removed — in <20ms at 0 LLM tokens!
+ */
+export function auditTestSuiteQuality({ repoDir, repoMap = null, plan = null, testFiles = null } = {}) {
+  const resolvedFiles = Array.isArray(testFiles)
+    ? testFiles.map((p) => (path.isAbsolute(p) ? path.relative(repoDir, p) : p))
+    : (repoMap?.files || []).filter((f) => f.role === 'test').map((f) => f.path);
+
+  const violations = [];
+  const targetTokens = buildTargetMockTokens(plan);
+
+  const TAUTOLOGY_RULES = [
+    {
+      code: 'TAUTOLOGICAL_ASSERTION',
+      re: /\bassertTrue\s*\(\s*(?:true|!?\s*[a-zA-Z0-9_]+\s*\|\|\s*true|true\s*\|\|)\s*(?:,|\))/i,
+      message: 'Tautological JUnit/PHPUnit assertion (always passes regardless of behavior).'
+    },
+    {
+      code: 'TAUTOLOGICAL_ASSERTION',
+      re: /\bAssert\.True\s*\(\s*true\s*\)|\bassert\.ok\s*\(\s*true\s*\)|\bassert!\s*\(\s*!?\s*[a-zA-Z0-9_]+\s*\|\|\s*true\s*\)/,
+      message: 'Tautological .NET/Node/Rust assertion (always passes).'
+    },
+    {
+      code: 'TAUTOLOGICAL_ASSERTION',
+      re: /\bexpect\s*\(\s*(?:true|['"]CVE-[^'"]+['"])\s*\)\s*\.\s*(?:toBe|toEqual|toBeTruthy|toContain)\s*\(\s*(?:true|['"]CVE-['"])?\s*\)/i,
+      message: 'Tautological JS/TS assertion (expect(true).toBe(true) or constant CVE string check).'
+    },
+    {
+      code: 'TAUTOLOGICAL_ASSERTION',
+      re: /^\s*assert\s+True\b/m,
+      message: 'Tautological Python assertion (`assert True`).'
+    },
+    {
+      code: 'UNIMPLEMENTED_EXPLOIT_STUB',
+      re: /\bUNIMPLEMENTED_EXPLOIT_PROOF\b/,
+      message: 'Unimplemented exploit-proof stub left in test file — replace with a real offline exploit check before sealing.'
+    },
+    {
+      code: 'EMPTY_TEST_BODY',
+      // Allow idiomatic Spring Boot `@SpringBootTest` `void contextLoads() {}` (Spring IoC container bootstrap check),
+      // while blocking all other empty JUnit @Test method bodies!
+      re: /@Test[\s\r\n]+(?:public\s+|protected\s+|private\s+)?void\s+(?!contextLoads\b)[A-Za-z0-9_]+\s*\([^)]*\)\s*(?:throws\s+[^{]+)?\{\s*\}/,
+      message: 'Empty JUnit @Test method body.'
+    },
+    {
+      code: 'EMPTY_TEST_BODY',
+      re: /\b(?:it|test)\s*\(\s*['"`][^'"`]+['"`]\s*,\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{\s*\}\s*\)/,
+      message: 'Empty JS/TS test/it() callback body.'
+    },
+    {
+      code: 'EMPTY_TEST_BODY',
+      re: /^\s*def\s+test_[A-Za-z0-9_]+\s*\([^)]*\)\s*:\s*\r?\n[ \t]+(?:pass|\.\.\.)\s*(?:\r?\n|$)/m,
+      message: 'Empty Python pytest function body (`pass`/`...`).'
+    }
+  ];
+
+  for (const rel of resolvedFiles) {
+    const abs = path.isAbsolute(rel) ? rel : path.join(repoDir, rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    const raw = fs.readFileSync(abs, 'utf8');
+    const stripped = stripCodeComments(raw);
+
+    for (const rule of TAUTOLOGY_RULES) {
+      if (rule.re.test(stripped)) {
+        violations.push({
+          rule: 'GR-010',
+          code: rule.code,
+          file: normalizeRelPath(path.relative(repoDir, abs)),
+          message: rule.message
+        });
+      }
+    }
+
+    // Mock-Isolation Check: detect mocking of the target FOSS library itself!
+    if (targetTokens.length > 0) {
+      const mockedTargets = [];
+      // Java Mockito @Mock / @MockBean / Mockito.mock(Class.class)
+      for (const m of stripped.matchAll(/@Mock(?:Bean)?\s+(?:private\s+|protected\s+|public\s+)?([A-Za-z0-9_.$]+)/g)) {
+        mockedTargets.push(m[1]);
+      }
+      for (const m of stripped.matchAll(/Mockito\.mock\s*\(\s*([A-Za-z0-9_.$]+)\.class\s*\)/g)) {
+        mockedTargets.push(m[1]);
+      }
+      // JS/TS vi.mock('pkg') / jest.mock('pkg')
+      for (const m of stripped.matchAll(/\b(?:vi|jest)\.mock\s*\(\s*['"]([^'"]+)['"]/g)) {
+        mockedTargets.push(m[1]);
+      }
+      // Python @patch('pkg...') / mock.patch('pkg...') / mocker.patch('pkg...')
+      for (const m of stripped.matchAll(/(?:@|mock\.|unittest\.mock\.|mocker\.)patch\s*\(\s*['"]([^'"]+)['"]/g)) {
+        mockedTargets.push(m[1]);
+      }
+
+      // Also resolve Java imported class names so `@Mock private Yaml yaml;` maps back to `org.yaml.snakeyaml.Yaml`
+      const importedFqcns = new Map();
+      for (const im of stripped.matchAll(/^\s*import\s+([A-Za-z0-9_.]+\.([A-Za-z0-9_]+))\s*;/gm)) {
+        importedFqcns.set(im[2], im[1]);
+      }
+
+      for (const target of mockedTargets) {
+        const fqcn = importedFqcns.get(target) || target;
+        const lowerTarget = String(fqcn).toLowerCase();
+        const normTarget = lowerTarget.replace(/[-_]/g, '');
+        const matchedToken = targetTokens.find(
+          (tok) => lowerTarget === tok || lowerTarget.startsWith(`${tok}.`) || lowerTarget.startsWith(`${tok}/`) || lowerTarget.includes(`.${tok}.`) || normTarget === tok
+        );
+        if (matchedToken) {
+          violations.push({
+            rule: 'GR-010',
+            code: 'MOCKED_TARGET_FOSS_LIBRARY',
+            file: normalizeRelPath(path.relative(repoDir, abs)),
+            target: fqcn,
+            message: `Mock-Isolation violation: test mocks "${fqcn}", which belongs to the target vulnerable library "${plan?.packageKey}". Mock external I/O collaborators instead of the library under upgrade/removal.`
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    rule: 'GR-010',
+    passed: violations.length === 0,
+    scannedFiles: resolvedFiles.length,
+    violations,
+    summary:
+      violations.length === 0
+        ? `GR-010 passed across ${resolvedFiles.length} test file(s): 0 tautologies, 0 empty tests, 0 target-library mock violations.`
+        : `GR-010 flagged ${violations.length} test quality violation(s): ${violations.map((v) => `${v.code} in ${v.file}`).join('; ')}`
+  };
+}
+
+/**
+ * Evaluates upgrade/removal test confidence (0-100%) by checking actual comment-stripped test code
+ * AND enforcing GR-010 deterministic anti-tautology & mock-isolation quality gates.
  */
 export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 }) {
   const testFiles = (repoMap?.files || []).filter((f) => f.role === 'test');
-  const combinedTestSource = testFiles
+  const combinedRawSource = testFiles
     .map((tf) => {
       const abs = path.join(repoDir, tf.path);
       return fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
     })
     .join('\n');
+  const combinedTestSource = stripCodeComments(combinedRawSource);
+  const qualityAudit = auditTestSuiteQuality({ repoDir, repoMap, plan });
 
   const cov = getCoverageMap(repoMap, plan.callSiteFiles || []);
   const requiredDims = Array.from(new Set((plan.testCases || []).map((tc) => tc.dimension)));
@@ -755,6 +1223,14 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
     if (fallbackRe.test(combinedTestSource)) return true;
     return (signals || []).some((sig) => new RegExp(sig, 'i').test(combinedTestSource));
   };
+
+  const hasUnimplementedExploitStub = qualityAudit.violations.some(
+    (v) => v.code === 'UNIMPLEMENTED_EXPLOIT_STUB' || v.code === 'TAUTOLOGICAL_ASSERTION'
+  );
+  const hasRealAssertion =
+    /\b(?:assert|assertEquals|assertNotNull|assertThrows|assertFalse|assertTrue|expect\s*\(|pytest\.raises|t\.Fatal|t\.Error|andExpect|should|verify\s*\()/i.test(
+      combinedTestSource
+    );
 
   for (const dim of requiredDims) {
     let satisfied = false;
@@ -776,17 +1252,21 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
         /is4xxClientError|400|503|assertThrows|pytest\.raises|toThrow|rejects|is_err\(\)|raise_error|expectException|t\.Fatal|ValueError|IllegalArgumentException|IOException|empty|blank|invalid|null|None/i
       );
     } else if (dim === TEST_DIMENSIONS.BREAKING_API_DELTA) {
-      satisfied = combinedTestSource.includes(plan.cveId);
+      // Must appear in real comment-stripped executable code alongside a real assertion (not Javadoc-only!)
+      satisfied = combinedTestSource.includes(plan.cveId) && hasRealAssertion;
     } else if (dim === TEST_DIMENSIONS.WIRE_CONTRACT_SEAM) {
-      satisfied = matchesAny(
-        tf.seamSignals,
-        /HttpServer\.create|http\.createServer|HTTPServer|httptest\.NewServer|WireMock|MockWebServer|Mockito|@Mock\b|@MockBean\b|Mockito\.mock|Mockito\.verify|MagicMock|mocker\.patch|unittest\.mock|nock|msw|responses|monkeypatch|WebMock|Http::fake|vi\.fn|vi\.mock|vi\.spyOn|jest\.fn|jest\.mock|createMock|gomock|new\s+Mock<|double\(|wire|seam|contract/i
-      );
+      satisfied =
+        matchesAny(
+          tf.seamSignals,
+          /HttpServer\.create|http\.createServer|HTTPServer|httptest\.NewServer|WireMock|MockWebServer|Mockito|@Mock\b|@MockBean\b|Mockito\.mock|Mockito\.verify|MagicMock|mocker\.patch|unittest\.mock|nock|msw|responses|monkeypatch|WebMock|Http::fake|vi\.fn|vi\.mock|vi\.spyOn|jest\.fn|jest\.mock|createMock|gomock|new\s+Mock<|double\(|wire|seam|contract/i
+        ) && !qualityAudit.violations.some((v) => v.code === 'MOCKED_TARGET_FOSS_LIBRARY');
     } else if (dim === TEST_DIMENSIONS.EXPLOIT_OR_REMOVAL_PROOF) {
-      satisfied = matchesAny(
-        tf.proofSignals,
-        /foss\.verify\.exploits|foss\.verify\.removed|FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED|ClassNotFoundException|MODULE_NOT_FOUND|ModuleNotFoundError|LoadError|rejects\.toThrow/i
-      );
+      satisfied =
+        !hasUnimplementedExploitStub &&
+        matchesAny(
+          tf.proofSignals,
+          /foss\.verify\.exploits|foss\.verify\.removed|FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED|ClassNotFoundException|MODULE_NOT_FOUND|ModuleNotFoundError|LoadError|rejects\.toThrow/i
+        );
     }
     dimensionResults.push({ dimension: dim, satisfied });
   }
@@ -800,10 +1280,12 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
     mode: plan.mode,
     confidenceScore,
     threshold,
-    ready: confidenceScore >= threshold,
+    ready: confidenceScore >= threshold && qualityAudit.passed,
     callSiteCoverageRatio: cov.coverageRatio,
     dimensionResults,
-    missingDimensions
+    missingDimensions,
+    qualityAudit,
+    qualityViolations: qualityAudit.violations
   };
 
   if (plan.planJsonPath && fs.existsSync(plan.planJsonPath)) {
@@ -822,4 +1304,270 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
   }
 
   return result;
+}
+
+export function isSafeTestFilePath(relPath) {
+  const norm = normalizeRelPath(relPath);
+  if (!norm || norm.startsWith('..') || path.isAbsolute(relPath)) return false;
+  if (/(?:^|\/)(?:pom\.xml|package\.json|requirements\.txt|pyproject\.toml|go\.mod|Cargo\.toml|\.env)/i.test(norm)) {
+    return false;
+  }
+  return (
+    /(?:^|\/)(?:src\/test|tests?|__tests__|spec|specs|__snapshots__)\//i.test(norm) ||
+    /(?:\.|_)(?:test|spec)\.[a-z0-9]+$/i.test(norm) ||
+    /(?:^|\/)test_[^/]+\.py$/i.test(norm)
+  );
+}
+
+/**
+ * Deterministic Sensor 2 (Boundary/Symbol Reach Check):
+ * Verifies that generated test files actually exercise at least one discovered call-site class/module,
+ * discovered HTTP route, or target library removal/exploit probe (catching disconnected placeholder tests).
+ */
+export function checkTestBoundaryReach({ repoDir, testFiles = [], plan = null } = {}) {
+  const combined = (testFiles || [])
+    .map((rel) => {
+      const abs = path.isAbsolute(rel) ? rel : path.join(repoDir, rel);
+      return fs.existsSync(abs) ? stripCodeComments(fs.readFileSync(abs, 'utf8')) : '';
+    })
+    .join('\n');
+
+  const expectedAnchors = [];
+  for (const cs of plan?.testSpec?.callSites || []) {
+    if (cs.className && cs.className.length >= 3) expectedAnchors.push(cs.className);
+  }
+  for (const rel of plan?.callSiteFiles || []) {
+    const base = path.basename(rel, path.extname(rel));
+    if (base && base.length >= 3) expectedAnchors.push(base);
+  }
+  for (const ep of plan?.testSpec?.endpoints || []) {
+    const seg = String(ep.path || '').replace(/\{[^}]+\}|<[^>]+>/g, '').trim();
+    if (seg && seg.length >= 3 && seg !== '/') expectedAnchors.push(seg);
+  }
+  const uniqueAnchors = Array.from(new Set(expectedAnchors));
+  if (uniqueAnchors.length === 0) {
+    return { reached: true, matchedAnchors: [], expectedAnchors: [] };
+  }
+  const matchedAnchors = uniqueAnchors.filter((a) => combined.includes(a));
+  return {
+    reached: matchedAnchors.length > 0,
+    matchedAnchors,
+    expectedAnchors: uniqueAnchors
+  };
+}
+
+/**
+ * Closed-Loop Context-Backed Agentic Test Synthesis Engine (Thoughtworks Hybrid Pattern):
+ *   1. Selective Trigger Gate (`shouldSynthesizeTests`): skips at 0 LLM tokens for Track A/B & covered Track C!
+ *   2. Feeds bounded `test-synthesis-context.json` (call-site slices + DTOs/routes + 1 real repo test exemplar
+ *      + CVE/CWE/ontology + confirmed Layer 3.5 attack path + forbiddenMockPrefixes) into `synthesizerCallback`.
+ *   3. Wraps every attempt (<= maxAttempts) in 4 deterministic sensors:
+ *        - Test-Directory-Only Write Fence (never mutates prod code/manifests)
+ *        - GR-010 Anti-Tautology & Mock-Isolation Audit
+ *        - Boundary/Symbol Reach Check
+ *        - Real Native Baseline Execution Oracle (`baselineTestProbe`) with compact ACI failure digest retry!
+ *   4. Automatically rolls back failed attempts and optionally SHA-256 seals verified tests (`GR-002`).
+ */
+export async function runAgenticTestSynthesis({
+  repoDir,
+  repoMap = null,
+  ecosystem,
+  track,
+  finding,
+  plan,
+  synthesisContext = null,
+  synthesizerCallback = null,
+  baselineTestProbe = null,
+  maxAttempts = 3,
+  threshold = 80,
+  sealOnPass = false,
+  force = false
+} = {}) {
+  const ctx = synthesisContext || plan?.synthesisContext || null;
+  const trigger = shouldSynthesizeTests({
+    track: track || plan?.track,
+    baselineCoverageRatio: plan?.baselineCoverageRatio ?? 0,
+    severity: finding?.severity || ctx?.cve?.severity,
+    kev: finding?.kev || ctx?.cve?.kev
+  });
+
+  if (!force && !trigger.needed) {
+    return {
+      synthesized: false,
+      skipped: true,
+      tokensUsed: 0,
+      reason: trigger.reason,
+      synthesisContextPath: plan?.synthesisContextPath || null
+    };
+  }
+
+  if (typeof synthesizerCallback !== 'function') {
+    return {
+      synthesized: false,
+      skipped: false,
+      needsAgentPickup: true,
+      reason: 'No inline synthesizerCallback provided — test-synthesis-context.json ready for @foss-test-architect pickup.',
+      synthesisContextPath: plan?.synthesisContextPath || null,
+      compactPromptDigest: ctx?.compactPromptDigest || null
+    };
+  }
+
+  const budget = Math.max(1, Math.min(3, Number(maxAttempts) || 3));
+  const trace = [];
+  let priorFeedback = null;
+
+  for (let attempt = 1; attempt <= budget; attempt++) {
+    let proposal;
+    try {
+      proposal = await synthesizerCallback(ctx, { attempt, maxAttempts: budget, priorFeedback });
+    } catch (err) {
+      trace.push({ attempt, passed: false, stage: 'SYNTHESIZER_ERROR', detail: err.message });
+      break;
+    }
+
+    const candidateFiles = Array.isArray(proposal?.files) ? proposal.files : [];
+    if (candidateFiles.length === 0) {
+      priorFeedback = { attempt, stage: 'EMPTY_PROPOSAL', message: 'Return at least one test file in { files: [{ path, content }] }.' };
+      trace.push({ attempt, passed: false, ...priorFeedback });
+      continue;
+    }
+
+    // Sensor 0: Strict Test-Directory-Only Write Fence
+    const badPaths = candidateFiles.filter((f) => !isSafeTestFilePath(f.path)).map((f) => f.path);
+    if (badPaths.length > 0) {
+      priorFeedback = {
+        attempt,
+        stage: 'WRITE_SCOPE_VIOLATION',
+        message: `GR-001/TEST-ONLY BLOCKED: Refusing to write non-test path(s): ${badPaths.join(', ')}. Author tests ONLY under test directories.`
+      };
+      trace.push({ attempt, passed: false, ...priorFeedback });
+      continue;
+    }
+
+    // Snapshot pre-existing files so any failed sensor rolls back cleanly
+    const snapshots = [];
+    const writtenRelPaths = [];
+    for (const f of candidateFiles) {
+      const norm = normalizeRelPath(f.path);
+      const abs = path.join(repoDir, norm);
+      snapshots.push({ abs, existed: fs.existsSync(abs), prev: fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null });
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, String(f.content || ''), 'utf8');
+      writtenRelPaths.push(norm);
+    }
+
+    const rollbackFiles = () => {
+      for (const s of snapshots) {
+        if (s.existed) fs.writeFileSync(s.abs, s.prev, 'utf8');
+        else if (fs.existsSync(s.abs)) fs.unlinkSync(s.abs);
+      }
+    };
+
+    // Sensor 1: GR-010 Anti-Tautology & Mock-Isolation Audit
+    const qualityAudit = auditTestSuiteQuality({ repoDir, plan, testFiles: writtenRelPaths });
+    if (!qualityAudit.passed) {
+      rollbackFiles();
+      priorFeedback = {
+        attempt,
+        stage: 'GR-010_QUALITY_VIOLATION',
+        violations: qualityAudit.violations,
+        message: qualityAudit.summary
+      };
+      trace.push({ attempt, passed: false, ...priorFeedback });
+      continue;
+    }
+
+    // Sensor 2: Boundary / Symbol Reach Check
+    const reachCheck = checkTestBoundaryReach({ repoDir, testFiles: writtenRelPaths, plan });
+    if (!reachCheck.reached) {
+      rollbackFiles();
+      priorFeedback = {
+        attempt,
+        stage: 'BOUNDARY_REACH_MISSING',
+        expectedAnchors: reachCheck.expectedAnchors,
+        message: `Generated tests do not reference any discovered call-site class/module or route (${reachCheck.expectedAnchors.join(', ')}). Exercise real application boundaries.`
+      };
+      trace.push({ attempt, passed: false, ...priorFeedback });
+      continue;
+    }
+
+    // Sensor 3: Real Native Baseline Test Execution Oracle (on unmodified code!)
+    let baselineVerified = null;
+    if (typeof baselineTestProbe === 'function') {
+      const probeRes = await baselineTestProbe({ attempt, writtenFiles: writtenRelPaths });
+      baselineVerified = Boolean(probeRes?.passed);
+      if (!baselineVerified) {
+        const aci = compactToolOutput({
+          logDir: path.join(getStateDir(repoDir), 'logs'),
+          phase: `test-synth-attempt-${attempt}`,
+          rawStdout: String(probeRes?.output || ''),
+          rawStderr: String(probeRes?.error || ''),
+          exitCode: probeRes?.exitCode ?? 1,
+          maxLines: 50
+        });
+        rollbackFiles();
+        priorFeedback = {
+          attempt,
+          stage: 'BASELINE_TEST_EXECUTION_FAILED',
+          aciHighlights: aci.errorHighlights.slice(0, 12),
+          aciSummary: aci.summaryLines.slice(0, 25),
+          message: `Baseline test execution failed on unmodified code; fix compilation/mock/assertion errors without modifying production code.`
+        };
+        trace.push({ attempt, passed: false, stage: priorFeedback.stage, logPath: aci.logPath });
+        continue;
+      }
+    }
+
+    // Sensor 4: Refresh repo-map & evaluate comment-stripped confidence score
+    const refreshedMap = buildRepoMap(repoDir, { ecosystem: ecosystem || plan?.ecosystem });
+    const confidence = evaluateTestConfidence({ repoDir, repoMap: refreshedMap, plan, threshold });
+    if (!confidence.ready) {
+      rollbackFiles();
+      priorFeedback = {
+        attempt,
+        stage: 'CONFIDENCE_BELOW_THRESHOLD',
+        confidenceScore: confidence.confidenceScore,
+        missingDimensions: confidence.missingDimensions,
+        message: `Confidence score ${confidence.confidenceScore}% < ${threshold}% (missing: ${confidence.missingDimensions.join(', ')}).`
+      };
+      trace.push({ attempt, passed: false, ...priorFeedback });
+      continue;
+    }
+
+    let sealed = false;
+    if (sealOnPass) {
+      try {
+        sealBaselineFiles(repoDir, plan?.cveId || finding?.cveId || null, writtenRelPaths);
+        sealed = true;
+      } catch {
+        sealed = false;
+      }
+    }
+
+    trace.push({ attempt, passed: true, writtenFiles: writtenRelPaths, confidenceScore: confidence.confidenceScore, baselineVerified });
+    return {
+      synthesized: true,
+      skipped: false,
+      attempts: attempt,
+      writtenFiles: writtenRelPaths,
+      rationale: proposal?.rationale || null,
+      qualityAudit,
+      reachCheck,
+      baselineVerified,
+      confidence,
+      sealed,
+      synthesisContextPath: plan?.synthesisContextPath || null,
+      trace
+    };
+  }
+
+  return {
+    synthesized: false,
+    skipped: false,
+    attempts: trace.length,
+    writtenFiles: [],
+    lastFeedback: priorFeedback,
+    synthesisContextPath: plan?.synthesisContextPath || null,
+    trace
+  };
 }

@@ -1,12 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getCoverageMap, queryDependencySlice } from './repo-map.mjs';
-import { TRACKS, getStateDir } from './state-machine.mjs';
+import { TRACKS, getStateDir, normalizeRelPath } from './state-machine.mjs';
 import {
   computeArchitecturalImpact,
   renderArchitecturalImpactMarkdown
 } from './architectural-narrative.mjs';
 import { normalizeMarkdown } from './markdown-lint.mjs';
+import { atomicWriteFileSync } from './perf-cache.mjs';
+import {
+  resolveGoldenApprovedReplacement,
+  verifyReplacementLibraryAgainstNexus
+} from './nexus-registry.mjs';
+import { evaluateEolHorizon } from './sca-normalizer.mjs';
+import { verifyExactCodeQuoteInRepo } from './semantic-reachability.mjs';
 
 function evidenceDir(repoDir, cveId) {
   const dir = path.join(getStateDir(repoDir), 'evidence', cveId);
@@ -191,16 +198,27 @@ export function generateNoFixProposal({
     track: TRACKS.NO_FIX_REMEDIATION_PLAN
   });
 
-  // Closed-Loop Graph Opportunity #1: inject Confluence-certified bank replacement (`REPLACES` edge) directly into Option 1!
-  const bankAlt = graphContext?.bankApprovedAlt || null;
+  // Golden-Source Hierarchy: Internal Nexus is the authoritative Golden Source for ApprovedReplacementLibrary;
+  // Confluence/Ontology REPLACES entries are non-authoritative SOP/guidance hints verified live against Nexus!
+  const goldenReplacement = graphContext?.goldenReplacement || null;
+  const staleConfluenceWarning = goldenReplacement?.staleConfluenceWarning || null;
+  const bankAlt = goldenReplacement ? goldenReplacement.selected : graphContext?.bankApprovedAlt || null;
+  const isNexusVerified = Boolean(bankAlt?.verifiedInNexus);
+  const goldenVerSuffix =
+    bankAlt?.goldenVersion && bankAlt.goldenVersion !== 'runtime-stdlib' ? `@${bankAlt.goldenVersion}` : '';
+  const confluenceSopNote = bankAlt?.provenance?.pageId
+    ? `SOP guidance — Confluence page:${bankAlt.provenance.pageId} v${bankAlt.provenance.pageVersion || 1}`
+    : null;
   const bankAltCitation = bankAlt
-    ? `${bankAlt.approvedPkg}${bankAlt.provenance?.pageId ? ` (Confluence page:${bankAlt.provenance.pageId} v${bankAlt.provenance.pageVersion || 1})` : ' (Certified Bank Ontology)'}`
+    ? isNexusVerified
+      ? `${bankAlt.approvedPkg}${goldenVerSuffix} (${bankAlt.nexusVerificationStatus === 'STDLIB_BUILTIN' ? 'Language Runtime Stdlib' : 'Internal Nexus Golden Source'}${confluenceSopNote ? `; SOP hint: ${confluenceSopNote}` : ''})`
+      : `${bankAlt.approvedPkg} (${confluenceSopNote || 'SOP Guidance Hint'} — pending live Internal Nexus verification)`
     : null;
   const alts = bankAlt
     ? [bankAltCitation, ...(finding.recommendedAlternatives || [])]
     : finding.recommendedAlternatives?.length
       ? finding.recommendedAlternatives
-      : ['Standard library equivalent or bank-approved actively maintained library'];
+      : ['Standard library equivalent or Nexus-verified actively maintained library'];
 
   const d3fendHint = graphContext?.ontologySafety?.d3fendCountermeasure || null;
 
@@ -209,12 +227,16 @@ export function generateNoFixProposal({
       rank: 1,
       id: 'MICRO_SEAM_REPLACEMENT',
       title: bankAlt
-        ? `Bank-Certified Replacement Behind Local Micro-Seam Wrapper: ${bankAlt.approvedPkg} (Recommended)`
+        ? isNexusVerified
+          ? `Nexus-Verified Approved Replacement Behind Local Micro-Seam Wrapper: ${bankAlt.approvedPkg}${goldenVerSuffix} (Recommended)`
+          : `SOP Replacement Hint (Verify Live in Internal Nexus): ${bankAlt.approvedPkg} (Recommended)`
         : 'Minimal-Impact Replacement Behind Local Micro-Seam Wrapper (Recommended)',
       effort: 'Low-Medium (1–3 days)',
       regressionRisk: 'Low (with characterization baseline)',
       description: bankAlt
-        ? `Lock existing caller behavior in ${targetFiles.join(', ') || 'affected module'} with boundary characterization tests, then replace ${finding.packageKey}:${finding.installedVersion} with bank-certified standard \`${bankAlt.approvedPkg}\` inside a tiny package-local helper without refactoring surrounding MVC classes. Standard note: ${bankAlt.notes}. Provenance: ${bankAltCitation}.`
+        ? isNexusVerified
+          ? `Lock existing caller behavior in ${targetFiles.join(', ') || 'affected module'} with boundary characterization tests, then replace ${finding.packageKey}:${finding.installedVersion} with **Internal Nexus-verified** replacement \`${bankAlt.approvedPkg}${goldenVerSuffix}\` inside a tiny package-local helper without refactoring surrounding MVC classes. ${bankAlt.nexusNote || bankAlt.notes}${confluenceSopNote ? ` (SOP guidance: ${confluenceSopNote}).` : '.'}`
+          : `Lock existing caller behavior in ${targetFiles.join(', ') || 'affected module'} with boundary characterization tests, verify \`${bankAlt.approvedPkg}\` is available and non-quarantined in Internal Nexus (Golden Source), then swap behind a tiny package-local helper without refactoring surrounding MVC classes. SOP guidance note: ${bankAlt.notes}. Provenance: ${bankAltCitation}.`
         : `Lock existing caller behavior in ${targetFiles.join(', ') || 'affected module'} with boundary characterization tests, then replace ${finding.packageKey}:${finding.installedVersion} with ${alts[0]} inside a tiny package-local helper without refactoring surrounding MVC classes.`,
       hkmaCompliance: 'Fully eliminates EOL/unpatched component from SBOM (SPM TM-G-1 & C-RAF compliant).'
     },
@@ -275,6 +297,9 @@ export function generateNoFixProposal({
     coverageGap,
     architecturalImpact,
     failureDiagnostics,
+    authoritativeReplacementSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+    goldenReplacement,
+    staleConfluenceWarning,
     bankApprovedReplacement: bankAlt,
     d3fendCountermeasure: d3fendHint,
     recommendedOptionId: options[0].id,
@@ -291,7 +316,18 @@ export function generateNoFixProposal({
     `- **Affected Files (${targetFiles.length}):** ${targetFiles.map((f) => `\`${f}\``).join(', ') || 'None'}`,
     `- **Structural Blast Risk Tier:** **${architecturalImpact.riskTier}** (Score: ${architecturalImpact.structuralBlastScore})`,
     `- **Existing Test Coverage on Call Sites:** **${Math.round(coverageGap.coverageRatio * 100)}%**`,
-    ...(bankAlt ? [`- **Bank-Certified Replacement (SQLite Ontology \`REPLACES\`):** \`${bankAlt.approvedPkg}\` — ${bankAlt.notes} (${bankAltCitation})`] : []),
+    ...(bankAlt
+      ? [
+          isNexusVerified
+            ? `- **Nexus-Verified Replacement (Golden Source):** \`${bankAlt.approvedPkg}${goldenVerSuffix}\` — ${bankAlt.nexusNote || bankAlt.notes} (${bankAltCitation})`
+            : `- **Confluence SOP Replacement Hint (Non-Authoritative — Verify in Nexus):** \`${bankAlt.approvedPkg}\` — ${bankAlt.notes} (${bankAltCitation})`
+        ]
+      : []),
+    ...(staleConfluenceWarning
+      ? [
+          `- **STALE CONFLUENCE GUIDANCE REJECTED BY NEXUS:** Confluence${staleConfluenceWarning.confluencePageId ? ` (page:${staleConfluenceWarning.confluencePageId} v${staleConfluenceWarning.confluencePageVersion || 1})` : ''} suggested \`${staleConfluenceWarning.staleConfluencePkg}\`, but **Internal Nexus Golden Source** rejected it (\`${staleConfluenceWarning.nexusStatus}\`: ${staleConfluenceWarning.reason}). Please update the stale Confluence SOP page.`
+        ]
+      : []),
     ...(d3fendHint ? [`- **MITRE D3FEND Countermeasure:** ${d3fendHint}`] : []),
     ...(failureDiagnostics ? [`- **Escalation Trigger:** ${failureDiagnostics}`] : []),
     '',
@@ -323,12 +359,401 @@ export function generateNoFixProposal({
 
   fs.writeFileSync(markdownPath, normalizeMarkdown(md), 'utf8');
 
+  // Always emit the bounded computational Track E Blueprint Packet (0 tokens) ready for Turn-1 architect/agent synthesis
+  const blueprintPacket = buildTrackEBlueprintPacket({
+    repoDir,
+    repoMap,
+    ecosystem: repoMap?.ecosystem || null,
+    finding,
+    reachability,
+    bankApprovedAlt: bankAlt,
+    goldenReplacement,
+    ontologySafety: graphContext?.ontologySafety || null
+  });
+
   return {
     recommendedOption: options[0],
     options,
     architecturalImpact,
     jsonPath,
     markdownPath,
+    blueprintPacketPath: blueprintPacket.packetPath,
+    blueprintPacket,
     plan: planObj
+  };
+}
+
+const RUNTIME_FEATURE_PATTERNS = [
+  { id: 'timeouts', re: /(?:set)?(?:connect|read|socket|so|connection)?timeout\b/i },
+  { id: 'tls-ssl', re: /\b(?:SSLContext|TrustManager|KeyStore|verify\s*=\s*False|rejectUnauthorized|HostnameVerifier|https)\b/i },
+  { id: 'redirects', re: /(?:set)?followRedirects|allow_redirects|maxRedirects|\b30[1278]\b/i },
+  { id: 'auth-headers', re: /\b(?:Authorization|BasicAuth|Bearer|Credentials|setRequestHeader|headers)\b/i },
+  { id: 'proxy-egress', re: /\b(?:Proxy|http_proxy|https_proxy|setProxy)\b/i },
+  { id: 'connection-pooling', re: /(?:Pooling|ConnectionManager|KeepAlive|Session\(|Agent\()/i },
+  { id: 'retries', re: /\b(?:retry|retries|backoff|RetryHandler)\b/i },
+  { id: 'encoding-charset', re: /\b(?:UTF_8|utf-8|charset|ISO_8859|encoding)\b/i }
+];
+
+/**
+ * Computational Context Packet for #5 Repo-Specific Track E Replacement Blueprints (`0` tokens):
+ * Packages exact call-site code slices, detected runtime protocol features (timeouts, TLS, redirects,
+ * auth, proxy, pooling), and the SQLite Ontology Confluence-certified `ApprovedReplacementLibrary`
+ * so an inferential architect produces concrete before/after snippets, gotchas, and effort sizing.
+ */
+export function buildTrackEBlueprintPacket({
+  repoDir,
+  repoMap,
+  ecosystem = null,
+  finding,
+  reachability = null,
+  bankApprovedAlt = null,
+  goldenReplacement = null,
+  ontologySafety = null,
+  maxTokens = 2000
+} = {}) {
+  const slice = queryDependencySlice(repoMap, {
+    repoDir,
+    importPrefixes: finding?.importPrefixes || [],
+    symbolPatterns: finding?.vulnerableSymbols || [],
+    maxTokens
+  });
+
+  const targetFiles = Array.from(
+    new Set([
+      ...(slice.callSites || []).map((s) => s.file),
+      ...(reachability?.evidence || []).map((e) => e.file)
+    ])
+  ).slice(0, 4);
+
+  const callSiteCodeSlices = [];
+  const detectedRuntimeFeatures = new Set();
+  for (const rel of targetFiles) {
+    const abs = path.join(repoDir, rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    const raw = fs.readFileSync(abs, 'utf8');
+    for (const feat of RUNTIME_FEATURE_PATTERNS) {
+      if (feat.re.test(raw)) detectedRuntimeFeatures.add(feat.id);
+    }
+    callSiteCodeSlices.push({
+      file: normalizeRelPath(rel),
+      totalLines: raw.split(/\r?\n/).length,
+      snippet: raw.slice(0, 1200)
+    });
+  }
+
+  const effectiveAlt = goldenReplacement ? goldenReplacement.selected : bankApprovedAlt;
+  const preferredReplacement =
+    effectiveAlt?.approvedPkg ||
+    finding?.recommendedAlternatives?.[0] ||
+    'Standard library or Nexus-verified actively maintained equivalent';
+  const nexusVerifiedPreferred = Boolean(effectiveAlt?.verifiedInNexus);
+  const staleWarn = goldenReplacement?.staleConfluenceWarning || null;
+
+  const compactPromptDigest = [
+    `[TRACK E REPLACEMENT BLUEPRINT PACKET | ${finding?.cveId} | ${finding?.packageKey}@${finding?.installedVersion}]`,
+    `Ecosystem: ${ecosystem || repoMap?.ecosystem || 'unknown'} | Affected Call-Site Files: ${callSiteCodeSlices.map((c) => c.file).join(', ') || 'none'}`,
+    `Authoritative Replacement Source: INTERNAL NEXUS GOLDEN SOURCE (Confluence is non-authoritative SOP guidance only).`,
+    `Preferred Replacement: ${preferredReplacement}${effectiveAlt?.goldenVersion && effectiveAlt.goldenVersion !== 'runtime-stdlib' ? `@${effectiveAlt.goldenVersion}` : ''} [${nexusVerifiedPreferred ? effectiveAlt.nexusVerificationStatus : 'PENDING_NEXUS_VERIFICATION'}]`,
+    ...(staleWarn ? [`STALE CONFLUENCE REJECTED BY NEXUS: Do NOT use "${staleWarn.staleConfluencePkg}" (${staleWarn.nexusStatus}).`] : []),
+    `Detected Runtime Protocol Features: ${Array.from(detectedRuntimeFeatures).join(', ') || 'basic calls'}`,
+    ...(ontologySafety?.d3fendCountermeasure ? [`MITRE D3FEND Hardening: ${ontologySafety.d3fendCountermeasure}`] : []),
+    `Task: Produce a repo-specific before/after micro-seam migration sketch (citing verbatim beforeExactQuote from files above), behavioral gotchas (redirect/timeout/TLS/charset defaults), and realistic T-shirt + hours effort estimate. Do NOT mutate production code (GR-008).`
+  ].join('\n');
+
+  const packet = {
+    schemaVersion: '1.1',
+    generatedAt: new Date().toISOString(),
+    cveId: finding?.cveId || null,
+    ecosystem: ecosystem || repoMap?.ecosystem || null,
+    packageKey: finding?.packageKey || null,
+    installedVersion: finding?.installedVersion || null,
+    authoritativeSource: 'INTERNAL_NEXUS_GOLDEN_SOURCE',
+    bankApprovedAlt: effectiveAlt || null,
+    goldenReplacement: goldenReplacement || null,
+    staleConfluenceWarning: staleWarn,
+    recommendedAlternatives: finding?.recommendedAlternatives || [],
+    preferredReplacement,
+    ontologySafety: ontologySafety || null,
+    detectedRuntimeFeatures: Array.from(detectedRuntimeFeatures),
+    callSiteCodeSlices,
+    compactPromptDigest
+  };
+
+  try {
+    const outPath = path.join(evidenceDir(repoDir, finding.cveId), 'TRACK_E_BLUEPRINT_PACKET.json');
+    atomicWriteFileSync(outPath, JSON.stringify(packet, null, 2) + '\n');
+    packet.packetPath = outPath;
+  } catch {
+    packet.packetPath = null;
+  }
+
+  return packet;
+}
+
+/**
+ * Deterministic Computational Sensor verifying a repo-specific Track E Replacement Blueprint:
+ *   1. Enforces **Internal Nexus as Golden Source of Truth**: hard-blocks any proposed replacement
+ *      that Nexus marked `STALE_OR_QUARANTINED_IN_NEXUS` or `MISSING_IN_NEXUS_UNVERIFIED` (even if a stale
+ *      Confluence page recommended it!), and checks alignment only against Nexus-verified golden replacements.
+ *   2. Enforces `GR-009` EOL safety on any pinned replacementVersion.
+ *   3. Verifies EVERY `beforeAfterSnippets[].beforeExactQuote` exists verbatim in the cited repo file!
+ *   4. Requires concrete `behavioralGotchas[]` and realistic `effortEstimate` (`tshirtSize` + `estimatedHours`).
+ */
+export function verifyTrackEBlueprint({
+  repoDir,
+  blueprint,
+  packet = null,
+  replacementNexusCheck = null,
+  minEolMonths = 3,
+  referenceDate = null
+} = {}) {
+  const violations = [];
+  if (!blueprint || typeof blueprint !== 'object') {
+    return { verified: false, violations: ['Blueprint must be a JSON object.'] };
+  }
+
+  const replacement = String(blueprint.recommendedReplacement || '').trim();
+  if (!replacement) {
+    violations.push('recommendedReplacement is required.');
+  }
+
+  // 1. Hard Nexus Golden-Source check on the proposed replacement!
+  if (replacementNexusCheck) {
+    if (
+      replacementNexusCheck.nexusVerificationStatus === 'STALE_OR_QUARANTINED_IN_NEXUS' ||
+      replacementNexusCheck.nexusVerificationStatus === 'MISSING_IN_NEXUS_UNVERIFIED'
+    ) {
+      violations.push(
+        `Internal Nexus Golden-Source rejection: proposed replacement "${replacement}" failed Nexus verification (${replacementNexusCheck.nexusVerificationStatus}: ${replacementNexusCheck.note}).`
+      );
+    }
+  } else if (packet?.staleConfluenceWarning?.staleConfluencePkg) {
+    const stalePkg = String(packet.staleConfluenceWarning.staleConfluencePkg).toLowerCase();
+    const staleShort = stalePkg.split('/').pop().split(':').pop();
+    if (replacement.toLowerCase().includes(stalePkg) || (staleShort && replacement.toLowerCase() === staleShort)) {
+      violations.push(
+        `Internal Nexus Golden-Source rejection: "${replacement}" matches stale Confluence hint rejected by Nexus (${packet.staleConfluenceWarning.nexusStatus}).`
+      );
+    }
+  }
+
+  // 2. Require deviationJustification ONLY when a Nexus-verified (or stdlib) preferred replacement exists!
+  // Never force a blueprint to match an unverified/stale Confluence SOP hint.
+  const preferredAlt = packet?.bankApprovedAlt || null;
+  if (preferredAlt?.approvedPkg && preferredAlt.verifiedInNexus === true) {
+    const goldenPkg = String(preferredAlt.approvedPkg).toLowerCase();
+    if (!replacement.toLowerCase().includes(goldenPkg) && !blueprint.deviationJustification) {
+      violations.push(
+        `Nexus-verified replacement mismatch: Internal Nexus Golden Source verified "${preferredAlt.approvedPkg}", but blueprint proposed "${replacement}" without explicit deviationJustification.`
+      );
+    }
+  }
+
+  if (blueprint.replacementVersion) {
+    const eol = evaluateEolHorizon(replacement, blueprint.replacementVersion, { referenceDate, minEolMonths });
+    if (!eol.safe) {
+      violations.push(
+        `GR-009: Proposed replacement ${replacement}@${blueprint.replacementVersion} is imminent-EOL (${eol.eolDate}).`
+      );
+    }
+  }
+
+  const snippets = Array.isArray(blueprint.beforeAfterSnippets) ? blueprint.beforeAfterSnippets : [];
+  if (snippets.length === 0) {
+    violations.push('Blueprint must include >= 1 concrete beforeAfterSnippets entry grounded in repository code.');
+  }
+  const verifiedSnippets = [];
+  for (const s of snippets) {
+    const check = verifyExactCodeQuoteInRepo(repoDir, s?.file, s?.beforeExactQuote);
+    if (!check.valid) {
+      violations.push(`beforeAfterSnippets check failed: ${check.reason}`);
+    } else if (!String(s?.afterCode || '').trim()) {
+      violations.push(`beforeAfterSnippets for ${check.file} is missing afterCode.`);
+    } else {
+      verifiedSnippets.push({
+        file: check.file,
+        beforeExactQuote: s.beforeExactQuote,
+        afterCode: s.afterCode,
+        explanation: s.explanation || ''
+      });
+    }
+  }
+
+  const gotchas = Array.isArray(blueprint.behavioralGotchas)
+    ? blueprint.behavioralGotchas.filter((g) => String(g || '').trim().length >= 10)
+    : [];
+  if (gotchas.length === 0) {
+    violations.push('Blueprint must list >= 1 concrete behavioralGotcha (e.g., redirect, timeout, TLS, or exception delta).');
+  }
+
+  const effort = blueprint.effortEstimate || {};
+  const validSizes = new Set(['XS', 'S', 'M', 'L', 'XL']);
+  if (!validSizes.has(String(effort.tshirtSize || '').toUpperCase()) || !(Number(effort.estimatedHours) > 0)) {
+    violations.push('effortEstimate must include valid tshirtSize (XS|S|M|L|XL) and positive estimatedHours.');
+  }
+
+  return {
+    verified: violations.length === 0,
+    recommendedReplacement: replacement,
+    replacementVersion: blueprint.replacementVersion || null,
+    verifiedSnippets,
+    behavioralGotchas: gotchas,
+    effortEstimate: {
+      tshirtSize: String(effort.tshirtSize || '').toUpperCase() || null,
+      estimatedHours: Number(effort.estimatedHours) || null,
+      rationale: effort.rationale || ''
+    },
+    migrationChecklist: Array.isArray(blueprint.migrationChecklist) ? blueprint.migrationChecklist : [],
+    violations
+  };
+}
+
+/**
+ * Executes #5 Repo-Specific Track E Replacement Blueprint Synthesis:
+ *   - Builds `TRACK_E_BLUEPRINT_PACKET.json` deterministically (`0` tokens).
+ *   - When `reasonerCallback` is provided, synthesizes a bespoke migration blueprint, verifies every
+ *     verbatim before-snippet + bank-certified replacement alignment + gotchas + effort estimate,
+ *     and writes `TRACK_E_MIGRATION_BLUEPRINT.json` & `TRACK_E_MIGRATION_BLUEPRINT.md` (still paused under GR-008!).
+ */
+export async function synthesizeTrackEReplacementBlueprint({
+  repoDir,
+  repoMap,
+  ecosystem = null,
+  finding,
+  reachability = null,
+  bankApprovedAlt = null,
+  goldenReplacement = null,
+  ontologySafety = null,
+  reasonerCallback = null,
+  nexusUrl = null,
+  nexusUrls = null,
+  nexusVersionMap = {},
+  nexusFetchImpl = undefined,
+  strictNexusCatalog = false,
+  offline = false,
+  minEolMonths = 3,
+  referenceDate = null
+} = {}) {
+  const resolvedGolden =
+    goldenReplacement ||
+    (await resolveGoldenApprovedReplacement({
+      confluenceHint: bankApprovedAlt,
+      candidateAlternatives: finding?.recommendedAlternatives || [],
+      ecosystem: ecosystem || repoMap?.ecosystem || null,
+      nexusUrl,
+      nexusUrls,
+      nexusVersionMap,
+      nexusFetchImpl,
+      strictNexusCatalog,
+      minEolMonths,
+      referenceDate,
+      offline
+    }));
+
+  const packet = buildTrackEBlueprintPacket({
+    repoDir,
+    repoMap,
+    ecosystem,
+    finding,
+    reachability,
+    bankApprovedAlt: resolvedGolden.selected,
+    goldenReplacement: resolvedGolden,
+    ontologySafety
+  });
+
+  if (typeof reasonerCallback !== 'function') {
+    return {
+      synthesized: false,
+      needsAgentPickup: true,
+      verified: false,
+      packetPath: packet.packetPath,
+      compactPromptDigest: packet.compactPromptDigest,
+      goldenReplacement: resolvedGolden,
+      packet
+    };
+  }
+
+  const rawBlueprint = await reasonerCallback(packet);
+  const replacementNexusCheck = rawBlueprint?.recommendedReplacement
+    ? await verifyReplacementLibraryAgainstNexus({
+        replacement: rawBlueprint.replacementVersion
+          ? `${rawBlueprint.recommendedReplacement}@${rawBlueprint.replacementVersion}`
+          : rawBlueprint.recommendedReplacement,
+        ecosystem: ecosystem || repoMap?.ecosystem || null,
+        nexusUrl,
+        nexusUrls,
+        nexusVersionMap,
+        nexusFetchImpl,
+        strictNexusCatalog,
+        minEolMonths,
+        referenceDate,
+        offline
+      })
+    : null;
+
+  const verifiedRes = verifyTrackEBlueprint({
+    repoDir,
+    blueprint: rawBlueprint,
+    packet,
+    replacementNexusCheck,
+    minEolMonths,
+    referenceDate
+  });
+
+  const outDir = evidenceDir(repoDir, finding.cveId);
+  const jsonPath = path.join(outDir, 'TRACK_E_MIGRATION_BLUEPRINT.json');
+  const mdPath = path.join(outDir, 'TRACK_E_MIGRATION_BLUEPRINT.md');
+
+  const savedObj = {
+    schemaVersion: '1.0',
+    generatedAt: new Date().toISOString(),
+    cveId: finding.cveId,
+    packageKey: finding.packageKey,
+    status: 'PROPOSAL_READY_PAUSED_GR008',
+    ...verifiedRes,
+    packetPath: packet.packetPath
+  };
+  atomicWriteFileSync(jsonPath, JSON.stringify(savedObj, null, 2) + '\n');
+
+  const md = [
+    `# Track E Repo-Specific Replacement Blueprint — ${finding.cveId}`,
+    '',
+    `- **Retiring Package:** \`${finding.packageKey}@${finding.installedVersion}\``,
+    `- **Recommended Replacement:** \`${verifiedRes.recommendedReplacement}\`${verifiedRes.replacementVersion ? ` (\`${verifiedRes.replacementVersion}\`)` : ''}`,
+    `- **Effort Estimate:** **${verifiedRes.effortEstimate.tshirtSize || '?'}** (~${verifiedRes.effortEstimate.estimatedHours || '?'} hours)${verifiedRes.effortEstimate.rationale ? ` — ${verifiedRes.effortEstimate.rationale}` : ''}`,
+    `- **Provenance Verified:** \`${verifiedRes.verified}\` | **Execution Status:** \`PAUSED (GR-008 Human Sign-Off Required)\``,
+    '',
+    '## Side-by-Side Before / After Micro-Seam Sketch',
+    ...verifiedRes.verifiedSnippets.flatMap((s, idx) => [
+      `### ${idx + 1}. \`${s.file}\``,
+      ...(s.explanation ? [s.explanation, ''] : []),
+      '**Before (Verbatim from Repository):**',
+      '```',
+      s.beforeExactQuote,
+      '```',
+      '**After (Proposed Micro-Seam Replacement):**',
+      '```',
+      s.afterCode,
+      '```',
+      ''
+    ]),
+    '## Behavioral Gotchas & Runtime Semantics to Watch',
+    ...verifiedRes.behavioralGotchas.map((g) => `- ${g}`),
+    '',
+    ...(verifiedRes.migrationChecklist.length > 0
+      ? ['## Concrete Migration Checklist', ...verifiedRes.migrationChecklist.map((c) => `- [ ] ${c}`), '']
+      : []),
+    ...(verifiedRes.violations.length > 0
+      ? ['## Blueprint Verification Rejections', ...verifiedRes.violations.map((v) => `- ${v}`), '']
+      : [])
+  ].join('\n');
+  atomicWriteFileSync(mdPath, normalizeMarkdown(md));
+
+  return {
+    synthesized: true,
+    ...savedObj,
+    jsonPath,
+    mdPath,
+    packet
   };
 }

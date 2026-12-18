@@ -16,6 +16,7 @@ import {
 import { buildReachabilityTriagePacket } from './lib/semantic-reachability.mjs';
 import { createOpenVexDocument, writeOpenVexFile } from './lib/openvex.mjs';
 import { diffGoldenMaster, triageGoldenMasterDiff } from './lib/golden-master.mjs';
+import { evaluateCiBehavioralGate } from './lib/ci-gate.mjs';
 import { writeEvidenceBundle, writeHumanReviewReport } from './lib/evidence-bundler.mjs';
 import { computeArchitecturalImpact } from './lib/architectural-narrative.mjs';
 import { measureBlastRadius } from './lib/blast-radius.mjs';
@@ -66,9 +67,9 @@ import {
 import {
   auditTestSuiteQuality,
   evaluateTestConfidence,
-  generateTestPlan,
-  scaffoldTestCases
+  generateTestPlan
 } from './lib/test-generator.mjs';
+import { STRUCTURED_TEST_COMMENT_CONTRACT } from './lib/test-principles.mjs';
 import {
   PHASES,
   TRACKS,
@@ -119,11 +120,12 @@ Usage:
   node harness/cli.mjs batch-intake --csv <report.csv> [--repo-map <map.json>] [--work-root <dir>]
   node harness/cli.mjs single-run --target <repoDir> [--csv <scan.csv>] [--nexus-url <url>] [--nexus-map <map.json>] [--auto-codemod] [--no-verify-build]
   node harness/cli.mjs codemod --target <repoDir> --pkg <pkgKey> --from <ver> --to <ver> [--cve <CVE-ID>] [--dry-run]
-  node harness/cli.mjs test-audit --target <repoDir> [--cve <CVE-ID>]
+  node harness/cli.mjs test-audit --target <repoDir> [--cve <CVE-ID>] [--require-structured-comments]
   node harness/cli.mjs test-context --target <repoDir> --cve <CVE-ID>
   node harness/cli.mjs reachability-packet --target <repoDir> --cve <CVE-ID>
   node harness/cli.mjs track-e-blueprint --target <repoDir> --cve <CVE-ID>
   node harness/cli.mjs golden-diff-triage --target <repoDir> [--baseline <file>] [--candidate <file>] [--cve <CVE-ID>]
+  node harness/cli.mjs ci-gate --target <repoDir> [--min-confidence 80] [--run-build] [--run-mutation] [--require-golden-master] [--require-structured-comments] [--coverage <file>] [--db-path <sqlite>]
   node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--db-path <sqlite-file>] [--data-dir <dir>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--prefer-minor-over-vex] [--runtime-trace <file>] [--work-root <dir>] [--out-dir <dir>] [--concurrency auto] [--min-eol-months 3] [--no-aggregate] [--dry-run]
   node harness/cli.mjs daily-run --catalog <org-repos.csv> [--db-path <sqlite-file>] [--data-dir <dir>] [--concurrency auto] [--iq-concurrency 12] [--iq-rest-max-age-hours 72] [--iq-rest-require-commit-match] [--force-live-iq-discovery] [--post-scan-concurrency auto] [--notify-webhook <url>] [--wake-dir <dir>] [--opencode-url <url>] [--post-scan-iq] [--resume]
   node harness/cli.mjs dlq <list|inspect|stats|redrive|resolve|dismiss> [--db-path <sqlite-file>] [--id <dlqId|appId>] [--pattern <PATTERN>] [--catalog <org-repos.csv>]
@@ -138,7 +140,7 @@ Usage:
   node harness/cli.mjs repo-map --target <repoDir> [--cve <CVE-ID>] [--max-tokens 1500]
   node harness/cli.mjs triage --target <repoDir> [--sca <sca-report.json>] [--csv <report.csv>] [--repo-url <url>] [--min-eol-months 3]
   node harness/cli.mjs impact --target <repoDir> --cve <CVE-ID> [--skip-maven]
-  node harness/cli.mjs gen-tests --target <repoDir> --cve <CVE-ID> [--write-scaffold] [--confidence]
+  node harness/cli.mjs gen-tests --target <repoDir> --cve <CVE-ID> [--require-structured-comments] [--confidence]
   node harness/cli.mjs characterize --target <repoDir> [--test-class <name>]
   node harness/cli.mjs remediate --target <repoDir> --action <UPDATE_VERSION|REMOVE_DEPENDENCY> --pkg <pkgKey> [--version <ver>]
   node harness/cli.mjs verify --target <repoDir> [--no-exploits]
@@ -738,17 +740,40 @@ Usage:
     finding.targetVersion = persisted.targetVersion || route.targetVersion;
 
     const plan = generateTestPlan({ repoDir: target, repoMap, ecosystem: det.ecosystem, track, finding });
-    const scaffold = scaffoldTestCases({
+    if (opts['write-scaffold']) {
+      printJson({
+        blockedStaticTemplate: true,
+        cveId,
+        reason:
+          'Architecture Principle #10 / P3 / GR-010v2 strictly forbids static test templates (--write-scaffold). Synthesize context-backed tests using an LLM grounded in synthesisContextPath / testBriefPath with mandatory structured developer rationale comments (CVE, Call-Site, Return-Contract, Failure-Mode, Principles, Rationale).',
+        planMdPath: plan.planMdPath,
+        planJsonPath: plan.planJsonPath,
+        synthesisContextPath: plan.synthesisContextPath || null,
+        testBriefPath: plan.testBriefPath || null,
+        structuredCommentContract: STRUCTURED_TEST_COMMENT_CONTRACT
+      });
+      process.exitCode = 2;
+      return;
+    }
+    const confidence = evaluateTestConfidence({
       repoDir: target,
       repoMap,
-      ecosystem: det.ecosystem,
       plan,
-      writeToTestDir: Boolean(opts['write-scaffold']),
-      sealedBaselineFiles: state?.sealedBaselineFiles || []
+      forbidStaticTemplates: true,
+      requireStructuredComments: Boolean(opts['require-structured-comments'])
     });
-    const refreshedMap = opts['write-scaffold'] ? buildRepoMap(target, { ecosystem: det.ecosystem }) : repoMap;
-    const confidence = evaluateTestConfidence({ repoDir: target, repoMap: refreshedMap, plan });
-    printJson({ planMdPath: plan.planMdPath, planJsonPath: plan.planJsonPath, mode: plan.mode, scaffold, confidence });
+    const qualityAudit = confidence.qualityAudit;
+    printJson({
+      planMdPath: plan.planMdPath,
+      planJsonPath: plan.planJsonPath,
+      synthesisContextPath: plan.synthesisContextPath || null,
+      testBriefPath: plan.testBriefPath || null,
+      mode: plan.mode,
+      staticTemplateBlocked: true,
+      structuredCommentContract: STRUCTURED_TEST_COMMENT_CONTRACT,
+      confidence,
+      qualityAudit
+    });
     return;
   }
 
@@ -1580,7 +1605,26 @@ Usage:
       const planPath = path.join(getStateDir(target), 'evidence', cveId, 'test-plan.json');
       if (fs.existsSync(planPath)) plan = JSON.parse(fs.readFileSync(planPath, 'utf8'));
     }
-    printJson(auditTestSuiteQuality({ repoDir: target, repoMap, plan }));
+    if (plan) {
+      const scoped = evaluateTestConfidence({
+        repoDir: target,
+        repoMap,
+        plan,
+        forbidStaticTemplates: true,
+        requireStructuredComments: Boolean(opts['require-structured-comments'])
+      });
+      printJson(scoped.qualityAudit);
+      return;
+    }
+    printJson(
+      auditTestSuiteQuality({
+        repoDir: target,
+        repoMap,
+        plan,
+        forbidStaticTemplates: true,
+        requireStructuredComments: Boolean(opts['require-structured-comments'])
+      })
+    );
     return;
   }
 
@@ -1610,6 +1654,40 @@ Usage:
     }
     const plan = generateTestPlan({ repoDir: target, repoMap, ecosystem: det.ecosystem, track: persisted.track || route.track, finding });
     printJson({ cveId, synthesisContextPath: plan.synthesisContextPath, synthesisContext: plan.synthesisContext });
+    return;
+  }
+
+  if (cmd === 'ci-gate') {
+    const target = path.resolve(opts.target || positional[0] || '.');
+    let ledger = null;
+    if (opts['db-path'] || opts['data-dir']) {
+      ledger = openCyberLedger(opts['data-dir'] ? path.resolve(opts['data-dir']) : null, {
+        dbPath: opts['db-path'] ? path.resolve(opts['db-path']) : null
+      });
+    }
+    try {
+      const gate = await evaluateCiBehavioralGate({
+        repoDir: target,
+        cveIds: opts.cve ? String(opts.cve).split(',').map((s) => s.trim()).filter(Boolean) : null,
+        minConfidence: Number(opts['min-confidence'] || 80),
+        runBuildCheck: Boolean(opts['run-build']),
+        runExploitProof: opts['no-exploit-proof'] ? false : true,
+        runMutationCheck: Boolean(opts['run-mutation']),
+        requireGoldenMasterForMajor: Boolean(opts['require-golden-master']),
+        requireStructuredComments: Boolean(opts['require-structured-comments']),
+        forbidStaticTemplates: true,
+        requireExploitProofForHighRisk: opts['allow-missing-exploit-proof'] ? false : true,
+        requireMutationKillForHighRisk: opts['allow-missing-mutation'] ? false : true,
+        coveragePath: opts.coverage || null,
+        ledger
+      });
+      printJson(gate);
+      if (!gate.passed) {
+        process.exitCode = gate.exitCode || 2;
+      }
+    } finally {
+      ledger?.close?.();
+    }
     return;
   }
 

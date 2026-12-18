@@ -184,19 +184,26 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
 
 ---
 
-### Phase 1.5 — Deep Impact Analysis & Confidence Test Generation (Tracks D & E)
+### Phase 1.5 — Deep Impact Analysis & Context-Backed LLM Test Synthesis (Tracks D & E — NEVER Static Templates)
 
-- **In OpenCode / Copilot:** `foss_impact` + `/foss-gen-tests . <CVE-ID>`
+- **In OpenCode / Copilot:** `foss_impact` + `/foss-gen-tests . <CVE-ID>` (invokes `@foss-test-architect` using `foss_test_gen` `action: "synthesis-context"`, then `action: "verify-and-seal"`)
 - **Standalone Skill CLI:**
   ```bash
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs impact --target . --cve CVE-2022-1471
-  node ~/.agents/skills/foss-remediator/scripts/cli.mjs gen-tests --target . --cve CVE-2022-1471 --write-scaffold
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs test-context --target . --cve CVE-2022-1471
+  node ~/.agents/skills/foss-remediator/scripts/cli.mjs gen-tests --target . --cve CVE-2022-1471 --require-structured-comments
   ```
-- **What Gets Generated:**
+- **Zero Static Templates (`Principle #10` / `P3` / `GR-010v2`):** Static test templates (`--write-scaffold` / `action: "scaffold"`) are **strictly forbidden** and deterministically blocked. Every test case MUST be synthesized by an LLM fed with:
+  1. Exact repository source snippets (`code-graph.sqlite`) showing the invoked methods, passed arguments/option keys, and **downstream return-value usage & caller contracts**,
+  2. Full **CVE report context** (CVSS, CWE, KEV/EPSS, Sonatype IQ report, reachability path),
+  3. Deep **library-specific major-upgrade failure modes** (`major-upgrade-failure-modes.mjs`), and
+  4. The **12 Industry SOTA Testing Design Principles (`P1`–`P12`)** (Behavior-First, Mock Object Isolation keeping the target FOSS library real, Zero Static Templates & Structured Developer Comments, ISTQB EP/BVA, Branch/Exception Pinning, Feathers Characterization Lock, Differential Golden Master Parity, Metamorphic/Property Invariants, Pact Wire Seams, Dual-Mode Offline Exploit/Removal Proof, FIRST Hygiene, and Fail-Closed `P12` Call-Site Mutation Sensitivity).
+- **Mandatory Structured Developer Rationale Comments:** Every synthesized test file and test case MUST carry structured docblock/header comments containing all 6 tags (`CVE`, `Call-Site`, `Return-Contract`, `Failure-Mode`, `Principles`, `Rationale`) so developers can immediately relate each test back to their repo's call site and understand *why* it guards the upgrade. These comments are audited by `GR-010v2` and automatically rendered in `DEEP_DIVE.md`, `SUMMARY.md`, and `CI_BEHAVIORAL_PARITY_GATE.md`.
+- **What Gets Generated & Verified:**
   - Quantitative **Structural Blast Score & Risk Tier**, concrete **Execution Code Paths (`Entry Point -> Hops -> Sink @ file:line`)**, Mermaid call-graph slice, and **FMEA** table.
-  - `TEST_GENERATION_PLAN.md` explaining the **7 industry testing principles** (Characterization/Golden Master, **Mock Object Isolation & Interaction Verification** for databases/network APIs/file systems returning predictable data & verifying call contracts, Wire-Contract Seams, Risk-Based Testing, Equivalence Partitioning & BVA, Negative Security/Removal Proof, Anti-Tautology `GR-002`) and exact **Confidence Score Formula** (`>= 80%` gate):
-    $$\text{Confidence Score (\%)} = \text{round}\left(\frac{\text{Satisfied Required Dimensions}}{\text{Total Required Dimensions}} \times 100\right)$$
-  - Runnable native test scaffold (JUnit 5, Vitest/Jest, pytest, Go `testing`, Rust, RSpec, PHPUnit, xUnit, or language-neutral `TEST_SPEC_<CVE>.md`).
+  - `TEST_GENERATION_PLAN.md`, `TEST_SYNTHESIS_BRIEF.md`, and `test-synthesis-context.json` plus exact **Call-Site-Scoped Confidence Score (`>= 80%` gate)** and 1:1 `CRITICAL` failure-mode guard coverage:
+    $$\text{Confidence Score (\%)} = \text{round}\left(\frac{\text{Satisfied Call-Site-Scoped Dimensions}}{\text{Total Required Dimensions}} \times 100\right)$$
+  - Verified before PR merge by the **8-Check Hard CI Behavioral-Parity Gate** (`cli.mjs ci-gate --target . --min-confidence 80 --run-build --run-mutation --require-golden-master --require-structured-comments`, exiting `2` on any regression).
 
 ---
 

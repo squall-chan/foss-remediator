@@ -317,12 +317,29 @@ export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseRea
         lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
       }
       if (!lines) continue;
-      lines.forEach((line, idx) => {
-        if (symRes.some((re) => re.test(line))) {
+      let inBlockComment = false;
+      lines.forEach((rawLine, idx) => {
+        let code = String(rawLine || '');
+        if (inBlockComment) {
+          const endIdx = code.indexOf('*/');
+          if (endIdx < 0) return;
+          code = code.slice(endIdx + 2);
+          inBlockComment = false;
+        }
+        code = code.replace(/\/\*[\s\S]*?\*\//g, '');
+        const openIdx = code.indexOf('/*');
+        if (openIdx >= 0) {
+          code = code.slice(0, openIdx);
+          inBlockComment = true;
+        }
+        // Strip single-line comments (// and # for Python/Ruby)
+        code = code.replace(/\/\/.*$/, '').replace(/(?:^|\s)#.*$/, '');
+        if (!code.trim()) return;
+        if (symRes.some((re) => re.test(code))) {
           hits.push({
             file: callerRel,
             line: idx + 1,
-            snippet: line.trim(),
+            snippet: rawLine.trim(),
             kind: 'cross-file-vulnerable-symbol'
           });
         }
@@ -470,6 +487,81 @@ export function ingestRuntimeTrace(traceInput, { finding }) {
   };
 }
 
+function extractJsonObjectsFromStream(text) {
+  const objs = [];
+  const str = String(text || '');
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        try {
+          objs.push(JSON.parse(str.slice(start, i + 1)));
+        } catch {
+          // ignore malformed fragment
+        }
+        start = -1;
+      }
+    }
+  }
+  return objs;
+}
+
+export function parseGoVulnCheckOutput(stdout, cveId) {
+  const upper = String(cveId || '').toUpperCase();
+  if (!upper || !stdout) {
+    return { reachable: false, matchedOsvIds: [] };
+  }
+  const objs = extractJsonObjectsFromStream(stdout);
+  const matchedOsvIds = new Set([upper]);
+  for (const obj of objs) {
+    const osv = obj?.osv;
+    if (!osv || typeof osv !== 'object') continue;
+    const idUpper = String(osv.id || '').toUpperCase();
+    const aliases = Array.isArray(osv.aliases) ? osv.aliases.map((a) => String(a).toUpperCase()) : [];
+    if (idUpper === upper || aliases.includes(upper)) {
+      if (idUpper) matchedOsvIds.add(idUpper);
+    }
+  }
+  let reachable = false;
+  for (const obj of objs) {
+    const finding = obj?.finding;
+    if (!finding || typeof finding !== 'object') continue;
+    const findingOsv = String(finding.osv || finding.cve || '').toUpperCase();
+    if (!matchedOsvIds.has(findingOsv)) continue;
+    const trace = Array.isArray(finding.trace) ? finding.trace : [];
+    const hasTraceCallStack = trace.some(
+      (frame) =>
+        Boolean(frame?.function) ||
+        Boolean(frame?.position) ||
+        (Array.isArray(frame?.frames) && frame.frames.length > 0)
+    );
+    const hasTopFrames = Array.isArray(finding.frames) && finding.frames.length > 0;
+    if (hasTraceCallStack || hasTopFrames) {
+      reachable = true;
+      break;
+    }
+  }
+  return { reachable, matchedOsvIds: Array.from(matchedOsvIds) };
+}
+
 function tryGoVulnCheck(repoDir, cveId, { spawnImpl = spawnSync, timeoutMs = 15000 } = {}) {
   try {
     const res = spawnImpl('govulncheck', ['-json', './...'], {
@@ -480,13 +572,12 @@ function tryGoVulnCheck(repoDir, cveId, { spawnImpl = spawnSync, timeoutMs = 150
     });
     if (res.error || !res.stdout) return null;
     const upper = String(cveId || '').toUpperCase();
-    const mentionsCve = res.stdout.toUpperCase().includes(upper);
-    const hasCallStack = /"frames"\s*:\s*\[/.test(res.stdout);
+    const parsed = parseGoVulnCheckOutput(res.stdout, upper);
     return {
       tool: 'govulncheck',
       executed: true,
-      reachable: mentionsCve && hasCallStack,
-      detail: mentionsCve && hasCallStack
+      reachable: parsed.reachable,
+      detail: parsed.reachable
         ? `govulncheck confirmed call-stack reachability for ${upper}`
         : `govulncheck did not find an active call stack for ${upper}`
     };
@@ -535,13 +626,12 @@ async function tryGoVulnCheckAsync(repoDir, cveId, { timeoutMs = 15000, scanCont
         })();
     if (!stdout) return null;
     const upper = String(cveId || '').toUpperCase();
-    const mentionsCve = stdout.toUpperCase().includes(upper);
-    const hasCallStack = /"frames"\s*:\s*\[/.test(stdout);
+    const parsed = parseGoVulnCheckOutput(stdout, upper);
     return {
       tool: 'govulncheck',
       executed: true,
-      reachable: mentionsCve && hasCallStack,
-      detail: mentionsCve && hasCallStack
+      reachable: parsed.reachable,
+      detail: parsed.reachable
         ? `govulncheck confirmed call-stack reachability for ${upper}`
         : `govulncheck did not find an active call stack for ${upper}`
     };
@@ -615,7 +705,34 @@ export async function enhanceReachabilityAsync(opts) {
     confidence = 0.85;
     failClosedReasons.push(precomputedNative.detail);
   }
-  return { ...base, status, confidence, enhancers, failClosedReasons };
+
+  // Recompute fail-closed verdict flags whenever async native tools upgraded reachability status!
+  let verdictLevel = base.verdictLevel;
+  let vexEligible = base.vexEligible;
+  let deadRemovalEligible = base.deadRemovalEligible;
+  let proofSummary = base.proofSummary;
+  if (status === 'REACHABLE') {
+    verdictLevel = 'PROVEN_REACHABLE';
+    vexEligible = false;
+    deadRemovalEligible = false;
+    proofSummary = `Proven reachable via ${precomputedNative.tool} (${precomputedNative.detail}; confidence ${Math.round(confidence * 100)}%).`;
+  } else if (status === 'POTENTIALLY_REACHABLE') {
+    verdictLevel = 'POTENTIALLY_REACHABLE';
+    vexEligible = false;
+    deadRemovalEligible = false;
+    proofSummary = `Fail-closed POTENTIALLY_REACHABLE via ${precomputedNative.tool}: ${failClosedReasons[0] || precomputedNative.detail}.`;
+  }
+  return {
+    ...base,
+    status,
+    verdictLevel,
+    confidence,
+    vexEligible,
+    deadRemovalEligible,
+    proofSummary,
+    enhancers,
+    failClosedReasons
+  };
 }
 
 /**

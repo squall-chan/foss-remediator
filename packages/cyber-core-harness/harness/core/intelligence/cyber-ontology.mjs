@@ -407,6 +407,14 @@ export function compileCertifiedOverlayToDb(db, overlayDoc, { snapshotDate = now
   metaStmt.run('certified_overlay_json', JSON.stringify(overlayDoc));
   metaStmt.run('certified_overlay_sha256', sha256Text(JSON.stringify(overlayDoc)));
 
+  // Prune stale previously-compiled overlay rows before re-populating so removed pages/prefixes/replacements never linger!
+  // (`knowledge_docs_ad` trigger automatically syncs deletions into `knowledge_docs_fts`.)
+  db.prepare(`DELETE FROM knowledge_docs WHERE doc_type IN ('APPROVED_ALT_LIB', 'SDLC_POLICY_CHUNK')`).run();
+  db.prepare(`DELETE FROM graph_edges_current WHERE task_type = 'ontology'`).run();
+  db.prepare(
+    `DELETE FROM graph_nodes WHERE node_id LIKE 'policy:conf:%' OR node_id LIKE 'corp-prefix:%' OR node_id LIKE 'approved-alt:%'`
+  ).run();
+
   // 1. Seed PolicyDoc nodes for whitelisted Confluence seed pages
   for (const seed of overlayDoc.sourcePages || []) {
     const pageNodeId = `policy:conf:${seed.pageId}`;
@@ -852,14 +860,22 @@ export function validateOntologyConstraints(db, { snapshotDate = null, jurisdict
   const certified = getCertifiedOverlay(db, ontologyDir);
   const pack = packsData.packs?.[jurisdiction] || packsData.packs?.['HK-HKMA'] || packsData.packs?.['GLOBAL-CORE'];
 
-  // Resolve active CRITICAL SLA days: certified Confluence SLA > jurisdiction pack > global default
-  let criticalSlaDays = pack?.slaDefaults?.CRITICAL ?? 14;
+  // Resolve active CRITICAL SLA days per asset tier: certified Confluence SLA > jurisdiction pack > global default
+  let criticalSlaTier1Days = pack?.slaDefaults?.CRITICAL ?? 14;
+  let criticalSlaTier2Days = pack?.slaDefaults?.CRITICAL_TIER2 ?? Math.max(criticalSlaTier1Days * 2, 14);
+  let criticalSlaTier3Days = pack?.slaDefaults?.CRITICAL_TIER3 ?? Math.max(criticalSlaTier1Days * 4, 30);
   if (certified?.slaMatrix?.length) {
     const critRules = certified.slaMatrix.filter((s) => String(s.severity || '').toUpperCase() === 'CRITICAL' && Number(s.maxDays) > 0);
-    if (critRules.length > 0) {
-      criticalSlaDays = Math.min(...critRules.map((r) => Number(r.maxDays)));
-    }
+    const t1Rules = critRules.filter((r) => Number(r.tier) === 1 || r.tier == null);
+    const t2Rules = critRules.filter((r) => Number(r.tier) === 2);
+    const t3Rules = critRules.filter((r) => Number(r.tier) === 3);
+    if (t1Rules.length > 0) criticalSlaTier1Days = Math.min(...t1Rules.map((r) => Number(r.maxDays)));
+    if (t2Rules.length > 0) criticalSlaTier2Days = Math.min(...t2Rules.map((r) => Number(r.maxDays)));
+    else if (t1Rules.length > 0) criticalSlaTier2Days = Math.max(criticalSlaTier1Days * 2, 14);
+    if (t3Rules.length > 0) criticalSlaTier3Days = Math.min(...t3Rules.map((r) => Number(r.maxDays)));
+    else if (t1Rules.length > 0) criticalSlaTier3Days = Math.max(criticalSlaTier1Days * 4, 30);
   }
+  const criticalSlaDays = criticalSlaTier1Days;
 
   const constraints = db.prepare(`SELECT * FROM ontology_constraints ORDER BY constraint_id`).all();
   const results = [];
@@ -871,6 +887,9 @@ export function validateOntologyConstraints(db, { snapshotDate = null, jurisdict
     const bindParams = {};
     if (sql.includes(':snapshotDate')) bindParams[':snapshotDate'] = effectiveDate;
     if (sql.includes(':criticalSlaDays')) bindParams[':criticalSlaDays'] = criticalSlaDays;
+    if (sql.includes(':criticalSlaTier1Days')) bindParams[':criticalSlaTier1Days'] = criticalSlaTier1Days;
+    if (sql.includes(':criticalSlaTier2Days')) bindParams[':criticalSlaTier2Days'] = criticalSlaTier2Days;
+    if (sql.includes(':criticalSlaTier3Days')) bindParams[':criticalSlaTier3Days'] = criticalSlaTier3Days;
 
     let violations = [];
     try {

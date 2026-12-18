@@ -17,22 +17,47 @@ const MANIFEST_BASENAMES = new Set([
   'pom.xml',
   'build.gradle',
   'build.gradle.kts',
+  'libs.versions.toml',
   'package.json',
   'package-lock.json',
   'pnpm-lock.yaml',
+  'yarn.lock',
   'requirements.txt',
   'pyproject.toml',
+  'poetry.lock',
   'go.mod',
+  'go.sum',
+  'cargo.toml',
+  'gemfile',
+  'composer.json',
   'directory.packages.props'
 ]);
 
-const WRITE_TOOLS = new Set(['edit', 'write', 'patch', 'edit_file', 'write_file', 'multiedit']);
+const WRITE_TOOLS = new Set([
+  'edit',
+  'write',
+  'patch',
+  'apply_patch',
+  'edit_file',
+  'write_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+  'create_file',
+  'multiedit'
+]);
 
 const FORBIDDEN_CMD_PATTERNS = [
   { pattern: /-DskipTests\b/i, reason: 'Skipping tests via -DskipTests is prohibited by banking verification policy' },
+  { pattern: /-DskipITs\b/i, reason: 'Skipping integration tests via -DskipITs is prohibited by banking verification policy' },
   { pattern: /-Dmaven\.test\.skip\s*=\s*true/i, reason: 'Skipping test compilation via -Dmaven.test.skip=true is prohibited' },
+  { pattern: /-DfailIfNoTests\s*=\s*false/i, reason: 'Masking empty test runs via -DfailIfNoTests=false is prohibited' },
+  { pattern: /\b(?:gradle|gradlew(?:\.bat)?)\b[^|;&]*\s-x\s+(?:test|check)\b/i, reason: 'Skipping Gradle tests via -x test/-x check is prohibited' },
+  { pattern: /--passWithNoTests\b/i, reason: 'Bypassing test execution via --passWithNoTests is prohibited' },
+  { pattern: /\bgo\s+test\b[^|;&]*\s-skip(?:=|\s)/i, reason: 'Skipping Go tests via go test -skip is prohibited' },
   { pattern: /--no-verify\b/i, reason: 'Bypassing git hooks via --no-verify is prohibited' },
-  { pattern: /\bgit\s+push\b.*--force\b/i, reason: 'Force pushing is prohibited' },
+  { pattern: /\bgit\s+commit\b[^|;&]*\s-(?:[a-z]*n[a-z]*)\b/i, reason: 'Bypassing git commit hooks via -n is prohibited' },
+  { pattern: /\bgit\s+push\b[^|;&]*(?:--force(?:-with-lease)?\b|\s-f\b)/i, reason: 'Force pushing is prohibited' },
   { pattern: /\brm\s+-rf\b.*\.foss-remediator/i, reason: 'Deleting immutable .foss-remediator audit state is prohibited' }
 ];
 
@@ -143,7 +168,10 @@ function isTestFile(relPath) {
   const norm = normalizeRelPath(relPath).toLowerCase();
   return (
     /(^|\/)(test|tests|__tests__|spec|specs)\//i.test(norm) ||
-    /(test|tests|spec)\.(java|ts|js|mjs|py|cs|go)$/i.test(norm)
+    /(test|tests|spec)\.(java|kt|kts|ts|tsx|js|jsx|mjs|cjs|py|cs|go|rb|php|rs)$/i.test(norm) ||
+    /(^|\/)test_[^/]+\.py$/i.test(norm) ||
+    /(^|\/)[^/]+_test\.(go|rb|py|rs)$/i.test(norm) ||
+    /(^|\/)[^/]+_spec\.rb$/i.test(norm)
   );
 }
 
@@ -244,6 +272,13 @@ export function evaluateBeforeTool({ tool, args = {}, cwd = process.cwd(), refer
   if (!state) return { allow: true };
   const relPath = normalizeRelPath(path.relative(targetRoot, absTarget));
   if (relPath.startsWith('.foss-remediator/')) {
+    if (/^\.foss-remediator\/(?:state\.json(?:\.tmp)?|audit-log\.jsonl|checkpoints\/)/i.test(relPath)) {
+      return {
+        allow: false,
+        ruleId: 'GR-006',
+        reason: `Immutable harness control file '${relPath}' cannot be modified directly by agent write tools. Use foss_state / foss_audit tools.`
+      };
+    }
     return { allow: true };
   }
 
@@ -457,7 +492,7 @@ export function evaluateSessionCompletion(repoDir) {
   if (hasCodeOrManifestRemediation && (!bv || !bv.attempted || bv.status === 'BUILD_NOT_EXECUTED_UNVERIFIED')) {
     issues.push({
       ruleId: 'STOP-003',
-      severity: 'WARN',
+      severity: 'BLOCK',
       message:
         'Missing real native build verification evidence (static verification alone is NOT allowed). Run native build/tests (e.g., mvnw clean test / npm test && npm run build / pytest) and record build evidence before merging.'
     });

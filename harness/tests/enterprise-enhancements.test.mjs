@@ -19,7 +19,7 @@ import {
 import { checkFrameworkAutoConfigRisk, enhanceReachability } from '../lib/native-reachability.mjs';
 import { evaluateSessionCompletion } from '../lib/policy-engine.mjs';
 import { acquireRepo } from '../lib/repo-manager.mjs';
-import { initSession, registerCve, sealBaselineFiles } from '../lib/state-machine.mjs';
+import { initSession, recordBuildVerification, registerCve, sealBaselineFiles } from '../lib/state-machine.mjs';
 import { writeHumanReviewReport } from '../lib/evidence-bundler.mjs';
 import { runParallelPortfolio } from '../lib/portfolio-orchestrator.mjs';
 
@@ -236,6 +236,11 @@ test('Enhancement 5: Immutable per-run archive, Jira/ServiceNow ticket export, w
   assert.ok(missingReportCheck.issues.some((i) => i.ruleId === 'STOP-001'));
 
   writeHumanReviewReport(stopRepo);
+  const missingBuildCheck = evaluateSessionCompletion(stopRepo);
+  assert.equal(missingBuildCheck.readyToComplete, false, 'STOP-003 must BLOCK static-only remediation without real build evidence');
+  assert.ok(missingBuildCheck.issues.some((i) => i.ruleId === 'STOP-003' && i.severity === 'BLOCK'));
+
+  recordBuildVerification(stopRepo, { attempted: true, verified: true, status: 'BUILD_PASSED', exitCode: 0, command: 'pytest' });
   assert.equal(evaluateSessionCompletion(stopRepo).readyToComplete, true);
 
   // Tamper with sealed test file -> Stop-Hook catches GR-002 SHA-256 mismatch!

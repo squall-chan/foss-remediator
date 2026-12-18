@@ -3,7 +3,7 @@ name: foss-remediator
 description: Pure-Markdown external agentskills.io skill for polyglot minimal-impact FOSS vulnerability remediation. Equips onto the private Cyber Core Harness (or standalone coding agents) for zero-CVE-input daily build-time Sonatype IQ discovery, 5-track SemVer minor-first >=3m EOL routing, mock-isolated confidence tests, SQLite WAL daily snapshots, and HKMA compliance reports.
 cyber_task: foss-remediation
 version: 3.0.0
-guardrails: GR-001,GR-002,GR-003,GR-004,GR-005,GR-007,GR-008,GR-009,STOP-003
+guardrails: GR-001,GR-002,GR-003,GR-004,GR-005,GR-007,GR-008,GR-009,GR-010v2,STOP-003
 ---
 
 # FOSS Vulnerability Remediator (Thin Pure-Markdown External Agent Skill)
@@ -18,7 +18,8 @@ This skill is distributed as a **thin, 100% pure-Markdown layer (`SKILL.md` + `r
 2. **SemVer Minor-First Quick Wins -> Major + Complementary Tests -> No-Fix + Seam Tests (Never Stop Midway):** Apply minor/patch quick wins and unused removals first with best effort (even when internal Nexus quarantines older libraries), then produce full major-upgrade analysis + complementary confidence tests (`>= 80%`), then full no-fix 5-option proposals + complementary seam tests (`GR-008`). Never abort midway on a build or quarantine error.
 3. **NEVER Static-Only Verification — Mandatory Best-Effort Build With Evidence & Live Progress Logs:** Always execute real native builds and tests (`verifyBuild = true` by default) to verify every remediated application with concrete exit-code and log-file evidence (`STOP-003` flags static-only runs; unverified/failed builds are never marked `prReady`). Always emit `HUMAN_REVIEW_REPORT.md`, per-CVE `DEEP_DIVE.md`, and `EXECUTIVE_PORTFOLIO_SUMMARY.md` regardless of build outcome, explicitly documenting `buildStatus`, `buildVerified`, and log paths. Parallel runs stream real-time worker milestones and periodic `[ALIVE]` heartbeats to `stderr` and `<outDir>/portfolio-run.log`.
 4. **Minimal Impact Only (No Big-Bang Refactoring):** Never refactor naive MVC into Hexagonal/DDD inside a vulnerability patch. Keep edits strictly localized (`<= 5` non-test files, `<= 150` net lines) and reject imminent-EOL branches (`< 3` months remaining OSS support, `GR-009`).
-5. **Context-Efficient Structural Source Map, Junior-Friendly Clarity & Zero-Polling Execution:** Index once into `.foss-remediator/repo-map.json`, query bounded dependency slices (`<= 1,500` tokens), write every report with a plain-English junior walkthrough + developer glossary (zero `"Principal Engineer"` wording), persist every Sonatype IQ report URL + per-app breakdown in SQLite (`foss_query app-breakdown` / `v_latest_app_vulnerability_breakdown`), export permanent per-Git-repo evidence package bundles (`evidence-bundles/<repoSlug>/`), and **never poll in a loop mid-run** — rely on push webhooks (`--notify-webhook`) and the atomic `RUN_COMPLETE.json` sentinel!
+5. **Context-Efficient Structural Source Map, Junior-Friendly Clarity & Zero-Polling Execution:** Index once into `.foss-remediator/repo-map.json`, query bounded dependency slices (`<= 1,500` tokens), write every report with a plain-English junior walkthrough + developer glossary, persist every Sonatype IQ report URL + per-app breakdown in SQLite (`foss_query app-breakdown` / `v_latest_app_vulnerability_breakdown`), export permanent per-Git-repo evidence package bundles (`evidence-bundles/<repoSlug>/`), and **never poll in a loop mid-run** — rely on push webhooks (`--notify-webhook`) and the atomic `RUN_COMPLETE.json` sentinel!
+6. **NEVER Static Test Templates — Mandatory Context-Backed LLM Test Synthesis, Structured Developer Comments & Hard CI Behavioral-Parity Gate (`GR-010v2`):** Test case generation can **NEVER** use static boilerplate templates (`--write-scaffold` / `action: "scaffold"` is blocked). Every test MUST be synthesized by an LLM fed with exact original repository code snippets (invoked methods, arguments/options, and downstream **return-value usage**), full CVE report context, library-specific major-upgrade failure modes, and the **12 Industry SOTA Testing Design Principles (`P1`–`P12`)**. Every synthesized test MUST carry **structured developer rationale comments** (`CVE`, `Call-Site`, `Return-Contract`, `Failure-Mode`, `Principles`, `Rationale`) explaining how the test relates to the repo and *why* it guards the upgrade, enforced before merge by `cli.mjs ci-gate` (`CI-GATE-01`..`CI-GATE-08`, exiting `2` on behavioral drift).
 
 ## Standard 6-Phase Remediation Workflow
 
@@ -76,15 +77,18 @@ Run via the installed private **Cyber Core Harness CLI** (`<cyber-core-harness>/
    - **Track C (`MINOR_OR_PATCH_UPGRADE`):** Same-major EOL-safe fix (`>= 3m`) → lock baseline, upgrade, verify.
    - **Track D (`MAJOR_UPGRADE_DEEP_DIVE`):** Major jump required → run Phase 1.5 `impact` + `gen-tests` first.
    - **Track E (`NO_FIX_REMEDIATION_PLAN`):** No upstream fix / all fixes `< 3m` EOL → run `impact` + `gen-tests`, pause at `PROPOSAL_READY` for Architect/AppSec sign-off.
-3. **Phase 1.5 — Deep Impact Analysis & Confidence Test Generation (Tracks D & E):**
+3. **Phase 1.5 — Deep Impact Analysis & Context-Backed LLM Test Synthesis (Tracks D & E — NEVER Static Templates):**
    ```bash
    node <cyber-core-harness>/cli.mjs impact --target <repoDir> --cve <CVE-ID>
-   node <cyber-core-harness>/cli.mjs gen-tests --target <repoDir> --cve <CVE-ID> --write-scaffold
+   node <cyber-core-harness>/cli.mjs test-context --target <repoDir> --cve <CVE-ID>
+   # Synthesize 100% repo-specific tests via LLM with 6-tag structured developer comments
+   # (CVE, Call-Site, Return-Contract, Failure-Mode, Principles, Rationale) — NEVER static templates!
+   node <cyber-core-harness>/cli.mjs gen-tests --target <repoDir> --cve <CVE-ID> --require-structured-comments
    ```
 4. **Phase 2 — Baseline Characterization Lock:**
-   Run generated & existing tests against the unmodified baseline (`characterize`) and seal baseline test files before modifying any manifest or source file.
-5. **Phase 3 & 4 — Minimal-Impact Remediation & 4-Oracle Verification:**
-   Apply the smallest possible version bump / call-site update (`remediate`), run clean build + tests + offline exploit/removal proof (`verify`), and run read-only SCA rescan (`rescan`).
+   Run LLM-synthesized & existing tests against the unmodified baseline (`characterize`), verify call-site-scoped confidence (`>= 80%`), zero static templates (`GR-010v2`), and `P12` call-site mutation kill (`>= 1`), then SHA-256 seal baseline test files before modifying any manifest or source file.
+5. **Phase 3 & 4 — Minimal-Impact Remediation, 4-Oracle Verification & Hard CI Behavioral-Parity Gate:**
+   Apply the smallest possible version bump / call-site update (`remediate`), run clean build + tests + offline exploit/removal proof (`verify`), run read-only SCA rescan (`rescan`), and verify behavioral parity via `cli.mjs ci-gate --target <repoDir> --min-confidence 80 --run-build --run-mutation --require-golden-master --require-structured-comments`.
 6. **Phase 5 — Evidence Bundles & Consolidated Human Review Report:**
    ```bash
    node <cyber-core-harness>/cli.mjs evidence --target <repoDir> --cve <CVE-ID> --summary "<concise rationale>"
@@ -120,5 +124,5 @@ Follow this 3-step efficiency & safety principle:
 
 Load these only when deeper detail is needed:
 - [references/remediation-tracks-and-eol.md](references/remediation-tracks-and-eol.md) — 5-track routing matrix, SemVer minor-first algorithm, and `>= 3`-month EOL horizon math.
-- [references/testing-principles-and-confidence.md](references/testing-principles-and-confidence.md) — Feathers characterization/seams, Pact wire contracts, ISTQB RBT & EP/BVA, OWASP ASVS, and 6-dimension confidence scoring.
+- [references/testing-principles-and-confidence.md](references/testing-principles-and-confidence.md) — Zero Static Templates, 12 Industry SOTA Testing Design Principles (`P1`–`P12`), 6-tag structured developer rationale comments, call-site-scoped confidence scoring, and 8-check CI behavioral-parity gate.
 - [references/hkma-governance-and-blast-radius.md](references/hkma-governance-and-blast-radius.md) — HKMA SPM TM-G-1 / C-RAF compliance mapping, structural blast score formula, FMEA, and deterministic guardrails `GR-001`..`GR-009`.

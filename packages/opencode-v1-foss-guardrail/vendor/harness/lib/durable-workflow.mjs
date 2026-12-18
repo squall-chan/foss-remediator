@@ -104,7 +104,8 @@ export function initDurableWorkflowSchema(db) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_durable_steps_wf_app ON durable_steps (workflow_id, application_id);
-    CREATE INDEX IF NOT EXISTS idx_durable_steps_lease ON durable_steps (status, lease_expires_at) WHERE status = 'IN_PROGRESS';
+    DROP INDEX IF EXISTS idx_durable_steps_lease;
+    CREATE INDEX IF NOT EXISTS idx_durable_steps_lease ON durable_steps (status, lease_expires_at) WHERE status = 'RUNNING';
     CREATE INDEX IF NOT EXISTS idx_durable_wf_started ON durable_workflows (task_type, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_dlq_status_date ON dead_letter_queue (status, snapshot_date, task_type);
     CREATE INDEX IF NOT EXISTS idx_dlq_app ON dead_letter_queue (application_id, task_type);

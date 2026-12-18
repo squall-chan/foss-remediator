@@ -22,9 +22,9 @@ export const TESTING_PRINCIPLES = Object.freeze([
   },
   {
     code: 'P3',
-    name: 'Strict Method- & Parameter-Level Grounding (Zero Generic Templates)',
-    origin: 'Code-Graph Context Testing (RepoGraph / GraphCoder)',
-    rule: 'NEVER emit generic boilerplate or hardcoded demo inputs. Every test MUST trace directly to an actual (enclosingMethod -> libraryClass.libraryMethod(args/options) -> return/exception) in THIS repository.'
+    name: 'Zero Static Templates — Mandatory Context-Backed LLM Synthesis & Structured Developer Comments',
+    origin: 'Code-Graph Context Testing (RepoGraph / GraphCoder) + Explainable Test Architecture',
+    rule: 'NEVER use static test templates, generic scaffolds, or hardcoded demo inputs. Every generated test case MUST be synthesized by an LLM fed with exact repo code snippets (enclosingMethod -> libraryClass.libraryMethod(args/options) -> downstream return-value usage/exceptions), full CVE report context, and major-upgrade failure modes — AND MUST include structured context-rich developer comments (@cve, @call-site, @return-contract, @failure-mode, @principles, @rationale) explaining the rationale.'
   },
   {
     code: 'P4',
@@ -85,6 +85,101 @@ export const TESTING_PRINCIPLES = Object.freeze([
 export const TESTING_PRINCIPLE_BY_CODE = Object.freeze(
   Object.fromEntries(TESTING_PRINCIPLES.map((p) => [p.code, p]))
 );
+
+/**
+ * Mandatory Structured Developer Comment Contract for every LLM-synthesized test file & test case.
+ * Ensures any developer reading or maintaining the test can immediately trace WHY the test exists,
+ * WHICH exact production call site & return consumer it pins, and WHAT upgrade regression/exploit it prevents.
+ */
+export const STRUCTURED_TEST_COMMENT_CONTRACT = Object.freeze({
+  requiredTags: ['CVE', 'Call-Site', 'Return-Contract', 'Failure-Mode', 'Principles', 'Rationale'],
+  fields: [
+    {
+      tag: 'CVE',
+      syntax: '@cve / CVE:',
+      description: 'CVE ID, package & version jump (installed -> target), severity & CWE.'
+    },
+    {
+      tag: 'Call-Site',
+      syntax: '@call-site / Call-Site:',
+      description: 'Exact production file:line, enclosing method signature, invoked library method & passed parameters/options.'
+    },
+    {
+      tag: 'Return-Contract',
+      syntax: '@return-contract / Return-Contract:',
+      description: 'Exact downstream return-value usage (accessed keys/properties, expected types, numeric precision, null/empty guards).'
+    },
+    {
+      tag: 'Failure-Mode',
+      syntax: '@failure-mode / Failure-Mode:',
+      description: 'Concrete major-upgrade failure mode code(s) or CVE exploit mechanics guarded by this test.'
+    },
+    {
+      tag: 'Principles',
+      syntax: '@principles / Principles:',
+      description: 'Applied SOTA testing design principles (P1-P12) & mock-isolation boundary (external mocks only, real target library).'
+    },
+    {
+      tag: 'Rationale',
+      syntax: '@rationale / Rationale:',
+      description: 'Plain-English explanation for developers of WHY this assertion guarantees before == after behavior and what production outage it catches if it fails.'
+    }
+  ]
+});
+
+/**
+ * Generates an idiomatic native-language example of the required structured developer comment header
+ * grounded in THIS repository's actual CVE, call site, return usage, and matched failure mode.
+ */
+export function buildStructuredCommentExample({
+  ecosystem = 'java-maven',
+  cveId = 'CVE-XXXX-XXXX',
+  packageKey = 'library',
+  installedVersion = '1.0.0',
+  targetVersion = '2.0.0',
+  site = null,
+  failureMode = null,
+  principles = ['P1', 'P2', 'P3', 'P4', 'P6', 'P10']
+} = {}) {
+  const callSiteStr = site
+    ? `${site.file}:${site.line} (${site.enclosingMethod?.signature || site.enclosingMethod?.fqcn || site.file} -> ${site.invocation?.libraryClass || packageKey}.${site.invocation?.libraryMethod || 'call'})`
+    : `${packageKey} invocation in target repository`;
+  const ru = site?.invocation?.returnUsage || {};
+  const retStr =
+    [
+      ru.bindingVar ? `binding=${ru.bindingVar}` : null,
+      ru.accessedKeysOrProps?.length ? `keys=[${ru.accessedKeysOrProps.join(', ')}]` : null,
+      ru.expectedTypes?.length ? `types=[${ru.expectedTypes.join(', ')}]` : null
+    ]
+      .filter(Boolean)
+      .join(', ') || 'Observable return value / HTTP response / thrown exception contract';
+  const fmStr = failureMode
+    ? `${failureMode.code} (${failureMode.category}): ${String(failureMode.concreteFailureMechanism || '').slice(0, 120)}`
+    : `Prevent silent default, type, or exception regression across ${installedVersion} -> ${targetVersion || 'replacement'}`;
+
+  const bodyLines = [
+    `CVE: ${cveId} | ${packageKey} (${installedVersion} -> ${targetVersion || 'REMOVE/REPLACE'})`,
+    `Call-Site: ${callSiteStr}`,
+    `Return-Contract: ${retStr}`,
+    `Failure-Mode: ${fmStr}`,
+    `Principles: ${principles.join(', ')} (Real target library exercised; ONLY external I/O collaborators mocked)`,
+    `Rationale: Locks baseline observable behavior before upgrade so CI immediately blocks PR merge if ${packageKey} changes return shapes, numeric precision, default options, or error handling.`
+  ];
+
+  if (ecosystem === 'python-pip') {
+    return ['"""', ...bodyLines, '"""'].join('\n');
+  }
+  if (ecosystem === 'dotnet-nuget') {
+    return ['/// <summary>', ...bodyLines.map((l) => `/// ${l}`), '/// </summary>'].join('\n');
+  }
+  if (ecosystem === 'go-mod' || ecosystem === 'rust-cargo') {
+    return bodyLines.map((l) => `// ${l}`).join('\n');
+  }
+  if (ecosystem === 'ruby-bundler') {
+    return bodyLines.map((l) => `# ${l}`).join('\n');
+  }
+  return ['/**', ...bodyLines.map((l) => ` * ${l}`), ' */'].join('\n');
+}
 
 /**
  * Maps a remediation track + risk profile to the exact subset of the 12 principles required.
@@ -418,7 +513,7 @@ export function renderRepoSpecificTestBriefMarkdown({ brief, methodParamContext 
   const lines = [
     `# Repo-Specific Test Synthesis Brief — ${brief.cveId} (\`${brief.packageKey}@${brief.installedVersion}\`)`,
     '',
-    '> **Zero Generic Patterns Policy (`GR-010v2` / `P3`):** Do NOT emit generic scaffolds or hardcoded demo payloads. Author idiomatic tests strictly grounded in the exact repository call sites, method signatures, parameter domains, return-value downstream consumers, major-upgrade failure modes, DTOs, and CVE mechanics below.',
+    '> **Zero Static Templates Policy (`GR-010v2` / `P3`):** Test case generation MUST NEVER use static templates or boilerplate scaffolds. Every test MUST be synthesized by an LLM using the exact repository code snippets, method signatures, parameter domains, return-value downstream consumers, major-upgrade failure modes, DTOs, and CVE mechanics below — AND MUST carry structured context-rich developer rationale comments (`CVE`, `Call-Site`, `Return-Contract`, `Failure-Mode`, `Principles`, `Rationale`).',
     '',
     `- **Track:** \`${brief.track}\` | **Intensity:** \`${brief.intensity}\` | **Mutation Gate (\`P12\`):** ${brief.requiresMutationCheck ? '**REQUIRED (`mutantsKilled >= 1`)**' : 'Optional'}`,
     `- **Discovered Call Sites:** **${sites.length}** | **Distinct Library Methods:** ${(brief.distinctLibraryMethods || []).map((m) => `\`${m}\``).join(', ') || 'None detected statically'}`,
@@ -500,6 +595,26 @@ export function renderRepoSpecificTestBriefMarkdown({ brief, methodParamContext 
         `${r.objective} *(Oracle: ${r.verificationOracle})*`
       ])
     ),
+    '',
+    '## 4. Mandatory Structured Developer Comment Format (Explain Rationale on Every Test)',
+    'Every LLM-generated test file and test case MUST include structured context-rich comments explaining the exact rationale so developers can immediately relate the test back to the production call site and CVE risk:',
+    '',
+    '| Comment Tag | What Developers Need to See |',
+    '| :--- | :--- |',
+    ...STRUCTURED_TEST_COMMENT_CONTRACT.fields.map((f) => mdTableRow([`\`${f.syntax}\``, f.description])),
+    '',
+    '```text',
+    buildStructuredCommentExample({
+      ecosystem: methodParamContext?.ecosystem || 'java-maven',
+      cveId: brief.cveId,
+      packageKey: brief.packageKey,
+      installedVersion: brief.installedVersion,
+      targetVersion: brief.targetVersion,
+      site: sites[0] || null,
+      failureMode: majorUpgradeFailureModes?.failureModes?.[0] || null,
+      principles: brief.principleCodes || ['P1', 'P2', 'P3', 'P4', 'P6', 'P10']
+    }),
+    '```',
     ''
   );
 

@@ -519,14 +519,16 @@ export async function fetchScopedConfluencePages({
         env
       });
       if (fetched.loaded) {
+        const p = fetched.page || {};
         pushUnique(
           normalizeFetchedPage(
             {
-              id: ref.pageId || sha256Short(ref.url),
-              spaceKey: ref.spaceKey,
-              title: fetched.title || ref.title,
-              content: fetched.text || '',
-              url: ref.url
+              id: p.id || ref.pageId || sha256Short(ref.url),
+              spaceKey: p.spaceKey || ref.spaceKey,
+              version: p.version ?? ref.pageVersion ?? null,
+              title: p.title || fetched.title || ref.title,
+              content: p.fullText || p.excerpt || fetched.text || '',
+              url: p.url || ref.url
             },
             ref
           )

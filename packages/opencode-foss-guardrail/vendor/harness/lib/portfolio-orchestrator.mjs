@@ -5,7 +5,7 @@ import path from 'node:path';
 import { detectAdapter } from './adapter-loader.mjs';
 import { buildJuniorDeveloperGuide, computeArchitecturalImpact } from './architectural-narrative.mjs';
 import { captureManifestSnapshot, runBestEffortBuildRecovery } from './build-failure-recovery.mjs';
-import { buildCodeGraphSqlite } from './code-graph-sqlite.mjs';
+import { buildCodeGraphSqlite, queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { executeDeterministicCodemod, findDeterministicCodemodRecipe } from './codemod-executor.mjs';
 import { groupByRepo, parseCiCsvFile, writePortfolioReport } from './csv-intake.mjs';
 import { writeEvidenceBundle, writeHumanReviewReport } from './evidence-bundler.mjs';
@@ -18,6 +18,7 @@ import { runSemanticReachabilityTriage } from './semantic-reachability.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { createRunNotifier } from './notifier.mjs';
 import { emitWakeUpEvent } from './opencode-v1-wakeup.mjs';
+import { classifyDeterministicHardBlockDiff, diffGoldenMaster } from './golden-master.mjs';
 import { createOpenVexDocument, writeOpenVexFile } from './openvex.mjs';
 import { openCyberLedger } from './ledger-store.mjs';
 import { exportRepoEvidencePackage } from './repo-evidence-packager.mjs';
@@ -83,7 +84,8 @@ import {
   getPreRemediationContext,
   lookupBuildRepairHint,
   persistReachabilitySubgraph,
-  recordVerifiedLearning
+  recordVerifiedLearning,
+  seedSchedulerFromGraph
 } from '../core/intelligence/graph-advisor.mjs';
 
 export const CRITICALITY_ORDER = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN'];
@@ -209,6 +211,7 @@ export async function runAppBuildAndPatchPhase({
   signal = null,
   progress = null,
   ledger = null,
+  runId = null,
   applicationId = null,
   tier = 2,
   commitSha = null
@@ -1563,6 +1566,7 @@ export async function runAppBuildAndPatchPhase({
       manifestChangesCount,
       playbookDir,
       ledger,
+      runId,
       commitSha,
       progress,
       postRemediationScanFn,
@@ -1822,6 +1826,11 @@ export async function finalizeAppPostRemediationPhase(ctx) {
       let proposalPath = null;
       let evidencePath = null;
       let confidenceScore = null;
+      let cveTestConfidence = null;
+      let cveTestSynthesis = null;
+      let cveTestPlan = null;
+      let cveMutationCheck = null;
+      let cveBehavioralParityMatrix = null;
       let recommendedAction = '';
       let cveError = w.cveError;
       let cvePlaybookInfo = null;
@@ -2035,13 +2044,30 @@ export async function finalizeAppPostRemediationPhase(ctx) {
               synthesizerCallback: testSynthesizer,
               baselineTestProbe: effectiveBaselineProbe,
               enableMutationCheck: Boolean(enableMutationCheck),
-              strictMethodTraceability: Boolean(strictMethodTraceability)
+              strictMethodTraceability: Boolean(strictMethodTraceability),
+              forbidStaticTemplates: true
             });
           } else {
-            scaffoldTestCases({ repoDir, repoMap, ecosystem: det.ecosystem, plan, writeToTestDir: false });
+            // Architecture Principle (P3 / GR-010v2): NEVER generate static test templates.
+            // Persist grounded test-synthesis-context.json & TEST_SYNTHESIS_BRIEF.md for LLM @foss-test-architect pickup!
+            synthRes = {
+              synthesized: false,
+              skipped: false,
+              needsAgentPickup: true,
+              staticTemplateBlocked: true,
+              reason:
+                'Architecture Principle (P3 / GR-010v2): Static test templates are strictly forbidden. Test cases MUST be LLM-synthesized via @foss-test-architect using test-synthesis-context.json and TEST_SYNTHESIS_BRIEF.md with structured developer rationale comments.',
+              synthesisContextPath: plan?.synthesisContextPath || null,
+              synthesisBriefMdPath: plan?.synthesisBriefMdPath || null
+            };
           }
           const confidence = synthRes?.confidence || evaluateTestConfidence({ repoDir, repoMap, plan });
           confidenceScore = confidence.confidenceScore;
+          cveTestConfidence = confidence;
+          cveTestSynthesis = synthRes;
+          cveTestPlan = plan;
+          cveMutationCheck = synthRes?.mutationCheck || null;
+          cveBehavioralParityMatrix = confidence?.behavioralParityMatrix || null;
           pendingStateUpdates.push({ cveId: finding.cveId, phase: PHASES.IMPACT_ASSESSED, extra: { impactAssessed: true } });
           status = PHASES.IMPACT_ASSESSED;
           proposalPath = imp.markdownPath;
@@ -2095,6 +2121,9 @@ export async function finalizeAppPostRemediationPhase(ctx) {
             architecturalImpact: imp.architecturalImpact || architecturalImpact,
             testPlan: plan,
             testConfidence: confidence,
+            testSynthesis: synthRes || null,
+            mutationCheck: synthRes?.mutationCheck || null,
+            behavioralParityMatrix: confidence?.behavioralParityMatrix || null,
             ...(cveQuarantined ? { quarantineInfo: cachedStateSnapshot?.cves?.[finding.cveId]?.quarantineInfo } : {}),
             summary: bomContext?.compatibilityBlocked
               ? `[Blocked Unsafe Tactical Pin] ${bomContext.compatibilityReason}`
@@ -2203,13 +2232,30 @@ export async function finalizeAppPostRemediationPhase(ctx) {
               synthesizerCallback: testSynthesizer,
               baselineTestProbe: effectiveBaselineProbe,
               enableMutationCheck: Boolean(enableMutationCheck),
-              strictMethodTraceability: Boolean(strictMethodTraceability)
+              strictMethodTraceability: Boolean(strictMethodTraceability),
+              forbidStaticTemplates: true
             });
           } else {
-            scaffoldTestCases({ repoDir, repoMap, ecosystem: det.ecosystem, plan, writeToTestDir: false });
+            // Architecture Principle (P3 / GR-010v2): NEVER generate static test templates.
+            // Persist grounded test-synthesis-context.json & TEST_SYNTHESIS_BRIEF.md for LLM @foss-test-architect pickup!
+            synthRes = {
+              synthesized: false,
+              skipped: false,
+              needsAgentPickup: true,
+              staticTemplateBlocked: true,
+              reason:
+                'Architecture Principle (P3 / GR-010v2): Static test templates are strictly forbidden. Test cases MUST be LLM-synthesized via @foss-test-architect using test-synthesis-context.json and TEST_SYNTHESIS_BRIEF.md with structured developer rationale comments.',
+              synthesisContextPath: plan?.synthesisContextPath || null,
+              synthesisBriefMdPath: plan?.synthesisBriefMdPath || null
+            };
           }
           const confidence = synthRes?.confidence || evaluateTestConfidence({ repoDir, repoMap, plan });
           confidenceScore = confidence.confidenceScore;
+          cveTestConfidence = confidence;
+          cveTestSynthesis = synthRes;
+          cveTestPlan = plan;
+          cveMutationCheck = synthRes?.mutationCheck || null;
+          cveBehavioralParityMatrix = confidence?.behavioralParityMatrix || null;
           pendingStateUpdates.push({ cveId: finding.cveId, phase: PHASES.PROPOSAL_READY, extra: {} });
           status = PHASES.PROPOSAL_READY;
           proposalPath = prop.markdownPath;
@@ -2232,6 +2278,9 @@ export async function finalizeAppPostRemediationPhase(ctx) {
             architecturalImpact: prop.architecturalImpact || architecturalImpact,
             testPlan: plan,
             testConfidence: confidence,
+            testSynthesis: synthRes || null,
+            mutationCheck: synthRes?.mutationCheck || null,
+            behavioralParityMatrix: confidence?.behavioralParityMatrix || null,
             ...(cveQuarantined ? { quarantineInfo: cachedStateSnapshot?.cves?.[finding.cveId]?.quarantineInfo } : {}),
             summary: bomContext?.corporateParentEscalation
               ? `[Corporate Parent BOM Escalation — Do Not Detach] No patched version of ${finding.packageKey} (${finding.installedVersion}) available in internal Nexus yet. Escalate to Bank Platform Engineering while safe child overrides mitigate immediate risk.`
@@ -2302,6 +2351,11 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         blastRiskTier: architecturalImpact?.riskTier || 'LOW',
         blastScore: architecturalImpact?.structuralBlastScore ?? 0,
         confidenceScore,
+        testConfidence: cveTestConfidence,
+        testSynthesis: cveTestSynthesis,
+        testPlan: cveTestPlan,
+        mutationCheck: cveMutationCheck,
+        behavioralParityMatrix: cveBehavioralParityMatrix,
         playbook: cvePlaybookInfo,
         plainEnglishSummary: juniorGuide.headline,
         juniorGuide,
@@ -2345,6 +2399,8 @@ export async function finalizeAppPostRemediationPhase(ctx) {
               }
             : null,
           bomContext,
+          behavioralParityMatrix: cveBehavioralParityMatrix,
+          mutationCheck: cveMutationCheck,
           juniorGuide
         },
         graphIntelligence: graphContext || resolvedGoldenReplacement
@@ -2412,6 +2468,188 @@ export async function finalizeAppPostRemediationPhase(ctx) {
       })
     : null;
 
+  // Persist structured v5.0 analysis entities (analysis_runs, call sites, reachability dossiers, impact blueprints,
+  // test contracts & materialized agent snapshots) so all 5 v_agent_* SQLite semantic views are live on real runs!
+  let structuredAnalysisId = null;
+  if (ledger && typeof ledger.recordAnalysisRun === 'function') {
+    try {
+      const effectiveAppId = applicationId || appName;
+      const runRec = ledger.recordAnalysisRun({
+        runId: ctx.runId || `lane4-${effectiveAppId}-${referenceDate}`,
+        snapshotDate: referenceDate,
+        applicationId: effectiveAppId,
+        commitSha,
+        ecosystem: det.ecosystem,
+        status: 'COMPLETED',
+        completedAt: new Date().toISOString(),
+        metadata: { buildStatus, buildVerified, cveCount: cveRecords.length }
+      });
+      structuredAnalysisId = runRec?.analysisId || null;
+
+      if (structuredAnalysisId) {
+        const codeGraphDbPath = path.join(getStateDir(repoDir), 'code-graph.sqlite');
+        const hasActionableAnalysis = cveRecords.some(
+          (c) =>
+            c.reachability !== 'UNREACHABLE' ||
+            c.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE ||
+            c.track === TRACKS.NO_FIX_REMEDIATION_PLAN
+        );
+        if (!fs.existsSync(codeGraphDbPath) && hasActionableAnalysis && repoDir && fs.existsSync(repoDir)) {
+          try {
+            buildCodeGraphSqlite(repoDir, { ecosystem: det.ecosystem });
+          } catch {
+            // non-fatal
+          }
+        }
+        const codeGraphReady = fs.existsSync(codeGraphDbPath);
+
+        for (const cve of cveRecords) {
+          let recordedSiteIds = [];
+          if (codeGraphReady && cve.packageKey && typeof ledger.recordAnalysisCallSites === 'function') {
+            try {
+              const mp = queryMethodParamContext(repoDir, {
+                packageKey: cve.packageKey,
+                cveId: cve.cveId,
+                ecosystem: det.ecosystem
+              });
+              if (Array.isArray(mp?.callSiteGraph) && mp.callSiteGraph.length > 0) {
+                const csRec = ledger.recordAnalysisCallSites({
+                  analysisId: structuredAnalysisId,
+                  applicationId: effectiveAppId,
+                  cveId: cve.cveId,
+                  packageKey: cve.packageKey,
+                  snapshotDate: referenceDate,
+                  callSiteGraph: mp.callSiteGraph
+                });
+                recordedSiteIds = csRec?.siteIds || [];
+              }
+            } catch {
+              // non-fatal
+            }
+          }
+
+          if (typeof ledger.recordReachabilityDossier === 'function') {
+            try {
+              const sem = cve.semanticReachability || null;
+              ledger.recordReachabilityDossier({
+                analysisId: structuredAnalysisId,
+                applicationId: effectiveAppId,
+                cveId: cve.cveId,
+                packageKey: cve.packageKey || 'unknown',
+                dossier: {
+                  status: cve.reachability || 'POTENTIALLY_REACHABLE',
+                  verdictLevel: cve.reachabilityVerdictLevel || cve.reachability || 'UNKNOWN',
+                  confidence: cve.reachabilityConfidence ?? 0.6,
+                  vexEligible: Boolean(cve.vexEligible),
+                  deadRemovalEligible: Boolean(cve.deadRemovalEligible),
+                  graphResolved: inv?.resolutionSource && inv.resolutionSource !== 'pom-static',
+                  runtimeConfirmed: Boolean(cve.runtimeConfirmed),
+                  failClosedReasons: cve.reachabilityFailClosedReasons || [],
+                  layer35SemanticVerdict: sem?.verdict || null,
+                  layer35AttackPath: sem?.attackPath || null,
+                  layer35VerbatimQuotes: sem?.verifiedCitations || null
+                }
+              });
+            } catch {
+              // non-fatal
+            }
+          }
+
+          if ((cve.impactAnalysis || cve.architecturalImpact || cve.trackEBlueprint) && typeof ledger.recordImpactBlueprint === 'function') {
+            try {
+              const ai = cve.architecturalImpact || {};
+              const imp = cve.impactAnalysis || {};
+              const teb = cve.trackEBlueprint || {};
+              const golden = teb.goldenReplacement || null;
+              ledger.recordImpactBlueprint({
+                analysisId: structuredAnalysisId,
+                applicationId: effectiveAppId,
+                cveId: cve.cveId,
+                blueprint: {
+                  track: cve.track || 'UNKNOWN',
+                  structuralBlastScore: ai.structuralBlastScore ?? cve.blastScore ?? 0,
+                  blastRiskTier: ai.blastRiskTier || cve.blastRiskTier || 'LOW',
+                  directCallersCount: (ai.directCallers || []).length,
+                  transitiveCallersCount: (ai.transitiveCallers || []).length,
+                  reachingEndpointsCount: (ai.reachingEndpoints || []).length,
+                  coConsumersCount: (ai.coConsumers || []).length,
+                  callPaths: ai.callPaths || [],
+                  fmea: ai.fmea || imp.fmea || [],
+                  breakingApiDeltas: imp.breakingApiDeltas || [],
+                  protocolFeatures: teb.protocolFeatures || [],
+                  goldenReplacementPkg: golden?.packageKey || null,
+                  goldenReplacementVer: golden?.latestVersion || null,
+                  nexusVerified: Boolean(golden?.nexusVerified),
+                  rejectedStaleHints: teb.rejectedStaleHints || [],
+                  confluenceSopRefs: teb.confluenceSopRefs || [],
+                  effortSizing: imp.effortSizing || null,
+                  blueprintStatus: 'READY'
+                }
+              });
+            } catch {
+              // non-fatal
+            }
+          }
+
+          if ((cve.testSynthesis || cve.testPlan || cve.testConfidence) && typeof ledger.recordTestContract === 'function') {
+            try {
+              const ts = cve.testSynthesis || {};
+              const conf = ts.confidence || cve.testConfidence || {};
+              const mut = ts.mutationCheck || {};
+              ledger.recordTestContract({
+                analysisId: structuredAnalysisId,
+                applicationId: effectiveAppId,
+                cveId: cve.cveId,
+                siteId: recordedSiteIds[0] || null,
+                snapshotDate: referenceDate,
+                contract: {
+                  dimension: 'ALL',
+                  principlesApplied: cve.testPlan?.principlesApplied || ['P1', 'P3', 'P10'],
+                  synthesizedTestFile: ts.writtenFiles?.[0] || ts.synthesizedTestFile || null,
+                  gr010V2Passed: ts.qualityAudit ? Boolean(ts.qualityAudit.passed) : true,
+                  gr010Violations: ts.qualityAudit?.violations || [],
+                  confidenceScore: conf.overallScore ?? cve.confidenceScore ?? null,
+                  mutantCheckStatus: mut.status || (mut.killed > 0 ? 'PASSED' : 'SKIPPED'),
+                  mutantsKilled: mut.killed ?? 0,
+                  mutantsInjected: mut.injected ?? 0
+                }
+              });
+            } catch {
+              // non-fatal
+            }
+          }
+
+          if (typeof ledger.refreshAgentContextSnapshot === 'function') {
+            try {
+              ledger.refreshAgentContextSnapshot({
+                applicationId: effectiveAppId,
+                cveId: cve.cveId,
+                agentRole: 'architect',
+                analysisId: structuredAnalysisId,
+                payload: {
+                  analysisId: structuredAnalysisId,
+                  applicationId: effectiveAppId,
+                  ecosystem: det.ecosystem,
+                  cveId: cve.cveId,
+                  packageKey: cve.packageKey,
+                  track: cve.track,
+                  reachability: cve.reachability,
+                  blastRiskTier: cve.blastRiskTier || null,
+                  buildStatus,
+                  callSiteIds: recordedSiteIds
+                }
+              });
+            } catch {
+              // non-fatal
+            }
+          }
+        }
+      }
+    } catch {
+      // Never abort report generation if structured analysis write hits transient issue
+    }
+  }
+
   const buildEvidence = {
     verified: buildVerified,
     attempted: buildAttempted,
@@ -2428,6 +2666,33 @@ export async function finalizeAppPostRemediationPhase(ctx) {
 
   progress?.appStage({ appName, stage: 'WRITE_REPORTS', detail: 'Generating HUMAN_REVIEW_REPORT.md & DEEP_DIVE.md' });
 
+  // Automatic Before-vs-After Golden Master Parity Check (if baseline & candidate snapshots exist in repo)
+  let goldenMasterParity = null;
+  const gmBasePath = path.join(getStateDir(repoDir), 'golden-master', 'baseline.json');
+  const gmCandPath = path.join(getStateDir(repoDir), 'golden-master', 'candidate.json');
+  if (fs.existsSync(gmBasePath) && fs.existsSync(gmCandPath)) {
+    try {
+      const gmDiff = diffGoldenMaster(gmBasePath, gmCandPath);
+      const hardBlocked = (gmDiff.diffs || [])
+        .map((d) => ({ ...d, check: classifyDeterministicHardBlockDiff(d) }))
+        .filter((x) => x.check.hardBlocked);
+      goldenMasterParity = {
+        checked: true,
+        matched: gmDiff.matched,
+        diffCount: (gmDiff.diffs || []).length,
+        hardBlockedCount: hardBlocked.length,
+        hardBlockedSummary: hardBlocked.slice(0, 5).map((h) => `${h.check.code} at ${h.path}`)
+      };
+      if (hardBlocked.length > 0) {
+        for (const rec of cveRecords) {
+          if (rec.track !== TRACKS.OPENVEX_NOT_AFFECTED) rec.prReady = false;
+        }
+      }
+    } catch {
+      goldenMasterParity = null;
+    }
+  }
+
   // GUARANTEED MARKDOWN REPORT GENERATION: always write HUMAN_REVIEW_REPORT.md + DEEP_DIVE.md regardless of build outcome!
   const review = writeHumanReviewReport(repoDir, {
     buildStatus,
@@ -2435,8 +2700,9 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     buildEvidence,
     bomSummary,
     iqSummary: iqEnriched.iqSummary,
+    goldenMasterParity,
     testVerificationSummary: applyQuickWins
-      ? `Best-effort non-stop mode (${buildStatus}, buildVerified=${buildVerified}, postScan=${postRemediationScan.source}): Quick Wins applied using reliable source + Nexus comparison; Track D major & Track E no-fix deep-dived with complementary mock-isolated test scaffolds.`
+      ? `Best-effort non-stop mode (${buildStatus}, buildVerified=${buildVerified}, postScan=${postRemediationScan.source}): Quick Wins applied using reliable source + Nexus comparison; Track D major & Track E no-fix deep-dived with repo-grounded call-site, failure-mode & behavioral parity analysis.`
       : `Portfolio triage mode (${buildStatus}, buildVerified=${buildVerified}).`
   });
 
@@ -2486,6 +2752,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     buildRepairHints,
     learnedPlaybooks,
     reachabilitySubgraph,
+    structuredAnalysisId,
     cves: cveRecords
   };
 }
@@ -3638,6 +3905,24 @@ export async function runParallelPortfolio({
 
   const useFiveLanePipeline = !executeAppWorker;
 
+  const portfolioLedger =
+    dbPath || dataDir
+      ? openCyberLedger(dataDir || null, { dbPath: dbPath || null, ontologyDir: ontologyDir || null })
+      : null;
+
+  // Seed scheduler DAG & critical-path risk priorities from persisted SQLite Knowledge Graph (0ms warm start!)
+  let graphSeed = null;
+  if (portfolioLedger) {
+    try {
+      const seed = seedSchedulerFromGraph(portfolioLedger, queue, { snapshotDate: referenceDate });
+      if (seed && (seed.seededEdgeCount > 0 || Object.keys(seed.priorityByApp || {}).length > 0)) {
+        graphSeed = seed;
+      }
+    } catch {
+      graphSeed = null;
+    }
+  }
+
   // Phase 0.5: Pre-scan manifests to build an intra-portfolio Producer -> Consumer DAG
   // and compute critical-path priorities + CPU/memory headroom concurrency!
   const executionPlan = buildPortfolioExecutionPlan(queue, {
@@ -3645,7 +3930,8 @@ export async function runParallelPortfolio({
     maxConcurrency: requestedConcurrency,
     verifyBuild,
     reserveRatio,
-    systemProbe
+    systemProbe,
+    graphSeed
   });
   const jobByRepoUrl = new Map(queue.map((j) => [j.repoUrl, j]));
   const hasAnyJvm = executionPlan.waves.some((w) => w.repos.some((r) => r.ecosystem === 'java-maven' || r.ecosystem === 'java-gradle'));
@@ -3675,10 +3961,6 @@ export async function runParallelPortfolio({
     onEvent: onNotifyEvent
   });
   const exportedRepoBundles = new Map();
-  const portfolioLedger =
-    dbPath || dataDir
-      ? openCyberLedger(dataDir || null, { dbPath: dbPath || null, ontologyDir: ontologyDir || null })
-      : null;
   const effectiveWakeDir = wakeDir || (opencodeServerUrl ? path.join(resolvedOutDir, 'wake-bus') : null);
   const pendingWakePromises = [];
   const dispatchPortfolioWake = (ev) => {
@@ -3890,6 +4172,34 @@ export async function runParallelPortfolio({
         error: res.error || null
       });
     } else {
+      if (portfolioLedger) {
+        const csvIqUrl =
+          res.iqReportUrl ||
+          res.iqSummary?.primaryReportUrl ||
+          res.iqSummary?.reportUrls?.[0] ||
+          (job.rows || []).find((r) => r.sonatypeIqReport)?.sonatypeIqReport ||
+          null;
+        portfolioLedger.upsertAppResult({
+          runId: resolvedRunId,
+          snapshotDate: referenceDate,
+          taskType: 'foss-remediation',
+          app: {
+            ...res,
+            casCacheHit: true,
+            applicationId: res.applicationId || job.appName,
+            gitRepoUrl: job.repoUrl,
+            iqServerUrl: iqBaseUrl || null,
+            iqReportUrl: csvIqUrl,
+            discoverySource: res.discoverySource || 'CI_CSV_PORTFOLIO_CAS',
+            findings: (res.cves || []).map((c) => ({
+              ...c,
+              findingId: c.cveId,
+              resourceKey: c.packageUrl || c.packageKey || 'unknown',
+              iqReportUrl: c.sonatypeIqReport || csvIqUrl || null
+            }))
+          }
+        });
+      }
       notifier.notifyAppResult({
         appName: job.appName,
         status: res.status,
@@ -4061,6 +4371,8 @@ export async function runParallelPortfolio({
             advisoryCacheDir: effectiveAdvisoryCacheDir,
             nexusCacheDir: effectiveNexusCacheDir,
             playbookDir: resolvedPlaybookDir,
+            ledger: portfolioLedger,
+            runId: resolvedRunId,
             iqUnreachableOrigins,
             iqTimeoutMs,
             signal,

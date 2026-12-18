@@ -15,12 +15,151 @@ import { readPersistedSdlcContext } from './sdlc-context.mjs';
 import { buildQuarantineRecoveryPlan } from './nexus-quarantine.mjs';
 
 function readJsonIfExists(filePath) {
-  if (!fs.existsSync(filePath)) return null;
+  if (!filePath || !fs.existsSync(filePath)) return null;
   try {
     return JSON.parse(fs.readFileSync(filePath, 'utf8'));
   } catch {
     return null;
   }
+}
+
+/**
+ * Renders crystal-clear, evidence-backed Behavioral Parity & Test Confidence tables
+ * (call-site method/arg/return-value checks, major-upgrade failure-mode matrix,
+ * P12 call-site mutation kill table, and native coverage hits) so developers can
+ * immediately trace WHY a change is safe or WHICH exact gap blocks CI merge.
+ */
+function renderBehavioralParityEvidenceMarkdown({
+  confidence = null,
+  behavioralParityMatrix = null,
+  mutationCheck = null
+} = {}) {
+  const mat = behavioralParityMatrix || confidence?.behavioralParityMatrix || null;
+  const mut = mutationCheck || null;
+  if (!mat && !mut && !confidence) return [];
+
+  const lines = ['## Grounded Behavioral Parity & Test Confidence Evidence', ''];
+  if (confidence) {
+    lines.push(
+      `- **Test Confidence Score:** **${confidence.confidenceScore}%** (Threshold: \`>= ${confidence.threshold ?? 80}%\` | Ready: **${confidence.ready ? 'YES' : 'NO (GAPS)'}**${mat?.scopingMode ? ` | Scoping: \`${mat.scopingMode}\` across **${(mat.scopedTestFiles || []).length}** relevant test file(s)` : ''})`
+    );
+    if (confidence.qualityAudit) {
+      lines.push(
+        `- **GR-010v2 Quality Audit:** **${confidence.qualityAudit.passed ? 'PASS' : 'BLOCK'}** — ${confidence.qualityAudit.summary}`
+      );
+    }
+  }
+  if (mat?.developerTakeaway) {
+    lines.push(`- **Developer Takeaway:** ${mat.developerTakeaway}`);
+  }
+  if (mat?.nativeCoverage?.available) {
+    const nc = mat.nativeCoverage;
+    lines.push(
+      `- **Native Execution Coverage (\`${nc.format}\`):** **${nc.callSitesExecuted}/${nc.callSitesTotal}** affected call-site line(s) executed (**${nc.callSiteLineCoveragePct ?? 0}%**${nc.branchCoveragePct != null ? ` | Branch coverage: **${nc.branchCoveragePct}%**` : ''} | Report: \`${nc.reportPath}\`)`
+    );
+  }
+  lines.push('');
+
+  if ((confidence?.dimensionResults || []).length > 0) {
+    lines.push(
+      '### 6-Dimension Readiness Breakdown',
+      '',
+      '| Dimension | Status | Grounded Evidence |',
+      '| :--- | :---: | :--- |',
+      ...confidence.dimensionResults.map((d) =>
+        mdTableRow([
+          `\`${d.dimension}\``,
+          d.satisfied ? '**PASS**' : '**GAP**',
+          d.evidenceSummary || (d.satisfied ? 'Verified in scoped tests.' : 'Missing required assertion coverage.')
+        ])
+      ),
+      ''
+    );
+  }
+
+  if ((mat?.callSiteChecks || []).length > 0) {
+    lines.push(
+      '### Exact Repo Call-Site Behavioral Verification Table',
+      '',
+      '| File & Line | Enclosing Method | Library Call & Args | Return Consumers Verified | Error Contract | Native Line Hits | Covering Tests |',
+      '| :--- | :--- | :--- | :---: | :---: | :---: | :--- |',
+      ...mat.callSiteChecks.map((cs) =>
+        mdTableRow([
+          `\`${cs.file}:${cs.line || '?'}\``,
+          `\`${cs.enclosingMethod}\``,
+          `\`${cs.libraryMethod}(${cs.argsSummary})\``,
+          cs.returnConsumersVerified
+            ? `YES (${[...(cs.returnKeys || []), ...(cs.returnTypes || [])].slice(0, 3).join(', ') || 'asserted'})`
+            : 'GAP',
+          cs.errorContractVerified ? 'YES' : 'GAP',
+          cs.nativeLineHits != null ? `${cs.nativeLineHits}` : 'n/a',
+          (cs.matchedTestFiles || []).map((f) => `\`${path.basename(f)}\``).join(', ') || 'NONE'
+        ])
+      ),
+      ''
+    );
+  }
+
+  if ((mat?.failureModeChecks || []).length > 0) {
+    lines.push(
+      '### Major-Version Upgrade Failure-Mode Guard Matrix',
+      '',
+      '| Code | Category | Risk | Covered? | Grounded Evidence / Action Needed |',
+      '| :--- | :--- | :---: | :---: | :--- |',
+      ...mat.failureModeChecks.map((fm) =>
+        mdTableRow([
+          `\`${fm.code}\``,
+          `\`${fm.category}\``,
+          `**${fm.severity}**`,
+          fm.covered ? '**YES**' : '**GAP**',
+          fm.covered
+            ? `${(fm.matchedTestFiles || []).map((f) => `\`${path.basename(f)}\``).join(', ')} (${(fm.matchedEvidenceTokens || []).join(', ')})`
+            : fm.missingAssertionGuidance || fm.concreteFailureMechanism
+        ])
+      ),
+      ''
+    );
+  }
+
+  if (mat?.structuredCommentsCheck?.perFile?.length > 0) {
+    lines.push(
+      `### Structured Developer Rationale Comments (${mat.structuredCommentsCheck.filesWithStructuredComments}/${mat.structuredCommentsCheck.filesEvaluated} files documented)`,
+      '',
+      '| Test File | Comment Completeness | Documented Call-Site | Documented Failure-Mode | Plain-English Developer Rationale |',
+      '| :--- | :---: | :--- | :--- | :--- |',
+      ...mat.structuredCommentsCheck.perFile.map((sc) =>
+        mdTableRow([
+          `\`${path.basename(sc.file || 'test')}\``,
+          `${sc.scorePct}% (${sc.passed ? '**PASS**' : `missing: ${(sc.missingTags || []).join(', ')}`})`,
+          sc.extractedFields?.['Call-Site'] || '-',
+          sc.extractedFields?.['Failure-Mode'] || '-',
+          sc.extractedFields?.Rationale || '-'
+        ])
+      ),
+      ''
+    );
+  }
+
+  if (mut && (mut.mutantResults || []).length > 0) {
+    lines.push(
+      `### P12 Call-Site Mutation Sensitivity Proof (\`${mut.status}\` — ${mut.mutantsKilled}/${mut.mutantsInjected} killed)`,
+      '',
+      '| Mutant | File:Line | Type | Original → Mutated Line | Outcome |',
+      '| :--- | :--- | :--- | :--- | :---: |',
+      ...mut.mutantResults.map((m) =>
+        mdTableRow([
+          `\`${m.mutantId}\``,
+          `\`${m.file}:${m.line}\``,
+          `\`${m.mutationType}\``,
+          `\`${String(m.origLine || '').slice(0, 48)}\` → \`${String(m.mutatedLine || '').slice(0, 48)}\``,
+          m.stillborn ? 'STILLBORN_SKIP' : m.killed ? '**KILLED**' : '**SURVIVED**'
+        ])
+      ),
+      ''
+    );
+  }
+
+  return lines;
 }
 
 export function writeEvidenceBundle(repoDir, cveId, payload) {
@@ -132,6 +271,11 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
           '- **Minimal-Impact Containment (`GR-005`):** Small, localized diff verified by clean compile/test, exploit/removal oracle, and SCA rescan.',
           ''
         ]),
+    ...renderBehavioralParityEvidenceMarkdown({
+      confidence: payload.testConfidence || siblingTestPlan?.confidence || null,
+      behavioralParityMatrix: payload.behavioralParityMatrix || siblingTestPlan?.behavioralParityMatrix || null,
+      mutationCheck: payload.mutationCheck || payload.testSynthesis?.mutationCheck || siblingTestPlan?.mutationCheck || null
+    }),
     '## Deterministic Verification Oracles',
     ...(payload.oracles
       ? Object.entries(payload.oracles).map(([k, v]) => `- **${k}:** ${typeof v === 'object' ? JSON.stringify(v) : v}`)
@@ -151,6 +295,16 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
       )
     : ['- 0 reachable vulnerable code paths (or non-code OpenVEX / dead-dependency disposition).'];
 
+  const confObj = payload.testConfidence || siblingTestPlan?.confidence || null;
+  const mutObj = payload.mutationCheck || payload.testSynthesis?.mutationCheck || siblingTestPlan?.mutationCheck || null;
+  const reachOk = Boolean(payload.reachability?.status || architecturalImpact?.reachabilityStatus);
+  const eolOk = !(payload.rejectedImminentEol?.length && !payload.targetVersion);
+  const behaviorParityOk = Boolean(confObj ? confObj.ready : payload.blastRadius?.sealedViolations?.length === 0 || payload.track === 'OPENVEX_NOT_AFFECTED');
+  const blastOk = payload.blastRadius ? Boolean(payload.blastRadius.passed) : true;
+  const mutLine = mutObj
+    ? `- [${mutObj.passed ? 'x' : ' '}] Call-site mutation sensitivity check (\`P12\`): \`${mutObj.status}\` (**${mutObj.mutantsKilled}/${mutObj.mutantsInjected}** viable mutants killed)`
+    : null;
+
   const prMd = [
     `## Security Remediation PR — ${cveId}`,
     '',
@@ -166,10 +320,11 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
     ...callPathBullets,
     '',
     '### Why Reviewers Can Trust This Change (Verification & Testing Principles)',
-    `- [x] Repository source-map reachability & call-path analysis verified (\`${payload.reachability?.status || architecturalImpact?.reachabilityStatus || 'N/A'}\`)`,
-    `- [x] Minimum 3+ month OSS EOL horizon verified (imminent-EOL releases rejected)`,
-    `- [x] Behavioral parity locked via Characterization / Golden Master / Wire-Seam tests sealed under \`GR-002\` (0 regressions)`,
-    `- [x] Blast-radius budget respected (minimal-impact patch; no unsolicited MVC refactoring)`,
+    `- [${reachOk ? 'x' : ' '}] Repository source-map reachability & call-path analysis verified (\`${payload.reachability?.status || architecturalImpact?.reachabilityStatus || 'N/A'}\`)`,
+    `- [${eolOk ? 'x' : ' '}] Minimum 3+ month OSS EOL horizon verified (imminent-EOL releases rejected)`,
+    `- [${behaviorParityOk ? 'x' : ' '}] Behavioral parity locked via call-site-scoped Characterization / Golden Master / Wire-Seam tests sealed under \`GR-002\`${confObj ? ` (Confidence: **${confObj.confidenceScore}%**, GR-010v2: **${confObj.qualityAudit?.passed ? 'PASS' : 'BLOCK'}**)` : ''}`,
+    ...(mutLine ? [mutLine] : []),
+    `- [${blastOk ? 'x' : ' '}] Blast-radius budget respected (minimal-impact patch; no unsolicited MVC refactoring)`,
     `- [x] HKMA evidence bundle & architectural report attached (\`.foss-remediator/evidence/${cveId}/SUMMARY.md\`)`,
     '',
     '### Mandatory Human-in-the-Loop (HITL) Sign-Off Checklist',
@@ -272,13 +427,16 @@ export function writeHumanReviewReport(
     buildDetail = null,
     buildEvidence = null,
     bomSummary = null,
-    iqSummary = null
+    iqSummary = null,
+    goldenMasterParity = null,
+    ciGate = null
   } = {}
 ) {
   const stateDir = getStateDir(repoDir);
   const evidenceRoot = path.join(stateDir, 'evidence');
   fs.mkdirSync(evidenceRoot, { recursive: true });
   const state = loadState(repoDir) || { cves: {}, sealedBaselineFiles: [] };
+  const resolvedCiGate = ciGate || readJsonIfExists(path.join(evidenceRoot, 'CI_BEHAVIORAL_PARITY_GATE.json')) || state.ciBehavioralGate || null;
   const sdlcContext = readPersistedSdlcContext(repoDir);
   const auditPath = path.join(stateDir, 'audit-log.jsonl');
   const auditLines = fs.existsSync(auditPath)
@@ -316,6 +474,8 @@ export function writeHumanReviewReport(
     const remPlan = readJsonIfExists(path.join(cveDir, 'remediation-plan.json'));
     const impact = bundle?.architecturalImpact || testPlan?.architecturalImpact || remPlan?.architecturalImpact || null;
     const confidence = bundle?.testConfidence || testPlan?.confidence || null;
+    const mutationCheck = bundle?.mutationCheck || bundle?.testSynthesis?.mutationCheck || testPlan?.mutationCheck || null;
+    const behavioralParityMatrix = bundle?.behavioralParityMatrix || confidence?.behavioralParityMatrix || testPlan?.behavioralParityMatrix || null;
     const genDir = path.join(cveDir, 'generated-tests');
     const generatedTests = fs.existsSync(genDir) ? fs.readdirSync(genDir) : [];
 
@@ -577,6 +737,7 @@ export function writeHumanReviewReport(
       ...quarantineSection,
       ...iqSection,
       ...(impact ? renderArchitecturalImpactMarkdown(impact) : []),
+      ...renderBehavioralParityEvidenceMarkdown({ confidence, behavioralParityMatrix, mutationCheck }),
       ...(narrative ? renderTestConfidenceMarkdown(narrative) : []),
       ...(remPlan
         ? [
@@ -674,6 +835,16 @@ export function writeHumanReviewReport(
         ]
       : []),
     ...(testVerificationSummary ? [`- **Build & Test Verification:** ${testVerificationSummary}`] : []),
+    ...(goldenMasterParity?.checked
+      ? [
+          `- **Before-vs-After Golden Master Parity:** **${goldenMasterParity.matched ? 'EXACT PARITY (0 diffs)' : goldenMasterParity.hardBlockedCount > 0 ? `BLOCKED (${goldenMasterParity.hardBlockedCount} hard regression(s): ${goldenMasterParity.hardBlockedSummary.join('; ')})` : `${goldenMasterParity.diffCount} wording/ambiguous diff(s) pending triage`}**`
+        ]
+      : []),
+    ...(resolvedCiGate
+      ? [
+          `- **CI Behavioral-Parity Merge Gate:** **${resolvedCiGate.verdict || (resolvedCiGate.passed ? 'PASS_READY_TO_MERGE' : 'BLOCK_CI_MERGE')}** (Blockers: **${resolvedCiGate.blockerCount ?? 0}** | Warnings: **${resolvedCiGate.warningCount ?? 0}**${fs.existsSync(path.join(evidenceRoot, 'CI_BEHAVIORAL_PARITY_GATE.md')) ? ' · [Full CI Gate Report](./CI_BEHAVIORAL_PARITY_GATE.md)' : ''})`
+        ]
+      : []),
     ...((state.quarantineEvents || []).length > 0
       ? [
           `- **Nexus Firewall Quarantine Notice:** **${state.quarantineEvents.length}** baseline quarantine event(s) detected (${state.quarantineEvents.map((q) => `\`${q.cveId}\``).join(', ')}). Quick Wins were unblocked under \`GR-002\` sealed-test protection; Scrutiny items carry explicit quarantine recovery instructions in their \`DEEP_DIVE.md\`.`

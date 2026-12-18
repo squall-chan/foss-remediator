@@ -13,9 +13,12 @@ import {
   buildTrackEBlueprintPacket,
   generateNoFixProposal
 } from './impact-analyzer.mjs';
-import { buildReachabilityTriagePacket } from './semantic-reachability.mjs';
+import { buildReachabilityTriagePacket, verifySemanticExploitabilityDossier } from './semantic-reachability.mjs';
 import { createOpenVexDocument, writeOpenVexFile } from './openvex.mjs';
-import { captureGoldenMaster, diffGoldenMaster, triageGoldenMasterDiff } from './golden-master.mjs';
+import { captureGoldenMaster, diffGoldenMaster, triageGoldenMasterDiff, verifyGoldenMasterDiffTriage } from './golden-master.mjs';
+import { buildPassFeedbackPacket, validateStrategyPivotDirective } from './dynamic-remediation-loop.mjs';
+import { validateRecoveryHypothesis } from './build-failure-recovery.mjs';
+import { evaluateCiBehavioralGate } from './ci-gate.mjs';
 import { createCheckpoint, measureBlastRadius, rollbackCheckpoint } from './blast-radius.mjs';
 import { writeEvidenceBundle, writeHumanReviewReport, writeSessionSummary } from './evidence-bundler.mjs';
 import { computeArchitecturalImpact } from './architectural-narrative.mjs';
@@ -154,10 +157,11 @@ export const FOSS_TOOL_SCHEMAS = [
       properties: {
         targetDir: { type: 'string' },
         cveId: { type: 'string' },
-        action: { type: 'string', enum: ['analyze', 'reachability-packet', 'track-e-blueprint'] },
+        action: { type: 'string', enum: ['analyze', 'reachability-packet', 'verify-reachability-dossier', 'track-e-blueprint'] },
         skipMavenExec: { type: 'boolean' },
         apiDiffReport: { type: 'string' },
-        failureDiagnostics: { type: 'string' }
+        failureDiagnostics: { type: 'string' },
+        payloadJson: { type: 'string' }
       },
       required: ['targetDir', 'cveId']
     }
@@ -185,13 +189,14 @@ export const FOSS_TOOL_SCHEMAS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['capture', 'diff', 'triage-diff'] },
+        action: { type: 'string', enum: ['capture', 'diff', 'triage-diff', 'verify-diff-triage'] },
         targetDir: { type: 'string' },
         cveId: { type: 'string' },
         label: { type: 'string' },
         recordsJson: { type: 'string' },
         baselinePath: { type: 'string' },
-        candidatePath: { type: 'string' }
+        candidatePath: { type: 'string' },
+        payloadJson: { type: 'string' }
       },
       required: ['action', 'targetDir']
     }
@@ -213,6 +218,10 @@ export const FOSS_TOOL_SCHEMAS = [
             'rollback',
             'blast-radius',
             'codemod',
+            'ci-gate',
+            'build-pass-feedback',
+            'validate-and-apply-pivot',
+            'apply-recovery-hypothesis',
             'bundle-evidence',
             'session-summary',
             'human-review-report',
@@ -243,14 +252,18 @@ export const FOSS_TOOL_SCHEMAS = [
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['plan', 'scaffold', 'synthesis-context', 'confidence', 'audit-quality'] },
+        action: { type: 'string', enum: ['plan', 'scaffold', 'synthesis-context', 'confidence', 'audit-quality', 'verify-and-seal'] },
         targetDir: { type: 'string' },
         cveId: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Test files to verify and SHA-256 seal (for verify-and-seal)' },
         writeToTestDir: { type: 'boolean' },
         threshold: { type: 'number' },
         apiDiffReport: { type: 'string' },
         strictMethodTraceability: { type: 'boolean' },
-        enableMutationCheck: { type: 'boolean' }
+        enableMutationCheck: { type: 'boolean' },
+        requireStructuredComments: { type: 'boolean', description: 'Enforce structured developer rationale comments (CVE, Call-Site, Return-Contract, Failure-Mode, Principles, Rationale)' },
+        runBaselineTests: { type: 'boolean' },
+        coveragePath: { type: 'string' }
       },
       required: ['action', 'targetDir', 'cveId']
     }
@@ -485,7 +498,13 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           };
         }
       }
-      const quality = auditTestSuiteQuality({ repoDir: dir, plan, testFiles: input.files });
+      const strictTrace = Boolean(plan?.methodParamContext?.callSiteGraph?.length > 0);
+      const quality = auditTestSuiteQuality({
+        repoDir: dir,
+        plan,
+        testFiles: input.files,
+        strictMethodTraceability: strictTrace
+      });
       if (!quality.passed) {
         throw new Error(`GR-010 BLOCKED seal-baseline: ${quality.summary}`);
       }
@@ -941,6 +960,10 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         reachability: reach
       });
     }
+    if (input.action === 'verify-reachability-dossier') {
+      const dossier = input.payloadJson ? JSON.parse(input.payloadJson) : {};
+      return verifySemanticExploitabilityDossier({ repoDir: dir, dossier });
+    }
     if (input.action === 'track-e-blueprint') {
       return buildTrackEBlueprintPacket({
         repoDir: dir,
@@ -1015,6 +1038,11 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         repoDir: dir
       });
     }
+    if (input.action === 'verify-diff-triage') {
+      const diffResult = diffGoldenMaster(basePath, candPath);
+      const triage = input.payloadJson ? JSON.parse(input.payloadJson) : {};
+      return verifyGoldenMasterDiffTriage({ diffResult, triage });
+    }
     return diffGoldenMaster(basePath, candPath);
   }
 
@@ -1063,8 +1091,142 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       return measureBlastRadius(dir, {
         baselineSnapshot: cp ? cp.files : null,
         policy: state?.policy || { maxNonTestFiles: 5, maxNetLines: 150 },
-        sealedBaselineFiles: state?.sealedBaselineFiles || []
+        sealedBaselineFiles: state?.sealedBaselineFiles || [],
+        sealedBaselineHashes: state?.sealedBaselineHashes || null
       });
+    }
+    if (input.action === 'ci-gate') {
+      const payload = input.payloadJson ? JSON.parse(input.payloadJson) : {};
+      let ledger = null;
+      if (input.dbPath || input.dataDir) {
+        ledger = openCyberLedger(input.dataDir ? resolveDir(input.dataDir) : null, {
+          dbPath: input.dbPath ? resolveDir(input.dbPath) : null,
+          ontologyDir: input.ontologyDir ? resolveDir(input.ontologyDir) : null
+        });
+      }
+      try {
+        return await evaluateCiBehavioralGate({
+          repoDir: dir,
+          cveIds: input.cveId ? [input.cveId] : payload.cveIds || null,
+          minConfidence: Number(payload.minConfidence || 80),
+          runBuildCheck: Boolean(payload.runBuildCheck),
+          runExploitProof: payload.runExploitProof !== false,
+          runMutationCheck: Boolean(payload.runMutationCheck),
+          requireGoldenMasterForMajor: Boolean(payload.requireGoldenMasterForMajor),
+          requireExploitProofForHighRisk: payload.requireExploitProofForHighRisk !== false,
+          requireMutationKillForHighRisk: payload.requireMutationKillForHighRisk !== false,
+          coveragePath: payload.coveragePath || null,
+          ledger
+        });
+      } finally {
+        ledger?.close?.();
+      }
+    }
+    if (input.action === 'build-pass-feedback') {
+      const payload = input.payloadJson ? JSON.parse(input.payloadJson) : {};
+      const det = await detectAdapter(dir);
+      const activeCves = Array.isArray(payload.activeCves)
+        ? payload.activeCves
+        : Object.values(state?.cves || {}).map((c) => ({
+            cveId: c.cveId,
+            packageKey: c.packageKey,
+            installedVersion: c.installedVersion,
+            targetVersion: c.targetVersion
+          }));
+      return buildPassFeedbackPacket({
+        repoDir: dir,
+        appName: payload.appName || path.basename(dir),
+        ecosystem: payload.ecosystem || state?.ecosystem || det.ecosystem || 'unknown',
+        passNumber: Number(payload.passNumber || 1),
+        buildOutput: String(payload.buildOutput || ''),
+        buildError: String(payload.buildError || ''),
+        buildExitCode: payload.buildExitCode ?? 1,
+        activeCves,
+        verifiedCandidateMenu: payload.verifiedCandidateMenu || {},
+        goldenDiffVerdict: payload.goldenDiffVerdict || null,
+        priorPasses: payload.priorPasses || []
+      });
+    }
+    if (input.action === 'validate-and-apply-pivot') {
+      const payload = input.payloadJson ? JSON.parse(input.payloadJson) : {};
+      const directive = payload.directive || payload;
+      const packet = payload.packet || {};
+      const fence = validateStrategyPivotDirective({
+        directive,
+        packet,
+        sealedBaselineFiles: state?.sealedBaselineFiles || [],
+        minEolMonths: state?.policy?.minEolMonths ?? 3
+      });
+      if (!fence.valid || payload.dryRun) {
+        return { applied: false, ...fence };
+      }
+      const det = await detectAdapter(dir);
+      const appliedChanges = [];
+      for (const ch of directive.changes || []) {
+        if (!ch.packageKey || !ch.targetVersion || !det?.adapter) continue;
+        const r = await det.adapter.remediate(dir, {
+          action: ch.action || 'UPDATE_VERSION',
+          cveId: ch.cveId || input.cveId || 'OODA-PIVOT',
+          packageKey: ch.packageKey,
+          targetVersion: ch.targetVersion,
+          temporaryComment: directive.rationale || fence.pivot
+        });
+        appliedChanges.push({ ...ch, result: r });
+      }
+      const appliedFileEdits = [];
+      for (const fe of directive.fileEdits || []) {
+        const abs = path.resolve(dir, fe.path);
+        if (!fs.existsSync(abs)) continue;
+        const prev = fs.readFileSync(abs, 'utf8');
+        if (fe.target && typeof fe.replacement === 'string' && prev.includes(fe.target)) {
+          fs.writeFileSync(abs, prev.replace(fe.target, fe.replacement), 'utf8');
+          appliedFileEdits.push(fe.path);
+        }
+      }
+      return { applied: true, ...fence, appliedChanges, appliedFileEdits };
+    }
+    if (input.action === 'apply-recovery-hypothesis') {
+      const payload = input.payloadJson ? JSON.parse(input.payloadJson) : {};
+      const hypothesis = payload.hypothesis || payload;
+      const packetPath = path.join(getStateDir(dir), 'evidence', 'BUILD_FAILURE_PACKET.json');
+      const packet = payload.packet || (fs.existsSync(packetPath) ? JSON.parse(fs.readFileSync(packetPath, 'utf8')) : {});
+      const check = validateRecoveryHypothesis({
+        hypothesis,
+        packet,
+        minEolMonths: state?.policy?.minEolMonths ?? 3
+      });
+      if (!check.valid || payload.dryRun) {
+        return { applied: false, ...check };
+      }
+      const det = await detectAdapter(dir);
+      const changes = Array.isArray(hypothesis.changes)
+        ? hypothesis.changes
+        : hypothesis.packageKey && hypothesis.targetVersion
+          ? [{ packageKey: hypothesis.packageKey, targetVersion: hypothesis.targetVersion }]
+          : [];
+      const appliedChanges = [];
+      for (const ch of changes) {
+        if (!ch.packageKey || !ch.targetVersion || !det?.adapter) continue;
+        const r = await det.adapter.remediate(dir, {
+          action: 'UPDATE_VERSION',
+          cveId: ch.cveId || input.cveId || 'BUILD-RECOVERY',
+          packageKey: ch.packageKey,
+          targetVersion: ch.targetVersion,
+          temporaryComment: hypothesis.rationale || hypothesis.action
+        });
+        appliedChanges.push({ ...ch, result: r });
+      }
+      const appliedFileEdits = [];
+      for (const fe of hypothesis.fileEdits || []) {
+        const abs = path.resolve(dir, fe.path);
+        if (!fs.existsSync(abs)) continue;
+        const prev = fs.readFileSync(abs, 'utf8');
+        if (fe.target && typeof fe.replacement === 'string' && prev.includes(fe.target)) {
+          fs.writeFileSync(abs, prev.replace(fe.target, fe.replacement), 'utf8');
+          appliedFileEdits.push(fe.path);
+        }
+      }
+      return { applied: true, ...check, action: hypothesis.action, appliedChanges, appliedFileEdits };
     }
     if (input.action === 'codemod') {
       const payload = input.payloadJson ? JSON.parse(input.payloadJson) : {};
@@ -1239,26 +1401,54 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       };
     }
     if (input.action === 'scaffold') {
+      // Architecture Principle (P3 / GR-010v2): Static test templates are strictly forbidden!
+      // Always route to LLM-backed test synthesis context + brief unless explicitly overridden for legacy compatibility tests.
+      if (input.allowLegacyScaffold !== true) {
+        return {
+          cveId,
+          ecosystem: det.ecosystem,
+          mode: plan.mode,
+          writtenFiles: [],
+          blockedGenericScaffold: true,
+          blockedStaticTemplate: true,
+          briefPath: plan.synthesisBriefMdPath || null,
+          synthesisContextPath: plan.synthesisContextPath || null,
+          planMdPath: plan.planMdPath,
+          reason:
+            'Architecture Principle (P3 / GR-010v2): Static test templates are strictly forbidden. Synthesize 100% repo-specific tests via LLM (@foss-test-architect) using test-synthesis-context.json & TEST_SYNTHESIS_BRIEF.md, supplemented with structured developer rationale comments (CVE, Call-Site, Return-Contract, Failure-Mode, Principles, Rationale).'
+        };
+      }
       const scaf = scaffoldTestCases({
         repoDir: dir,
         repoMap,
         ecosystem: det.ecosystem,
         plan,
         writeToTestDir: Boolean(input.writeToTestDir),
-        forbidGenericInTestDir: input.allowLegacyScaffold !== true,
+        forbidGenericInTestDir: true,
         sealedBaselineFiles: state?.sealedBaselineFiles || []
       });
       return { ...scaf, planMdPath: plan.planMdPath };
     }
     if (input.action === 'confidence') {
-      return evaluateTestConfidence({ repoDir: dir, repoMap, plan, threshold: Number(input.threshold || 80) });
+      return evaluateTestConfidence({
+        repoDir: dir,
+        repoMap,
+        plan,
+        threshold: Number(input.threshold || 80),
+        testFiles: Array.isArray(input.files) && input.files.length > 0 ? input.files : null,
+        strictMethodTraceability: input.strictMethodTraceability ?? null,
+        coveragePath: input.coveragePath || null
+      });
     }
     if (input.action === 'audit-quality') {
       const audit = auditTestSuiteQuality({
         repoDir: dir,
         repoMap,
         plan,
-        strictMethodTraceability: Boolean(input.strictMethodTraceability)
+        testFiles: Array.isArray(input.files) && input.files.length > 0 ? input.files : null,
+        strictMethodTraceability: input.strictMethodTraceability ?? Boolean(plan?.methodParamContext?.callSiteGraph?.length > 0),
+        forbidStaticTemplates: true,
+        requireStructuredComments: Boolean(input.requireStructuredComments)
       });
       if (input.enableMutationCheck) {
         const mutRes = await runCallSiteMutationCheck({
@@ -1266,12 +1456,96 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           methodParamContext: plan.methodParamContext,
           testProbe: async () => {
             const run = await det.adapter.characterize(dir);
-            return { passed: Boolean(run?.passed), compiled: run?.compiled !== false };
+            return { passed: Boolean(run?.passed), compiled: run?.compiled !== false, output: run?.output, error: run?.error };
           }
         });
         return { ...audit, mutationCheck: mutRes, passed: audit.passed && mutRes.passed };
       }
       return audit;
+    }
+    if (input.action === 'verify-and-seal') {
+      const filesToSeal = Array.isArray(input.files) && input.files.length > 0 ? input.files : [];
+      if (filesToSeal.length === 0) {
+        throw new Error('files[] array is required for verify-and-seal');
+      }
+      const threshold = Number(input.threshold || 80);
+      const strictTrace = input.strictMethodTraceability ?? Boolean(plan?.methodParamContext?.callSiteGraph?.length > 0);
+      const conf = evaluateTestConfidence({
+        repoDir: dir,
+        repoMap,
+        plan,
+        threshold,
+        testFiles: filesToSeal,
+        strictMethodTraceability: strictTrace,
+        forbidStaticTemplates: true,
+        requireStructuredComments: Boolean(input.requireStructuredComments),
+        coveragePath: input.coveragePath || null
+      });
+      if (!conf.qualityAudit.passed) {
+        return { sealed: false, blockedBy: 'GR-010v2', confidence: conf, reason: conf.qualityAudit.summary };
+      }
+      if (!conf.ready) {
+        return {
+          sealed: false,
+          blockedBy: 'CONFIDENCE_BELOW_THRESHOLD',
+          confidence: conf,
+          reason: `Confidence ${conf.confidenceScore}% < ${threshold}% (missing: ${conf.missingDimensions.join(', ')})`
+        };
+      }
+      let baselineRun = null;
+      if (input.runBaselineTests) {
+        baselineRun = await det.adapter.characterize(dir);
+        if (!baselineRun?.passed) {
+          return {
+            sealed: false,
+            blockedBy: 'BASELINE_TESTS_FAILED',
+            confidence: conf,
+            baselineRun,
+            reason: 'Baseline tests did not pass on unmodified code — fix test compilation/assertions before sealing.'
+          };
+        }
+      }
+      let mutationCheck = null;
+      if (input.enableMutationCheck) {
+        mutationCheck = await runCallSiteMutationCheck({
+          repoDir: dir,
+          methodParamContext: plan.methodParamContext,
+          coverageEvidence: conf.behavioralParityMatrix?.nativeCoverage || null,
+          testProbe: async () => {
+            const run = await det.adapter.characterize(dir);
+            return { passed: Boolean(run?.passed), compiled: run?.compiled !== false, output: run?.output, error: run?.error };
+          }
+        });
+        if (!mutationCheck.passed) {
+          return {
+            sealed: false,
+            blockedBy: 'P12_MUTATION_GATE',
+            confidence: conf,
+            mutationCheck,
+            reason: mutationCheck.reason || 'P12 call-site mutation sensitivity gate failed.'
+          };
+        }
+      }
+      const sealedRes = sealBaselineFiles(dir, cveId, filesToSeal);
+      // Persist mutation & behavioral parity evidence onto test-plan.json for CI gate consumption
+      if (plan.planJsonPath && fs.existsSync(plan.planJsonPath)) {
+        try {
+          const existing = JSON.parse(fs.readFileSync(plan.planJsonPath, 'utf8'));
+          existing.confidence = conf;
+          existing.behavioralParityMatrix = conf.behavioralParityMatrix;
+          if (mutationCheck) existing.mutationCheck = mutationCheck;
+          fs.writeFileSync(plan.planJsonPath, JSON.stringify(existing, null, 2) + '\n', 'utf8');
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        sealed: true,
+        ...sealedRes,
+        confidence: conf,
+        baselineRun,
+        mutationCheck
+      };
     }
     throw new Error(`Unsupported action: ${input.action}`);
   }

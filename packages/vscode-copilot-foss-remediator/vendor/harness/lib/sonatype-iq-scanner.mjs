@@ -537,7 +537,6 @@ export function createIqDiscoveryCoordinator({
     if (!quarantineRegistry || !iqServerUrl || typeof fetchImpl !== 'function') return { loaded: false, added: 0 };
     const cleanBase = String(iqServerUrl).trim().replace(/\/+$/, '');
     if (quarantineHydratedBases.has(cleanBase)) return { loaded: true, added: 0, cached: true };
-    quarantineHydratedBases.add(cleanBase);
     const rep = await fetchIqQuarantinedComponentsReport({
       iqServerUrl: cleanBase,
       fetchImpl,
@@ -547,6 +546,7 @@ export function createIqDiscoveryCoordinator({
       env
     });
     if (rep.loaded && rep.data) {
+      quarantineHydratedBases.add(cleanBase);
       const hyd = quarantineRegistry.hydrateFromIqQuarantineReport(rep.data);
       stats.quarantineBootstrapCount += hyd.added;
       return { loaded: true, ...hyd };
@@ -946,6 +946,8 @@ export function createIqDiscoveryCoordinator({
           }
 
           // 4. Execute LIVE `clm-maven-plugin:evaluate` (Maven) / `nexus-iq-cli` (fallback on discovery OR ALWAYS on post-remediation!)
+          let iqBreakerSettled = false;
+          try {
           if (mode === 'post-remediation') stats.livePostRemediationScans += 1;
           else stats.liveFallbackScans += 1;
 
@@ -986,6 +988,7 @@ export function createIqDiscoveryCoordinator({
           if (fs.existsSync(plan.resultFile)) {
             if (typeof unreachableOrigins.recordSuccess === 'function') {
               unreachableOrigins.recordSuccess(origin);
+              iqBreakerSettled = true;
             }
             try {
               const evalJson = JSON.parse(fs.readFileSync(plan.resultFile, 'utf8'));
@@ -1083,12 +1086,14 @@ export function createIqDiscoveryCoordinator({
           if (/enotfound|econnrefused|unknownhost|connection refused/i.test(combinedErr)) {
             if (typeof unreachableOrigins.recordFailure === 'function') {
               unreachableOrigins.recordFailure(origin, { hard: true, reason: combinedErr.trim().slice(0, 140) });
+              iqBreakerSettled = true;
             } else {
               unreachableOrigins.add(origin);
             }
           } else if (/timed? ?out|\b(?:429|502|503|504)\b|connection reset/i.test(combinedErr)) {
             if (typeof unreachableOrigins.recordFailure === 'function') {
               unreachableOrigins.recordFailure(origin, { hard: false, reason: combinedErr.trim().slice(0, 140) });
+              iqBreakerSettled = true;
             }
           }
           return {
@@ -1100,6 +1105,12 @@ export function createIqDiscoveryCoordinator({
             discoveredRows: [],
             warnings: [`Sonatype IQ build scan unavailable (${plan.primary.tool} exit=${execRes.status}): ${combinedErr.trim().slice(0, 220)}`]
           };
+          } finally {
+            if (gate.reservedProbe && !iqBreakerSettled && unreachableOrigins?.origins?.get) {
+              const st = unreachableOrigins.origins.get(origin);
+              if (st && st.halfOpenInFlight > 0) st.halfOpenInFlight -= 1;
+            }
+          }
         })
       );
     }

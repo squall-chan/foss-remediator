@@ -62,15 +62,109 @@ test('build-packages produces standalone agentskills.io Skill and global OpenCod
   assert.equal(triageOut.ecosystem, 'java-maven');
   assert.equal(triageOut.triaged.length, 5);
 
-  const genOut = JSON.parse(
+  // Static templates via --write-scaffold MUST be strictly blocked (exit 2) per Architecture Principle #10 / P3
+  let scaffoldBlocked = false;
+  try {
     execFileSync(
       process.execPath,
       [cliPath, 'gen-tests', '--target', cleanTarget, '--cve', 'CVE-2014-3577', '--write-scaffold'],
       { encoding: 'utf8' }
+    );
+  } catch (err) {
+    assert.equal(err.status, 2, 'gen-tests --write-scaffold must exit 2');
+    const payload = JSON.parse(String(err.stdout || '{}'));
+    assert.equal(payload.blockedStaticTemplate, true);
+    scaffoldBlocked = true;
+  }
+  assert.equal(scaffoldBlocked, true, 'Static test template generation must be blocked');
+
+  // Author a repo-specific, LLM-synthesized Track E wire-seam test grounded in LegacyRateFeedClient.fetchRawRateQuote
+  // with mandatory 6-tag structured developer rationale comments
+  const seamTestPath = path.join(
+    cleanTarget,
+    'src',
+    'test',
+    'java',
+    'com',
+    'hkbank',
+    'remittance',
+    'LegacyRateFeedClientCve20143577SeamTest.java'
+  );
+  fs.mkdirSync(path.dirname(seamTestPath), { recursive: true });
+  fs.writeFileSync(
+    seamTestPath,
+    `/**
+ * CVE: CVE-2014-3577 (commons-httpclient:commons-httpclient 3.1 -> java.net.http.HttpClient)
+ * Call-Site: src/main/java/com/hkbank/remittance/service/LegacyRateFeedClient.java:27 -> fetchRawRateQuote(currency) -> HttpClient.executeMethod(GetMethod)
+ * Return-Contract: Returns UTF-8 response body string from /rates/{currency} on HTTP 200; throws IOException("Rate feed returned HTTP <status>") on non-200
+ * Failure-Mode: Removing EOL commons-httpclient 3.1 must preserve exact /rates/{currency} wire path, 200 body return, non-200 IOException contract, and zero legacy classpath linkage
+ * Principles: P1, P2, P3, P4, P5, P6, P9, P10, P11
+ * Rationale: Locks LegacyRateFeedClient.fetchRawRateQuote behind a local loopback HttpServer so replacing commons-httpclient 3.1 cannot silently break FX settlement rate fetches.
+ */
+package com.hkbank.remittance;
+
+import com.hkbank.remittance.service.LegacyRateFeedClient;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class LegacyRateFeedClientCve20143577SeamTest {
+    private static final String CVE = "CVE-2014-3577";
+
+    @Test
+    void locksLoopbackWireSeamHappyPathAndErrorContract() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/rates/USD", ex -> {
+            byte[] body = "{\\"currency\\":\\"USD\\",\\"rate\\":7.81}".getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, body.length);
+            ex.getResponseBody().write(body);
+            ex.close();
+        });
+        server.createContext("/rates/ERR", ex -> {
+            ex.sendResponseHeaders(500, -1);
+            ex.close();
+        });
+        server.start();
+        try {
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            LegacyRateFeedClient client = new LegacyRateFeedClient(baseUrl);
+            assertEquals("{\\"currency\\":\\"USD\\",\\"rate\\":7.81}", client.fetchRawRateQuote("USD"));
+            assertThrows(IOException.class, () -> client.fetchRawRateQuote("ERR"));
+            assertThrows(IOException.class, () -> client.fetchRawRateQuote(""));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void provesLegacyCommonsHttpClientRemovedWhenFlagSet() {
+        if (Boolean.parseBoolean(System.getProperty("foss.verify.removed", "false"))
+            || "true".equalsIgnoreCase(System.getenv("FOSS_VERIFY_REMOVED"))) {
+            assertThrows(ClassNotFoundException.class, () -> Class.forName("org.apache.commons.httpclient.HttpClient"));
+        }
+        assertEquals("CVE-2014-3577", CVE);
+    }
+}
+`,
+    'utf8'
+  );
+
+  const genOut = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [cliPath, 'gen-tests', '--target', cleanTarget, '--cve', 'CVE-2014-3577', '--require-structured-comments'],
+      { encoding: 'utf8' }
     )
   );
+  assert.equal(genOut.staticTemplateBlocked, true);
   assert.equal(genOut.confidence.confidenceScore, 100);
   assert.equal(genOut.confidence.ready, true);
+  assert.equal(genOut.qualityAudit.passed, true);
+  assert.equal(genOut.qualityAudit.structuredComments.coveragePct, 100);
 
   const reviewOut = JSON.parse(
     execFileSync(

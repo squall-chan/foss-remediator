@@ -477,6 +477,7 @@ function extractPagePayload(rawData, fallbackUrl) {
       spaceKey: null,
       version: null,
       url: fallbackUrl,
+      fullText: cleanText,
       excerpt: cleanText.slice(0, 1800),
       sdlcDirectives: directives
     };
@@ -501,6 +502,7 @@ function extractPagePayload(rawData, fallbackUrl) {
     spaceKey: page.space?.key || page.spaceKey || null,
     version: page.version?.number ?? null,
     url: fallbackUrl,
+    fullText: cleanText,
     excerpt: cleanText.slice(0, 1800),
     sdlcDirectives: directives
   };

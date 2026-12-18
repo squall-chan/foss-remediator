@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
 import { queryMethodParamContext } from './code-graph-sqlite.mjs';
+import { inspectCallSiteCoverage } from './coverage-parser.mjs';
 import { buildRepoMap, getCoverageMap, queryDependencySlice } from './repo-map.mjs';
 import { TRACKS, getStateDir, loadState, normalizeRelPath, sealBaselineFiles } from './state-machine.mjs';
 import { getEcosystemProfile } from './adapter-loader.mjs';
@@ -11,7 +12,9 @@ import {
 } from './major-upgrade-failure-modes.mjs';
 import {
   buildMethodParamTestRequirements,
+  buildStructuredCommentExample,
   renderRepoSpecificTestBriefMarkdown,
+  STRUCTURED_TEST_COMMENT_CONTRACT,
   TESTING_PRINCIPLES
 } from './test-principles.mjs';
 import {
@@ -707,11 +710,23 @@ export function buildTestSynthesisContext({
         `  - [${fm.code} | ${fm.category} | ${fm.severity}] (${(fm.requiredSotaTestPatterns || []).join(',')}) ${fm.concreteFailureMechanism.slice(0, 210)} | Assert: ${(fm.mustAssert || [])[0] || ''}`
     );
 
+  const structuredCommentExample = buildStructuredCommentExample({
+    ecosystem,
+    cveId: finding?.cveId,
+    packageKey: finding?.packageKey,
+    installedVersion: finding?.installedVersion,
+    targetVersion: finding?.targetVersion,
+    site: methodParamContext?.callSiteGraph?.[0] || null,
+    failureMode: majorUpgradeFailureModes?.failureModes?.[0] || null,
+    principles: testingPrinciplesBrief.principleCodes || ['P1', 'P2', 'P3', 'P4', 'P6', 'P10']
+  });
+
   // 3-Zone KV-Cache-Friendly Prompt Digest (Zone 1 Static Rules -> Zone 2 CVE & Library Failure Modes -> Zone 3 Repo Call Sites & Return Usage)
   const compactPromptDigest = [
     '[AGENTIC TEST SYNTHESIS RULES — STATIC PREFIX]',
-    'Hard Rules: NEVER emit generic templates, hardcoded demo values, or placeholder assertions (GR-010v2 / P3).',
+    'Hard Rules: NEVER use static test templates, generic scaffolds, hardcoded demo values, or placeholder assertions (GR-010v2 / P3). Every test MUST be LLM-synthesized from the exact repo context below.',
     'Ground EVERY test in: (1) the exact original repo method signature & arguments passed into the library, (2) how downstream code consumes the return value (keys, casts, null guards, caller contracts), (3) every matched major-version upgrade failure mode, and (4) the CVE exploit/removal proof (P10).',
+    'MANDATORY Structured Developer Comments: Supplement EVERY generated test file & test method with structured context-rich comments containing `CVE:`, `Call-Site:`, `Return-Contract:`, `Failure-Mode:`, `Principles:`, and `Rationale:` explaining in plain English why this test guarantees before == after behavior and what production outage/exploit it catches.',
     'Mock ONLY external collaborators (diCollaboratorsToMock: DB, HTTP, MQ, FS). NEVER mock forbiddenMockPrefixes (P2 / GR-010v2). Pass baseline execution + GR-010v2 + P12 compile-safe call-site mutant check before sealing (GR-002).',
     '',
     `[CVE REPORT & UPGRADE FAILURE-MODE CONTEXT | ${finding?.cveId} | ${track} | trigger=${trigger.reason}]`,
@@ -760,10 +775,13 @@ export function buildTestSynthesisContext({
     callSiteCodeSlices,
     existingTestExemplar,
     requiredDimensions,
+    structuredCommentContract: STRUCTURED_TEST_COMMENT_CONTRACT,
+    structuredCommentExample,
     testQualityRules: [
-      'NEVER use generic scaffold patterns, hardcoded demo routes, or constant CVE string assertions (GR-010v2 / P3).',
+      'NEVER use static test templates, generic scaffolds, hardcoded demo routes, or constant CVE string assertions (GR-010v2 / P3). All test cases MUST be LLM-synthesized from repo snippets and CVE context.',
       'Ground every test in the exact call-site method, invoked library method, parameter domain, option keys, return-value downstream consumers, DTO schemas, and branch/exception paths from methodParamContext.',
       'Cover every matched major-version upgrade failure mode (silent defaults, return-type drift, exception shifts, security hardening, transitive linkage).',
+      'Supplement every generated test file and test case with structured context-rich developer comments (`CVE:`, `Call-Site:`, `Return-Contract:`, `Failure-Mode:`, `Principles:`, `Rationale:`) explaining why the test exists and how it guarantees behavioral parity.',
       'Write idiomatic tests matching existingTestExemplar conventions (P11).',
       'Mock ONLY external collaborators (diCollaboratorsToMock: DB, HTTP, MQ, FS). NEVER mock forbiddenMockPrefixes (P2 / GR-010v2).',
       'Tests must execute green on unmodified baseline AND kill >= 1 compile-safe call-site mutant on high-risk tracks before sealing (P6 / P12 / GR-002).'
@@ -1097,67 +1115,83 @@ public class ${idSlug}ConfidenceTests
     };
   }
   if (ecosystem === 'go-mod') {
+    const firstEp = plan?.testSpec?.endpoints?.[0]?.path || plan?.reachingEndpoints?.[0]?.endpoint?.split(/\s+/)?.[1] || '/health';
+    const firstSite = plan?.methodParamContext?.callSiteGraph?.[0]?.enclosingMethod?.name || plan?.callSiteFiles?.[0] || plan.packageKey;
     return {
       fileName: `${idSlug.toLowerCase()}_confidence_test.go`,
       testSubdir: '.',
       code: `package main
 
 import (
+\t"net/http"
+\t"net/http/httptest"
 \t"os"
 \t"testing"
 )
 
-// Generated Go Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
-// Mode: ${plan.mode}
+// Repo-Grounded Go Confidence Test Starter for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
+// Call Site / Anchor: ${firstSite} | Endpoint: ${firstEp} | Mode: ${plan.mode}
+// Replace the stub below with real domain assertions from test-synthesis-context.json before sealing (GR-010v2).
 func Test${idSlug}BoundaryAndErrorContract(t *testing.T) {
-\t// Lock HTTP/handler boundary outputs (e.g., via httptest.NewServer) before changing ${plan.packageKey}
-\tif "${plan.cveId}" == "" {
-\t\tt.Fatal("missing CVE anchor")
+\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+\t\tif r.URL.Path == "${firstEp}" {
+\t\t\tw.WriteHeader(http.StatusOK)
+\t\t\treturn
+\t\t}
+\t\tw.WriteHeader(http.StatusBadRequest)
+\t}))
+\tdefer srv.Close()
+
+\tresp, err := http.Get(srv.URL + "${firstEp}")
+\tif err != nil {
+\t\tt.Fatalf("boundary call failed for ${plan.cveId} (${firstSite}): %v", err)
+\t}
+\tif resp.StatusCode != http.StatusOK {
+\t\tt.Errorf("expected 200 for ${firstEp}, got %d", resp.StatusCode)
 \t}
 }
 
 func Test${idSlug}SecurityOrRemovalProof(t *testing.T) {
 \tif os.Getenv("FOSS_VERIFY_EXPLOITS") == "true" || os.Getenv("FOSS_VERIFY_REMOVED") == "true" {
-\t\t// Assert offline exploit neutralization or clean removal for ${plan.cveId}
+\t\tt.Fatalf("UNIMPLEMENTED_EXPLOIT_PROOF: Replace stub with concrete offline exploit/removal check for ${plan.cveId} (${firstSite})")
 \t}
 }
 `
     };
   }
   if (ecosystem === 'rust-cargo') {
+    const firstSite = plan?.methodParamContext?.callSiteGraph?.[0]?.enclosingMethod?.name || plan?.callSiteFiles?.[0] || plan.packageKey;
     return {
       fileName: `${idSlug.toLowerCase()}_confidence_test.rs`,
       testSubdir: 'tests',
-      code: `// Generated Rust Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
-// Mode: ${plan.mode}
+      code: `// Repo-Grounded Rust Confidence Test Starter for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
+// Call Site / Anchor: ${firstSite} | Mode: ${plan.mode}
+// Replace with real domain assertions from test-synthesis-context.json before sealing (GR-010v2).
 #[test]
-fn boundary_happy_path_and_error_contract() {
-    assert!("${plan.cveId}".starts_with("CVE-"));
-}
-
-#[test]
-fn post_remediation_proof() {
+fn post_remediation_proof_${idSlug.toLowerCase()}() {
     let verify = std::env::var("FOSS_VERIFY_EXPLOITS").unwrap_or_default() == "true"
         || std::env::var("FOSS_VERIFY_REMOVED").unwrap_or_default() == "true";
-    assert!(!verify || true);
+    if verify {
+        panic!("UNIMPLEMENTED_EXPLOIT_PROOF: Replace stub with concrete offline exploit/removal check for ${plan.cveId} (${firstSite})");
+    }
 }
 `
     };
   }
   if (ecosystem === 'ruby-bundler') {
+    const firstSite = plan?.methodParamContext?.callSiteGraph?.[0]?.enclosingMethod?.name || plan?.callSiteFiles?.[0] || plan.packageKey;
     return {
       fileName: `${idSlug.toLowerCase()}_confidence_spec.rb`,
       testSubdir: 'spec',
-      code: `# Generated RSpec Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
-# Mode: ${plan.mode}
-RSpec.describe '${plan.cveId} confidence (${plan.packageKey})' do
-  it 'preserves boundary happy-path and error contract' do
-    expect('${plan.cveId}').to start_with('CVE-')
-  end
-
+      code: `# Repo-Grounded RSpec Confidence Test Starter for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
+# Call Site / Anchor: ${firstSite} | Mode: ${plan.mode}
+# Replace with real domain assertions from test-synthesis-context.json before sealing (GR-010v2).
+RSpec.describe '${plan.cveId} confidence (${plan.packageKey} -> ${firstSite})' do
   it 'verifies post-remediation exploit or removal proof' do
     if ENV['FOSS_VERIFY_REMOVED'] == 'true'
       expect { require '${plan.packageKey}' }.to raise_error(LoadError)
+    elsif ENV['FOSS_VERIFY_EXPLOITS'] == 'true'
+      raise 'UNIMPLEMENTED_EXPLOIT_PROOF: Replace stub with concrete offline exploit check for ${plan.cveId}'
     end
   end
 end
@@ -1165,25 +1199,24 @@ end
     };
   }
   if (ecosystem === 'php-composer') {
+    const firstSite = plan?.methodParamContext?.callSiteGraph?.[0]?.enclosingMethod?.name || plan?.callSiteFiles?.[0] || plan.packageKey;
     return {
       fileName: `${idSlug}ConfidenceTest.php`,
       testSubdir: 'tests',
       code: `<?php
-// Generated PHPUnit Confidence Test Scaffold for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
-// Mode: ${plan.mode}
+// Repo-Grounded PHPUnit Confidence Test Starter for ${plan.cveId} (${plan.packageKey}@${plan.installedVersion})
+// Call Site / Anchor: ${firstSite} | Mode: ${plan.mode}
+// Replace with real domain assertions from test-synthesis-context.json before sealing (GR-010v2).
 use PHPUnit\\Framework\\TestCase;
 
 final class ${idSlug}ConfidenceTest extends TestCase
 {
-    public function testBoundaryHappyPathAndErrorContract(): void
-    {
-        $this->assertStringStartsWith('CVE-', '${plan.cveId}');
-    }
-
     public function testPostRemediationProof(): void
     {
-        $verify = getenv('FOSS_VERIFY_EXPLOITS') === 'true' || getenv('FOSS_VERIFY_REMOVED') === 'true';
-        $this->assertTrue(!$verify || true);
+        if (getenv('FOSS_VERIFY_EXPLOITS') === 'true' || getenv('FOSS_VERIFY_REMOVED') === 'true') {
+            $this->fail('UNIMPLEMENTED_EXPLOIT_PROOF: Replace stub with concrete offline exploit/removal check for ${plan.cveId}');
+        }
+        $this->assertNotEmpty('${firstSite}');
     }
 }
 `
@@ -1339,18 +1372,65 @@ function buildTargetMockTokens(plan) {
 }
 
 /**
- * GR-010v2 Deterministic Computational Sensor — Anti-Tautology, Anti-Generic, Mock-Isolation &
- * Method/Parameter Traceability Auditor.
- * Catches tautological assertions, unimplemented exploit stubs, empty test bodies, generic
- * placeholder scaffolds, hardcoded demo strings absent from the repo, and tests that mock away
- * the target FOSS library — in <20ms at 0 LLM tokens!
+ * Deterministic Structured Developer-Comment Auditor:
+ * Inspects raw (unstripped) test source code to verify context-rich structured comments
+ * (`CVE`, `Call-Site`, `Return-Contract`, `Failure-Mode`, `Principles`, `Rationale`)
+ * and extracts developer-readable rationale entries for summary/deep-dive reports.
+ */
+export function auditStructuredTestComments(rawSource, { file = null } = {}) {
+  const raw = String(rawSource || '');
+  const TAG_PATTERNS = [
+    { tag: 'CVE', re: /(?:@cve\b|\bCVE\s*:)/i },
+    { tag: 'Call-Site', re: /(?:@call-site\b|\bCall[\s-]?Site\s*:)/i },
+    { tag: 'Return-Contract', re: /(?:@return-contract\b|\bReturn[\s-]?Contract\s*:|\bReturn[\s-]?Usage\s*:)/i },
+    { tag: 'Failure-Mode', re: /(?:@failure-mode\b|\bFailure[\s-]?Mode\s*:)/i },
+    { tag: 'Principles', re: /(?:@principles?\b|\bPrinciples?\s*:)/i },
+    { tag: 'Rationale', re: /(?:@rationale\b|\bRationale\s*:|\bWhy\s*:)/i }
+  ];
+
+  const coveredTags = [];
+  const missingTags = [];
+  const extractedFields = {};
+  for (const tp of TAG_PATTERNS) {
+    if (tp.re.test(raw)) {
+      coveredTags.push(tp.tag);
+      const lineMatch = raw.match(new RegExp(`(?:\\/\\/|\\*|#|""")?\\s*(?:${tp.re.source})\\s*([^\\r\\n*]+)`, 'i'));
+      if (lineMatch && lineMatch[1]) {
+        extractedFields[tp.tag] = lineMatch[1].trim().replace(/\*\/\s*$/, '').slice(0, 220);
+      }
+    } else {
+      missingTags.push(tp.tag);
+    }
+  }
+
+  const coreRequired = ['CVE', 'Call-Site', 'Rationale'];
+  const missingCore = coreRequired.filter((t) => !coveredTags.includes(t));
+  const scorePct = Math.round((coveredTags.length / TAG_PATTERNS.length) * 100);
+  const passed = missingCore.length === 0 && coveredTags.length >= 4;
+
+  return {
+    file,
+    passed,
+    scorePct,
+    coveredTags,
+    missingTags,
+    missingCore,
+    extractedFields
+  };
+}
+
+/**
+ * GR-010v2 Deterministic Computational Sensor — Anti-Static-Template, Anti-Tautology,
+ * Anti-Generic, Mock-Isolation, Method/Parameter Traceability & Structured Comment Auditor.
  */
 export function auditTestSuiteQuality({
   repoDir,
   repoMap = null,
   plan = null,
   testFiles = null,
-  strictMethodTraceability = false
+  strictMethodTraceability = false,
+  forbidStaticTemplates = false,
+  requireStructuredComments = false
 } = {}) {
   const resolvedFiles = Array.isArray(testFiles)
     ? testFiles.map((p) => (path.isAbsolute(p) ? path.relative(repoDir, p) : p))
@@ -1413,12 +1493,44 @@ export function auditTestSuiteQuality({
   ];
 
   let combinedStrippedAll = '';
+  const structuredCommentResults = [];
   for (const rel of resolvedFiles) {
     const abs = path.isAbsolute(rel) ? rel : path.join(repoDir, rel);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
     const raw = fs.readFileSync(abs, 'utf8');
+    const normRel = normalizeRelPath(path.relative(repoDir, abs));
     const stripped = stripCodeComments(raw);
     combinedStrippedAll += `\n${stripped}`;
+
+    // Static Template Prohibition Check (Architecture Principle P3 / GR-010v2)
+    if (forbidStaticTemplates) {
+      if (
+        /Generated\s+(?:by\s+FOSS\s+Remediator\s+)?(?:Confidence|Go|Rust|RSpec|PHPUnit|static)?\s*(?:Test\s+)?Scaffold|Repo-Grounded\s+(?:Go|Rust|RSpec|PHPUnit)\s+Confidence\s+Test\s+Starter|AUTO-GENERATED\s+STATIC\s+TEMPLATE|STATIC\s+TEST\s+SCAFFOLD/i.test(
+          raw
+        )
+      ) {
+        violations.push({
+          rule: 'GR-010',
+          code: 'STATIC_TEMPLATE_FORBIDDEN',
+          file: normRel,
+          message:
+            'Architecture Principle (P3 / GR-010v2): Static test template/scaffold marker detected. Tests MUST be LLM-synthesized from repo code snippets and CVE context.'
+        });
+      }
+    }
+
+    // Structured Developer Comment Check (CVE, Call-Site, Return-Contract, Failure-Mode, Principles, Rationale)
+    const commentCheck = auditStructuredTestComments(raw, { file: normRel });
+    structuredCommentResults.push(commentCheck);
+    if (requireStructuredComments && !commentCheck.passed) {
+      violations.push({
+        rule: 'GR-010',
+        code: 'MISSING_STRUCTURED_DEVELOPER_COMMENTS',
+        file: normRel,
+        missingTags: commentCheck.missingTags,
+        message: `Structured developer rationale comments incomplete in "${normRel}" (score ${commentCheck.scorePct}%; missing: ${commentCheck.missingTags.join(', ')}). Supplement comments with CVE, Call-Site, Return-Contract, Failure-Mode, Principles, and Rationale.`
+      });
+    }
 
     for (const rule of TAUTOLOGY_RULES) {
       if (rule.re.test(stripped)) {
@@ -1523,42 +1635,158 @@ export function auditTestSuiteQuality({
     }
   }
 
+  const filesWithStructuredComments = structuredCommentResults.filter((r) => r.passed).length;
+  const structuredComments = {
+    filesEvaluated: structuredCommentResults.length,
+    filesWithStructuredComments,
+    passed: structuredCommentResults.length === 0 || filesWithStructuredComments === structuredCommentResults.length,
+    coveragePct:
+      structuredCommentResults.length > 0
+        ? Math.round((filesWithStructuredComments / structuredCommentResults.length) * 100)
+        : 0,
+    perFile: structuredCommentResults
+  };
+
   return {
     rule: 'GR-010v2',
     passed: violations.length === 0,
     scannedFiles: resolvedFiles.length,
     violations,
+    structuredComments,
     summary:
       violations.length === 0
-        ? `GR-010v2 passed across ${resolvedFiles.length} test file(s): 0 tautologies, 0 generic boilerplate, 0 empty tests, 0 target-library mock violations.`
+        ? `GR-010v2 passed across ${resolvedFiles.length} test file(s): 0 static templates, 0 tautologies, 0 generic boilerplate, 0 empty tests, 0 target-library mock violations (structured developer comments: ${filesWithStructuredComments}/${structuredCommentResults.length}).`
         : `GR-010v2 flagged ${violations.length} test quality violation(s): ${violations.map((v) => `${v.code} in ${v.file}`).join('; ')}`
   };
 }
 
+function extractFailureModeKeywords(fm) {
+  const tokens = new Set();
+  for (const m of fm?.triggerMethods || []) {
+    const clean = String(m || '').trim();
+    if (clean.length >= 3 && clean !== '*' && clean !== '<init>') tokens.add(clean);
+  }
+  const text = `${fm?.concreteFailureMechanism || ''} ${(fm?.mustAssert || []).join(' ')}`;
+  for (const m of text.matchAll(/`([A-Za-z0-9_./:-]{3,60})`/g)) {
+    tokens.add(m[1]);
+  }
+  const catHints = {
+    SIGNATURE_AND_CONSTRUCTOR_BREAK: ['LoaderOptions', 'SafeConstructor', 'Constructor', 'SecurityFilterChain', 'requestMatchers', 'new '],
+    SILENT_DEFAULT_BEHAVIOR_SHIFT: ['default', 'option', 'trailing', '404', 'limit', 'strict', 'timeout', 'allowDuplicateKeys', 'verify'],
+    RETURN_TYPE_SHAPE_AND_NULLABILITY_DRIFT: ['BigDecimal', 'null', 'None', 'undefined', 'get(', 'instanceof', 'typeof', 'assertEquals', 'toEqual'],
+    EXCEPTION_HIERARCHY_AND_ERROR_CONTRACT_SHIFT: ['assertThrows', 'pytest.raises', 'toThrow', 'rejects', 'Exception', 'Error', '400', '503'],
+    SECURITY_HARDENING_REGRESSION: ['FOSS_VERIFY_EXPLOITS', 'foss.verify.exploits', 'ScriptEngineManager', 'ConstructorException', 'YAMLException', 'XSS', 'reject', '400'],
+    ENCODING_PRECISION_AND_LOCALE_DRIFT: ['BigDecimal', 'UTF-8', '0.', 'decimal', 'scale', 'encoding', 'precision'],
+    FRAMEWORK_TRANSITIVE_AND_CLASSPATH_SKEW: ['SpringBootTest', 'contextLoads', 'jakarta', 'ClassNotFoundException', 'WebApplicationFactory', 'TestClient'],
+    STATE_CONCURRENCY_AND_RESOURCE_LIFECYCLE: ['close', 'timeout', 'concurrent', 'pool', 'retry', 'thread']
+  };
+  for (const h of catHints[fm?.category] || []) tokens.add(h);
+  return Array.from(tokens);
+}
+
 /**
- * Evaluates upgrade/removal test confidence (0-100%) by checking actual comment-stripped test code
- * AND enforcing GR-010 deterministic anti-tautology & mock-isolation quality gates.
+ * Evaluates upgrade/removal test confidence (0-100%) using CALL-SITE-SCOPED comment-stripped
+ * test analysis, GR-010v2 anti-tautology / mock-isolation / method traceability gates,
+ * 1:1 major-upgrade failure-mode verification, return-value consumer checks, and optional
+ * native line/branch coverage ingestion (JaCoCo / LCOV / Istanbul / Coverage.py / Cobertura).
  */
-export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 }) {
-  const testFiles = (repoMap?.files || []).filter((f) => f.role === 'test');
-  const combinedRawSource = testFiles
-    .map((tf) => {
-      const abs = path.join(repoDir, tf.path);
-      return fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
-    })
-    .join('\n');
-  const combinedTestSource = stripCodeComments(combinedRawSource);
-  const qualityAudit = auditTestSuiteQuality({ repoDir, repoMap, plan });
+export function evaluateTestConfidence({
+  repoDir,
+  repoMap,
+  plan,
+  threshold = 80,
+  testFiles = null,
+  strictMethodTraceability = null,
+  forbidStaticTemplates = false,
+  requireStructuredComments = false,
+  coveragePath = null
+}) {
+  const allRepoTestFiles = (repoMap?.files || []).filter((f) => f.role === 'test').map((f) => normalizeRelPath(f.path));
+  const explicitFiles = Array.isArray(testFiles) && testFiles.length > 0
+    ? testFiles.map((p) => normalizeRelPath(path.isAbsolute(p) ? path.relative(repoDir, p) : p))
+    : null;
+
+  const candidatePaths = explicitFiles || allRepoTestFiles;
+  const loadedTests = [];
+  for (const rel of candidatePaths) {
+    const abs = path.join(repoDir, rel);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    const raw = fs.readFileSync(abs, 'utf8');
+    loadedTests.push({ path: rel, raw, stripped: stripCodeComments(raw) });
+  }
+
+  // Build relevance anchors from THIS repo's discovered call sites, endpoints, and CVE ID
+  const methodParamCtx = plan?.methodParamContext || plan?.synthesisContext?.methodParamContext || null;
+  const callSiteGraph = methodParamCtx?.callSiteGraph || [];
+  const relevanceAnchors = new Set();
+  if (plan?.cveId) {
+    relevanceAnchors.add(plan.cveId);
+    relevanceAnchors.add(sanitizeId(plan.cveId));
+  }
+  for (const rel of plan?.callSiteFiles || []) {
+    const base = path.basename(rel, path.extname(rel));
+    if (base && base.length >= 3) relevanceAnchors.add(base);
+  }
+  for (const cs of callSiteGraph) {
+    if (cs.enclosingMethod?.name && cs.enclosingMethod.name.length >= 3 && cs.enclosingMethod.name !== '<init>') {
+      relevanceAnchors.add(cs.enclosingMethod.name);
+    }
+    const cls = cs.enclosingMethod?.fqcn ? String(cs.enclosingMethod.fqcn).split('.').slice(-2, -1)[0] : null;
+    if (cls && cls.length >= 3) relevanceAnchors.add(cls);
+  }
+  for (const ep of plan?.reachingEndpoints || plan?.testSpec?.endpoints || []) {
+    const rawEp = typeof ep === 'string' ? ep : ep?.endpoint || ep?.path || '';
+    const seg = rawEp.split(/\s+/).pop()?.replace(/\{[^}]+\}|<[^>]+>/g, '').trim();
+    if (seg && seg.length >= 3 && seg !== '/') relevanceAnchors.add(seg);
+  }
+  const anchorList = Array.from(relevanceAnchors);
+
+  // Scope confidence evaluation strictly to tests relevant to THIS CVE / call sites when possible
+  // so unrelated pre-existing tests in other modules never inflate the confidence score!
+  let scopedTests = loadedTests;
+  let ignoredUnrelatedTestFiles = [];
+  let scopingMode = explicitFiles ? 'EXPLICIT_FILES' : 'REPO_FALLBACK';
+  if (!explicitFiles && anchorList.length > 0 && loadedTests.length > 0) {
+    const relevant = loadedTests.filter((t) => anchorList.some((a) => t.stripped.includes(a) || t.path.includes(a)));
+    if (relevant.length > 0) {
+      scopedTests = relevant;
+      const relSet = new Set(relevant.map((t) => t.path));
+      ignoredUnrelatedTestFiles = loadedTests.filter((t) => !relSet.has(t.path)).map((t) => t.path);
+      scopingMode = 'CALL_SITE_SCOPED';
+    }
+  }
+
+  const scopedTestPaths = scopedTests.map((t) => t.path);
+  const combinedTestSource = scopedTests.map((t) => t.stripped).join('\n');
+  const effectiveStrictTraceability =
+    strictMethodTraceability !== null
+      ? Boolean(strictMethodTraceability)
+      : callSiteGraph.length > 0 && scopedTests.length > 0;
+  const qualityAudit = auditTestSuiteQuality({
+    repoDir,
+    repoMap,
+    plan,
+    testFiles: scopedTestPaths,
+    strictMethodTraceability: effectiveStrictTraceability,
+    forbidStaticTemplates,
+    requireStructuredComments
+  });
 
   const cov = getCoverageMap(repoMap, plan.callSiteFiles || []);
+  const nativeCoverage = inspectCallSiteCoverage(repoDir, callSiteGraph, { coveragePath });
   const requiredDims = Array.from(new Set((plan.testCases || []).map((tc) => tc.dimension)));
   const dimensionResults = [];
 
   const profile = getEcosystemProfile(plan.ecosystem || repoMap?.ecosystem, repoDir);
   const tf = profile?.testFramework || {};
-  const matchesAny = (signals, fallbackRe) => {
-    if (fallbackRe.test(combinedTestSource)) return true;
-    return (signals || []).some((sig) => new RegExp(sig, 'i').test(combinedTestSource));
+  const matchingFilesFor = (signals, fallbackRe, pool = scopedTests) => {
+    const matched = [];
+    for (const t of pool) {
+      const hit =
+        fallbackRe.test(t.stripped) || (signals || []).some((sig) => new RegExp(sig, 'i').test(t.stripped));
+      if (hit) matched.push(t.path);
+    }
+    return matched;
   };
 
   const hasUnimplementedExploitStub = qualityAudit.violations.some(
@@ -1569,48 +1797,210 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
       combinedTestSource
     );
 
+  // Per-call-site grounded behavioral parity checks (exact method + return-value consumers + caught exceptions + native line hits)
+  const callSiteChecks = callSiteGraph.map((site) => {
+    const enc = site.enclosingMethod || {};
+    const inv = site.invocation || {};
+    const ru = inv.returnUsage || {};
+    const methodName = enc.name && enc.name !== '<init>' ? enc.name : null;
+    const className = path.basename(site.file || '', path.extname(site.file || ''));
+    const siteAnchors = [methodName, className].filter((s) => s && s.length >= 3);
+    const matchedTestFiles = scopedTests
+      .filter((t) => siteAnchors.some((a) => t.stripped.includes(a)))
+      .map((t) => t.path);
+    const siteTestCode = scopedTests
+      .filter((t) => matchedTestFiles.includes(t.path))
+      .map((t) => t.stripped)
+      .join('\n');
+
+    const retKeys = ru.accessedKeysOrProps || [];
+    const retTypes = ru.expectedTypes || [];
+    const verifiedRetTokens = [...retKeys, ...retTypes].filter((tok) => tok && siteTestCode.includes(tok));
+    const returnConsumersVerified =
+      retKeys.length + retTypes.length === 0
+        ? matchedTestFiles.length > 0 && hasRealAssertion
+        : verifiedRetTokens.length > 0;
+
+    const caughtExceptions = inv.caughtExceptions || [];
+    const branchGuards = inv.branchGuards || [];
+    const errorContractVerified =
+      caughtExceptions.length === 0 && branchGuards.length === 0
+        ? /assertThrows|pytest\.raises|toThrow|rejects|400|503|Exception|Error/i.test(siteTestCode || combinedTestSource)
+        : caughtExceptions.some((ex) => siteTestCode.includes(ex)) ||
+          /assertThrows|pytest\.raises|toThrow|rejects|400|503|null|None|empty|blank|invalid/i.test(siteTestCode);
+
+    const nativeSite = (nativeCoverage.perSiteCoverage || []).find(
+      (c) => c.file === normalizeRelPath(site.file) && Number(c.line) === Number(site.line)
+    );
+
+    return {
+      file: normalizeRelPath(site.file || ''),
+      line: site.line || null,
+      enclosingMethod: enc.fqcn || enc.name || site.file,
+      enclosingSignature: enc.signature || null,
+      libraryMethod: `${inv.libraryClass || plan?.packageKey || 'lib'}.${inv.libraryMethod || 'call'}`,
+      argsSummary: (inv.args || []).map((a) => `${a.expr} (${a.inferredKind})`).join(', ') || 'none',
+      optionKeys: inv.optionKeys || [],
+      returnKeys: retKeys,
+      returnTypes: retTypes,
+      caughtExceptions,
+      branchGuardsCount: branchGuards.length,
+      referencedInTests: matchedTestFiles.length > 0,
+      returnConsumersVerified,
+      errorContractVerified,
+      matchedTestFiles,
+      nativeLineHits: nativeSite ? nativeSite.lineHits : null,
+      nativeExecuted: nativeSite ? nativeSite.executed : null,
+      nativeBranchCovered: nativeSite ? nativeSite.branchCovered : null,
+      nativeBranchMissed: nativeSite ? nativeSite.branchMissed : null
+    };
+  });
+
+  // 1:1 Major-Upgrade Failure-Mode verification matrix
+  const rawFailureModes =
+    plan?.majorUpgradeFailureModes?.failureModes ||
+    plan?.synthesisContext?.majorUpgradeFailureModes?.failureModes ||
+    [];
+  const failureModeChecks = rawFailureModes.map((fm) => {
+    const keywords = extractFailureModeKeywords(fm);
+    const matchedFiles = [];
+    const matchedTokens = new Set();
+    for (const t of scopedTests) {
+      const hits = keywords.filter((kw) => kw.length >= 3 && t.stripped.toLowerCase().includes(kw.toLowerCase()));
+      if (hits.length > 0) {
+        matchedFiles.push(t.path);
+        for (const h of hits) matchedTokens.add(h);
+      }
+    }
+    const covered = matchedFiles.length > 0 && hasRealAssertion;
+    return {
+      code: fm.code,
+      category: fm.category,
+      severity: fm.severity,
+      libraryLabel: fm.libraryLabel || null,
+      concreteFailureMechanism: fm.concreteFailureMechanism,
+      requiredSotaTestPatterns: fm.requiredSotaTestPatterns || [],
+      covered,
+      matchedTestFiles: matchedFiles,
+      matchedEvidenceTokens: Array.from(matchedTokens).slice(0, 6),
+      missingAssertionGuidance: covered ? null : (fm.mustAssert || [])[0] || fm.concreteFailureMechanism
+    };
+  });
+
   for (const dim of requiredDims) {
     let satisfied = false;
+    let matchedFiles = [];
+    let evidenceSummary = 'Not yet covered in scoped tests.';
+
     if (dim === TEST_DIMENSIONS.FRAMEWORK_BOOTSTRAP) {
-      satisfied = matchesAny(
+      // Framework/container bootstrap is an application-wide smoke check (e.g., @SpringBootTest contextLoads),
+      // while all 5 CVE-specific behavioral dimensions below remain strictly scoped to `scopedTests`!
+      matchedFiles = matchingFilesFor(
         tf.bootstrapSignals,
-        /@SpringBootTest|contextLoads|WebApplicationFactory|TestClient|test_client|create_app|supertest|render\s*\(|createRoot|TestMain|#\[test\]|RSpec\.describe|TestCase|BOOTSTRAP/i
+        /@SpringBootTest|contextLoads|WebApplicationFactory|TestClient|test_client|create_app|supertest|render\s*\(|createRoot|TestMain|httptest\.NewServer|#\[test\]|RSpec\.describe|TestCase|BOOTSTRAP/i,
+        loadedTests
       );
+      satisfied = matchedFiles.length > 0;
+      evidenceSummary = satisfied ? `Framework/app bootstrap verified in ${matchedFiles.join(', ')}.` : 'Missing framework/container bootstrap test.';
     } else if (dim === TEST_DIMENSIONS.BOUNDARY_HAPPY_PATH) {
-      satisfied =
-        cov.coverageRatio > 0 ||
-        (plan.reachingEndpoints || []).some((e) => {
-          const p = e.endpoint.split(/\s+/)[1]?.replace(/\{[^}]+\}|<[^>]+>/g, '');
-          return p && combinedTestSource.includes(p);
-        });
+      const siteFiles = callSiteChecks.filter((c) => c.referencedInTests).flatMap((c) => c.matchedTestFiles);
+      const epFiles = scopedTests
+        .filter((t) =>
+          (plan.reachingEndpoints || []).some((e) => {
+            const p = e.endpoint.split(/\s+/)[1]?.replace(/\{[^}]+\}|<[^>]+>/g, '');
+            return p && t.stripped.includes(p);
+          })
+        )
+        .map((t) => t.path);
+      matchedFiles = Array.from(new Set([...siteFiles, ...epFiles]));
+      satisfied = cov.coverageRatio > 0 || matchedFiles.length > 0;
+      evidenceSummary = satisfied
+        ? `Nominal call-site/endpoint boundary covered (${callSiteChecks.filter((c) => c.referencedInTests).length}/${callSiteChecks.length || 1} site(s)) in ${matchedFiles.join(', ') || 'existing mapped tests'}.`
+        : 'No test exercises discovered call-site methods or endpoints.';
     } else if (dim === TEST_DIMENSIONS.EDGE_AND_ERROR_CONTRACT) {
-      satisfied = matchesAny(
+      matchedFiles = matchingFilesFor(
         tf.errorSignals,
-        /is4xxClientError|400|503|assertThrows|pytest\.raises|toThrow|rejects|is_err\(\)|raise_error|expectException|t\.Fatal|ValueError|IllegalArgumentException|IOException|empty|blank|invalid|null|None/i
+        /is4xxClientError|400|503|assertThrows|pytest\.raises|toThrow|rejects|is_err\(\)|raise_error|expectException|t\.Fatal|t\.Error|StatusBadRequest|ValueError|IllegalArgumentException|IOException|empty|blank|invalid|null|None/i
       );
+      satisfied = matchedFiles.length > 0;
+      evidenceSummary = satisfied ? `Error/edge contract assertions found in ${matchedFiles.join(', ')}.` : 'Missing invalid/null/boundary error contract tests.';
     } else if (dim === TEST_DIMENSIONS.BREAKING_API_DELTA) {
-      // Must appear in real comment-stripped executable code alongside a real assertion (not Javadoc-only!)
-      satisfied = combinedTestSource.includes(plan.cveId) && hasRealAssertion;
+      matchedFiles = scopedTests.filter((t) => t.stripped.includes(plan.cveId)).map((t) => t.path);
+      const coveredFms = failureModeChecks.filter((f) => f.covered).length;
+      satisfied = matchedFiles.length > 0 && hasRealAssertion;
+      evidenceSummary = satisfied
+        ? `CVE-grounded regression test in ${matchedFiles.join(', ')} (${coveredFms}/${failureModeChecks.length} matched failure modes covered).`
+        : 'Missing executable regression test anchored to CVE breaking-API deltas & major failure modes.';
     } else if (dim === TEST_DIMENSIONS.WIRE_CONTRACT_SEAM) {
-      satisfied =
-        matchesAny(
-          tf.seamSignals,
-          /HttpServer\.create|http\.createServer|HTTPServer|httptest\.NewServer|WireMock|MockWebServer|Mockito|@Mock\b|@MockBean\b|Mockito\.mock|Mockito\.verify|MagicMock|mocker\.patch|unittest\.mock|nock|msw|responses|monkeypatch|WebMock|Http::fake|vi\.fn|vi\.mock|vi\.spyOn|jest\.fn|jest\.mock|createMock|gomock|new\s+Mock<|double\(|wire|seam|contract/i
-        ) && !qualityAudit.violations.some((v) => v.code === 'MOCKED_TARGET_FOSS_LIBRARY');
+      matchedFiles = matchingFilesFor(
+        tf.seamSignals,
+        /HttpServer\.create|http\.createServer|HTTPServer|httptest\.NewServer|WireMock|MockWebServer|Mockito|@Mock\b|@MockBean\b|Mockito\.mock|Mockito\.verify|MagicMock|mocker\.patch|unittest\.mock|nock|msw|responses|monkeypatch|WebMock|Http::fake|vi\.fn|vi\.mock|vi\.spyOn|jest\.fn|jest\.mock|createMock|gomock|new\s+Mock<|double\(|wire|seam|contract/i
+      );
+      const noTargetMock = !qualityAudit.violations.some((v) => v.code === 'MOCKED_TARGET_FOSS_LIBRARY');
+      satisfied = matchedFiles.length > 0 && noTargetMock;
+      evidenceSummary = !noTargetMock
+        ? 'BLOCKED (GR-010): Test mocks the target vulnerable library itself instead of external I/O collaborators.'
+        : satisfied
+          ? `External collaborator / wire-seam isolation verified in ${matchedFiles.join(', ')} (real target library exercised).`
+          : 'Missing external mock/wire-seam isolation test.';
     } else if (dim === TEST_DIMENSIONS.EXPLOIT_OR_REMOVAL_PROOF) {
-      satisfied =
-        !hasUnimplementedExploitStub &&
-        matchesAny(
-          tf.proofSignals,
-          /foss\.verify\.exploits|foss\.verify\.removed|FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED|ClassNotFoundException|MODULE_NOT_FOUND|ModuleNotFoundError|LoadError|rejects\.toThrow/i
-        );
+      matchedFiles = matchingFilesFor(
+        tf.proofSignals,
+        /foss\.verify\.exploits|foss\.verify\.removed|FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED|ClassNotFoundException|MODULE_NOT_FOUND|ModuleNotFoundError|LoadError|rejects\.toThrow/i
+      );
+      satisfied = !hasUnimplementedExploitStub && matchedFiles.length > 0;
+      evidenceSummary = hasUnimplementedExploitStub
+        ? 'BLOCKED (GR-010): Unimplemented exploit stub or tautology detected.'
+        : satisfied
+          ? `Dual-mode offline exploit / absence proof found in ${matchedFiles.join(', ')}.`
+          : 'Missing dual-mode FOSS_VERIFY_EXPLOITS / FOSS_VERIFY_REMOVED assertion.';
     }
-    dimensionResults.push({ dimension: dim, satisfied });
+    dimensionResults.push({ dimension: dim, satisfied, matchedTestFiles: matchedFiles, evidenceSummary });
   }
 
   const passedCount = dimensionResults.filter((d) => d.satisfied).length;
   const confidenceScore = requiredDims.length === 0 ? 100 : Math.round((passedCount / requiredDims.length) * 100);
   const missingDimensions = dimensionResults.filter((d) => !d.satisfied).map((d) => d.dimension);
+
+  const callSitesCoveredCount = callSiteChecks.filter((c) => c.referencedInTests).length;
+  const returnConsumersCoveredCount = callSiteChecks.filter((c) => c.returnConsumersVerified).length;
+  const failureModesCoveredCount = failureModeChecks.filter((f) => f.covered).length;
+  const criticalFailureModesUncovered = failureModeChecks.filter((f) => f.severity === 'CRITICAL' && !f.covered);
+
+  const summaryMetrics = {
+    scopedTestFilesCount: scopedTestPaths.length,
+    ignoredUnrelatedTestFilesCount: ignoredUnrelatedTestFiles.length,
+    callSitesTotal: callSiteChecks.length,
+    callSitesCovered: callSitesCoveredCount,
+    callSitesCoveredPct: callSiteChecks.length > 0 ? Math.round((callSitesCoveredCount / callSiteChecks.length) * 100) : null,
+    returnConsumersCoveredPct: callSiteChecks.length > 0 ? Math.round((returnConsumersCoveredCount / callSiteChecks.length) * 100) : null,
+    failureModesTotal: failureModeChecks.length,
+    failureModesCovered: failureModesCoveredCount,
+    failureModesCoveredPct: failureModeChecks.length > 0 ? Math.round((failureModesCoveredCount / failureModeChecks.length) * 100) : null,
+    criticalFailureModesUncoveredCount: criticalFailureModesUncovered.length,
+    nativeCallSiteLineCoveragePct: nativeCoverage.callSiteLineCoveragePct
+  };
+
+  const behavioralParityMatrix = {
+    scopingMode,
+    scopedTestFiles: scopedTestPaths,
+    ignoredUnrelatedTestFiles,
+    callSiteChecks,
+    failureModeChecks,
+    nativeCoverage,
+    structuredCommentsCheck: qualityAudit.structuredComments || null,
+    summaryMetrics,
+    developerTakeaway:
+      confidenceScore >= threshold && qualityAudit.passed && criticalFailureModesUncovered.length === 0
+        ? `High behavioral parity confidence (${confidenceScore}%): ${scopedTestPaths.length} scoped test file(s) cover ${callSitesCoveredCount}/${callSiteChecks.length} call site(s) and ${failureModesCoveredCount}/${failureModeChecks.length} matched upgrade failure mode(s) with 0 GR-010v2 violations.`
+        : `Confidence gaps remain (${confidenceScore}%, threshold ${threshold}%): ${[
+            missingDimensions.length ? `missing dimensions [${missingDimensions.join(', ')}]` : null,
+            !qualityAudit.passed ? `${qualityAudit.violations.length} GR-010v2 violation(s)` : null,
+            criticalFailureModesUncovered.length ? `${criticalFailureModesUncovered.length} uncovered CRITICAL failure mode(s): ${criticalFailureModesUncovered.map((f) => f.code).join(', ')}` : null
+          ]
+            .filter(Boolean)
+            .join('; ')}.`
+  };
 
   const result = {
     cveId: plan.cveId,
@@ -1619,16 +2009,21 @@ export function evaluateTestConfidence({ repoDir, repoMap, plan, threshold = 80 
     threshold,
     ready: confidenceScore >= threshold && qualityAudit.passed,
     callSiteCoverageRatio: cov.coverageRatio,
+    scopingMode,
+    scopedTestFiles: scopedTestPaths,
+    ignoredUnrelatedTestFiles,
     dimensionResults,
     missingDimensions,
     qualityAudit,
-    qualityViolations: qualityAudit.violations
+    qualityViolations: qualityAudit.violations,
+    behavioralParityMatrix
   };
 
   if (plan.planJsonPath && fs.existsSync(plan.planJsonPath)) {
     try {
       const existing = JSON.parse(fs.readFileSync(plan.planJsonPath, 'utf8'));
       existing.confidence = result;
+      existing.behavioralParityMatrix = behavioralParityMatrix;
       existing.confidenceNarrative = buildTestConfidenceNarrative({
         plan: existing,
         architecturalImpact: existing.architecturalImpact,
@@ -1695,16 +2090,38 @@ export function checkTestBoundaryReach({ repoDir, testFiles = [], plan = null } 
 
 function buildTargetedMutantForLine(lineText, ext) {
   const candidates = [];
-  if (/\btrue\b/.test(lineText)) {
-    candidates.push({ type: 'BOOLEAN_FLIP', mutatedLine: lineText.replace(/\btrue\b/, 'false') });
-  } else if (/\bfalse\b/.test(lineText)) {
-    candidates.push({ type: 'BOOLEAN_FLIP', mutatedLine: lineText.replace(/\bfalse\b/, 'true') });
-  } else if (/\bTrue\b/.test(lineText)) {
-    candidates.push({ type: 'BOOLEAN_FLIP', mutatedLine: lineText.replace(/\bTrue\b/, 'False') });
-  } else if (/\bFalse\b/.test(lineText)) {
-    candidates.push({ type: 'BOOLEAN_FLIP', mutatedLine: lineText.replace(/\bFalse\b/, 'True') });
+  // 1. Semantic boundary-operator mutant (`<=` <-> `<`, `>=` <-> `>`, `===` <-> `!==`, `==` <-> `!=`)
+  if (/<=/.test(lineText)) {
+    candidates.push({ type: 'BOUNDARY_OPERATOR_MUTANT', mutatedLine: lineText.replace('<=', '<') });
+  } else if (/>=/.test(lineText)) {
+    candidates.push({ type: 'BOUNDARY_OPERATOR_MUTANT', mutatedLine: lineText.replace('>=', '>') });
+  } else if (/===/.test(lineText)) {
+    candidates.push({ type: 'BOUNDARY_OPERATOR_MUTANT', mutatedLine: lineText.replace('===', '!==') });
+  } else if (/!==/.test(lineText)) {
+    candidates.push({ type: 'BOUNDARY_OPERATOR_MUTANT', mutatedLine: lineText.replace('!==', '===') });
+  } else if (/!=/.test(lineText)) {
+    candidates.push({ type: 'BOUNDARY_OPERATOR_MUTANT', mutatedLine: lineText.replace('!=', '==') });
+  } else if (/==/.test(lineText)) {
+    candidates.push({ type: 'BOUNDARY_OPERATOR_MUTANT', mutatedLine: lineText.replace('==', '!=') });
   }
 
+  // 2. Semantic boolean & library option-flag mutant (`true` <-> `false`, `verify=True` -> `verify=False`, `strict=True` -> `strict=False`)
+  if (/\btrue\b/.test(lineText)) {
+    candidates.push({ type: 'BOOLEAN_OR_OPTION_MUTANT', mutatedLine: lineText.replace(/\btrue\b/, 'false') });
+  } else if (/\bfalse\b/.test(lineText)) {
+    candidates.push({ type: 'BOOLEAN_OR_OPTION_MUTANT', mutatedLine: lineText.replace(/\bfalse\b/, 'true') });
+  } else if (/\bTrue\b/.test(lineText)) {
+    candidates.push({ type: 'BOOLEAN_OR_OPTION_MUTANT', mutatedLine: lineText.replace(/\bTrue\b/, 'False') });
+  } else if (/\bFalse\b/.test(lineText)) {
+    candidates.push({ type: 'BOOLEAN_OR_OPTION_MUTANT', mutatedLine: lineText.replace(/\bFalse\b/, 'True') });
+  }
+
+  // 3. String literal argument mutant
+  if (/"[^"\\]{2,}"/.test(lineText) && !/^\s*(?:import|package|from)\b/.test(lineText)) {
+    candidates.push({ type: 'STRING_LITERAL_MUTANT', mutatedLine: lineText.replace(/"[^"\\]{2,}"/, '"__FOSS_MUTANT__"') });
+  }
+
+  // 4. Semantic return-value / call-site fault mutant
   const indent = lineText.match(/^(\s*)/)?.[1] || '';
   if (ext === '.py') {
     if (/^\s*return\s+/.test(lineText)) {
@@ -1719,25 +2136,32 @@ function buildTargetedMutantForLine(lineText, ext) {
       candidates.push({ type: 'CALLSITE_FAULT_MUTANT', mutatedLine: `${indent}throw new Error("__FOSS_MUTANT__"); /* mutated */` });
     }
   } else if (['.java', '.kt', '.cs'].includes(ext)) {
-    candidates.push({ type: 'CALLSITE_FAULT_MUTANT', mutatedLine: `${indent}if (true) throw new RuntimeException("__FOSS_MUTANT__");` });
-  } else if (/"[^"]+"/.test(lineText)) {
-    candidates.push({ type: 'STRING_LITERAL_MUTANT', mutatedLine: lineText.replace(/"[^"]+"/, '"__FOSS_MUTANT__"') });
+    if (/^\s*return\s+/.test(lineText) && !/^\s*return\s*;/.test(lineText)) {
+      candidates.push({ type: 'RETURN_NULL_MUTANT', mutatedLine: `${indent}if (true) throw new RuntimeException("__FOSS_MUTANT__");` });
+    } else {
+      candidates.push({ type: 'CALLSITE_FAULT_MUTANT', mutatedLine: `${indent}if (true) throw new RuntimeException("__FOSS_MUTANT__");` });
+    }
+  } else if (ext === '.go') {
+    candidates.push({ type: 'CALLSITE_FAULT_MUTANT', mutatedLine: `${indent}panic("__FOSS_MUTANT__")` });
   }
   return candidates;
 }
 
 /**
- * Principle P12 / ONT-C08 Deterministic Sensor — Targeted Call-Site Mutation Sensitivity Check
+ * Principle P12 / ONT-C08 Deterministic Sensor — Semantic Call-Site Mutation Sensitivity Check
  * (inspired by Meta TestGen-LLM 2024 & ACH 2025).
- * Injects <= maxMutants (default 2) syntax-safe synthetic faults directly at discovered library
- * call sites inside a guaranteed byte-exact rollback sandbox, proving that generated tests
- * actually fail when call-site behavior breaks (mutantsKilled >= 1).
+ * Injects <= maxMutants (default 2) semantic/behavioral faults directly at discovered library
+ * call sites (with +/-2 line neighbor fallback for multi-line expressions) inside a byte-exact
+ * rollback sandbox. Fail-closed when all injected mutants are stillborn unless native coverage
+ * independently proves 100% call-site line execution!
  */
 export async function runCallSiteMutationCheck({
   repoDir,
   methodParamContext = null,
   testProbe = null,
-  maxMutants = 2
+  maxMutants = 2,
+  coverageEvidence = null,
+  failClosedOnAllStillborn = true
 } = {}) {
   const sites = methodParamContext?.callSiteGraph || [];
   if (sites.length === 0 || typeof testProbe !== 'function') {
@@ -1747,14 +2171,16 @@ export async function runCallSiteMutationCheck({
       reason: sites.length === 0 ? 'No call sites available for mutation' : 'No testProbe provided',
       mutantsInjected: 0,
       mutantsKilled: 0,
+      stillbornCount: 0,
       mutantResults: []
     };
   }
 
-  const limit = Math.max(1, Math.min(3, Number(maxMutants) || 2));
+  const limit = Math.max(1, Math.min(4, Number(maxMutants) || 2));
   const mutantResults = [];
   let mutantsInjected = 0;
   let mutantsKilled = 0;
+  let stillbornCount = 0;
 
   for (const site of sites) {
     if (mutantsInjected >= limit) break;
@@ -1763,80 +2189,137 @@ export async function runCallSiteMutationCheck({
 
     const origContent = fs.readFileSync(abs, 'utf8');
     const lines = origContent.split(/\r?\n/);
-    const lineIdx = Math.max(0, Math.min(lines.length - 1, Number(site.line || 1) - 1));
-    const origLine = lines[lineIdx];
+    const baseLineIdx = Math.max(0, Math.min(lines.length - 1, Number(site.line || 1) - 1));
     const ext = path.extname(site.file).toLowerCase();
-    const candidates = buildTargetedMutantForLine(origLine, ext);
 
-    for (const cand of candidates) {
-      if (mutantsInjected >= limit) break;
-      if (!cand.mutatedLine || cand.mutatedLine === origLine) continue;
+    // Try exact call-site line first, then +/-1..2 neighbor lines if exact line produces stillborn compile error
+    const probeLineIndexes = [baseLineIdx, baseLineIdx + 1, baseLineIdx - 1, baseLineIdx + 2]
+      .filter((idx, pos, arr) => idx >= 0 && idx < lines.length && arr.indexOf(idx) === pos);
 
-      mutantsInjected += 1;
-      const mutantId = `MUT-${mutantsInjected}-${path.basename(site.file)}:${site.line}`;
-      const mutatedLines = [...lines];
-      mutatedLines[lineIdx] = cand.mutatedLine;
+    let siteAchievedViable = false;
+    for (const lineIdx of probeLineIndexes) {
+      if (mutantsInjected >= limit || siteAchievedViable) break;
+      const origLine = lines[lineIdx];
+      if (!origLine || /^\s*(?:\/\/|#|\/\*|\*|import\b|package\b|from\b|\{|\})/.test(origLine)) continue;
+      const candidates = buildTargetedMutantForLine(origLine, ext);
 
-      let killed = false;
-      let stillborn = false;
-      let probeDetail = null;
-      try {
-        fs.writeFileSync(abs, mutatedLines.join('\n'), 'utf8');
-        const res = await testProbe({
+      for (const cand of candidates) {
+        if (mutantsInjected >= limit) break;
+        if (!cand.mutatedLine || cand.mutatedLine === origLine) continue;
+
+        mutantsInjected += 1;
+        const lineNum = lineIdx + 1;
+        const mutantId = `MUT-${mutantResults.length + 1}-${path.basename(site.file)}:${lineNum}`;
+        const mutatedLines = [...lines];
+        mutatedLines[lineIdx] = cand.mutatedLine;
+
+        let killed = false;
+        let stillborn = false;
+        let compiled = true;
+        let probeDetail = null;
+        let failingTestExcerpt = null;
+        try {
+          fs.writeFileSync(abs, mutatedLines.join('\n'), 'utf8');
+          const res = await testProbe({
+            mutantId,
+            file: site.file,
+            line: lineNum,
+            mutationType: cand.type,
+            origLine,
+            mutatedLine: cand.mutatedLine
+          });
+          // Never count a syntax/compilation error (`compiled === false`) as a killed mutant!
+          if (res && res.compiled === false) {
+            compiled = false;
+            stillborn = true;
+            killed = false;
+            probeDetail = 'STILLBORN_SKIP (mutant failed to compile — not counted as killed)';
+          } else {
+            killed = !Boolean(res?.passed);
+            failingTestExcerpt = killed ? String(res?.error || res?.output || '').trim().slice(0, 240) || null : null;
+            probeDetail = killed ? 'KILLED (test suite detected call-site behavioral fault)' : 'SURVIVED (test suite still passed despite call-site fault)';
+          }
+        } catch (err) {
+          if (/COMPILATION ERROR|SyntaxError|Cannot find symbol|TS\d{4}/i.test(String(err?.message || ''))) {
+            compiled = false;
+            stillborn = true;
+            killed = false;
+            probeDetail = `STILLBORN_SKIP (compile error: ${err.message})`;
+          } else {
+            killed = true;
+            failingTestExcerpt = String(err?.message || '').slice(0, 240);
+            probeDetail = `KILLED (probe threw: ${err.message})`;
+          }
+        } finally {
+          fs.writeFileSync(abs, origContent, 'utf8');
+        }
+
+        if (stillborn) {
+          mutantsInjected = Math.max(0, mutantsInjected - 1);
+          stillbornCount += 1;
+        } else {
+          siteAchievedViable = true;
+          if (killed) mutantsKilled += 1;
+        }
+        mutantResults.push({
           mutantId,
-          file: site.file,
-          line: site.line,
+          file: normalizeRelPath(site.file),
+          line: lineNum,
+          enclosingMethod: site.enclosingMethod?.fqcn || site.enclosingMethod?.name || site.file,
+          libraryMethod: `${site.invocation?.libraryClass || ''}.${site.invocation?.libraryMethod || ''}`,
           mutationType: cand.type,
-          origLine,
-          mutatedLine: cand.mutatedLine
+          origLine: origLine.trim().slice(0, 160),
+          mutatedLine: cand.mutatedLine.trim().slice(0, 160),
+          compiled,
+          killed,
+          stillborn,
+          failingTestExcerpt,
+          detail: probeDetail
         });
-        // Never count a syntax/compilation error (`compiled === false`) as a killed mutant!
-        if (res && res.compiled === false) {
-          stillborn = true;
-          killed = false;
-          probeDetail = 'STILLBORN_SKIP (mutant failed to compile — not counted as killed)';
-        } else {
-          killed = !Boolean(res?.passed);
-          probeDetail = killed ? 'KILLED (test suite detected call-site fault)' : 'SURVIVED (test suite still passed despite call-site fault)';
-        }
-      } catch (err) {
-        if (/COMPILATION ERROR|SyntaxError|Cannot find symbol|TS\d{4}/i.test(String(err?.message || ''))) {
-          stillborn = true;
-          killed = false;
-          probeDetail = `STILLBORN_SKIP (compile error: ${err.message})`;
-        } else {
-          killed = true;
-          probeDetail = `KILLED (probe threw: ${err.message})`;
-        }
-      } finally {
-        fs.writeFileSync(abs, origContent, 'utf8');
+        // Once we got 1 viable result on this line, don't burn extra builds on redundant mutants on the exact same line
+        if (siteAchievedViable) break;
       }
-
-      if (stillborn) {
-        mutantsInjected = Math.max(0, mutantsInjected - 1);
-      } else if (killed) {
-        mutantsKilled += 1;
-      }
-      mutantResults.push({
-        mutantId,
-        file: site.file,
-        line: site.line,
-        libraryMethod: `${site.invocation?.libraryClass || ''}.${site.invocation?.libraryMethod || ''}`,
-        mutationType: cand.type,
-        killed,
-        stillborn,
-        detail: probeDetail
-      });
     }
   }
 
-  const passed = mutantsInjected === 0 || mutantsKilled >= 1;
+  let status;
+  let passed;
+  let reason = null;
+  if (mutantsInjected > 0) {
+    passed = mutantsKilled >= 1;
+    status = passed ? 'PASSED' : 'FAILED';
+    reason = passed
+      ? `Killed ${mutantsKilled}/${mutantsInjected} viable call-site mutant(s) (${stillbornCount} stillborn skipped).`
+      : `0/${mutantsInjected} viable call-site mutants killed — tests are insensitive to behavioral regressions at affected call sites.`;
+  } else if (stillbornCount > 0 && failClosedOnAllStillborn) {
+    // Fail-closed on all-stillborn unless native line coverage independently proves 100% execution of affected call sites!
+    const covOk =
+      coverageEvidence?.available &&
+      coverageEvidence.callSitesTotal > 0 &&
+      coverageEvidence.callSitesExecuted === coverageEvidence.callSitesTotal;
+    if (covOk) {
+      status = 'COVERAGE_FALLBACK_VERIFIED';
+      passed = true;
+      reason = `All ${stillbornCount} synthetic line mutant(s) were stillborn, but native ${coverageEvidence.format} coverage proved 100% (${coverageEvidence.callSitesExecuted}/${coverageEvidence.callSitesTotal}) call-site line execution.`;
+    } else {
+      status = 'FAILED_ALL_STILLBORN';
+      passed = false;
+      reason = `Fail-closed (P12): All ${stillbornCount} injected call-site mutant(s) were stillborn (0 viable mutants executed) and no 100% native line-coverage fallback was present.`;
+    }
+  } else {
+    status = 'SKIPPED';
+    passed = true;
+    reason = 'No mutable executable lines found at call sites.';
+  }
+
   return {
-    status: mutantsInjected === 0 ? 'SKIPPED' : passed ? 'PASSED' : 'FAILED',
+    status,
     passed,
+    reason,
     mutantsInjected,
     mutantsKilled,
-    mutationScorePct: mutantsInjected > 0 ? Math.round((mutantsKilled / mutantsInjected) * 100) : 100,
+    stillbornCount,
+    mutationScorePct: mutantsInjected > 0 ? Math.round((mutantsKilled / mutantsInjected) * 100) : passed ? 100 : 0,
     mutantResults
   };
 }
@@ -1868,6 +2351,8 @@ export async function runAgenticTestSynthesis({
   mutationTestProbe = null,
   enableMutationCheck = false,
   strictMethodTraceability = false,
+  forbidStaticTemplates = true,
+  requireStructuredComments = false,
   maxAttempts = 3,
   threshold = 80,
   sealOnPass = false,
@@ -1968,12 +2453,14 @@ export async function runAgenticTestSynthesis({
       }
     };
 
-    // Sensor 1: GR-010v2 Anti-Tautology, Anti-Generic, Mock-Isolation & Method/Param Traceability Audit
+    // Sensor 1: GR-010v2 Anti-Static-Template, Anti-Tautology, Mock-Isolation, Method Traceability & Structured Comments Audit
     const qualityAudit = auditTestSuiteQuality({
       repoDir,
       plan,
       testFiles: writtenRelPaths,
-      strictMethodTraceability
+      strictMethodTraceability,
+      forbidStaticTemplates,
+      requireStructuredComments
     });
     if (!qualityAudit.passed) {
       rollbackFiles();
@@ -2028,9 +2515,16 @@ export async function runAgenticTestSynthesis({
       }
     }
 
-    // Sensor 4: Refresh repo-map & evaluate comment-stripped confidence score
+    // Sensor 4: Refresh repo-map & evaluate call-site-scoped comment-stripped confidence score + behavioral parity matrix
     const refreshedMap = buildRepoMap(repoDir, { ecosystem: ecosystem || plan?.ecosystem });
-    const confidence = evaluateTestConfidence({ repoDir, repoMap: refreshedMap, plan, threshold });
+    const confidence = evaluateTestConfidence({
+      repoDir,
+      repoMap: refreshedMap,
+      plan,
+      threshold,
+      testFiles: writtenRelPaths,
+      strictMethodTraceability: Boolean(strictMethodTraceability)
+    });
     if (!confidence.ready) {
       rollbackFiles();
       priorFeedback = {
@@ -2040,30 +2534,35 @@ export async function runAgenticTestSynthesis({
         missingDimensions: confidence.missingDimensions,
         message: `Confidence score ${confidence.confidenceScore}% < ${threshold}% (missing: ${confidence.missingDimensions.join(', ')}).`
       };
+      failedAttemptHistory.push(priorFeedback);
       trace.push({ attempt, passed: false, ...priorFeedback });
       continue;
     }
 
-    // Sensor 5 (Principle P12 / ONT-C08): Targeted Call-Site Mutation Sensitivity Check
-    let mutationCheck = { status: 'SKIPPED', passed: true, mutantsInjected: 0, mutantsKilled: 0, mutantResults: [] };
+    // Sensor 5 (Principle P12 / ONT-C08): Semantic Call-Site Mutation Sensitivity Check (fail-closed!)
+    let mutationCheck = { status: 'SKIPPED', passed: true, mutantsInjected: 0, mutantsKilled: 0, stillbornCount: 0, mutantResults: [] };
     const effectiveMutantProbe = typeof mutationTestProbe === 'function' ? mutationTestProbe : enableMutationCheck ? baselineTestProbe : null;
     if ((enableMutationCheck || typeof mutationTestProbe === 'function') && typeof effectiveMutantProbe === 'function') {
       mutationCheck = await runCallSiteMutationCheck({
         repoDir,
         methodParamContext: ctx?.methodParamContext || plan?.methodParamContext || null,
         testProbe: effectiveMutantProbe,
-        maxMutants: 2
+        maxMutants: 2,
+        coverageEvidence: confidence?.behavioralParityMatrix?.nativeCoverage || null
       });
-      if (mutationCheck.status === 'FAILED') {
+      if (!mutationCheck.passed) {
         rollbackFiles();
         priorFeedback = {
           attempt,
           stage: 'MUTATION_SENSITIVITY_FAILED',
+          status: mutationCheck.status,
           mutantsInjected: mutationCheck.mutantsInjected,
           mutantsKilled: mutationCheck.mutantsKilled,
+          stillbornCount: mutationCheck.stillbornCount || 0,
           mutantResults: mutationCheck.mutantResults,
-          message: `Principle P12 / ONT-C08: 0/${mutationCheck.mutantsInjected} call-site mutants killed — strengthen assertions so behavioral breakage at the library call site fails the tests.`
+          message: `Principle P12 / ONT-C08 (${mutationCheck.status}): ${mutationCheck.reason || `0/${mutationCheck.mutantsInjected} call-site mutants killed`} — strengthen assertions so behavioral breakage at the library call site fails the tests.`
         };
+        failedAttemptHistory.push(priorFeedback);
         trace.push({ attempt, passed: false, ...priorFeedback });
         continue;
       }

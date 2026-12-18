@@ -497,7 +497,7 @@
       "severity": "ERROR",
       "controlRef": "GLOBAL-OWASP-A03 / HKMA-TM-C-1-CRAF",
       "description": "Every Track A OpenVEX finding MUST carry non-empty evidence path and must not suppress HighRiskRuntimeWeakness without runtime verification.",
-      "violationSql": "SELECT f.application_id AS app_id, f.finding_id AS entity_id, 'Track A OpenVEX finding missing attestation evidence' AS reason FROM findings f WHERE f.snapshot_date = :snapshotDate AND f.track = 'OPENVEX_NOT_AFFECTED' AND (f.evidence_path IS NULL OR TRIM(f.evidence_path) = '')"
+      "violationSql": "SELECT f.application_id AS app_id, f.finding_id AS entity_id, CASE WHEN f.evidence_path IS NULL OR TRIM(f.evidence_path) = '' THEN 'Track A OpenVEX finding missing attestation evidence' ELSE 'Track A OpenVEX suppresses HighRiskRuntimeWeakness (' || COALESCE(f.cwe, 'KEV') || ') without Layer-5 runtime zero-load verification' END AS reason FROM findings f WHERE f.snapshot_date = :snapshotDate AND f.track = 'OPENVEX_NOT_AFFECTED' AND ((f.evidence_path IS NULL OR TRIM(f.evidence_path) = '') OR ((UPPER(COALESCE(f.cwe, '')) IN ('CWE-502','CWE-915','CWE-94','CWE-917','CWE-89','CWE-78') OR f.kev = 1) AND COALESCE(json_extract(f.detail_json, '$.runtimeVerifiedZeroLoads'), 0) != 1 AND NOT EXISTS (SELECT 1 FROM analysis_reachability_dossiers rd WHERE rd.application_id = f.application_id AND rd.cve_id = f.finding_id AND COALESCE(json_extract(rd.layer5_runtime_trace_json, '$.runtimeVerifiedZeroLoads'), 0) = 1)))"
     },
     {
       "constraintId": "ONT-C03",
@@ -510,8 +510,8 @@
       "constraintId": "ONT-C04",
       "severity": "WARNING",
       "controlRef": "HKMA-TM-C-1-CRAF / PCI-DSS-4-6.3.3",
-      "description": "Open CRITICAL findings exceeding active SLA threshold MUST link to an active ExceptionWaiver or escalated Jira WorkItem.",
-      "violationSql": "SELECT f.application_id AS app_id, f.finding_id AS entity_id, 'Open CRITICAL finding exceeded SLA (' || f.age_days || 'd > ' || :criticalSlaDays || 'd) without active waiver or ticket' AS reason FROM findings f WHERE f.snapshot_date = :snapshotDate AND f.cleared = 0 AND f.severity = 'CRITICAL' AND f.age_days > :criticalSlaDays AND NOT EXISTS (SELECT 1 FROM graph_edges_current e WHERE e.src_id = ('finding:' || f.application_id || ':' || f.finding_id) AND e.rel_type IN ('WAIVED_BY','TRACKED_BY'))"
+      "description": "Open CRITICAL findings exceeding active per-tier SLA threshold MUST link to an active ExceptionWaiver or escalated Jira WorkItem.",
+      "violationSql": "SELECT f.application_id AS app_id, f.finding_id AS entity_id, 'Open CRITICAL finding exceeded Tier-' || COALESCE(CAST(json_extract(an.props_json, '$.tier') AS INTEGER), 2) || ' SLA (' || f.age_days || 'd > ' || CASE COALESCE(CAST(json_extract(an.props_json, '$.tier') AS INTEGER), 2) WHEN 1 THEN :criticalSlaTier1Days WHEN 3 THEN :criticalSlaTier3Days ELSE :criticalSlaTier2Days END || 'd) without active waiver or ticket' AS reason FROM findings f LEFT JOIN graph_nodes an ON an.node_id = ('app:' || f.application_id) WHERE f.snapshot_date = :snapshotDate AND f.cleared = 0 AND f.severity = 'CRITICAL' AND f.age_days > CASE COALESCE(CAST(json_extract(an.props_json, '$.tier') AS INTEGER), 2) WHEN 1 THEN :criticalSlaTier1Days WHEN 3 THEN :criticalSlaTier3Days ELSE :criticalSlaTier2Days END AND NOT EXISTS (SELECT 1 FROM graph_edges_current e WHERE e.src_id = ('finding:' || f.application_id || ':' || f.finding_id) AND e.rel_type IN ('WAIVED_BY','TRACKED_BY'))"
     },
     {
       "constraintId": "ONT-C05",

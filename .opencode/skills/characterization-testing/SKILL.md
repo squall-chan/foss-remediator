@@ -11,20 +11,27 @@ Legacy naive-MVC apps have fat controllers and coupled FOSS calls. Do NOT refact
 - **Keep the Target FOSS Library Real:** Never mock away the vulnerable library itself that is being upgraded or replaced—run the real target library inside the isolated test boundary so breaking API changes and exploit regressions are caught deterministically.
 
 ## Procedure
-1. **Query the Compact Slice & Generate Confidence Test Matrix:**
-   - Call `foss_repo_map` (`action: "slice"` + `action: "coverage-map"`) for the active CVE.
-   - For **Track D (Major Version Upgrade)** and **Track E (Removing/Replacing No-Fix/EOL Libraries)**, call **`foss_test_gen`**:
-     - `action: "plan"` → creates 6-dimension `TEST_GENERATION_PLAN.md` (`BOUNDARY_HAPPY_PATH`, `EDGE_AND_ERROR_CONTRACT`, `BREAKING_API_DELTA` or `WIRE_CONTRACT_SEAM`, `EXPLOIT_OR_REMOVAL_PROOF`, `FRAMEWORK_BOOTSTRAP`).
-     - `action: "scaffold"` (`writeToTestDir: true`) → emits runnable ecosystem-native test scaffolds (e.g., Spring `MockMvc` + offline loopback `HttpServer` wire-contract stubs + post-removal `ClassNotFoundException` absence checks).
-     - `action: "confidence"` → verify `confidenceScore >= 80%` before sealing the baseline!
-2. **Track D Extra Requirement:** Read `.foss-remediator/evidence/<cve-id>/COVERAGE_IMPACT_AND_TEST_PROPOSAL.md` and ensure every supplemented test case is covered.
-3. **Track E Library-Removal Extra Requirement:** Before removing or replacing an unpatched/EOL library (e.g., `commons-httpclient:3.1`), lock outbound protocol/wire behavior with an offline loopback stub test (200 OK path/body + non-200 error contract) AND include a post-removal classpath/module absence test (`-Dfoss.verify.removed=true`).
+1. **Load Full Repo-Specific Synthesis Context (NEVER Static Templates — Principle #10 / `GR-010v2`):**
+   - Call `foss_test_gen` (`action: "synthesis-context"`) for the active CVE.
+   - Inspect the returned `callSiteCodeSlices` (exact original repo snippets showing invoked methods, arguments/option keys, AND downstream **return-value usage**), `cveReport` context (CVSS, CWE, KEV/EPSS, Sonatype IQ policy, reachability path), `majorUpgradeFailureModes`, `existingTestExemplar`, `structuredCommentContract`, and `testingPrinciplesBrief` (`P1`–`P12`).
+   - **Strictly Forbidden:** NEVER call `action: "scaffold"` (`--write-scaffold`) or paste static boilerplate templates — static templates are deterministically blocked (`STATIC_TEMPLATE_FORBIDDEN`).
+2. **Synthesize Repo-Specific Tests via LLM With Structured Developer Rationale Comments:**
+   - Author native tests matching `existingTestExemplar` grounded in THIS repo's exact methods, parameters, return-value contracts, and 1:1 coverage of every matched `majorUpgradeFailureModes` entry.
+   - **Mandatory Structured Comments on Every Test File & Case:** Include a docblock/header comment with all 6 tags:
+     - `CVE:` exact CVE ID + library version jump (`installed -> target`)
+     - `Call-Site:` `file:line -> EnclosingClass.method -> LibraryClass.method(args)`
+     - `Return-Contract:` how THIS repo consumes the return value (fields, casts, null guards, response checks)
+     - `Failure-Mode:` specific breaking change, silent default shift, or exploit guarded
+     - `Principles:` SOTA principles applied (`P1`–`P12`)
+     - `Rationale:` plain-English explanation for developers of what breaks in production if this test fails
+3. **Track D & Track E Extra Requirements:**
+   - **Track D:** Read `.foss-remediator/evidence/<cve-id>/COVERAGE_IMPACT_AND_TEST_PROPOSAL.md` and cover every matched `CRITICAL`/`HIGH` major-upgrade failure mode 1:1.
+   - **Track E:** Lock outbound protocol/wire behavior with an offline loopback stub test (200 OK path/body + non-200 error contract) AND include a post-removal classpath/module absence test (`FOSS_VERIFY_REMOVED=true` / `-Dfoss.verify.removed=true`).
 4. **Capture Deterministic Golden Master:**
    - Exercise reaching endpoints with representative inputs; write response captures to `.foss-remediator/golden-master/baseline.json` via `foss_golden_master` (`action: "capture"`), scrubbing dynamic timestamps, UUIDs, and generated IDs.
 5. **Author Safe Offline Exploit PoC Regression Test:**
    - Must run 100% offline (e.g., harmless deserialization gadget probe or loopback `127.0.0.1` canary HTTP server — never external URLs or destructive payloads).
-   - Guard post-fix assertion behind a flag (e.g., `-Dfoss.verify.exploits=true` or `-Dfoss.verify.removed=true`) so baseline runs pass on the vulnerable app while Phase 4 proves mitigation/removal.
-6. **Seal the Baseline:**
-   - Run the baseline test suite and verify exit code 0.
-   - Call `foss_state` (`action: "seal-baseline"`) with the exact test and snapshot paths, then transition to `BASELINE_LOCKED`.
-   - Once sealed, `GR-002` permanently locks those files against modification during remediation.
+   - Guard post-fix assertion behind a flag (`FOSS_VERIFY_EXPLOITS=true` / `-Dfoss.verify.exploits=true` or `FOSS_VERIFY_REMOVED=true`) so baseline runs pass on the vulnerable app while Phase 4 proves mitigation/removal.
+6. **Atomic Verify, Audit, Mutate & Seal (`BASELINE_LOCKED`):**
+   - Call `foss_test_gen` (`action: "verify-and-seal"` with `requireStructuredComments: true`) to run the native baseline suite (exit code `0`), pass `GR-010v2` (zero static templates, zero target-library mocking, strict call-site traceability, 6-tag structured comments), verify call-site-scoped `confidenceScore >= 80%`, pass `P12` call-site mutation kill check (`mutantsKilled >= 1`), and SHA-256 seal all baseline tests (`BASELINE_LOCKED`).
+   - Once sealed, `GR-002` permanently locks those files against modification during remediation, and `foss_audit` (`action: "ci-gate"`) enforces before-vs-after behavioral parity at CI time.

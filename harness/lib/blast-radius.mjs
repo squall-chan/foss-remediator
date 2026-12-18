@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getStateDir, normalizeRelPath } from './state-machine.mjs';
+import { getStateDir, loadState, normalizeRelPath, sha256File } from './state-machine.mjs';
 
 const IGNORE_DIRS = new Set([
   '.git',
@@ -27,7 +27,10 @@ function isTestPath(relPath) {
   const norm = normalizeRelPath(relPath).toLowerCase();
   return (
     /(^|\/)(test|tests|__tests__|spec|specs)\//i.test(norm) ||
-    /(test|tests|spec)\.(java|ts|js|mjs|py|cs|go)$/i.test(norm)
+    /(test|tests|spec)\.(java|kt|kts|ts|tsx|js|jsx|mjs|cjs|py|cs|go|rb|php|rs)$/i.test(norm) ||
+    /(^|\/)test_[^/]+\.py$/i.test(norm) ||
+    /(^|\/)[^/]+_test\.(go|rb|py|rs)$/i.test(norm) ||
+    /(^|\/)[^/]+_spec\.rb$/i.test(norm)
   );
 }
 
@@ -70,7 +73,7 @@ function countLineDelta(beforeText, afterText) {
   return added + removed;
 }
 
-function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBaselineFiles = [] }) {
+function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBaselineFiles = [], sealedBaselineHashes = null }) {
   const absRoot = path.resolve(repoDir);
   const args = ['diff', '--numstat', 'HEAD'];
   if (targetSubdir) args.push('--', targetSubdir);
@@ -81,6 +84,7 @@ function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBas
   const nonTestFiles = [];
   const testFiles = [];
   const sealedViolations = [];
+  const violatedSealedFiles = new Set();
   let netChangedLines = 0;
 
   for (const line of out.split(/\r?\n/)) {
@@ -93,7 +97,8 @@ function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBas
 
     const delta = added + deleted;
     changedFiles.push({ file: rel, deltaLines: delta, isTest: isTestPath(rel) });
-    if (sealedSet.has(rel)) {
+    if (sealedSet.has(rel) && !violatedSealedFiles.has(rel)) {
+      violatedSealedFiles.add(rel);
       sealedViolations.push({ file: rel, reason: 'Sealed baseline characterization file was modified or deleted' });
     }
     if (isTestPath(rel)) testFiles.push(rel);
@@ -103,9 +108,9 @@ function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBas
     }
   }
 
-  // Also include untracked newly generated test files from git status --porcelain
+  // Include ALL untracked newly created files (both test and non-test!) from git status --porcelain (-uall expands untracked dirs!)
   try {
-    const statusOut = execFileSync('git', ['status', '--porcelain'], {
+    const statusOut = execFileSync('git', ['status', '--porcelain', '-uall'], {
       cwd: absRoot,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe']
@@ -114,24 +119,59 @@ function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBas
     for (const line of statusOut.split(/\r?\n/)) {
       if (!line.startsWith('?? ')) continue;
       const rel = normalizeRelPath(line.slice(3).trim().replace(/^"|"$/g, ''));
-      if (
-        !rel ||
-        seen.has(rel) ||
-        rel.startsWith('.foss-remediator/') ||
-        rel.startsWith('target/') ||
-        rel.startsWith('build/') ||
-        rel.startsWith('node_modules/')
-      ) {
-        continue;
+      if (!rel || seen.has(rel)) continue;
+      const firstSeg = rel.split('/')[0];
+      if (IGNORE_DIRS.has(firstSeg)) continue;
+      if (targetSubdir) {
+        const normSub = normalizeRelPath(targetSubdir).replace(/\/+$/, '');
+        if (rel !== normSub && !rel.startsWith(`${normSub}/`)) continue;
       }
-      if (isTestPath(rel)) {
-        seen.add(rel);
+      seen.add(rel);
+      const isTest = isTestPath(rel);
+      if (isTest) {
         testFiles.push(rel);
         changedFiles.push({ file: rel, deltaLines: 0, isTest: true });
+      } else {
+        let delta = 0;
+        try {
+          const abs = path.resolve(absRoot, rel);
+          if (fs.existsSync(abs) && fs.statSync(abs).isFile() && fs.statSync(abs).size <= 512 * 1024) {
+            delta = fs.readFileSync(abs, 'utf8').split(/\r?\n/).length;
+          }
+        } catch {
+          delta = 0;
+        }
+        nonTestFiles.push(rel);
+        netChangedLines += delta;
+        changedFiles.push({ file: rel, deltaLines: delta, isTest: false });
       }
     }
   } catch {
     // Non-fatal if porcelain check fails
+  }
+
+  // GR-002 on-disk SHA-256 verification for ALL sealed baseline files (catches tampered/deleted untracked baseline tests!)
+  let hashesToVerify = sealedBaselineHashes;
+  if (!hashesToVerify) {
+    try {
+      hashesToVerify = loadState(absRoot)?.sealedBaselineHashes || null;
+    } catch {
+      hashesToVerify = null;
+    }
+  }
+  if (hashesToVerify && typeof hashesToVerify === 'object') {
+    for (const [rawRel, expectedHash] of Object.entries(hashesToVerify)) {
+      const rel = normalizeRelPath(rawRel);
+      if (!expectedHash || violatedSealedFiles.has(rel)) continue;
+      const absFile = path.resolve(absRoot, rel);
+      if (!fs.existsSync(absFile)) {
+        violatedSealedFiles.add(rel);
+        sealedViolations.push({ file: rel, reason: 'Sealed baseline characterization file was deleted on disk' });
+      } else if (sha256File(absFile) !== expectedHash) {
+        violatedSealedFiles.add(rel);
+        sealedViolations.push({ file: rel, reason: 'Sealed baseline characterization file SHA-256 hash mismatch on disk' });
+      }
+    }
   }
 
   const violations = [];
@@ -160,11 +200,12 @@ export function measureBlastRadius(
     baselineSnapshot = null,
     targetSubdir = null,
     policy = { maxNonTestFiles: 5, maxNetLines: 150 },
-    sealedBaselineFiles = []
+    sealedBaselineFiles = [],
+    sealedBaselineHashes = null
   } = {}
 ) {
   if (!baselineSnapshot && fs.existsSync(path.join(path.resolve(repoDir), '.git'))) {
-    return measureGitBlastRadius(repoDir, { targetSubdir, policy, sealedBaselineFiles });
+    return measureGitBlastRadius(repoDir, { targetSubdir, policy, sealedBaselineFiles, sealedBaselineHashes });
   }
   const current = snapshotWorkspaceFiles(repoDir);
   const allPaths = new Set([...Object.keys(baselineSnapshot || {}), ...Object.keys(current)]);

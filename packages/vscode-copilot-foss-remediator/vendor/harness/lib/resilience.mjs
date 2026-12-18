@@ -727,7 +727,7 @@ export async function fetchWithResilience(
   } finally {
     // Prevent halfOpenInFlight slot leak if caller aborted mid-probe without settling breaker
     if (reservedHalfOpenProbe && !breakerNotified && breaker && origin) {
-      const st = breaker._states?.get?.(origin);
+      const st = breaker.origins?.get?.(origin) || breaker._states?.get?.(origin);
       if (st && st.halfOpenInFlight > 0) st.halfOpenInFlight -= 1;
     }
   }

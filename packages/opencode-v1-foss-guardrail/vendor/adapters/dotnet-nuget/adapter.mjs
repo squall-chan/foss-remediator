@@ -1,23 +1,67 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnAsync } from '../../harness/lib/exec-async.mjs';
 import { normalizeRelPath } from '../../harness/lib/state-machine.mjs';
 
-function findCsproj(repoDir) {
-  return fs.readdirSync(repoDir).filter((f) => f.endsWith('.csproj'));
+const IGNORE_DIRS = new Set(['.git', 'bin', 'obj', 'packages', 'TestResults', '.vs', 'node_modules', '.foss-remediator']);
+
+function findDotnetManifests(repoDir) {
+  const found = [];
+  const walk = (dir, depth = 0) => {
+    if (depth > 4) return;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (IGNORE_DIRS.has(e.name)) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk(full, depth + 1);
+      else if (e.isFile() && (e.name.endsWith('.csproj') || e.name.toLowerCase() === 'directory.packages.props')) {
+        found.push(normalizeRelPath(path.relative(repoDir, full)));
+      }
+    }
+  };
+  walk(repoDir, 0);
+  return found.sort();
 }
 
 export async function detect(repoDir) {
-  const csproj = findCsproj(repoDir);
-  if (csproj.length === 0) return { matched: false, confidence: 0, buildTool: null, manifests: [] };
-  return { matched: true, confidence: 0.95, buildTool: 'dotnet', manifests: csproj };
+  const manifests = findDotnetManifests(repoDir);
+  if (manifests.length === 0) return { matched: false, confidence: 0, buildTool: null, manifests: [] };
+  return { matched: true, confidence: 0.95, buildTool: 'dotnet', manifests };
 }
 
 export async function inventory(repoDir) {
   const components = [];
-  for (const file of findCsproj(repoDir)) {
-    const xml = fs.readFileSync(path.join(repoDir, file), 'utf8');
-    for (const m of xml.matchAll(/<PackageReference\s+Include="([^"]+)"\s+Version="([^"]+)"/g)) {
-      components.push({ group: null, name: m[1], version: m[2], scope: 'runtime', direct: true, purl: `pkg:nuget/${m[1]}@${m[2]}` });
+  const seen = new Set();
+  const centralVersions = new Map();
+  const manifests = findDotnetManifests(repoDir);
+
+  // First pass: capture Central Package Management versions from Directory.Packages.props
+  for (const rel of manifests) {
+    if (path.basename(rel).toLowerCase() !== 'directory.packages.props') continue;
+    const xml = fs.readFileSync(path.join(repoDir, rel), 'utf8');
+    for (const m of xml.matchAll(/<PackageVersion\s+[^>]*Include="([^"]+)"[^>]*Version="([^"]+)"/gi)) {
+      centralVersions.set(m[1].toLowerCase(), m[2]);
+    }
+  }
+
+  for (const rel of manifests) {
+    const xml = fs.readFileSync(path.join(repoDir, rel), 'utf8');
+    for (const m of xml.matchAll(/<Package(?:Reference|Version)\s+([^>]+?)\/?\s*>/gi)) {
+      const attrs = m[1];
+      const inc = attrs.match(/Include="([^"]+)"/i)?.[1];
+      const ver = attrs.match(/Version="([^"]+)"/i)?.[1] || (inc ? centralVersions.get(inc.toLowerCase()) : null);
+      if (!inc || !ver) continue;
+      const dedupKey = `${inc.toLowerCase()}@${ver}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      components.push({
+        group: null,
+        name: inc,
+        version: ver,
+        scope: 'runtime',
+        direct: true,
+        manifest: rel,
+        purl: `pkg:nuget/${inc}@${ver}`
+      });
     }
   }
   return { format: 'cyclonedx-1.5', resolutionSource: 'csproj-static', components, coConsumers: {} };
@@ -34,14 +78,15 @@ export async function reachability(repoDir, finding) {
 
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      if (['.git', 'bin', 'obj', 'packages', 'TestResults', '.vs', 'node_modules', '.foss-remediator'].includes(e.name)) continue;
+      if (IGNORE_DIRS.has(e.name)) continue;
       const full = path.join(d, e.name);
       if (e.isDirectory()) walk(full);
-      else if (e.name.endsWith('.cs') && !e.name.endsWith('Tests.cs')) {
+      else if (e.name.endsWith('.cs') && !e.name.endsWith('Tests.cs') && !e.name.endsWith('Test.cs')) {
         const rel = normalizeRelPath(path.relative(repoDir, full));
         const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
         let imp = false;
         lines.forEach((line, idx) => {
+          if (/^\s*(\/\/|\/\*|\*)/.test(line)) return;
           if (prefixes.some((p) => line.includes(`using ${p}`))) {
             imp = true;
             packageReferenceCount++;
@@ -69,27 +114,60 @@ export async function reachability(repoDir, finding) {
   return { status, confidence: 0.85, packageReferenceCount, symbolMatchCount, reflectionHitCount, transitiveDependents: 0, evidence };
 }
 
-export async function characterize() {
-  return { passed: true, blueprint: true, message: 'Run xUnit/NUnit WebApplicationFactory + Verify.NET characterization tests.' };
+async function runDotnetTest(repoDir, { timeoutMs = 180000, filter = null, spawnImpl = spawnAsync, signal = null } = {}) {
+  const args = ['test', '--nologo', '--verbosity', 'minimal'];
+  if (filter) args.push('--filter', String(filter));
+  const res = await spawnImpl('dotnet', args, { cwd: repoDir, timeoutMs, signal });
+  const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+  const toolMissing = res.error?.code === 'ENOENT' || /not recognized|ENOENT|cannot find the file/i.test(String(res.error?.message || ''));
+  const passed = !toolMissing && !res.error && res.status === 0;
+  const testsRunMatch = combined.match(/Total tests:\s*(\d+)|Passed!\s*-\s*Failed:\s*0,\s*Passed:\s*(\d+)/i);
+  const testsExecuted = testsRunMatch ? Number(testsRunMatch[1] || testsRunMatch[2] || 0) : passed ? 1 : 0;
+  const compiled = passed || (!toolMissing && !/Build FAILED|error CS\d+/i.test(combined));
+  return {
+    passed,
+    compiled,
+    testsPassed: passed && testsExecuted > 0,
+    testsExecuted,
+    exploitBlocked: passed && Boolean(filter) && testsExecuted > 0,
+    toolMissing,
+    exitCode: res.status ?? 1,
+    command: `dotnet ${args.join(' ')}`,
+    output: String(res.stdout || '').slice(-16384),
+    error: toolMissing
+      ? 'dotnet CLI is not installed or not in PATH — real .NET build/test verification could not execute (STOP-003).'
+      : String(res.stderr || res.error?.message || '').slice(-8192)
+  };
+}
+
+export async function characterize(repoDir, opts = {}) {
+  return runDotnetTest(repoDir, opts);
 }
 
 export async function remediate(repoDir, plan) {
-  const files = findCsproj(repoDir);
-  if (!files.length) return { applied: false, tier: null, changedFiles: [], summary: 'No .csproj found' };
-  const target = path.join(repoDir, files[0]);
-  let xml = fs.readFileSync(target, 'utf8');
+  const files = findDotnetManifests(repoDir);
+  if (!files.length) return { applied: false, tier: null, changedFiles: [], summary: 'No .csproj or Directory.Packages.props found' };
   if (plan.action === 'UPDATE_VERSION' && plan.targetVersion) {
     const escapedPkg = String(plan.packageKey).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    xml = xml.replace(
-      new RegExp(`(<PackageReference\\s+Include="${escapedPkg}"\\s+Version=")([^"]+)(")`),
-      `$1${plan.targetVersion}$3`
-    );
-    fs.writeFileSync(target, xml, 'utf8');
-    return { applied: true, tier: 2, changedFiles: [files[0]], summary: `Updated ${plan.packageKey} to ${plan.targetVersion}` };
+    const changedFiles = [];
+    const refRe = new RegExp(`(<Package(?:Reference|Version)\\s+[^>]*Include="${escapedPkg}"[^>]*Version=")([^"]+)(")`, 'gi');
+    for (const rel of files) {
+      const target = path.join(repoDir, rel);
+      const before = fs.readFileSync(target, 'utf8');
+      const after = before.replace(refRe, `$1${plan.targetVersion}$3`);
+      if (after !== before) {
+        fs.writeFileSync(target, after, 'utf8');
+        changedFiles.push(rel);
+      }
+    }
+    if (changedFiles.length > 0) {
+      return { applied: true, tier: 2, changedFiles, summary: `Updated ${plan.packageKey} to ${plan.targetVersion} in ${changedFiles.join(', ')}` };
+    }
+    return { applied: false, tier: null, changedFiles: [], summary: `PackageReference/PackageVersion for ${plan.packageKey} not found` };
   }
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }
 
-export async function verify() {
-  return { compiled: true, testsPassed: true, exploitBlocked: true, blueprint: true };
+export async function verify(repoDir, opts = {}) {
+  return runDotnetTest(repoDir, opts);
 }

@@ -342,40 +342,75 @@ export function seedSchedulerFromGraph(ledger, entries = [], { snapshotDate = nu
     )
     .all();
 
-  // Map producer app nodes that match a BOM artifact name or have an explicit PRODUCES edge
+  // Map producer app nodes: prioritize explicit PRODUCES edges FIRST, then exact artifactId/groupId:artifactId match (never loose substring!)
+  const explicitProducers = db
+    .prepare(`SELECT src_id AS producer_node, dst_id AS bom_node FROM graph_edges_current WHERE rel_type = 'PRODUCES'`)
+    .all();
+  const producerKeysByBomNode = new Map();
+  for (const ep of explicitProducers) {
+    const prodId = String(ep.producer_node || '').replace(/^app:/, '').toLowerCase();
+    const prodKey = entryKeyByAppId.get(prodId);
+    if (!prodKey) continue;
+    if (!producerKeysByBomNode.has(ep.bom_node)) producerKeysByBomNode.set(ep.bom_node, new Set());
+    producerKeysByBomNode.get(ep.bom_node).add(prodKey);
+  }
+
   const appNodes = db
     .prepare(`SELECT node_id, label, node_type, props_json FROM graph_nodes WHERE node_type IN ('Application', 'CriticalOperationAsset')`)
     .all();
-  const producerByToken = new Map();
+  const producerByExactToken = new Map();
   for (const an of appNodes) {
     const appId = an.node_id.replace(/^app:/, '');
     const key = entryKeyByAppId.get(appId.toLowerCase());
     if (!key) continue;
-    producerByToken.set(appId.toLowerCase(), key);
-    if (an.label) producerByToken.set(String(an.label).toLowerCase(), key);
+    producerByExactToken.set(appId.toLowerCase(), key);
+    if (an.label) producerByExactToken.set(String(an.label).toLowerCase(), key);
   }
+
+  const extractExactBomTokens = (bomNode, bomLabel) => {
+    const tokens = new Set();
+    for (const raw of [bomLabel, String(bomNode || '').replace(/^(?:bom|comp|pkg):/i, '')]) {
+      const cleaned = String(raw || '').trim().toLowerCase().replace(/^pkg:[^/]+\//, '');
+      if (!cleaned) continue;
+      const withoutVer = cleaned.split('@')[0];
+      tokens.add(withoutVer);
+      if (withoutVer.includes(':')) {
+        const parts = withoutVer.split(':');
+        if (parts[1]) tokens.add(parts[1]);
+      } else if (withoutVer.includes('/')) {
+        const parts = withoutVer.split('/');
+        if (parts[parts.length - 1]) tokens.add(parts[parts.length - 1]);
+      }
+    }
+    return Array.from(tokens).filter((t) => t.length >= 4);
+  };
 
   for (const row of bomConsumers) {
     const consumerId = row.consumer_node.replace(/^app:/, '').toLowerCase();
     const consumerKey = entryKeyByAppId.get(consumerId);
     if (!consumerKey) continue;
 
-    // Check if the BOM node matches any producer application in this portfolio (e.g. `com.bank.hk:hk-base-parent@2.4.0` -> `hk-base-parent`)
-    const bomText = `${row.bom_node} ${row.bom_label || ''}`.toLowerCase();
-    for (const [token, producerKey] of producerByToken.entries()) {
-      if (producerKey === consumerKey || token.length < 4) continue;
-      if (bomText.includes(token)) {
-        const dedup = `${producerKey}->${consumerKey}`;
-        if (!seenEdge.has(dedup)) {
-          seenEdge.add(dedup);
-          persistedEdges.push({
-            fromRepo: producerKey,
-            toRepo: consumerKey,
-            type: row.rel_type,
-            viaPackage: row.bom_label || row.bom_node,
-            source: 'sqlite-graph'
-          });
-        }
+    const matchedProducers = new Set(producerKeysByBomNode.get(row.bom_node) || []);
+    if (matchedProducers.size === 0) {
+      const bomTokens = extractExactBomTokens(row.bom_node, row.bom_label);
+      for (const bt of bomTokens) {
+        const pk = producerByExactToken.get(bt);
+        if (pk) matchedProducers.add(pk);
+      }
+    }
+
+    for (const producerKey of matchedProducers) {
+      if (producerKey === consumerKey) continue;
+      const dedup = `${producerKey}->${consumerKey}`;
+      if (!seenEdge.has(dedup)) {
+        seenEdge.add(dedup);
+        persistedEdges.push({
+          fromRepo: producerKey,
+          toRepo: consumerKey,
+          type: row.rel_type,
+          viaPackage: row.bom_label || row.bom_node,
+          source: 'sqlite-graph'
+        });
       }
     }
   }
@@ -496,14 +531,16 @@ export function lookupBuildRepairHint(ledger, { ecosystem = null, errorExcerpt =
  */
 export function recordBuildErrorRecoveryRecipe(
   ledger,
-  { signatureId, ecosystem = null, errorSignature = '', archetype = 'UNKNOWN', recipe, summaryText = '', applicationId = null } = {}
+  { signatureId = null, ecosystem = null, errorSignature = '', archetype = 'UNKNOWN', recipe, summaryText = '', summary = '', applicationId = null } = {}
 ) {
   const db = ledger?.db || null;
-  if (!db || !signatureId || !recipe) return null;
-  const docId = `build-recovery:${ecosystem || 'generic'}:${signatureId}`.toLowerCase();
+  const resolvedSigId = signatureId || (errorSignature ? String(errorSignature).trim() : null);
+  if (!db || !resolvedSigId || !recipe) return null;
+  const resolvedSummary = summaryText || summary || '';
+  const docId = `build-recovery:${ecosystem || 'generic'}:${resolvedSigId}`.toLowerCase();
   const content = [
-    `Verified build-failure recovery [${archetype}] (${signatureId}): ${summaryText}.`,
-    `Error signature: ${errorSignature}.`,
+    `Verified build-failure recovery [${archetype}] (${resolvedSigId}): ${resolvedSummary}.`,
+    `Error signature: ${errorSignature || resolvedSigId}.`,
     `RECOVERY_RECIPE_JSON:${JSON.stringify(recipe)}`
   ].join(' ');
   upsertKnowledgeDoc(db, {
@@ -512,17 +549,17 @@ export function recordBuildErrorRecoveryRecipe(
     ecosystem: ecosystem || null,
     weaknessClass: null,
     jurisdiction: null,
-    title: `Build recovery ${signatureId}: ${recipe.action || 'ALIGN'}`,
+    title: `Build recovery ${resolvedSigId}: ${recipe.action || 'ALIGN'}`,
     content,
     provenance: {
       source: 'verified-build-recovery-flywheel',
       applicationId: applicationId || null,
-      signatureId,
+      signatureId: resolvedSigId,
       archetype,
       buildVerified: true
     }
   });
-  return { docId, signatureId };
+  return { docId, signatureId: resolvedSigId };
 }
 
 /**
@@ -738,8 +775,23 @@ export function persistReachabilitySubgraph(
       upsertGraphNode(db, { nodeId: appNodeId, nodeType: appNode.node_type, label: appNode.label, props: mergedProps, updatedAt: ts });
     }
 
+    const MAX_EDGES_PER_APP = 250;
+    const epMatchesReaching = (ep, epLabel, reachingList) => {
+      const epRoute = String(ep.path || ep.route || '').trim().toLowerCase();
+      const epFile = String(ep.file || '').trim().toLowerCase();
+      const epLbl = String(epLabel || '').trim().toLowerCase();
+      return reachingList.some((re) => {
+        const reEp = String(typeof re === 'string' ? re : re?.endpoint || re?.route || re?.path || '').trim().toLowerCase();
+        const reFile = String(typeof re === 'object' ? re?.file || '' : '').trim().toLowerCase();
+        if (reFile && epFile && (epFile === reFile || epFile.endsWith(`/${reFile}`) || reFile.endsWith(`/${epFile}`))) {
+          if (!reEp || !epRoute || reEp.includes(epRoute) || epRoute.includes(reEp)) return true;
+        }
+        return Boolean(reEp && (reEp === epLbl || (epRoute && reEp.includes(epRoute)) || epLbl.includes(reEp)));
+      });
+    };
+
     for (const ep of endpoints) {
-      if (edgesWritten >= 50) break;
+      if (edgesWritten >= MAX_EDGES_PER_APP) break;
       const epLabel = `${ep.method || 'HTTP'} ${ep.path || ep.route || ep.file || 'endpoint'}`;
       const epNodeId = `endpoint:${applicationId}:${shaShort(epLabel)}`;
       upsertGraphNode(db, {
@@ -766,12 +818,19 @@ export function persistReachabilitySubgraph(
       });
       edgesWritten += 1;
 
-      // Link endpoint to every reachable/potentially-reachable finding in this app
+      // Link endpoint strictly to CVEs whose architecturalImpact.reachingEndpoints reach this endpoint
+      // (only falling back to app-level linkage if architecturalImpact.reachingEndpoints was not computed).
       for (const cve of cveRecords || []) {
-        if (edgesWritten >= 50) break;
+        if (edgesWritten >= MAX_EDGES_PER_APP) break;
         if (cve.reachability === 'UNREACHABLE' || cve.reachability === 'UNUSED') continue;
         const fid = String(cve.cveId || cve.findingId || '').toUpperCase();
         if (!fid) continue;
+        const reachingList = Array.isArray(cve.architecturalImpact?.reachingEndpoints)
+          ? cve.architecturalImpact.reachingEndpoints
+          : null;
+        if (reachingList && reachingList.length > 0 && !epMatchesReaching(ep, epLabel, reachingList)) {
+          continue;
+        }
         const findingNodeId = `finding:${applicationId}:${fid}`;
         upsertCurrentEdge(db, {
           srcId: epNodeId,
@@ -783,6 +842,7 @@ export function persistReachabilitySubgraph(
             reachability: cve.reachability || 'REACHABLE',
             packageKey: cve.packageKey || null,
             ecosystem: ecosystem || null,
+            linkPrecision: reachingList && reachingList.length > 0 ? 'DIRECT_REACHING_ENDPOINT' : 'APP_LEVEL_FALLBACK',
             commitSha: commitSha || null
           }
         });
@@ -943,6 +1003,15 @@ export function simulateUpgradeImpact(
     .all(...nodeIds);
 
   const isParentBom = matchedNodes.some((n) => ['CorpParentBOM', 'OSSParentBOM', 'ManagedParentBOM'].includes(n.node_type));
+  const bomManagedPackages = new Set();
+  for (const mn of matchedNodes) {
+    const props = safeJsonParse(mn.props_json, {});
+    for (const mp of props.managedPackages || props.managedDependencies || []) {
+      const s = String(mp || '').trim().toLowerCase();
+      if (s) bomManagedPackages.add(s);
+    }
+  }
+  const bomIsMaven = matchedNodes.some((n) => String(n.label || '').includes(':') || String(n.node_id || '').includes('maven'));
   const packsData = loadRegulatoryPacks();
   const pack = packsData.packs?.[jurisdiction] || packsData.packs?.['HK-HKMA'];
   const critSla = pack?.slaDefaults?.CRITICAL ?? 7;
@@ -960,11 +1029,11 @@ export function simulateUpgradeImpact(
     else if (tier === 2) tierBreakdown.tier2 += 1;
     else tierBreakdown.tier3 += 1;
 
-    // Inspect open findings on this app that match packageKey OR would be subsumed by this Parent BOM upgrade
+    // Inspect open findings on this app that match packageKey OR are BOM-managed deps of this Parent BOM
     const openFindings = effectiveDate
       ? db
           .prepare(
-            `SELECT finding_id, package_key, installed_version, target_version, severity, age_days
+            `SELECT finding_id, package_key, installed_version, target_version, severity, age_days, track, detail_json
              FROM findings
              WHERE snapshot_date = ? AND task_type = 'foss-remediation' AND application_id = ? AND cleared = 0`
           )
@@ -973,10 +1042,23 @@ export function simulateUpgradeImpact(
 
     const clearedForApp = [];
     for (const f of openFindings) {
-      const directMatch = String(f.package_key || '').toLowerCase().includes(cleanPkg);
+      const fPkgLower = String(f.package_key || '').trim().toLowerCase();
+      const directMatch = fPkgLower.includes(cleanPkg);
       const versionResolves =
         !targetVersion || !f.target_version || compareVersions(String(targetVersion), String(f.target_version)) >= 0;
-      if ((directMatch && versionResolves) || isParentBom) {
+      const fDetail = safeJsonParse(f.detail_json, {});
+      let bomManagedMatch = false;
+      if (isParentBom && !directMatch && f.track !== 'OPENVEX_NOT_AFFECTED' && fDetail.managedByParentBom !== false) {
+        if (bomManagedPackages.size > 0) {
+          bomManagedMatch = bomManagedPackages.has(fPkgLower);
+        } else if (bomIsMaven) {
+          // Maven parent BOMs only govern Maven groupId:artifactId coordinates (never npm/pip/unscoped packages!)
+          bomManagedMatch = fPkgLower.includes(':');
+        } else {
+          bomManagedMatch = Boolean(fPkgLower);
+        }
+      }
+      if ((directMatch && versionResolves) || bomManagedMatch) {
         clearedForApp.push({
           findingId: f.finding_id,
           packageKey: f.package_key,

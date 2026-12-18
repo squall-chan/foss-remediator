@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
+import { queryCodeGraphBySymbol } from './code-graph-sqlite.mjs';
 import { detectNexusQuarantine } from './nexus-quarantine.mjs';
 import { buildNexusMinorCandidateLadder } from './nexus-registry.mjs';
 import { atomicWriteFileSync } from './perf-cache.mjs';
@@ -410,8 +411,23 @@ export function buildFailureReasoningPacket({
     }
   }
 
-  // Bounded enclosing-block source slices (if repoMap available)
+  // Bounded enclosing-block source slices (from repoMap snippets + SQLite code-graph failing symbol lookup)
   const repoMapSlices = [];
+  const seenSliceKeys = new Set();
+  const pushSlice = (file, lineRange, snippet) => {
+    const f = String(file || '').trim();
+    const body = String(snippet || '').trim();
+    if (!f || !body) return;
+    const key = `${f}:${lineRange || ''}`;
+    if (seenSliceKeys.has(key) || repoMapSlices.length >= 4) return;
+    seenSliceKeys.add(key);
+    repoMapSlices.push({
+      file: f,
+      lineRange: lineRange || null,
+      snippet: body.slice(0, 600)
+    });
+  };
+
   if (repoMap && appliedCves.length > 0) {
     const prefixes = Array.from(
       new Set(appliedCves.flatMap((c) => c.importPrefixes || []).filter(Boolean))
@@ -422,12 +438,48 @@ export function buildFailureReasoningPacket({
           importPrefixes: prefixes,
           maxTokens: Math.min(800, Math.floor(maxTokens * 0.3))
         });
-        for (const item of (sl.slices || []).slice(0, 3)) {
-          repoMapSlices.push({
-            file: item.file,
-            lineRange: item.lineRange || null,
-            snippet: String(item.snippet || '').slice(0, 600)
-          });
+        for (const item of (sl.snippets || sl.slices || []).slice(0, 3)) {
+          const lineRange =
+            item.lineRange ||
+            (item.startLine ? `${item.startLine}-${item.endLine || item.startLine}` : null);
+          pushSlice(item.file, lineRange, item.body || item.snippet);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  // Also resolve failing compiler/linker symbols directly from .foss-remediator/code-graph.sqlite
+  if (repoDir && fs.existsSync(repoDir) && repoMapSlices.length < 4) {
+    const combinedErr = `${buildError || ''}\n${buildOutput || ''}`;
+    const failingSyms = new Set();
+    for (const m of combinedErr.matchAll(/cannot find symbol[\s\S]{0,80}?(?:method|class|variable|symbol)\s+([A-Za-z0-9_.$]+)/gi)) {
+      failingSyms.add(m[1]);
+    }
+    for (const m of combinedErr.matchAll(/(?:NoSuchMethodError|NoClassDefFoundError|ClassNotFoundException|IncompatibleClassChangeError):\s*['"]?([A-Za-z0-9_.$:/]+)/gi)) {
+      failingSyms.add(m[1].replace(/\//g, '.'));
+    }
+    for (const m of combinedErr.matchAll(/(?:TS2339|TS2345|TS2305)[^\n]*?'([A-Za-z0-9_.$]+)'/g)) {
+      failingSyms.add(m[1]);
+    }
+    for (const sym of Array.from(failingSyms).slice(0, 3)) {
+      try {
+        const shortSym = sym.split(/[.:]/).pop() || sym;
+        const cg = queryCodeGraphBySymbol(repoDir, { query: shortSym, limit: 2, ecosystem });
+        for (const hit of [...(cg.exactSymbols || []), ...(cg.ftsMatches || [])].slice(0, 2)) {
+          const rel = hit.rel_path || hit.file;
+          if (!rel) continue;
+          const lr = hit.start_line ? `${hit.start_line}-${hit.end_line || hit.start_line}` : null;
+          let body = hit.signature || hit.snippet || '';
+          const abs = path.resolve(repoDir, rel);
+          if (fs.existsSync(abs) && hit.start_line) {
+            const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+            const s = Math.max(0, Number(hit.start_line) - 3);
+            const e = Math.min(lines.length, Number(hit.end_line || hit.start_line) + 12);
+            body = lines.slice(s, e).join('\n');
+          }
+          pushSlice(rel, lr, body);
         }
       } catch {
         // non-fatal
@@ -516,7 +568,9 @@ export function validateRecoveryHypothesis({
   packet,
   minEolMonths = 3,
   referenceDate = null,
-  eolCatalog = null
+  eolCatalog = null,
+  allowUnlistedVersion = false,
+  majorApproved = false
 } = {}) {
   const violations = [];
   if (!hypothesis || typeof hypothesis !== 'object') {
@@ -584,15 +638,15 @@ export function validateRecoveryHypothesis({
           `Hallucinated/unverified version rejected: ${pkg}@${ver} is NOT in the verified non-quarantined Nexus candidate ladder [${menuEntry.sameMajorCandidateLadder.join(', ')}].`
         );
       }
-    } else if (!hypothesis.allowUnlistedVersion) {
+    } else if (!allowUnlistedVersion) {
       violations.push(
         `Unverified package rejected: ${pkg} has no verified non-quarantined Nexus candidate ladder in BuildFailurePacket.`
       );
     }
 
-    // 2. Same-major fence (GR-007)
+    // 2. Same-major fence (GR-007) — majorApproved is strictly caller-controlled, NEVER read from untrusted hypothesis JSON
     const baseVer = menuEntry?.installedVersion || cve?.installedVersion || null;
-    if (baseVer && !hypothesis.majorApproved) {
+    if (baseVer && !majorApproved) {
       const fromMajor = parseVersion(baseVer).major;
       const toMajor = parseVersion(ver).major;
       if (toMajor !== fromMajor) {
@@ -628,11 +682,24 @@ export function validateRecoveryHypothesis({
       violations.push(`GR-005: SURGICAL_CALLSITE_FIX exceeds blast-radius cap (${edits.length} > 5 files).`);
     }
     for (const fe of edits) {
-      const rel = String(fe.path || '').replace(/\\/g, '/');
-      if (/(?:^|\/)(?:test|tests|__tests__|spec|src\/test)\//i.test(rel) || /\.(?:test|spec)\.[^.]+$/i.test(rel)) {
+      const rawPath = String(fe?.path || '').trim();
+      const rel = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+      if (!rel || path.isAbsolute(rawPath) || /(?:^|\/)\.\.(?:\/|$)/.test(rel)) {
+        violations.push(`GR-005: Refusing unsafe/path-traversal file edit "${rawPath}".`);
+        continue;
+      }
+      if (/^\.foss-remediator\/(?:state\.json|audit-log\.jsonl|checkpoints\/)/i.test(rel)) {
+        violations.push(`GR-006: Refusing to modify immutable harness control file "${rel}".`);
+      }
+      if (
+        /(?:^|\/)(?:test|tests|__tests__|spec|specs|src\/test)\//i.test(rel) ||
+        /(?:test|tests|spec)\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|py|cs|go|rb|php|rs)$/i.test(rel) ||
+        /(?:^|\/)test_[^/]+\.py$/i.test(rel) ||
+        /(?:^|\/)[^/]+_test\.(?:go|rb|py|rs)$/i.test(rel)
+      ) {
         violations.push(`GR-002: Refusing to modify test file "${rel}" during build recovery.`);
       }
-      if (/(?:^|\/)\.env|\.(?:pem|key|jks|p12)|secrets?\./i.test(rel)) {
+      if (/(?:^|\/)\.env|\.(?:pem|key|jks|p12|pfx|keystore)|credentials|application-prod\.(?:properties|ya?ml)|secrets?\./i.test(rel)) {
         violations.push(`GR-004: Refusing to modify secret/config file "${rel}".`);
       }
     }
@@ -832,7 +899,10 @@ export async function runBestEffortBuildRecovery({
         stage: 'BUILD_RECOVERY_FTS5',
         detail: `Replaying 0-token verified FTS5 recipe (${fts5Recipe.action})`
       });
-      const beforeTry = captureManifestSnapshot(repoDir);
+      const extraSnapshotPaths = Array.isArray(fts5Recipe?.fileEdits)
+        ? fts5Recipe.fileEdits.map((fe) => String(fe?.path || '').trim()).filter(Boolean)
+        : [];
+      const beforeTry = captureManifestSnapshot(repoDir, extraSnapshotPaths, repoMap);
       try {
         await applyVersionChangesViaAdapter({
           repoDir,
@@ -1179,7 +1249,10 @@ export async function runBestEffortBuildRecovery({
         };
       }
 
-      const beforeTry = captureManifestSnapshot(repoDir);
+      const extraSnapshotPaths = Array.isArray(hypothesis?.fileEdits)
+        ? hypothesis.fileEdits.map((fe) => String(fe?.path || '').trim()).filter(Boolean)
+        : [];
+      const beforeTry = captureManifestSnapshot(repoDir, extraSnapshotPaths, repoMap);
       try {
         const changes = Array.isArray(hypothesis.changes)
           ? hypothesis.changes

@@ -189,7 +189,7 @@ export function analyzeMajorUpgradeImpact({
       (t, idx) => `${idx + 1}. **[${t.category}]** \`${t.target}\` — ${t.description}`
     ),
     '',
-    '> **Gate Policy:** Do not edit the dependency manifest until all supplemented tests pass against the current baseline and are sealed (`BASELINE_LOCKED`). Run `foss_test_gen` (`action: "plan"` / `"scaffold"` / `"confidence"`) to generate the principle-backed confidence suite.',
+    '> **Gate Policy (NEVER Static Templates — Principle #10 / P3 / GR-010v2):** Do not edit the dependency manifest until all supplemented tests are **synthesized via LLM** from `foss_test_gen` (`action: "synthesis-context"`) grounded in exact repo call-site snippets, return-value usage, CVE context, and major-upgrade failure modes, documented with structured developer rationale comments (`CVE`, `Call-Site`, `Return-Contract`, `Failure-Mode`, `Principles`, `Rationale`), pass against the current baseline, and are sealed via `foss_test_gen` (`action: "verify-and-seal"` -> `BASELINE_LOCKED`) and verified by `foss_audit` (`action: "ci-gate"`).',
     ''
   ].join('\n');
 

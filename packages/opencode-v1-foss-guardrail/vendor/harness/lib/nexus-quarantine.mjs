@@ -12,26 +12,47 @@ const QUARANTINE_PATTERNS = [
   }
 ];
 
+const QUARANTINE_CONTEXT_LINE_RE =
+  /(?:403\b|E403\b|forbidden|quarantin(?:e|ed)|(?:sonatype|nexus)\s+(?:repository\s+)?firewall|blocked\s+by\s+(?:sonatype|nexus|iq|jfrog|repository)|NU1301|Could\s+not\s+transfer\s+artifact|Failed\s+to\s+collect\s+dependencies|npm\s+ERR!\s+403)/i;
+
 function extractQuarantinedArtifacts(text) {
   const artifacts = new Set();
-  const str = String(text || '');
+  const lines = String(text || '').split(/\r?\n/);
+
+  // Scope coordinate scraping strictly to +/-3 lines around 403/quarantine lines so healthy
+  // artifacts mentioned elsewhere in a 32KB build log NEVER poison SharedQuarantineRegistry!
+  const activeIndexes = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    if (QUARANTINE_CONTEXT_LINE_RE.test(lines[i])) {
+      for (let j = Math.max(0, i - 3); j <= Math.min(lines.length - 1, i + 3); j++) {
+        activeIndexes.add(j);
+      }
+    }
+  }
+  const scopedText =
+    activeIndexes.size > 0
+      ? Array.from(activeIndexes)
+          .sort((a, b) => a - b)
+          .map((idx) => lines[idx])
+          .join('\n')
+      : String(text || '');
 
   // Maven coordinates: group:artifact:jar:version or group:artifact:version
-  for (const m of str.matchAll(/\b([a-z0-9_.-]+:[a-z0-9_.-]+)(?::(?:jar|pom|war))?:([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9.]+)?)\b/gi)) {
+  for (const m of scopedText.matchAll(/\b([a-z0-9_.-]+:[a-z0-9_.-]+)(?::(?:jar|pom|war))?:([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9.]+)?)\b/gi)) {
     artifacts.add(`${m[1]}@${m[2]}`);
   }
   // npm scoped/unscoped pkg@ver or /-/pkg-1.2.3.tgz
-  for (const m of str.matchAll(/\b((?:@[a-z0-9_.-]+\/)?[a-z0-9_.-]+)@([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?)\b/gi)) {
+  for (const m of scopedText.matchAll(/\b((?:@[a-z0-9_.-]+\/)?[a-z0-9_.-]+)@([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?)\b/gi)) {
     artifacts.add(`${m[1]}@${m[2]}`);
   }
-  for (const m of str.matchAll(/\/-\/([a-z0-9_.-]+)-([0-9]+\.[0-9]+\.[0-9]+)\.tgz\b/gi)) {
+  for (const m of scopedText.matchAll(/\/-\/([a-z0-9_.-]+)-([0-9]+\.[0-9]+\.[0-9]+)\.tgz\b/gi)) {
     artifacts.add(`${m[1]}@${m[2]}`);
   }
   // Python wheel / pip requirement pkg==ver or pkg-ver.whl
-  for (const m of str.matchAll(/\b([a-zA-Z0-9_.-]+)==([0-9]+\.[0-9]+(?:\.[0-9]+)?)\b/g)) {
+  for (const m of scopedText.matchAll(/\b([a-zA-Z0-9_.-]+)==([0-9]+\.[0-9]+(?:\.[0-9]+)?)\b/g)) {
     artifacts.add(`${m[1]}@${m[2]}`);
   }
-  for (const m of str.matchAll(/\/([a-zA-Z0-9_.-]+)-([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:-[a-z0-9_.-]+)?\.(?:whl|tar\.gz|jar)\b/gi)) {
+  for (const m of scopedText.matchAll(/\/([a-zA-Z0-9_.-]+)-([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:-[a-z0-9_.-]+)?\.(?:whl|tar\.gz|jar)\b/gi)) {
     artifacts.add(`${m[1]}@${m[2]}`);
   }
 
@@ -79,7 +100,7 @@ export function detectNexusQuarantine({ output = '', errorMessage = '', ecosyste
  * 401 auth failure, or non-resolvable parent POM hits stdout/stderr, preventing 10–30m hangs.
  */
 export const FAST_FAIL_BUILD_ABORT_RE =
-  /(?:status\s+code:\s*403|return\s+code\s+is:\s*403|HTTP\s+error\s+403|E403\b|quarantin(?:e|ed)\s+by\s+(?:sonatype|nexus|firewall|iq|xray)|blocked\s+by\s+(?:sonatype|nexus|iq|jfrog|repository)\s+(?:firewall|policy|xray)|return\s+code\s+is:\s*401|Non-resolvable\s+parent\s+POM)/i;
+  /(?:(?:Could\s+not\s+transfer\s+artifact|Failed\s+to\s+collect\s+dependencies|Failed\s+to\s+read\s+artifact\s+descriptor|Could\s+not\s+resolve\s+dependencies|status\s+code:\s*403[^\n]*(?:Forbidden|quarantin|nexus|repository|artifact|transfer)|return\s+code\s+is:\s*403|npm\s+ERR!\s+(?:code\s+)?E?403\b|ERROR:\s+HTTP\s+error\s+403\s+while\s+getting|NU1301[^\n]*403|E403\b)|quarantin(?:e|ed)\s+by\s+(?:sonatype|nexus|firewall|iq|xray)|blocked\s+by\s+(?:sonatype|nexus|iq|jfrog|repository)\s+(?:firewall|policy|xray)|return\s+code\s+is:\s*401|Non-resolvable\s+parent\s+POM)/i;
 
 /**
  * Portfolio-Wide Shared Quarantine & Negative Artifact Registry:

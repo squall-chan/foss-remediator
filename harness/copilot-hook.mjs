@@ -5,7 +5,7 @@
  * banking policy engine (GR-001..GR-009 + JSONL audit log), and deterministically blocks
  * violations outside the LLM reasoning loop.
  */
-import { evaluateAfterTool, evaluateBeforeTool } from './lib/policy-engine.mjs';
+import { evaluateAfterTool, evaluateBeforeTool, evaluateSessionCompletion, findTargetStateRoot } from './lib/policy-engine.mjs';
 import { appendAuditLog, loadState } from './lib/state-machine.mjs';
 
 const COPILOT_TOOL_MAP = {
@@ -53,6 +53,45 @@ process.stdin.on('end', () => {
   const args = normalizeCopilotArgs(payload.tool_input || payload.toolInput || payload.input || payload.args || {});
   const cwd = String(payload.cwd || payload.workspaceDir || process.cwd());
   const sessionID = String(payload.session_id || payload.sessionId || 'vscode-copilot');
+
+  if (phaseArg === 'stop') {
+    const targetRoot = findTargetStateRoot(cwd) || cwd;
+    const completion = evaluateSessionCompletion(targetRoot);
+    if (completion.activeSession && !completion.readyToComplete) {
+      const blockers = (completion.issues || []).filter((i) => i.severity === 'BLOCK');
+      const reason = blockers.map((b) => `[${b.ruleId}] ${b.message}`).join(' | ');
+      try {
+        if (loadState(targetRoot)) {
+          appendAuditLog(targetRoot, {
+            sessionID,
+            agent: 'vscode-copilot',
+            tool: 'stop-hook',
+            decision: 'BLOCK',
+            ruleId: blockers[0]?.ruleId || 'STOP-003',
+            reason
+          });
+        }
+      } catch {
+        // Never mask block verdict
+      }
+      const msg = `[FOSS-GUARDRAIL STOP] BLOCKED: ${reason}`;
+      process.stdout.write(
+        JSON.stringify({
+          continue: false,
+          stopReason: msg,
+          systemMessage: msg,
+          hookSpecificOutput: {
+            hookEventName: 'Stop',
+            decision: 'block',
+            reason: msg
+          }
+        }) + '\n'
+      );
+      process.exit(2);
+    }
+    process.stdout.write(JSON.stringify({ continue: true }) + '\n');
+    process.exit(0);
+  }
 
   if (phaseArg === 'post') {
     const post = evaluateAfterTool({ tool: mappedTool, args, cwd, agent: 'vscode-copilot', sessionID });

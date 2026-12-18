@@ -83,7 +83,11 @@ export function compareVersions(a, b) {
 
 export function lookupEolInfo(packageKey, version, eolCatalog) {
   const catalog = eolCatalog || loadCatalogData().eolLifecycle;
-  const pkgEntry = catalog.packages?.[packageKey];
+  const pkgs = catalog?.packages || {};
+  const pkgEntry =
+    pkgs[packageKey] ||
+    Object.entries(pkgs).find(([k]) => k.toLowerCase() === String(packageKey || '').toLowerCase())?.[1] ||
+    null;
   if (!pkgEntry?.lines) return null;
   const parsed = parseVersion(version);
   const majorMinor = `${parsed.major}.${parsed.minor}`;

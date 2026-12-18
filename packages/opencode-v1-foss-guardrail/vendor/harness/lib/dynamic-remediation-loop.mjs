@@ -4,12 +4,15 @@ import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
 import {
   BUILD_FAILURE_ARCHETYPES,
+  RECOVERY_ACTIONS,
   captureManifestSnapshot,
   classifyBuildFailureArchetype,
   extractImplicatedPackagesFromBuildError,
+  normalizeBuildErrorSignature,
   restoreManifestSnapshot,
   runBestEffortBuildRecovery
 } from './build-failure-recovery.mjs';
+import { snapshotWorkspaceFiles } from './blast-radius.mjs';
 import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { executeDeterministicCodemod } from './codemod-executor.mjs';
 import { buildNexusMinorCandidateLadder, queryNexusAvailableVersions } from './nexus-registry.mjs';
@@ -45,15 +48,22 @@ const FORBIDDEN_DIRECTIVE_KEYS = [
   'modifySealedTests'
 ];
 
-function computeErrorSignatureId(archetype, output, error) {
-  const lines = `${error || ''}\n${output || ''}`
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => /ERROR|Exception|NoSuchMethodError|NoClassDefFoundError|cannot find symbol|ERESOLVE|ImportError|AssertionError|FAILED|403|quarantine/i.test(l))
-    .slice(0, 4)
-    .map((l) => l.replace(/\d+ms|\b\d{4}-\d{2}-\d{2}T[\d:.Z]+\b|:\d+:\d+/g, ''));
-  const norm = `${archetype}::${lines.join('|') || String(error || output || 'unknown').slice(0, 160)}`;
-  return `errsig-${crypto.createHash('sha256').update(norm).digest('hex').slice(0, 12)}`;
+function computeErrorSignatureId(archetype, output, error, implicatedPackages = []) {
+  return normalizeBuildErrorSignature({
+    archetype,
+    output,
+    error,
+    implicatedPackages
+  }).signatureId;
+}
+
+function mapPivotToRecoveryAction(pivot) {
+  if (pivot === DYNAMIC_PIVOTS.PIVOT_COMPANION_ALIGNMENT) return RECOVERY_ACTIONS.ALIGN_COMPANION_OR_TRANSITIVE_MINOR;
+  if (pivot === DYNAMIC_PIVOTS.PIVOT_TRANSITIVE_EXCLUSION_OR_LADDER) return RECOVERY_ACTIONS.UNBLOCK_QUARANTINED_TRANSITIVE_MINOR;
+  if (pivot === DYNAMIC_PIVOTS.PIVOT_SPLIT_BATCH) return RECOVERY_ACTIONS.ISOLATE_POISON_PILL_KEEP_CLEAN_QUICK_WINS;
+  if (pivot === DYNAMIC_PIVOTS.PIVOT_CODEMOD_OR_ADAPTER) return RECOVERY_ACTIONS.SURGICAL_CALLSITE_FIX;
+  if (pivot === DYNAMIC_PIVOTS.TERMINATE_PARTIAL_OR_ESCALATE) return RECOVERY_ACTIONS.STOP_AND_ESCALATE;
+  return RECOVERY_ACTIONS.UPGRADE_TO_LATEST_SAFE_MINOR;
 }
 
 function extractFailingSymbolsFromLog(combined) {
@@ -108,7 +118,6 @@ export function buildPassFeedbackPacket({
 } = {}) {
   const combined = `${buildError || ''}\n${buildOutput || ''}`;
   const classified = classifyBuildFailureArchetype({ output: buildOutput, error: buildError, ecosystem });
-  const errorSignatureId = computeErrorSignatureId(classified.archetype, buildOutput, buildError);
   const failingSymbols = extractFailingSymbolsFromLog(combined);
   const failingTests = extractFailingTestsFromLog(combined);
   const implicatedPackages = extractImplicatedPackagesFromBuildError({
@@ -117,6 +126,7 @@ export function buildPassFeedbackPacket({
     ecosystem,
     appliedCves: activeCves
   });
+  const errorSignatureId = computeErrorSignatureId(classified.archetype, buildOutput, buildError, implicatedPackages);
 
   // Query live SQLite code graph for failing symbols so @foss-remediation-architect gets exact callers in 0 greps!
   const codeGraphMatches = [];
@@ -225,7 +235,8 @@ export function validateStrategyPivotDirective({
   sealedBaselineFiles = [],
   minEolMonths = 3,
   referenceDate = new Date().toISOString().slice(0, 10),
-  eolCatalog = null
+  eolCatalog = null,
+  allowUnlistedVersion = false
 } = {}) {
   const violations = [];
   if (!directive || typeof directive !== 'object') {
@@ -242,30 +253,50 @@ export function validateStrategyPivotDirective({
     }
   }
 
-  // Block touching sealed baseline test files in any surgical edit (GR-002)
+  // Block touching sealed/test/secret/control/traversal files in any surgical edit (GR-002, GR-004, GR-005, GR-006)
   const sealedSet = new Set((sealedBaselineFiles || []).map(normalizeRelPath));
   if (Array.isArray(directive.fileEdits)) {
     if (directive.fileEdits.length > 5) {
       violations.push(`GR-005 blast-radius violation: fileEdits (${directive.fileEdits.length}) exceeds max 5 files.`);
     }
     for (const fe of directive.fileEdits) {
-      const norm = normalizeRelPath(fe.path || '');
-      if (sealedSet.has(norm) || /(?:^|\/)(?:src\/test|tests?|__tests__|spec)\//i.test(norm)) {
+      const rawPath = String(fe?.path || '').trim();
+      const norm = normalizeRelPath(rawPath);
+      if (!norm || path.isAbsolute(rawPath) || /(?:^|\/)\.\.(?:\/|$)/.test(norm)) {
+        violations.push(`GR-005 path-traversal violation: Pivot attempted unsafe file edit "${rawPath}".`);
+        continue;
+      }
+      if (/^\.foss-remediator\/(?:state\.json|audit-log\.jsonl|checkpoints\/)/i.test(norm)) {
+        violations.push(`GR-006 violation: Pivot attempted to edit immutable harness control file "${norm}".`);
+      }
+      if (
+        sealedSet.has(norm) ||
+        /(?:^|\/)(?:src\/test|tests?|__tests__|specs?)\//i.test(norm) ||
+        /(?:test|tests|spec)\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|py|cs|go|rb|php|rs)$/i.test(norm) ||
+        /(?:^|\/)test_[^/]+\.py$/i.test(norm) ||
+        /(?:^|\/)[^/]+_test\.(?:go|rb|py|rs)$/i.test(norm)
+      ) {
         violations.push(`GR-002 violation: Pivot attempted to edit test/sealed file "${norm}".`);
+      }
+      if (/(?:^|\/)\.env(?:\.|$)|\.(?:pem|key|jks|p12|pfx|keystore)$|credentials|application-prod\.(?:properties|ya?ml)|secrets?\./i.test(norm)) {
+        violations.push(`GR-004 violation: Pivot attempted to edit restricted secret/prod-config file "${norm}".`);
       }
     }
   }
 
-  // Validate version changes against verified Nexus menu, EOL horizon (GR-009), and major-version boundary (GR-007)
+  // Validate version changes against verified Nexus menu (case-insensitive & fail-closed), EOL horizon (GR-009), and major-version boundary (GR-007)
+  const menu = packet?.verifiedCandidateMenu || {};
+  const menuEntries = Object.entries(menu);
   const changes = Array.isArray(directive.changes) ? directive.changes : [];
   for (const ch of changes) {
-    const pkgKey = ch.packageKey;
-    const targetVer = ch.targetVersion;
+    const pkgKey = String(ch.packageKey || '').trim();
+    const targetVer = String(ch.targetVersion || '').trim();
     if (!pkgKey || !targetVer) {
       violations.push('Every version change must include packageKey and targetVersion.');
       continue;
     }
-    const menuEntry = packet?.verifiedCandidateMenu?.[pkgKey];
+    const menuEntry =
+      menu[pkgKey] || menuEntries.find(([k]) => k.toLowerCase() === pkgKey.toLowerCase())?.[1] || null;
     if (menuEntry) {
       const allowed = new Set([
         ...(menuEntry.sameMajorCandidateLadder || []),
@@ -289,10 +320,14 @@ export function validateStrategyPivotDirective({
           violations.push(`GR-007 SILENT_MAJOR_JUMP violation: ${pkgKey} (${menuEntry.installedVersion} -> ${targetVer}) requires PIVOT_ESCALATE_TRACK (C -> D) with baseline tests.`);
         }
       }
+    } else if (!allowUnlistedVersion) {
+      violations.push(`UNVERIFIED_PACKAGE violation: ${pkgKey} is NOT in the verified Nexus candidate menu.`);
     }
     const eol = evaluateEolHorizon(pkgKey, targetVer, { minEolMonths, referenceDate, eolCatalog });
-    if (eol && eol.compliant === false) {
-      violations.push(`GR-009 IMMINENT_EOL violation: ${pkgKey}@${targetVer} fails >= ${minEolMonths}m EOL horizon.`);
+    if (eol && eol.safe === false) {
+      violations.push(
+        `GR-009 IMMINENT_EOL violation: ${pkgKey}@${targetVer} fails >= ${minEolMonths}m EOL horizon (EOL ${eol.eolDate}, ${eol.remainingDays}d remaining).`
+      );
     }
   }
 
@@ -308,9 +343,12 @@ async function applyVersionChanges(repoDir, adapter, changes, note = '') {
   for (const ch of changes || []) {
     if (!ch.packageKey || !ch.targetVersion || !adapter) continue;
     const res = await adapter.remediate(repoDir, {
-      action: ch.action || 'UPGRADE_DEPENDENCY',
+      action: ch.action || 'UPDATE_VERSION',
+      cveId: ch.cveId || 'OODA-DYNAMIC-PIVOT',
       packageKey: ch.packageKey,
       targetVersion: ch.targetVersion,
+      overrideMode: ch.overrideMode || 'DEPENDENCY_MANAGEMENT',
+      temporaryComment: note || `FOSS-REMEDIATOR DYNAMIC PIVOT (${ch.packageKey}@${ch.targetVersion})`,
       note
     });
     applied.push({ ...ch, result: res });
@@ -672,11 +710,16 @@ export async function runDynamicRemediationLoop({
         reverted: true,
         deltaSummary: `Policy Fence blocked unsafe pivot: ${fence.violations.join('; ')}`
       });
+      const violationBlock = [
+        `Prior Policy Fence Rejection (Pass #${passNumber} — MUST FIX THESE VIOLATIONS):`,
+        ...fence.violations.map((v) => `  - ${v}`)
+      ].join('\n');
       curPacket = {
         ...curPacket,
         passNumber,
         lastPolicyViolations: fence.violations,
-        priorPassesSummary: passRecords.slice(-4)
+        priorPassesSummary: passRecords.slice(-4),
+        compactPromptDigest: `${curPacket.compactPromptDigest || ''}\n${violationBlock}`.trim()
       };
       continue;
     }
@@ -702,7 +745,15 @@ export async function runDynamicRemediationLoop({
       break;
     }
 
-    const beforePassSnap = captureManifestSnapshot(repoDir, (directive.fileEdits || []).map((f) => f.path));
+    const beforePassSnap = captureManifestSnapshot(
+      repoDir,
+      (directive.fileEdits || []).map((f) => normalizeRelPath(f?.path || '')).filter(Boolean),
+      repoMap
+    );
+    const beforeWorkspaceSnap =
+      pivot === DYNAMIC_PIVOTS.PIVOT_CODEMOD_OR_ADAPTER && repoDir && fs.existsSync(repoDir)
+        ? snapshotWorkspaceFiles(repoDir)
+        : null;
     passNumber += 1;
 
     try {
@@ -873,15 +924,21 @@ export async function runDynamicRemediationLoop({
           deltaSummary: `Dynamic pivot ${pivot} recovered the build cleanly on Pass #${passNumber}!`
         });
 
-        // Promote verified recovery into SQLite FTS5 flywheel!
+        // Promote verified recovery into SQLite FTS5 flywheel with canonical schema matching Stage 0A!
         if (ledger && curPacket.errorSignatureId && (directive.changes || []).length > 0) {
           try {
             recordBuildErrorRecoveryRecipe(ledger, {
-              errorSignature: curPacket.errorSignatureId,
+              signatureId: curPacket.errorSignatureId,
+              archetype: curPacket.errorArchetype,
               ecosystem,
               packageKey: directive.changes[0].packageKey,
-              recipe: { action: pivot, changes: directive.changes, rationale: directive.rationale || '' },
-              summary: `Dynamic OODA pivot ${pivot} solved ${curPacket.errorArchetype}`
+              recipe: {
+                action: mapPivotToRecoveryAction(pivot),
+                pivotAction: pivot,
+                changes: directive.changes,
+                rationale: directive.rationale || ''
+              },
+              summaryText: `Dynamic OODA pivot ${pivot} solved ${curPacket.errorArchetype}`
             });
           } catch {
             // non-fatal
@@ -914,8 +971,20 @@ export async function runDynamicRemediationLoop({
         };
       }
 
-      // Failed pass -> roll back unsafe partial edits, rebuild PassFeedbackPacket from NEW pass error!
+      // Failed pass -> roll back unsafe partial edits (manifests, fileEdits, AND codemod source edits), then rebuild PassFeedbackPacket!
       restoreManifestSnapshot(repoDir, beforePassSnap);
+      if (beforeWorkspaceSnap && repoDir && fs.existsSync(repoDir)) {
+        const afterSnap = snapshotWorkspaceFiles(repoDir);
+        const sealedSet = new Set((sealedBaselineFiles || []).map(normalizeRelPath));
+        for (const [rel, content] of Object.entries(beforeWorkspaceSnap)) {
+          if (sealedSet.has(rel)) continue;
+          if (afterSnap[rel] !== content) {
+            const abs = path.resolve(repoDir, rel);
+            fs.mkdirSync(path.dirname(abs), { recursive: true });
+            fs.writeFileSync(abs, content, 'utf8');
+          }
+        }
+      }
       curBuildRes = probeRes;
       curPacket = buildPassFeedbackPacket({
         repoDir,

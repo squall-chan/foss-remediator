@@ -72,27 +72,41 @@ export function captureGoldenMaster(filePath, records, scrubRules = {}) {
   return { filePath, hash, count: sorted.length };
 }
 
-function deepDiff(a, b, currentPath = '$', diffs = []) {
+function deepDiff(a, b, currentPath = '$', diffs = [], meta = null) {
   if (a === b) return diffs;
+  const attach = (entry) => (meta ? { ...entry, ...meta } : entry);
   if (typeof a !== typeof b || a === null || b === null || Array.isArray(a) !== Array.isArray(b)) {
-    diffs.push({ path: currentPath, expected: a, actual: b });
+    diffs.push(attach({ path: currentPath, expected: a, actual: b }));
     return diffs;
   }
   if (Array.isArray(a)) {
     const maxLen = Math.max(a.length, b.length);
     for (let i = 0; i < maxLen; i++) {
-      deepDiff(a[i], b[i], `${currentPath}[${i}]`, diffs);
+      const recMeta =
+        meta ||
+        (currentPath === '$'
+          ? (() => {
+              const rec = (a[i] && typeof a[i] === 'object' ? a[i] : null) || (b[i] && typeof b[i] === 'object' ? b[i] : null);
+              if (!rec) return null;
+              const scenario = rec.scenario != null ? String(rec.scenario) : null;
+              const isExploitScenario =
+                Boolean(rec.isExploitScenario || rec.securityScenario || rec.exploit) ||
+                Boolean(scenario && /exploit|malicious|attack|xss|injection|payload|gadget|rce|ssrf/i.test(scenario));
+              return scenario || isExploitScenario ? { scenario, isExploitScenario } : null;
+            })()
+          : null);
+      deepDiff(a[i], b[i], `${currentPath}[${i}]`, diffs, recMeta);
     }
     return diffs;
   }
   if (typeof a === 'object') {
     const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
     for (const k of Array.from(keys).sort()) {
-      deepDiff(a[k], b[k], `${currentPath}.${k}`, diffs);
+      deepDiff(a[k], b[k], `${currentPath}.${k}`, diffs, meta);
     }
     return diffs;
   }
-  diffs.push({ path: currentPath, expected: a, actual: b });
+  diffs.push(attach({ path: currentPath, expected: a, actual: b }));
   return diffs;
 }
 
@@ -165,7 +179,11 @@ export function classifyDeterministicHardBlockDiff(diff) {
     const expNum = Number(exp);
     const actNum = Number(act);
     if (!Number.isNaN(expNum) && !Number.isNaN(actNum)) {
-      const isSecurityRejection = /exploit|malicious|attack|xss|injection|payload/i.test(p) && actNum >= 400 && actNum < 500;
+      const scenarioContext = `${diff?.scenario || ''} ${p}`;
+      const isSecurityRejection =
+        (Boolean(diff?.isExploitScenario) || /exploit|malicious|attack|xss|injection|payload|gadget|rce|ssrf/i.test(scenarioContext)) &&
+        actNum >= 400 &&
+        actNum < 500;
       if (!isSecurityRejection) {
         return {
           hardBlocked: true,
@@ -173,6 +191,8 @@ export function classifyDeterministicHardBlockDiff(diff) {
           reason: `HTTP/response status changed at ${p} (${expNum} -> ${actNum}).`
         };
       }
+      // Intentional 4xx security rejection on an exploit scenario is eligible for semantic triage (do NOT fall through to numeric check!)
+      return { hardBlocked: false, code: null, reason: null };
     }
   }
 
@@ -226,10 +246,11 @@ export function buildGoldenDiffTriagePacket({
   const compactPromptDigest = [
     `[GOLDEN-MASTER SEMANTIC DIFF TRIAGE | ${cveId || 'UNKNOWN'} | ${packageKey || 'pkg'} ${installedVersion || '?'} -> ${targetVersion || '?'}]`,
     `Total Diffs: ${diffs.length} | Deterministic Hard-Blocks: ${hardBlockedDiffs.length} | Ambiguous Text Diffs: ${ambiguousStringDiffs.length}`,
-    ...ambiguousStringDiffs.slice(0, 12).map(
-      (d) => `  - ${d.path}: expected=${JSON.stringify(d.expected).slice(0, 120)} | actual=${JSON.stringify(d.actual).slice(0, 120)}`
+    ...ambiguousStringDiffs.map(
+      (d) =>
+        `  - ${d.path}${d.scenario ? ` (scenario=${d.scenario})` : ''}: expected=${JSON.stringify(d.expected).slice(0, 120)} | actual=${JSON.stringify(d.actual).slice(0, 120)}`
     ),
-    `Classify each diff strictly as: ${Object.values(GOLDEN_DIFF_CLASSES).join(' | ')}.`,
+    `Classify EVERY diff path above strictly as: ${Object.values(GOLDEN_DIFF_CLASSES).join(' | ')}.`,
     `Hard Policy: Numeric/precision, HTTP status, and schema removals are ALWAYS hard-blocked; benign/hardening diffs still require human sign-off checkbox.`
   ].join('\n');
 
@@ -297,7 +318,7 @@ export function verifyGoldenMasterDiffTriage({ diffResult, triage } = {}) {
 
     if (hard.hardBlocked && cls !== GOLDEN_DIFF_CLASSES.BREAKING_SCHEMA_OR_PRECISION_REGRESSION) {
       violations.push(
-        `Deterministic safety override at ${d.path}: ${hard.hardBlockCode} (${hard.reason}) CANNOT be classified as ${cls}.`
+        `Deterministic safety override at ${d.path}: ${hard.code} (${hard.reason}) CANNOT be classified as ${cls}.`
       );
       breakingCount += 1;
       verifiedClassifications.push({

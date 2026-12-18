@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
@@ -386,7 +387,7 @@ function ensureColumn(db, tableName, colName, colDef) {
   }
 }
 
-const LEDGER_SCHEMA_VERSION = 6;
+const LEDGER_SCHEMA_VERSION = 7;
 
 function initSchema(db, { sqliteStrategy = null } = {}) {
   const preferJournal = sqliteStrategy?.preferJournalMode === 'DELETE' ? 'DELETE' : 'WAL';
@@ -737,12 +738,41 @@ export function openCyberLedger(
   const absDir = resolved.dataDir;
   const finalDbPath = resolved.dbPath;
   const finalOntologyDir = resolved.ontologyDir;
+  let workingDbPath = finalDbPath;
+  let stagedLocalDir = null;
+
   if (!readonly) {
     fs.mkdirSync(absDir, { recursive: true });
     fs.mkdirSync(path.dirname(finalDbPath), { recursive: true });
     fs.mkdirSync(finalOntologyDir, { recursive: true });
+
+    // Hyper-V / 9p / DrvFs local staging: operate SQLite WAL on fast local tmpdir and sync back on close/finalize!
+    if (sqliteStrategy?.stageLocallyOnFastFs) {
+      stagedLocalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'foss-ledger-stage-'));
+      workingDbPath = path.join(stagedLocalDir, path.basename(finalDbPath));
+      if (fs.existsSync(finalDbPath)) {
+        fs.copyFileSync(finalDbPath, workingDbPath);
+      }
+    }
   }
-  const db = new DatabaseSync(finalDbPath, readonly ? { readOnly: true } : {});
+  const db = new DatabaseSync(workingDbPath, readonly ? { readOnly: true } : {});
+  const syncStagedDbToMounted = () => {
+    if (!stagedLocalDir || readonly) return;
+    try {
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // ignore if DELETE journal or already closed
+    }
+    try {
+      if (fs.existsSync(workingDbPath)) {
+        const tmpDst = `${finalDbPath}.sync-${process.pid}-${Date.now()}`;
+        fs.copyFileSync(workingDbPath, tmpDst);
+        fs.renameSync(tmpDst, finalDbPath);
+      }
+    } catch {
+      // non-fatal best-effort sync
+    }
+  };
   let ontologyHydration = null;
   if (!readonly) {
     const preferJournal = sqliteStrategy?.preferJournalMode === 'DELETE' ? 'DELETE' : 'WAL';
@@ -972,10 +1002,21 @@ export function openCyberLedger(
     },
 
     close() {
+      syncStagedDbToMounted();
       try {
         db.close();
       } catch {
         // ignore double-close
+      }
+      if (stagedLocalDir) {
+        try {
+          if (fs.existsSync(workingDbPath)) {
+            fs.copyFileSync(workingDbPath, finalDbPath);
+          }
+          fs.rmSync(stagedLocalDir, { recursive: true, force: true });
+        } catch {
+          // ignore cleanup errors
+        }
       }
     },
 
@@ -1072,7 +1113,7 @@ export function openCyberLedger(
         app.estimatedCostUsd != null
           ? Number(app.estimatedCostUsd)
           : estimateTokenCostUsd({ promptTokens, completionTokens, totalTokens });
-      const casHit = Boolean(app.casHit || app.casSkipped);
+      const casHit = Boolean(app.casCacheHit || app.casHit || app.casSkipped);
       const automationTier =
         app.automationTier ||
         (totalTokens > 0
@@ -1201,8 +1242,10 @@ export function openCyberLedger(
       for (const f of findings) {
         const findingId = String(f.findingId || f.cveId || 'UNKNOWN').toUpperCase();
         const resourceKey = String(f.packageUrl || f.resourceKey || f.packageKey || 'unknown');
-        const firstSeenDate = priorFirstSeenMap.get(`${findingId}::${resourceKey}`) || snapshotDate;
-        const ageDays = diffDays(firstSeenDate, snapshotDate);
+        const firstSeenDate = priorFirstSeenMap.get(`${findingId}::${resourceKey}`) || f.firstSeenDate || snapshotDate;
+        const ageDays = f.ageDays != null && !priorFirstSeenMap.has(`${findingId}::${resourceKey}`)
+          ? Number(f.ageDays)
+          : diffDays(firstSeenDate, snapshotDate);
         const findingIqReportUrl = f.iqReportUrl || f.sonatypeIqReport || resolvedIqReportUrl || null;
         const detailPayload = f.detail || (f.juniorGuide || f.graphIntelligence || f.iqDetail
           ? {
@@ -1470,11 +1513,11 @@ export function openCyberLedger(
 
       syncEdgesForSource(db, { srcId: appNodeId, taskType, snapshotDate, edges: appEdges });
 
-      // Index build-failure error excerpts into FTS5 for cross-app root-cause search
+      // Index unverified build-failure logs into dedicated BUILD_FAILURE_LOG namespace so they NEVER pollute verified BUILD_ERROR_SIG recipes!
       if (app.buildStatus === 'BUILD_FAILED' && (app.buildDetail || app.buildEvidence?.outputExcerpt)) {
         upsertKnowledgeDoc(db, {
           docId: `build-err:${appId}:${snapshotDate}`,
-          docType: 'BUILD_ERROR_SIG',
+          docType: 'BUILD_FAILURE_LOG',
           ecosystem: app.ecosystem || null,
           jurisdiction: appRegion,
           title: `Build failure in ${app.appName || appId} (${app.ecosystem || 'unknown'})`,

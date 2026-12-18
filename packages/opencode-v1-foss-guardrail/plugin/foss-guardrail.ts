@@ -1,5 +1,10 @@
 import { createOpenCodeV1WakeController } from "../vendor/harness/lib/opencode-v1-wakeup.mjs";
-import { evaluateAfterTool, evaluateBeforeTool } from "../vendor/harness/lib/policy-engine.mjs";
+import {
+  evaluateAfterTool,
+  evaluateBeforeTool,
+  evaluateSessionCompletion,
+  findTargetStateRoot
+} from "../vendor/harness/lib/policy-engine.mjs";
 import { appendAuditLog, loadState } from "../vendor/harness/lib/state-machine.mjs";
 import { FOSS_TOOL_SCHEMAS, executeFossTool } from "../vendor/harness/lib/tool-dispatcher.mjs";
 
@@ -30,8 +35,12 @@ async function buildV1Tools(workspaceDir: string) {
     if (prop.type === "boolean") return s.boolean();
     if (prop.type === "number") return s.number();
     if (prop.type === "array") return s.array(s.string());
+    if (!prop.type && typeof s.union === "function") return s.union([s.string(), s.number()]);
     return s.string();
   };
+
+  const compactJson = (val: unknown) =>
+    process.env.FOSS_PRETTY_JSON === "1" ? JSON.stringify(val, null, 2) : JSON.stringify(val);
 
   const map: Record<string, any> = {};
   for (const def of FOSS_TOOL_SCHEMAS) {
@@ -49,7 +58,7 @@ async function buildV1Tools(workspaceDir: string) {
       async execute(args: any, toolCtx: any) {
         const dir = String(toolCtx?.worktree || toolCtx?.directory || workspaceDir);
         const res = await executeFossTool(def.name, args || {}, dir);
-        return JSON.stringify(res, null, 2);
+        return compactJson(res);
       }
     });
   }
@@ -77,6 +86,25 @@ export const FossGuardrailPlugin = async (ctx: any = {}) => {
 
     event: async ({ event }: any = {}) => {
       await wakeController.onPluginEvent(event);
+      const evType = String(event?.type || "");
+      if (evType === "session.idle" || evType === "session.status") {
+        try {
+          const stateRoot = findTargetStateRoot(workspaceDir) || workspaceDir;
+          const completion = evaluateSessionCompletion(stateRoot);
+          if (completion.activeSession && !completion.readyToComplete) {
+            const blockers = (completion.issues || []).filter((i: any) => i.severity === "BLOCK");
+            appendAuditLog(stateRoot, {
+              agent: "opencode-v1",
+              tool: evType,
+              decision: "COMPLETION_BLOCKED",
+              ruleId: blockers[0]?.ruleId || "STOP-003",
+              reason: blockers.map((b: any) => `[${b.ruleId}] ${b.message}`).join(" | ")
+            });
+          }
+        } catch {
+          // Non-fatal diagnostic audit
+        }
+      }
     },
 
     "tool.execute.before": async (input: any, output?: any) => {

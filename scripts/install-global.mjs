@@ -75,6 +75,13 @@ function writeCopilotHooksFile(hooksFilePath, hookScriptPath) {
           command: `node "${escapedScript}" post`,
           timeout: 15
         }
+      ],
+      Stop: [
+        {
+          type: 'command',
+          command: `node "${escapedScript}" stop`,
+          timeout: 15
+        }
       ]
     }
   };

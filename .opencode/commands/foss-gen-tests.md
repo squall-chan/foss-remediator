@@ -1,9 +1,10 @@
 ---
-description: Generate structured test-case matrices, runnable test scaffolds, and confidence scores for Track D major upgrades or Track E EOL/no-fix library removal.
+description: Synthesize 100% repo-specific LLM tests (NEVER static templates) grounded in call-site snippets, return-value usage, CVE context, major-upgrade failure modes, structured developer comments, and CI behavioral-parity verification.
 agent: foss-test-architect
 ---
 
-Assist with high-confidence test generation for `$ARGUMENTS`:
-1. Call `foss_test_gen` with `action: "plan"` to generate the 6-dimension `TEST_GENERATION_PLAN.md` and `test-plan.json` (covering boundary happy paths, edge/error contracts, breaking-API deltas for Track D OR outbound wire-contract seam stubs for Track E library removal, plus exploit/classpath-absence proofs).
-2. Call `foss_test_gen` with `action: "scaffold"` (`writeToTestDir: true`) to emit runnable ecosystem-native test scaffolds (respecting `GR-002` so sealed baseline tests are never overwritten).
-3. Refine any placeholder payloads using compact `foss_repo_map` slices (`maxTokens <= 1500`), run the test suite against the current baseline to prove 100% pass, and call `foss_test_gen` (`action: "confidence"`) to verify `confidenceScore >= 80%` before sealing via `foss_state` (`seal-baseline`).
+Synthesize high-confidence, behavioral-parity tests for `$ARGUMENTS` (NEVER use static templates or `action: "scaffold"`):
+1. Call `foss_test_gen` with `action: "synthesis-context"` to load exact original repo snippets (`callSiteCodeSlices` showing invoked methods, parameters/options, and downstream **return-value usage**), `cveReport` context, `majorUpgradeFailureModes`, `existingTestExemplar`, `structuredCommentContract`, and the **12 Industry SOTA Testing Design Principles (`P1`–`P12`)**.
+2. Author 100% repo-specific native tests directly into the repository's test directory (respecting `GR-001` & `GR-002`), covering every actual call site, return-value contract, `CRITICAL`/`HIGH` major-upgrade failure mode, and gated offline exploit/removal proof — keeping the target FOSS library REAL while mocking only external DI collaborators.
+3. Supplement every test file and test case with **structured developer rationale comments** containing all 6 tags (`CVE:`, `Call-Site:`, `Return-Contract:`, `Failure-Mode:`, `Principles:`, `Rationale:`) so developers can immediately relate each test to their own code and understand *why* it protects the upgrade.
+4. Run `foss_test_gen` (`action: "verify-and-seal"` with `requireStructuredComments: true`) to prove baseline tests pass (exit `0`), pass `GR-010v2` + call-site-scoped `confidenceScore >= 80%` + `P12` call-site mutation kill check, and SHA-256 seal the baseline (`BASELINE_LOCKED`).

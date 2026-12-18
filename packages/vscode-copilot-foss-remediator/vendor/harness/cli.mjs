@@ -46,7 +46,7 @@ import {
   summarizeSonatypeIqReport
 } from './lib/sonatype-iq.mjs';
 import { loadSdlcContext } from './lib/sdlc-context.mjs';
-import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown } from './lib/ledger-store.mjs';
+import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown, renderExecutiveKpiMarkdown } from './lib/ledger-store.mjs';
 import { discoverMarkdownSkills, listCyberTasks, redriveDeadLetters, runDailyCyberOrgScan } from './lib/cyber-core.mjs';
 import {
   ackWakeQueueEvents,
@@ -129,7 +129,7 @@ Usage:
   node harness/cli.mjs workflow <list|status> [--db-path <sqlite-file>] [--id <workflowId>]
   node harness/cli.mjs wakeup <emit|pending|ack|push|watch> [--wake-dir <dir>] [--opencode-url <url>] [--session-id <id>]
   node harness/cli.mjs code-graph --target <repoDir> [--pkg <pkgKey>] [--cve <CVE-ID>] [--symbol <query>]
-  node harness/cli.mjs query <app-breakdown|latest-by-app|daily-diff|trend|search-cve|repo-bundles|dlq-list|dlq-stats|workflow-status|agent-context|method-exposure|analysis-search|pass-history|bom-leverage|blast-graph|toxic-combos|regulatory-posture|canary-plan|endpoint-exposure|simulate-upgrade> [--db-path <sqlite-file>] [--app-id <id>] [--role <architect|test-architect|remediator|reviewer>] [--org-unit <unit>] [--ecosystem <eco>] [--min-severity <HIGH|CRITICAL>] [--only-open] [--format <json|markdown>]
+  node harness/cli.mjs query <app-breakdown|executive-kpis|latest-by-app|daily-diff|trend|search-cve|repo-bundles|dlq-list|dlq-stats|workflow-status|agent-context|method-exposure|analysis-search|pass-history|bom-leverage|blast-graph|toxic-combos|regulatory-posture|canary-plan|endpoint-exposure|simulate-upgrade> [--db-path <sqlite-file>] [--app-id <id>] [--devs <N>] [--hours-per-day 5] [--role <architect|test-architect|remediator|reviewer>] [--org-unit <unit>] [--ecosystem <eco>] [--min-severity <HIGH|CRITICAL>] [--only-open] [--format <json|markdown>]
   node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--verify-build] [--concurrency 4] [--no-aggregate]
   node harness/cli.mjs portfolio-aggregate --out-dir <dir> [--repos <dir1,dir2,...>] [--run-id <id>]
   node harness/cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <build-error-log-or-text> [--seal <file1,file2>]
@@ -1169,6 +1169,20 @@ Usage:
       }
       if (action === 'dlq-stats') {
         printJson(ledger.getDeadLetterStats({ taskType }));
+        return;
+      }
+      if (action === 'executive-kpis') {
+        const res = ledger.queryExecutiveKpis({
+          snapshotDate: opts.date || null,
+          taskType,
+          developersCount: opts.devs != null ? Number(opts.devs) : opts['developers'] != null ? Number(opts['developers']) : null,
+          effectiveHoursPerDay: opts['hours-per-day'] != null ? Number(opts['hours-per-day']) : 5.0
+        });
+        if (String(opts.format || '').toLowerCase() === 'markdown') {
+          process.stdout.write(renderExecutiveKpiMarkdown(res));
+        } else {
+          printJson(res);
+        }
         return;
       }
       if (action === 'workflow-status') {

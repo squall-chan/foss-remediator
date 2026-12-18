@@ -986,7 +986,11 @@ export async function runDailyCyberOrgScan({
       snapshotDate,
       taskType: driver.id,
       startedAt: startedAtIso,
-      schedulerMode: dagExec.schedulingMode
+      schedulerMode: dagExec.schedulingMode,
+      catalogTotalApps: planEntries.length,
+      casSkippedApps: resumedSkippedAppIds.length,
+      wallClockDurationMs: Math.max(0, Date.now() - Date.parse(startedAtIso)),
+      peakConcurrency: controller?.maxConcurrency || 1
     });
 
     progress.finish({

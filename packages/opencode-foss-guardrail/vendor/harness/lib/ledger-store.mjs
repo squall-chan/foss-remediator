@@ -7,6 +7,13 @@ import { atomicWriteFileSync } from './perf-cache.mjs';
 import { computeDailyDiff, renderDailyDiffMarkdown } from './daily-diff.mjs';
 import { createDurableWorkflowStore, initDurableWorkflowSchema } from './durable-workflow.mjs';
 import {
+  classifyFindingEffortAndBlocker,
+  estimateTokenCostUsd,
+  initExecutiveMetricsSchema,
+  queryExecutiveKpiReport,
+  renderExecutiveKpiMarkdown
+} from './executive-metrics.mjs';
+import {
   canonicalizeGitUrl,
   canonicalizePurl,
   hydrateOntologyFromMountedDir,
@@ -651,6 +658,8 @@ function initSchema(db) {
      AND s.task_type = f.task_type
      AND s.application_id = f.application_id;
   `);
+
+  initExecutiveMetricsSchema(db, ensureColumn);
 }
 
 /**
@@ -959,6 +968,22 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         learnedPlaybooks: app.learnedPlaybooks || []
       };
 
+      const promptTokens = Number(app.llmTokensPrompt ?? app.tokenUsage?.promptTokens ?? 0);
+      const completionTokens = Number(app.llmTokensCompletion ?? app.tokenUsage?.completionTokens ?? 0);
+      const totalTokens = Math.max(promptTokens + completionTokens, Number(app.llmTokensTotal ?? app.tokenUsage?.totalTokens ?? 0));
+      const costUsd =
+        app.estimatedCostUsd != null
+          ? Number(app.estimatedCostUsd)
+          : estimateTokenCostUsd({ promptTokens, completionTokens, totalTokens });
+      const casHit = Boolean(app.casHit || app.casSkipped);
+      const automationTier =
+        app.automationTier ||
+        (totalTokens > 0
+          ? 'BOUNDED_INFERENTIAL'
+          : findings.some((f) => f.track === 'NO_FIX_REMEDIATION_PLAN' || f.track === 'MAJOR_UPGRADE_DEEP_DIVE')
+            ? 'HYBRID_PARTIAL_HUMAN_GATE'
+            : 'ZERO_TOKEN_COMPUTATIONAL');
+
       db.prepare(
         `INSERT INTO app_snapshots (
            snapshot_date, task_type, application_id, run_id, commit_sha, discovery_source,
@@ -967,8 +992,9 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
            build_evidence_json, post_scan_json, bom_summary_json, iq_summary_json,
            sdlc_context_json, quarantine_info_json, structured_report_json,
            total_findings, cleared_findings,
-           open_critical, open_high, open_medium, open_low, duration_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           open_critical, open_high, open_medium, open_low, duration_ms,
+           llm_tokens_prompt, llm_tokens_completion, llm_tokens_total, estimated_cost_usd, cas_hit, automation_tier
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(snapshot_date, task_type, application_id) DO UPDATE SET
            run_id = excluded.run_id,
            commit_sha = excluded.commit_sha,
@@ -995,7 +1021,13 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
            open_high = excluded.open_high,
            open_medium = excluded.open_medium,
            open_low = excluded.open_low,
-           duration_ms = excluded.duration_ms`
+           duration_ms = excluded.duration_ms,
+           llm_tokens_prompt = excluded.llm_tokens_prompt,
+           llm_tokens_completion = excluded.llm_tokens_completion,
+           llm_tokens_total = excluded.llm_tokens_total,
+           estimated_cost_usd = excluded.estimated_cost_usd,
+           cas_hit = excluded.cas_hit,
+           automation_tier = excluded.automation_tier`
       ).run(
         snapshotDate,
         taskType,
@@ -1025,7 +1057,13 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         openH,
         openM,
         openL,
-        app.durationMs || 0
+        app.durationMs || 0,
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        costUsd,
+        casHit ? 1 : 0,
+        automationTier
       );
 
       // Replace today's findings for this (snapshot_date, task_type, application_id) idempotently,
@@ -1048,8 +1086,9 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
            iq_policy_action, iq_report_url, evidence_path,
            blast_risk_tier, blast_score, confidence_score, recommended_action,
            plain_english_summary, deep_dive_path, proposal_path, vex_path,
-           advisory_status, nexus_status, cwe, detail_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           advisory_status, nexus_status, cwe, detail_json,
+           subsumed_by_parent, effort_tier, estimated_dev_hours, quarantined, blocker_category
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
       for (const f of findings) {
@@ -1066,6 +1105,14 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
               iqDetail: f.iqDetail || null
             }
           : null);
+        const effCls = classifyFindingEffortAndBlocker(
+          {
+            ...f,
+            blastRiskTier: f.blastRiskTier || f.detail?.architecturalImpact?.riskTier || null,
+            nexusStatus: f.nexusComparisonStatus || f.nexusStatus || null
+          },
+          app
+        );
         insertFindingStmt.run(
           snapshotDate,
           taskType,
@@ -1100,7 +1147,12 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
           f.advisoryStatus || null,
           f.nexusComparisonStatus || null,
           f.cwe || f.iqDetail?.cwe || null,
-          detailPayload ? JSON.stringify(detailPayload) : null
+          detailPayload ? JSON.stringify(detailPayload) : null,
+          effCls.subsumedByParent ? 1 : 0,
+          effCls.effortTier,
+          effCls.estimatedDevHours,
+          effCls.quarantined ? 1 : 0,
+          effCls.blockerCategory
         );
       }
 
@@ -1337,7 +1389,14 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
       snapshotDate,
       taskType = 'foss-remediation',
       startedAt = new Date().toISOString(),
-      schedulerMode = 'EVENT_DRIVEN_DAG'
+      schedulerMode = 'EVENT_DRIVEN_DAG',
+      catalogTotalApps = null,
+      failedAppsCount = null,
+      casSkippedApps = 0,
+      wallClockDurationMs = null,
+      peakConcurrency = 1,
+      llmTokensTotal = null,
+      estimatedCostUsd = null
     }) {
       const currentApps = getAppSnapshotWithFindings(snapshotDate, taskType);
       const prevRow = db
@@ -1354,16 +1413,72 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         previousApps
       });
 
-      // Persist run metadata & daily_diffs idempotently
+      // Persist run metadata (incl. coverage, speed, automation & token-cost KPIs) & daily_diffs idempotently
       const buildVerifiedApps = currentApps.filter((a) => a.buildVerified).length;
+      const distinctReposCount = new Set(currentApps.map((a) => a.gitRepoUrl || a.applicationId)).size;
+      const effectiveCatalogTotal = Math.max(currentApps.length, Number(catalogTotalApps || 0));
+      const effectiveFailedApps = failedAppsCount != null ? Number(failedAppsCount) : Math.max(0, currentApps.length - buildVerifiedApps);
+      const runWallMs =
+        wallClockDurationMs != null
+          ? Number(wallClockDurationMs)
+          : Math.max(0, Date.now() - Date.parse(startedAt)) || currentApps.reduce((acc, a) => acc + (a.durationMs || 0), 0);
+      const tokenRollup = db
+        .prepare(
+          `SELECT COALESCE(SUM(llm_tokens_total), 0) AS toks, COALESCE(SUM(estimated_cost_usd), 0) AS usd,
+                  SUM(CASE WHEN llm_tokens_total = 0 THEN 1 ELSE 0 END) AS zero_tok_apps
+           FROM app_snapshots WHERE snapshot_date = ? AND task_type = ?`
+        )
+        .get(snapshotDate, taskType);
+      const effTokens = llmTokensTotal != null ? Number(llmTokensTotal) : Number(tokenRollup?.toks || 0);
+      const effCost = estimatedCostUsd != null ? Number(estimatedCostUsd) : Number(tokenRollup?.usd || 0) || estimateTokenCostUsd({ totalTokens: effTokens });
+      const zeroTokenApps = Number(tokenRollup?.zero_tok_apps || 0);
+      const autoRatePct = currentApps.length > 0 ? Number(((zeroTokenApps * 100) / currentApps.length).toFixed(1)) : 100;
+
       db.prepare(
-        `INSERT INTO runs (run_id, snapshot_date, task_type, started_at, finished_at, status, total_apps, build_verified_apps, scheduler_mode)
-         VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?)
+        `INSERT INTO runs (
+           run_id, snapshot_date, task_type, started_at, finished_at, status,
+           total_apps, build_verified_apps, scheduler_mode,
+           catalog_total_apps, distinct_repos_count, failed_apps_count, cas_skipped_apps,
+           duration_ms, peak_concurrency, llm_tokens_total, estimated_cost_usd, zero_token_apps_count, automation_rate_pct
+         )
+         VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(run_id) DO UPDATE SET
            finished_at = excluded.finished_at,
            total_apps = excluded.total_apps,
-           build_verified_apps = excluded.build_verified_apps`
-      ).run(runId, snapshotDate, taskType, startedAt, new Date().toISOString(), currentApps.length, buildVerifiedApps, schedulerMode);
+           build_verified_apps = excluded.build_verified_apps,
+           catalog_total_apps = excluded.catalog_total_apps,
+           distinct_repos_count = excluded.distinct_repos_count,
+           failed_apps_count = excluded.failed_apps_count,
+           cas_skipped_apps = excluded.cas_skipped_apps,
+           duration_ms = excluded.duration_ms,
+           peak_concurrency = excluded.peak_concurrency,
+           llm_tokens_total = excluded.llm_tokens_total,
+           estimated_cost_usd = excluded.estimated_cost_usd,
+           zero_token_apps_count = excluded.zero_token_apps_count,
+           automation_rate_pct = excluded.automation_rate_pct`
+      ).run(
+        runId,
+        snapshotDate,
+        taskType,
+        startedAt,
+        new Date().toISOString(),
+        currentApps.length,
+        buildVerifiedApps,
+        schedulerMode,
+        effectiveCatalogTotal,
+        distinctReposCount,
+        effectiveFailedApps,
+        Number(casSkippedApps || 0),
+        runWallMs,
+        Math.max(1, Number(peakConcurrency || 1)),
+        effTokens,
+        effCost,
+        zeroTokenApps,
+        autoRatePct
+      );
+
+      // Persist daily Executive KPI + 3-7 Day Forecast snapshot automatically
+      queryExecutiveKpiReport(db, { snapshotDate, taskType, persistSnapshot: true });
 
       db.prepare(`DELETE FROM daily_diffs WHERE snapshot_date = ? AND task_type = ?`).run(snapshotDate, taskType);
       const insertDiffStmt = db.prepare(
@@ -2096,6 +2211,12 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
 
     getRemediationPassHistory(opts = {}) {
       return analysis.getRemediationPassHistory(opts);
+    },
+
+    queryExecutiveKpis(opts = {}) {
+      return queryExecutiveKpiReport(db, opts);
     }
   };
 }
+
+export { renderExecutiveKpiMarkdown };

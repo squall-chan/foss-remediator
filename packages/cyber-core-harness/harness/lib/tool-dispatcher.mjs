@@ -42,7 +42,7 @@ import {
   summarizeSonatypeIqReport
 } from './sonatype-iq.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
-import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown } from './ledger-store.mjs';
+import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown, renderExecutiveKpiMarkdown } from './ledger-store.mjs';
 import { discoverMarkdownSkills, listCyberTasks } from './cyber-core.mjs';
 import {
   certifyOntologyDraft,
@@ -261,6 +261,7 @@ export const FOSS_TOOL_SCHEMAS = [
           type: 'string',
           enum: [
             'app-breakdown',
+            'executive-kpis',
             'latest-by-app',
             'daily-diff',
             'trend',
@@ -316,7 +317,9 @@ export const FOSS_TOOL_SCHEMAS = [
         minSeverity: { type: 'string' },
         onlyOpen: { type: 'boolean' },
         includeFindings: { type: 'boolean', description: 'Include per-CVE rows in app-breakdown (default true)' },
-        format: { type: 'string', enum: ['json', 'markdown'], description: 'Optional output format for app-breakdown (default json)' },
+        format: { type: 'string', enum: ['json', 'markdown'], description: 'Optional output format for app-breakdown / executive-kpis (default json)' },
+        developersCount: { type: 'number', description: 'Number of developers for 3-7 day fix forecast (executive-kpis)' },
+        effectiveHoursPerDay: { type: 'number', description: 'Effective coding/review hours per developer per day (default 5.0)' },
         days: { type: 'number' },
         status: { type: 'string' },
         failurePattern: { type: 'string' },
@@ -1272,6 +1275,18 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         });
         if (String(input.format || '').toLowerCase() === 'markdown') {
           return { ...res, markdown: renderAppVulnerabilityBreakdownMarkdown(res) };
+        }
+        return res;
+      }
+      if (input.action === 'executive-kpis') {
+        const res = ledger.queryExecutiveKpis({
+          snapshotDate: input.snapshotDate || null,
+          taskType,
+          developersCount: input.developersCount != null ? Number(input.developersCount) : null,
+          effectiveHoursPerDay: input.effectiveHoursPerDay != null ? Number(input.effectiveHoursPerDay) : 5.0
+        });
+        if (String(input.format || '').toLowerCase() === 'markdown') {
+          return { ...res, markdown: renderExecutiveKpiMarkdown(res) };
         }
         return res;
       }

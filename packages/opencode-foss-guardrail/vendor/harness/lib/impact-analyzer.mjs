@@ -14,6 +14,11 @@ import {
 } from './nexus-registry.mjs';
 import { evaluateEolHorizon } from './sca-normalizer.mjs';
 import { verifyExactCodeQuoteInRepo } from './semantic-reachability.mjs';
+import { queryMethodParamContext } from './code-graph-sqlite.mjs';
+import {
+  analyzeMajorUpgradeFailureModes,
+  renderMajorUpgradeFailureModesMarkdown
+} from './major-upgrade-failure-modes.mjs';
 
 function evidenceDir(repoDir, cveId) {
   const dir = path.join(getStateDir(repoDir), 'evidence', cveId);
@@ -30,14 +35,20 @@ export function analyzeMajorUpgradeImpact({
   repoMap,
   finding,
   reachability,
-  apiDiffReport = null
+  apiDiffReport = null,
+  precomputedSlice = null,
+  scanContext = null,
+  precomputedArchitecturalImpact = null
 }) {
-  const slice = queryDependencySlice(repoMap, {
-    repoDir,
-    importPrefixes: finding.importPrefixes || [],
-    symbolPatterns: finding.vulnerableSymbols || [],
-    maxTokens: 1500
-  });
+  const slice =
+    precomputedSlice ||
+    queryDependencySlice(repoMap, {
+      repoDir,
+      importPrefixes: finding.importPrefixes || [],
+      symbolPatterns: finding.vulnerableSymbols || [],
+      maxTokens: 1500,
+      scanContext
+    });
 
   const targetFiles = Array.from(
     new Set([
@@ -47,13 +58,15 @@ export function analyzeMajorUpgradeImpact({
   );
 
   const coverageGap = getCoverageMap(repoMap, targetFiles);
-  const architecturalImpact = computeArchitecturalImpact({
-    repoMap,
-    slice,
-    reachability,
-    finding,
-    track: TRACKS.MAJOR_UPGRADE_DEEP_DIVE
-  });
+  const architecturalImpact =
+    precomputedArchitecturalImpact ||
+    computeArchitecturalImpact({
+      repoMap,
+      slice,
+      reachability,
+      finding,
+      track: TRACKS.MAJOR_UPGRADE_DEEP_DIVE
+    });
   const transitiveConflicts = (reachability?.transitiveParents || []).map((parent) => ({
     parentArtifact: parent,
     risk: 'MAJOR_BOUNDARY_CO_CONSUMER',
@@ -67,6 +80,38 @@ export function analyzeMajorUpgradeImpact({
       if (trimmed) breakingChanges.push(`[Upstream API Diff] ${trimmed}`);
     }
   }
+
+  let methodParamContext = null;
+  try {
+    if (repoDir && fs.existsSync(repoDir)) {
+      methodParamContext = queryMethodParamContext(repoDir, {
+        packageKey: finding.packageKey || null,
+        importPrefixes: finding.importPrefixes || [],
+        symbolPatterns: finding.vulnerableSymbols || [],
+        cveId: finding.cveId || null,
+        ecosystem: repoMap?.ecosystem || 'unknown',
+        maxCallSites: 10,
+        maxTokens: 2800,
+        ensureBuilt: true
+      });
+    }
+  } catch {
+    methodParamContext = null;
+  }
+
+  const majorUpgradeFailureModes = analyzeMajorUpgradeFailureModes({
+    packageKey: finding.packageKey || '',
+    installedVersion: finding.installedVersion || null,
+    targetVersion: finding.targetVersion || null,
+    ecosystem: repoMap?.ecosystem || 'unknown',
+    track: TRACKS.MAJOR_UPGRADE_DEEP_DIVE,
+    cveId: finding.cveId || null,
+    cweId: finding.iqDetail?.cwe || finding.cweId || null,
+    cveDescription: finding.iqDetail?.description || finding.summary || null,
+    breakingChanges,
+    methodParamContext,
+    reachability
+  });
 
   const supplementedTestProposal = [];
   for (const ep of slice.reachingEndpoints) {
@@ -133,6 +178,7 @@ export function analyzeMajorUpgradeImpact({
       ? breakingChanges.map((b) => `- ${b}`)
       : ['- Review upstream release notes for breaking constructor/signature changes.']),
     '',
+    ...renderMajorUpgradeFailureModesMarkdown(majorUpgradeFailureModes),
     '## 3. Transitive / Co-Consumer Compatibility Risks',
     ...(transitiveConflicts.length > 0
       ? transitiveConflicts.map((c) => `- **${c.parentArtifact}** (${c.risk}): ${c.guidance}`)
@@ -154,6 +200,8 @@ export function analyzeMajorUpgradeImpact({
     coverageGap,
     architecturalImpact,
     breakingChanges,
+    majorUpgradeFailureModes,
+    methodParamContext,
     transitiveConflicts,
     supplementedTestProposal,
     sliceSummary: {
@@ -174,14 +222,20 @@ export function generateNoFixProposal({
   finding,
   reachability,
   failureDiagnostics = null,
-  graphContext = null
+  graphContext = null,
+  precomputedSlice = null,
+  scanContext = null,
+  precomputedArchitecturalImpact = null
 }) {
-  const slice = queryDependencySlice(repoMap, {
-    repoDir,
-    importPrefixes: finding.importPrefixes || [],
-    symbolPatterns: finding.vulnerableSymbols || [],
-    maxTokens: 1500
-  });
+  const slice =
+    precomputedSlice ||
+    queryDependencySlice(repoMap, {
+      repoDir,
+      importPrefixes: finding.importPrefixes || [],
+      symbolPatterns: finding.vulnerableSymbols || [],
+      maxTokens: 1500,
+      scanContext
+    });
 
   const targetFiles = Array.from(
     new Set([
@@ -190,13 +244,15 @@ export function generateNoFixProposal({
     ])
   );
   const coverageGap = getCoverageMap(repoMap, targetFiles);
-  const architecturalImpact = computeArchitecturalImpact({
-    repoMap,
-    slice,
-    reachability,
-    finding,
-    track: TRACKS.NO_FIX_REMEDIATION_PLAN
-  });
+  const architecturalImpact =
+    precomputedArchitecturalImpact ||
+    computeArchitecturalImpact({
+      repoMap,
+      slice,
+      reachability,
+      finding,
+      track: TRACKS.NO_FIX_REMEDIATION_PLAN
+    });
 
   // Golden-Source Hierarchy: Internal Nexus is the authoritative Golden Source for ApprovedReplacementLibrary;
   // Confluence/Ontology REPLACES entries are non-authoritative SOP/guidance hints verified live against Nexus!
@@ -425,6 +481,24 @@ export function buildTrackEBlueprintPacket({
     ])
   ).slice(0, 4);
 
+  let methodParamCtx = null;
+  try {
+    if (repoDir && fs.existsSync(repoDir)) {
+      methodParamCtx = queryMethodParamContext(repoDir, {
+        packageKey: finding?.packageKey || null,
+        importPrefixes: finding?.importPrefixes || [],
+        symbolPatterns: finding?.vulnerableSymbols || [],
+        cveId: finding?.cveId || null,
+        ecosystem: ecosystem || repoMap?.ecosystem || 'unknown',
+        maxCallSites: 6,
+        maxTokens,
+        ensureBuilt: true
+      });
+    }
+  } catch {
+    methodParamCtx = null;
+  }
+
   const callSiteCodeSlices = [];
   const detectedRuntimeFeatures = new Set();
   for (const rel of targetFiles) {
@@ -434,11 +508,39 @@ export function buildTrackEBlueprintPacket({
     for (const feat of RUNTIME_FEATURE_PATTERNS) {
       if (feat.re.test(raw)) detectedRuntimeFeatures.add(feat.id);
     }
-    callSiteCodeSlices.push({
-      file: normalizeRelPath(rel),
-      totalLines: raw.split(/\r?\n/).length,
-      snippet: raw.slice(0, 1200)
-    });
+  }
+  if (methodParamCtx?.callSiteGraph?.length > 0) {
+    for (const site of methodParamCtx.callSiteGraph.slice(0, 5)) {
+      callSiteCodeSlices.push({
+        file: normalizeRelPath(site.file),
+        line: site.line,
+        enclosingMethod: site.enclosingMethod?.signature || site.enclosingMethod?.fqcn || null,
+        libraryCall: `${site.invocation?.libraryClass}.${site.invocation?.libraryMethod}`,
+        args: site.invocation?.args || [],
+        returnBinding: site.invocation?.returnBinding || null,
+        returnUsage: site.invocation?.returnUsage || {},
+        snippet: String(site.enclosingMethod?.body || site.invocation?.exactCallText || '').slice(0, 1800)
+      });
+    }
+  } else if (Array.isArray(slice?.snippets) && slice.snippets.length > 0) {
+    for (const sn of slice.snippets.slice(0, 4)) {
+      callSiteCodeSlices.push({
+        file: normalizeRelPath(sn.file),
+        line: sn.startLine || 1,
+        snippet: String(sn.body || '').slice(0, 1600)
+      });
+    }
+  } else {
+    for (const rel of targetFiles) {
+      const abs = path.join(repoDir, rel);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const raw = fs.readFileSync(abs, 'utf8');
+      callSiteCodeSlices.push({
+        file: normalizeRelPath(rel),
+        totalLines: raw.split(/\r?\n/).length,
+        snippet: raw.slice(0, 1400)
+      });
+    }
   }
 
   const effectiveAlt = goldenReplacement ? goldenReplacement.selected : bankApprovedAlt;

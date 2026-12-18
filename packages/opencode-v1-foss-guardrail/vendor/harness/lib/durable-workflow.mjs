@@ -104,6 +104,8 @@ export function initDurableWorkflowSchema(db) {
     );
 
     CREATE INDEX IF NOT EXISTS idx_durable_steps_wf_app ON durable_steps (workflow_id, application_id);
+    CREATE INDEX IF NOT EXISTS idx_durable_steps_lease ON durable_steps (status, lease_expires_at) WHERE status = 'IN_PROGRESS';
+    CREATE INDEX IF NOT EXISTS idx_durable_wf_started ON durable_workflows (task_type, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_dlq_status_date ON dead_letter_queue (status, snapshot_date, task_type);
     CREATE INDEX IF NOT EXISTS idx_dlq_app ON dead_letter_queue (application_id, task_type);
     CREATE INDEX IF NOT EXISTS idx_wake_events_pending ON wake_events (acked_at, created_at);
@@ -122,16 +124,49 @@ export function buildDlqId(snapshotDate, taskType, applicationId) {
  * Creates a SQLite WAL-backed Durable Workflow + Dead Letter Queue + Transactional Wake-Up store.
  */
 export function createDurableWorkflowStore(db, { workerId = `${os.hostname()}:${process.pid}` } = {}) {
+  const tableExistsCache = new Map();
   const safeTableExists = (tableName) => {
+    if (tableExistsCache.has(tableName)) return tableExistsCache.get(tableName);
     try {
       const row = db
         .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
         .get(tableName);
-      return Boolean(row?.name);
+      const exists = Boolean(row?.name);
+      if (exists) tableExistsCache.set(tableName, true);
+      return exists;
     } catch {
       return false;
     }
   };
+
+  const mapDlqRow = (r) => ({
+    dlqId: r.dlq_id,
+    workflowId: r.workflow_id,
+    runId: r.run_id,
+    snapshotDate: r.snapshot_date,
+    taskType: r.task_type,
+    applicationId: r.application_id,
+    appName: r.app_name,
+    gitRepoUrl: r.git_repo_url,
+    subpath: r.subpath,
+    stepName: r.step_name,
+    failurePattern: r.failure_pattern,
+    failureCategory: r.failure_category,
+    attempts: r.attempts,
+    budgetExhausted: Boolean(r.budget_exhausted),
+    status: r.status,
+    reason: r.reason,
+    decisionReason: r.decision_reason,
+    suggestedAction: r.suggested_action,
+    retryHistory: safeJsonParse(r.retry_history_json, []),
+    payload: safeJsonParse(r.payload_json, null),
+    redriveCount: r.redrive_count,
+    lastRedriveAt: r.last_redrive_at,
+    resolvedAt: r.resolved_at,
+    resolutionNote: r.resolution_note,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at
+  });
 
   return {
     workerId,
@@ -543,40 +578,20 @@ export function createDurableWorkflowStore(db, { workerId = `${os.hostname()}:${
       }
       sql += ` ORDER BY updated_at DESC LIMIT ?`;
       params.push(Math.max(1, Number(limit) || 100));
-      return db.prepare(sql).all(...params).map((r) => ({
-        dlqId: r.dlq_id,
-        workflowId: r.workflow_id,
-        runId: r.run_id,
-        snapshotDate: r.snapshot_date,
-        taskType: r.task_type,
-        applicationId: r.application_id,
-        appName: r.app_name,
-        gitRepoUrl: r.git_repo_url,
-        subpath: r.subpath,
-        stepName: r.step_name,
-        failurePattern: r.failure_pattern,
-        failureCategory: r.failure_category,
-        attempts: r.attempts,
-        budgetExhausted: Boolean(r.budget_exhausted),
-        status: r.status,
-        reason: r.reason,
-        decisionReason: r.decision_reason,
-        suggestedAction: r.suggested_action,
-        retryHistory: safeJsonParse(r.retry_history_json, []),
-        payload: safeJsonParse(r.payload_json, null),
-        redriveCount: r.redrive_count,
-        lastRedriveAt: r.last_redrive_at,
-        resolvedAt: r.resolved_at,
-        resolutionNote: r.resolution_note,
-        createdAt: r.created_at,
-        updatedAt: r.updated_at
-      }));
+      return db.prepare(sql).all(...params).map(mapDlqRow);
     },
 
     inspectDeadLetter(dlqId) {
       if (!safeTableExists('dead_letter_queue') || !dlqId) return null;
-      const rows = this.listDeadLetters({ status: 'ALL', limit: 500 });
-      return rows.find((r) => r.dlqId === dlqId || r.applicationId.toLowerCase() === String(dlqId).toLowerCase()) || null;
+      const key = String(dlqId);
+      const row = db
+        .prepare(
+          `SELECT * FROM dead_letter_queue
+           WHERE dlq_id = ? OR LOWER(application_id) = LOWER(?)
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(key, key);
+      return row ? mapDlqRow(row) : null;
     },
 
     markDeadLetterRedriving(dlqId) {
@@ -613,22 +628,35 @@ export function createDurableWorkflowStore(db, { workerId = `${os.hostname()}:${
       if (!safeTableExists('dead_letter_queue')) {
         return { total: 0, pendingTriage: 0, redriving: 0, resolved: 0, dismissed: 0, byPattern: {} };
       }
-      const rows = this.listDeadLetters({ status: 'ALL', taskType, limit: 1000 });
-      const byPattern = {};
+      const whereClause = taskType ? 'WHERE task_type = ?' : '';
+      const params = taskType ? [String(taskType)] : [];
+      const statusRows = db
+        .prepare(`SELECT status, COUNT(*) AS cnt FROM dead_letter_queue ${whereClause} GROUP BY status`)
+        .all(...params);
+      let total = 0;
       let pendingTriage = 0;
       let redriving = 0;
       let resolved = 0;
       let dismissed = 0;
-      for (const r of rows) {
-        if (r.status === 'PENDING_TRIAGE') pendingTriage += 1;
-        else if (r.status === 'REDRIVING') redriving += 1;
-        else if (r.status === 'RESOLVED') resolved += 1;
-        else if (r.status === 'DISMISSED') dismissed += 1;
-        if (r.status === 'PENDING_TRIAGE' || r.status === 'REDRIVING') {
-          byPattern[r.failurePattern] = (byPattern[r.failurePattern] || 0) + 1;
-        }
+      for (const sr of statusRows) {
+        const cnt = Number(sr.cnt || 0);
+        total += cnt;
+        if (sr.status === 'PENDING_TRIAGE') pendingTriage += cnt;
+        else if (sr.status === 'REDRIVING') redriving += cnt;
+        else if (sr.status === 'RESOLVED') resolved += cnt;
+        else if (sr.status === 'DISMISSED') dismissed += cnt;
       }
-      return { total: rows.length, pendingTriage, redriving, resolved, dismissed, byPattern };
+      const patWhere = taskType
+        ? `WHERE task_type = ? AND status IN ('PENDING_TRIAGE', 'REDRIVING')`
+        : `WHERE status IN ('PENDING_TRIAGE', 'REDRIVING')`;
+      const patRows = db
+        .prepare(`SELECT failure_pattern, COUNT(*) AS cnt FROM dead_letter_queue ${patWhere} GROUP BY failure_pattern`)
+        .all(...params);
+      const byPattern = {};
+      for (const pr of patRows) {
+        if (pr.failure_pattern) byPattern[pr.failure_pattern] = Number(pr.cnt || 0);
+      }
+      return { total, pendingTriage, redriving, resolved, dismissed, byPattern };
     },
 
     // =========================================================================

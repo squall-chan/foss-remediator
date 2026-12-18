@@ -127,25 +127,38 @@ async function handleRequest(req) {
 }
 
 let buffer = Buffer.alloc(0);
+const HEADER_DELIM_CRLF = Buffer.from('\r\n\r\n');
+const HEADER_DELIM_LF = Buffer.from('\n\n');
 
 function processBuffer() {
   while (buffer.length > 0) {
-    const str = buffer.toString('utf8');
-    // Check for LSP/MCP Content-Length header framing
-    const headerMatch = str.match(/^Content-Length:\s*(\d+)\r?\n\r?\n/i);
-    if (headerMatch) {
-      useContentLength = true;
-      const contentLen = Number.parseInt(headerMatch[1], 10);
-      const headerByteLen = Buffer.byteLength(headerMatch[0], 'utf8');
-      if (buffer.length < headerByteLen + contentLen) return;
-      const body = buffer.subarray(headerByteLen, headerByteLen + contentLen).toString('utf8');
-      buffer = buffer.subarray(headerByteLen + contentLen);
-      try {
-        void handleRequest(JSON.parse(body));
-      } catch (err) {
-        process.stderr.write(`[foss-mcp] Invalid JSON: ${err.message}\n`);
+    // Check raw Buffer prefix for Content-Length framing (avoids decoding entire Buffer to UTF-8 on every chunk!)
+    const firstByte = buffer[0];
+    if (firstByte === 0x43 || firstByte === 0x63) {
+      // 'C' or 'c' -> potential Content-Length header
+      let delimIdx = buffer.indexOf(HEADER_DELIM_CRLF);
+      let delimLen = 4;
+      if (delimIdx === -1) {
+        delimIdx = buffer.indexOf(HEADER_DELIM_LF);
+        delimLen = 2;
       }
-      continue;
+      if (delimIdx === -1) return;
+      const headerStr = buffer.subarray(0, delimIdx).toString('ascii');
+      const headerMatch = headerStr.match(/^Content-Length:\s*(\d+)/i);
+      if (headerMatch) {
+        useContentLength = true;
+        const contentLen = Number.parseInt(headerMatch[1], 10);
+        const headerByteLen = delimIdx + delimLen;
+        if (buffer.length < headerByteLen + contentLen) return;
+        const body = buffer.subarray(headerByteLen, headerByteLen + contentLen).toString('utf8');
+        buffer = buffer.subarray(headerByteLen + contentLen);
+        try {
+          void handleRequest(JSON.parse(body));
+        } catch (err) {
+          process.stderr.write(`[foss-mcp] Invalid JSON: ${err.message}\n`);
+        }
+        continue;
+      }
     }
 
     // Newline-delimited JSON-RPC framing

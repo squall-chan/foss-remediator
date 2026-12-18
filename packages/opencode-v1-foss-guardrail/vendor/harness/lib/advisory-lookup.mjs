@@ -5,6 +5,23 @@ import { readTtlDiskCache, withSingleFlight, writeTtlDiskCache } from './perf-ca
 import { fetchWithResilience } from './resilience.mjs';
 
 const ADVISORY_TTL_MS = 24 * 60 * 60 * 1000; // 24h persistent disk TTL for external advisories / KEV / EPSS
+const _kevFileSetCache = new Map(); // path -> { mtimeMs, set }
+
+function getCachedKevSet(kevPath) {
+  if (!kevPath || !fs.existsSync(kevPath)) return null;
+  const st = fs.statSync(kevPath);
+  const hit = _kevFileSetCache.get(kevPath);
+  if (hit && Math.abs(hit.mtimeMs - st.mtimeMs) < 1) return hit.set;
+  const parsed = JSON.parse(fs.readFileSync(kevPath, 'utf8'));
+  const list = Array.isArray(parsed?.vulnerabilities)
+    ? parsed.vulnerabilities.map((v) => String(v.cveID || v.cveId || '').toUpperCase())
+    : Array.isArray(parsed)
+      ? parsed.map((v) => String(v).toUpperCase())
+      : [];
+  const set = new Set(list);
+  _kevFileSetCache.set(kevPath, { mtimeMs: st.mtimeMs, set });
+  return set;
+}
 
 function mapOsvEcosystem(ecosystem) {
   const eco = String(ecosystem || '').toLowerCase();
@@ -29,6 +46,8 @@ export function parseOsvAdvisory(osvJson, { packageKey = null, ecosystem = null 
   const fixedVersions = new Set();
   let matchedPackage = null;
 
+  const vulnerableSymbols = new Set();
+  const importPrefixes = new Set();
   for (const aff of osvJson.affected || []) {
     const pkgName = aff.package?.name || null;
     const pkgEco = aff.package?.ecosystem || null;
@@ -41,6 +60,13 @@ export function parseOsvAdvisory(osvJson, { packageKey = null, ecosystem = null 
 
     if (!ecoMatch || !pkgMatch) continue;
     if (pkgName && !matchedPackage) matchedPackage = pkgName;
+
+    for (const impEntry of aff.ecosystem_specific?.imports || []) {
+      if (impEntry?.path) importPrefixes.add(String(impEntry.path).trim());
+      for (const sym of impEntry?.symbols || []) {
+        if (sym) vulnerableSymbols.add(String(sym).trim());
+      }
+    }
 
     for (const range of aff.ranges || []) {
       for (const ev of range.events || []) {
@@ -62,13 +88,19 @@ export function parseOsvAdvisory(osvJson, { packageKey = null, ecosystem = null 
 
   const references = (osvJson.references || []).map((r) => r.url).filter(Boolean).slice(0, 6);
   const severityEntry = (osvJson.severity || [])[0] || null;
+  const cweIds = Array.isArray(osvJson.database_specific?.cwe_ids) ? osvJson.database_specific.cwe_ids : [];
+  const fullDesc = osvJson.details || osvJson.summary || null;
 
   return {
     source: 'osv.dev',
     cveId: osvJson.id || null,
-    summary: osvJson.summary || null,
+    summary: fullDesc ? String(fullDesc).slice(0, 1200) : null,
+    cweId: cweIds[0] || null,
+    cweIds,
     packageKey: matchedPackage || packageKey,
     fixedVersions: Array.from(fixedVersions).sort(compareVersions),
+    importPrefixes: Array.from(importPrefixes),
+    vulnerableSymbols: Array.from(vulnerableSymbols),
     severityVector: severityEntry?.score || null,
     references
   };
@@ -96,12 +128,22 @@ export function parseNvdAdvisory(nvdJson) {
   const cvss30 = vuln.metrics?.cvssMetricV30?.[0]?.cvssData;
   const metric = cvss31 || cvss30 || null;
   const desc = (vuln.descriptions || []).find((d) => d.lang === 'en')?.value || null;
+  const cweIds = Array.from(
+    new Set(
+      (vuln.weaknesses || [])
+        .flatMap((w) => w.description || [])
+        .map((d) => String(d.value || '').trim())
+        .filter((v) => /^CWE-\d+$/i.test(v))
+    )
+  );
   const references = (vuln.references || []).map((r) => r.url).filter(Boolean).slice(0, 6);
 
   return {
     source: 'nvd.nist.gov',
     cveId: vuln.id || null,
-    summary: desc ? desc.slice(0, 240) : null,
+    summary: desc ? desc.slice(0, 1200) : null,
+    cweId: cweIds[0] || null,
+    cweIds,
     cvss: metric?.baseScore ?? null,
     severity: metric?.baseSeverity ? String(metric.baseSeverity).toUpperCase() : null,
     fixedVersions: Array.from(fixedVersions).sort(compareVersions),
@@ -173,13 +215,8 @@ export async function lookupKevAndEpss(
     const kevPath = kevFile || (cacheDir ? path.join(cacheDir, 'kev.json') : null);
     if (kevPath && fs.existsSync(kevPath)) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(kevPath, 'utf8'));
-        const list = Array.isArray(parsed?.vulnerabilities)
-          ? parsed.vulnerabilities.map((v) => String(v.cveID || v.cveId || '').toUpperCase())
-          : Array.isArray(parsed)
-            ? parsed.map((v) => String(v).toUpperCase())
-            : [];
-        if (list.includes(upper)) {
+        const loadedKevSet = getCachedKevSet(kevPath);
+        if (loadedKevSet?.has(upper)) {
           kev = true;
           kevSource = 'cisa-kev-local';
         }

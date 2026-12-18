@@ -125,7 +125,7 @@ Usage:
   node harness/cli.mjs track-e-blueprint --target <repoDir> --cve <CVE-ID>
   node harness/cli.mjs golden-diff-triage --target <repoDir> [--baseline <file>] [--candidate <file>] [--cve <CVE-ID>]
   node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--db-path <sqlite-file>] [--data-dir <dir>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--prefer-minor-over-vex] [--runtime-trace <file>] [--work-root <dir>] [--out-dir <dir>] [--concurrency auto] [--min-eol-months 3] [--no-aggregate] [--dry-run]
-  node harness/cli.mjs daily-run --catalog <org-repos.csv> [--db-path <sqlite-file>] [--data-dir <dir>] [--concurrency auto] [--iq-concurrency 12] [--post-scan-concurrency auto] [--notify-webhook <url>] [--wake-dir <dir>] [--opencode-url <url>] [--post-scan-iq] [--resume]
+  node harness/cli.mjs daily-run --catalog <org-repos.csv> [--db-path <sqlite-file>] [--data-dir <dir>] [--concurrency auto] [--iq-concurrency 12] [--iq-rest-max-age-hours 72] [--iq-rest-require-commit-match] [--force-live-iq-discovery] [--post-scan-concurrency auto] [--notify-webhook <url>] [--wake-dir <dir>] [--opencode-url <url>] [--post-scan-iq] [--resume]
   node harness/cli.mjs dlq <list|inspect|stats|redrive|resolve|dismiss> [--db-path <sqlite-file>] [--id <dlqId|appId>] [--pattern <PATTERN>] [--catalog <org-repos.csv>]
   node harness/cli.mjs workflow <list|status> [--db-path <sqlite-file>] [--id <workflowId>]
   node harness/cli.mjs wakeup <emit|pending|ack|push|watch> [--wake-dir <dir>] [--opencode-url <url>] [--session-id <id>]
@@ -925,6 +925,9 @@ Usage:
       orgAgentMdPath: opts['org-agent-md'] ? path.resolve(opts['org-agent-md']) : null,
       iqEvalMap,
       maxIqConcurrency: Number(opts['iq-concurrency'] || 12),
+      iqRestDiscoveryFirst: !opts['force-live-iq-discovery'],
+      iqRestMaxAgeHours: opts['iq-rest-max-age-hours'] != null ? Number(opts['iq-rest-max-age-hours']) : undefined,
+      iqRestRequireCommitMatch: Boolean(opts['iq-rest-require-commit-match']),
       advisoryMap,
       allowLiveAdvisory: Boolean(opts['live-advisory']),
       nexusUrl: opts['nexus-url'] || null,

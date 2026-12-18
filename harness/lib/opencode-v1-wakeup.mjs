@@ -592,7 +592,19 @@ export function createOpenCodeV1WakeController({
       // Fallback sweep timer still guarantees delivery even if fs.watch is unavailable
     }
     if (sweepIntervalMs > 0) {
+      let lastQueueMtimeMs = -1;
+      let lastQueueSize = -1;
+      const queueFilePath = path.join(resolvedWakeDir, 'wake-queue.ndjson');
       sweepTimer = setInterval(() => {
+        // Stat-gate periodic sweep: skip reading/parsing wake-queue.ndjson when file hasn't changed!
+        try {
+          const st = fs.statSync(queueFilePath);
+          if (st.mtimeMs === lastQueueMtimeMs && st.size === lastQueueSize) return;
+          lastQueueMtimeMs = st.mtimeMs;
+          lastQueueSize = st.size;
+        } catch {
+          return;
+        }
         void flushNow();
       }, sweepIntervalMs);
       if (typeof sweepTimer.unref === 'function') sweepTimer.unref();

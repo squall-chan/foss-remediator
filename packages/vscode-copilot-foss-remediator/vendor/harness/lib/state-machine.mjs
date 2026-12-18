@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { atomicWriteFileSync } from './perf-cache.mjs';
+
+const _stateReadCache = new Map(); // path -> { mtimeMs, size, raw }
 
 export const STATE_DIR_NAME = '.foss-remediator';
 export const STATE_FILE_NAME = 'state.json';
@@ -69,18 +72,33 @@ export function sha256File(absPath) {
 
 export function loadState(targetDir) {
   const p = getStatePath(targetDir);
-  if (!fs.existsSync(p)) return null;
-  return JSON.parse(fs.readFileSync(p, 'utf8'));
+  let st;
+  try {
+    st = fs.statSync(p);
+  } catch {
+    _stateReadCache.delete(p);
+    return null;
+  }
+  const hit = _stateReadCache.get(p);
+  if (hit && Math.abs(hit.mtimeMs - st.mtimeMs) < 1 && hit.size === st.size) {
+    return JSON.parse(hit.raw);
+  }
+  const raw = fs.readFileSync(p, 'utf8');
+  _stateReadCache.set(p, { mtimeMs: st.mtimeMs, size: st.size, raw });
+  return JSON.parse(raw);
 }
 
 export function saveState(targetDir, state) {
-  const dir = getStateDir(targetDir);
-  fs.mkdirSync(dir, { recursive: true });
   state.updatedAt = new Date().toISOString();
   const p = getStatePath(targetDir);
-  const tmp = `${p}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmp, p);
+  const raw = JSON.stringify(state, null, 2) + '\n';
+  atomicWriteFileSync(p, raw);
+  try {
+    const st = fs.statSync(p);
+    _stateReadCache.set(p, { mtimeMs: st.mtimeMs, size: st.size, raw });
+  } catch {
+    _stateReadCache.delete(p);
+  }
   return state;
 }
 

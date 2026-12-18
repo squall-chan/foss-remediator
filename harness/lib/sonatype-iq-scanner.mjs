@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createAsyncSemaphore, createKeyedMutex, spawnAsync } from './exec-async.mjs';
+import { withSingleFlight } from './perf-cache.mjs';
 import {
   adaptCircuitBreaker,
   fetchWithResilience,
@@ -10,6 +11,16 @@ import {
 } from './resilience.mjs';
 import { getStateDir } from './state-machine.mjs';
 import { fetchSonatypeIqReport, parseSonatypeIqRef } from './sonatype-iq.mjs';
+
+function buildIqAuthHeaders(env = process.env) {
+  const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
+  if (env.SONATYPE_IQ_USER && env.SONATYPE_IQ_PASSWORD) {
+    headers.Authorization = `Basic ${Buffer.from(`${env.SONATYPE_IQ_USER}:${env.SONATYPE_IQ_PASSWORD}`).toString('base64')}`;
+  } else if (env.SONATYPE_IQ_TOKEN) {
+    headers.Authorization = `${env.SONATYPE_IQ_AUTH_SCHEME || 'Bearer'} ${env.SONATYPE_IQ_TOKEN}`;
+  }
+  return headers;
+}
 
 /**
  * Language-adapted build-time Sonatype IQ scan strategy matrix.
@@ -60,6 +71,14 @@ export function buildLanguageIqScanPlan({
     const mvnExe = fs.existsSync(wrapper) ? wrapper : isWin ? 'mvn.cmd' : 'mvn';
     const mvnArgs = [
       '-B',
+      '-ntp',
+      '-nsu',
+      '-Daether.syncContext.named.factory=file-lock',
+      '-Daether.connector.basic.threads=16',
+      '-Daether.connector.connectTimeout=15000',
+      '-Daether.transport.http.requestTimeout=45000',
+      '-Daether.connector.http.requestTimeout=45000',
+      '-Daether.transport.http.retryHandler.count=1',
       'com.sonatype.clm:clm-maven-plugin:evaluate',
       `-Dclm.serverUrl=${iqServerUrl}`,
       `-Dclm.applicationId=${applicationId}`,
@@ -142,6 +161,7 @@ function extractIqRemediationVersions(remediationObj) {
 export async function queryIqComponentRemediation({
   iqServerUrl,
   applicationId,
+  internalId: preResolvedInternalId = null,
   components = [],
   stage = 'build',
   fetchImpl = globalThis.fetch,
@@ -151,6 +171,7 @@ export async function queryIqComponentRemediation({
   maxDelayMs = 2500,
   signal = null,
   unreachableOrigins = null,
+  purlCache = null,
   env = process.env
 }) {
   const resultsByPurl = new Map();
@@ -167,12 +188,7 @@ export async function queryIqComponentRemediation({
   const breaker = adaptCircuitBreaker(unreachableOrigins);
   if (breaker && !breaker.canAttempt(origin, { reserveProbe: false }).allowed) return resultsByPurl;
 
-  const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
-  if (env.SONATYPE_IQ_USER && env.SONATYPE_IQ_PASSWORD) {
-    headers.Authorization = `Basic ${Buffer.from(`${env.SONATYPE_IQ_USER}:${env.SONATYPE_IQ_PASSWORD}`).toString('base64')}`;
-  } else if (env.SONATYPE_IQ_TOKEN) {
-    headers.Authorization = `${env.SONATYPE_IQ_AUTH_SCHEME || 'Bearer'} ${env.SONATYPE_IQ_TOKEN}`;
-  }
+  const headers = buildIqAuthHeaders(env);
 
   const resilientFetch = (url, init) =>
     fetchWithResilience(url, init, {
@@ -186,49 +202,144 @@ export async function queryIqComponentRemediation({
       signal
     });
 
+  const uniqueComps = [];
+  const seenPurl = new Set();
+  for (const c of components) {
+    const purl = c.packageUrl || c.purl;
+    if (!purl || seenPurl.has(purl)) continue;
+    seenPurl.add(purl);
+    const cacheKey = `${cleanBase}::${stage}::${purl}`;
+    if (purlCache?.has(cacheKey)) {
+      const cached = await purlCache.get(cacheKey);
+      if (cached) resultsByPurl.set(purl, cached);
+      continue;
+    }
+    uniqueComps.push({ packageUrl: purl, packageKey: c.packageKey, cacheKey });
+  }
+  if (uniqueComps.length === 0) return resultsByPurl;
+
   try {
-    const appResp = await resilientFetch(
-      `${cleanBase}/api/v2/applications?publicId=${encodeURIComponent(applicationId)}`,
-      { method: 'GET', headers }
-    );
-    if (!appResp.ok) return resultsByPurl;
-    const appJson = JSON.parse(await appResp.text());
-    const internalId = appJson?.applications?.[0]?.id || appJson?.id || null;
+    let internalId = preResolvedInternalId || null;
+    if (!internalId) {
+      const appResp = await resilientFetch(
+        `${cleanBase}/api/v2/applications?publicId=${encodeURIComponent(applicationId)}`,
+        { method: 'GET', headers }
+      );
+      if (!appResp.ok) return resultsByPurl;
+      const appJson = JSON.parse(await appResp.text());
+      internalId = appJson?.applications?.[0]?.id || appJson?.id || null;
+    }
     if (!internalId) return resultsByPurl;
 
-    const uniqueComps = [];
-    const seenPurl = new Set();
-    for (const c of components) {
-      const purl = c.packageUrl || c.purl;
-      if (!purl || seenPurl.has(purl)) continue;
-      seenPurl.add(purl);
-      uniqueComps.push({ packageUrl: purl, packageKey: c.packageKey });
-    }
-
-    await mapWithConcurrency(uniqueComps, 6, async (c) => {
+    // 1. Try 1-call Sonatype IQ Bulk Component Remediation API v2 first!
+    let bulkSucceeded = false;
+    if (uniqueComps.length >= 1) {
       try {
-        const remResp = await resilientFetch(
-          `${cleanBase}/api/v2/components/remediation/application/${encodeURIComponent(internalId)}?stageId=${encodeURIComponent(stage)}`,
+        const bulkResp = await resilientFetch(
+          `${cleanBase}/api/v2/components/remediation/application/${encodeURIComponent(internalId)}/bulk?stageId=${encodeURIComponent(stage)}`,
           {
             method: 'POST',
             headers,
-            body: JSON.stringify({ packageUrl: c.packageUrl })
+            body: JSON.stringify({ components: uniqueComps.map((c) => ({ packageUrl: c.packageUrl })) })
           }
         );
-        if (!remResp.ok) return;
-        const remJson = JSON.parse(await remResp.text());
-        const extracted = extractIqRemediationVersions(remJson?.remediation || remJson);
-        if (extracted.fixedVersions.length > 0) {
-          resultsByPurl.set(c.packageUrl, extracted);
+        if (bulkResp.ok) {
+          const bulkJson = JSON.parse(await bulkResp.text());
+          const items = Array.isArray(bulkJson?.remediations)
+            ? bulkJson.remediations
+            : Array.isArray(bulkJson?.results)
+              ? bulkJson.results
+              : Array.isArray(bulkJson?.components)
+                ? bulkJson.components
+                : Array.isArray(bulkJson)
+                  ? bulkJson
+                  : [];
+          if (items.length > 0) {
+            bulkSucceeded = true;
+            for (let i = 0; i < items.length; i++) {
+              const item = items[i];
+              const purl = item?.packageUrl || item?.component?.packageUrl || uniqueComps[i]?.packageUrl;
+              if (!purl) continue;
+              const extracted = extractIqRemediationVersions(item?.remediation || item);
+              if (extracted.fixedVersions.length > 0) {
+                resultsByPurl.set(purl, extracted);
+                if (purlCache) purlCache.set(`${cleanBase}::${stage}::${purl}`, extracted);
+              }
+            }
+          }
         }
       } catch {
-        // Best-effort per component
+        // Older IQ Server without /bulk endpoint -> fall back cleanly to 12-way per-component POST
       }
-    });
+    }
+
+    // 2. Fallback to 12-way single-component remediation API (with single-flight purlCache across apps)
+    if (!bulkSucceeded) {
+      await mapWithConcurrency(uniqueComps, 12, async (c) => {
+        const fetchOne = async () => {
+          try {
+            const remResp = await resilientFetch(
+              `${cleanBase}/api/v2/components/remediation/application/${encodeURIComponent(internalId)}?stageId=${encodeURIComponent(stage)}`,
+              {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ packageUrl: c.packageUrl })
+              }
+            );
+            if (!remResp.ok) return null;
+            const remJson = JSON.parse(await remResp.text());
+            const extracted = extractIqRemediationVersions(remJson?.remediation || remJson);
+            return extracted.fixedVersions.length > 0 ? extracted : null;
+          } catch {
+            return null;
+          }
+        };
+        const hit = purlCache ? await withSingleFlight(purlCache, c.cacheKey, fetchOne) : await fetchOne();
+        if (hit) resultsByPurl.set(c.packageUrl, hit);
+      });
+    }
   } catch {
     // Circuit breaker state already updated by fetchWithResilience
   }
   return resultsByPurl;
+}
+
+/**
+ * Fetches all quarantined components across Nexus Firewall in ONE REST call
+ * (`GET /api/v2/reports/components/quarantined`) to hydrate `SharedQuarantineRegistry` at t=0.
+ */
+export async function fetchIqQuarantinedComponentsReport({
+  iqServerUrl,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = Number(process.env.SONATYPE_IQ_TIMEOUT_MS || 10000),
+  signal = null,
+  unreachableOrigins = null,
+  env = process.env
+} = {}) {
+  if (!iqServerUrl || typeof fetchImpl !== 'function') return { loaded: false, data: null };
+  const cleanBase = String(iqServerUrl).trim().replace(/\/+$/, '');
+  const breaker = adaptCircuitBreaker(unreachableOrigins);
+  let origin = cleanBase;
+  try {
+    origin = new URL(cleanBase).origin;
+  } catch {
+    // keep raw
+  }
+  if (breaker && !breaker.canAttempt(origin, { reserveProbe: false }).allowed) {
+    return { loaded: false, data: null };
+  }
+  try {
+    const resp = await fetchWithResilience(
+      `${cleanBase}/api/v2/reports/components/quarantined`,
+      { method: 'GET', headers: buildIqAuthHeaders(env) },
+      { fetchImpl, timeoutMs, totalBudgetMs: timeoutMs, maxAttempts: 2, baseDelayMs: 200, maxDelayMs: 1000, circuitBreaker: breaker, signal }
+    );
+    if (!resp.ok) return { loaded: false, status: resp.status, data: null };
+    const data = JSON.parse(await resp.text());
+    return { loaded: true, data };
+  } catch (err) {
+    return { loaded: false, error: err.message, data: null };
+  }
 }
 
 /**
@@ -361,7 +472,15 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
  * - Per-`application_id` async mutex (prevents server-side IQ evaluation lock collisions)
  * - 10-second origin circuit breaker (fast-fails unreachable IQ servers across the org)
  */
-export function createIqDiscoveryCoordinator({ maxIqConcurrency = 12, circuitBreaker = null, circuitBreakerOptions = {} } = {}) {
+export function createIqDiscoveryCoordinator({
+  maxIqConcurrency = 12,
+  circuitBreaker = null,
+  circuitBreakerOptions = {},
+  quarantineRegistry = null,
+  restDiscoveryFirst = true,
+  restMaxAgeHours = Number(process.env.SONATYPE_IQ_REST_MAX_AGE_HOURS ?? 72),
+  restRequireCommitMatch = process.env.SONATYPE_IQ_REST_REQUIRE_COMMIT_MATCH === 'true'
+} = {}) {
   const semaphore = createAsyncSemaphore(maxIqConcurrency);
   const appMutex = createKeyedMutex();
   const unreachableOrigins = circuitBreaker || new OriginCircuitBreaker({
@@ -372,25 +491,246 @@ export function createIqDiscoveryCoordinator({ maxIqConcurrency = 12, circuitBre
     ...circuitBreakerOptions
   });
 
+  // Coordinator-wide caches (0 redundant /api/v2/applications or duplicate PURL lookups across org!)
+  const appIndexCache = new Map(); // cleanBase -> Promise<Map<publicIdLower, appObj>>
+  const purlRemediationCache = new Map();
+  const iqReportFetchCache = new Map();
+  const quarantineHydratedBases = new Set();
+  const stats = { restDiscoveryHits: 0, liveFallbackScans: 0, livePostRemediationScans: 0, quarantineBootstrapCount: 0 };
+
+  const prefetchApplicationIndex = async ({ iqServerUrl, fetchImpl = globalThis.fetch, timeoutMs = 10000, signal = null, env = process.env } = {}) => {
+    if (!iqServerUrl || typeof fetchImpl !== 'function') return new Map();
+    const cleanBase = String(iqServerUrl).trim().replace(/\/+$/, '');
+    return withSingleFlight(appIndexCache, cleanBase, async () => {
+      const map = new Map();
+      let origin = cleanBase;
+      try {
+        origin = new URL(cleanBase).origin;
+      } catch {
+        // keep raw
+      }
+      if (typeof unreachableOrigins.canAttempt === 'function' && !unreachableOrigins.canAttempt(origin, { reserveProbe: false }).allowed) {
+        return map;
+      }
+      try {
+        const resp = await fetchWithResilience(
+          `${cleanBase}/api/v2/applications`,
+          { method: 'GET', headers: buildIqAuthHeaders(env) },
+          { fetchImpl, timeoutMs, totalBudgetMs: timeoutMs, maxAttempts: 2, baseDelayMs: 200, maxDelayMs: 1000, circuitBreaker: unreachableOrigins, signal }
+        );
+        if (resp.ok) {
+          const json = JSON.parse(await resp.text());
+          for (const app of json?.applications || []) {
+            if (app?.publicId && app?.id) {
+              map.set(String(app.publicId).toLowerCase(), app);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: per-app fallback still works
+      }
+      return map;
+    });
+  };
+
+  const prefetchQuarantineRegistry = async ({ iqServerUrl, fetchImpl = globalThis.fetch, timeoutMs = 10000, signal = null, env = process.env } = {}) => {
+    if (!quarantineRegistry || !iqServerUrl || typeof fetchImpl !== 'function') return { loaded: false, added: 0 };
+    const cleanBase = String(iqServerUrl).trim().replace(/\/+$/, '');
+    if (quarantineHydratedBases.has(cleanBase)) return { loaded: true, added: 0, cached: true };
+    quarantineHydratedBases.add(cleanBase);
+    const rep = await fetchIqQuarantinedComponentsReport({
+      iqServerUrl: cleanBase,
+      fetchImpl,
+      timeoutMs,
+      signal,
+      unreachableOrigins,
+      env
+    });
+    if (rep.loaded && rep.data) {
+      const hyd = quarantineRegistry.hydrateFromIqQuarantineReport(rep.data);
+      stats.quarantineBootstrapCount += hyd.added;
+      return { loaded: true, ...hyd };
+    }
+    return { loaded: false, added: 0 };
+  };
+
+  const tryRestApiDiscovery = async ({
+    iqServerUrl,
+    applicationId,
+    appName,
+    repoUrl,
+    stage = 'build',
+    commitSha = null,
+    fetchImpl = globalThis.fetch,
+    timeoutMs = 10000,
+    maxAgeHours = restMaxAgeHours,
+    requireCommitMatch = restRequireCommitMatch,
+    signal = null,
+    env = process.env
+  }) => {
+    if (!iqServerUrl || typeof fetchImpl !== 'function') return { hit: false, fallbackReason: 'NO_FETCH_IMPL' };
+    const cleanBase = String(iqServerUrl).trim().replace(/\/+$/, '');
+    const headers = buildIqAuthHeaders(env);
+
+    // 1. Resolve internalId from 1-call portfolio index (or single-app query fallback)
+    const appIdx = await prefetchApplicationIndex({ iqServerUrl: cleanBase, fetchImpl, timeoutMs, signal, env });
+    let appMeta = appIdx.get(String(applicationId).toLowerCase()) || null;
+    if (!appMeta) {
+      try {
+        const resp = await fetchWithResilience(
+          `${cleanBase}/api/v2/applications?publicId=${encodeURIComponent(applicationId)}`,
+          { method: 'GET', headers },
+          { fetchImpl, timeoutMs, totalBudgetMs: timeoutMs, maxAttempts: 2, baseDelayMs: 200, maxDelayMs: 1000, circuitBreaker: unreachableOrigins, signal }
+        );
+        if (resp.ok) {
+          const json = JSON.parse(await resp.text());
+          appMeta = json?.applications?.[0] || (json?.id ? json : null);
+          if (appMeta?.id) appIdx.set(String(applicationId).toLowerCase(), appMeta);
+        }
+      } catch {
+        return { hit: false, fallbackReason: 'REST_APP_LOOKUP_FAILED' };
+      }
+    }
+    if (!appMeta?.id) return { hit: false, fallbackReason: 'APPLICATION_NOT_FOUND_IN_IQ' };
+
+    // 2. Fetch application reports list: GET /api/v2/reports/applications/{internalId}
+    let reports = [];
+    try {
+      const repResp = await fetchWithResilience(
+        `${cleanBase}/api/v2/reports/applications/${encodeURIComponent(appMeta.id)}`,
+        { method: 'GET', headers },
+        { fetchImpl, timeoutMs, totalBudgetMs: timeoutMs, maxAttempts: 2, baseDelayMs: 200, maxDelayMs: 1000, circuitBreaker: unreachableOrigins, signal }
+      );
+      if (!repResp.ok) return { hit: false, fallbackReason: `REST_REPORTS_HTTP_${repResp.status}` };
+      const repJson = JSON.parse(await repResp.text());
+      reports = Array.isArray(repJson) ? repJson : Array.isArray(repJson?.reports) ? repJson.reports : [];
+    } catch {
+      return { hit: false, fallbackReason: 'REST_REPORTS_FETCH_ERROR' };
+    }
+    if (reports.length === 0) return { hit: false, fallbackReason: 'NO_PRIOR_IQ_REPORT' };
+
+    // 3. Pick best report by stage preference & newest evaluationDate
+    const stageOrder = Array.from(new Set([String(stage || 'build').toLowerCase(), 'build', 'stage-release', 'release', 'develop']));
+    const sortedReports = [...reports].sort((a, b) => {
+      const sa = stageOrder.indexOf(String(a.stage || '').toLowerCase());
+      const sb = stageOrder.indexOf(String(b.stage || '').toLowerCase());
+      const ra = sa === -1 ? 99 : sa;
+      const rb = sb === -1 ? 99 : sb;
+      if (ra !== rb) return ra - rb;
+      return (Date.parse(b.evaluationDate || 0) || 0) - (Date.parse(a.evaluationDate || 0) || 0);
+    });
+    const chosen = sortedReports[0];
+    const evalMs = Date.parse(chosen.evaluationDate || '');
+    const reportAgeHours = Number.isFinite(evalMs) ? Math.max(0, (Date.now() - evalMs) / 3_600_000) : null;
+    const reportCommit = chosen.commitHash || chosen.sourceControlEvaluationHash || null;
+    const commitMatched = Boolean(commitSha && reportCommit && String(commitSha).toLowerCase().startsWith(String(reportCommit).toLowerCase().slice(0, 12)));
+
+    if (requireCommitMatch && commitSha && reportCommit && !commitMatched) {
+      return { hit: false, fallbackReason: `COMMIT_SHA_DRIFT (report=${reportCommit.slice(0, 10)}, head=${String(commitSha).slice(0, 10)})` };
+    }
+    if (!commitMatched && maxAgeHours > 0 && reportAgeHours != null && reportAgeHours > maxAgeHours) {
+      return { hit: false, fallbackReason: `REPORT_STALE (${reportAgeHours.toFixed(1)}h > ${maxAgeHours}h max)` };
+    }
+
+    // 4. Fetch /raw + /policy in parallel via fetchSonatypeIqReport
+    const rawReportRef = chosen.reportDataUrl || chosen.reportHtmlUrl || chosen.reportUrl || null;
+    const reportIdFromUrl = rawReportRef ? parseSonatypeIqRef(rawReportRef, { iqBaseUrl: cleanBase })?.reportId : null;
+    const reportId = chosen.reportId || chosen.scanId || reportIdFromUrl || null;
+    const targetRef =
+      rawReportRef ||
+      (reportId ? `${cleanBase}/api/v2/applications/${encodeURIComponent(applicationId)}/reports/${encodeURIComponent(reportId)}/raw` : null);
+    if (!targetRef) return { hit: false, fallbackReason: 'MISSING_REPORT_DATA_URL' };
+
+    const fetched = await fetchSonatypeIqReport(targetRef, {
+      iqBaseUrl: cleanBase,
+      timeoutMs,
+      unreachableOrigins,
+      cache: iqReportFetchCache,
+      signal,
+      fetchImpl,
+      env
+    });
+    if (!fetched.loaded || !fetched.data) {
+      return { hit: false, fallbackReason: fetched.warning || 'REST_REPORT_DATA_UNAVAILABLE' };
+    }
+
+    const finalReportUrl = resolveSonatypeIqReportUrl({
+      reportUrl: chosen.reportHtmlUrl || chosen.reportUrl || fetched.reportUrl,
+      reportData: fetched.data,
+      iqServerUrl: cleanBase,
+      applicationId,
+      reportId: reportId || fetched.reportId
+    });
+    const discoveredRows = extractAllCvesFromIqReport(fetched.data, {
+      repoUrl,
+      applicationId,
+      appName,
+      reportUrl: finalReportUrl
+    });
+
+    // 5. Enrich any missing remediation versions via 1-call Bulk Component Remediation API
+    const missingRem = discoveredRows.filter((r) => !(r.fixedVersions?.length > 0) && r.packageUrl);
+    if (missingRem.length > 0) {
+      const remMap = await queryIqComponentRemediation({
+        iqServerUrl: cleanBase,
+        applicationId,
+        internalId: appMeta.id,
+        components: missingRem,
+        stage: chosen.stage || stage,
+        fetchImpl,
+        timeoutMs,
+        unreachableOrigins,
+        purlCache: purlRemediationCache,
+        signal,
+        env
+      });
+      for (const row of missingRem) {
+        const hit = remMap.get(row.packageUrl);
+        if (hit) {
+          row.fixedVersions = hit.fixedVersions;
+          row.iqDetail = { ...(row.iqDetail || {}), recommendedVersions: hit.recommendedVersions };
+        }
+      }
+    }
+
+    return {
+      hit: true,
+      discoverySource: 'SONATYPE_IQ_REST_API',
+      iqServerUrl: cleanBase,
+      reportId: reportId || fetched.reportId || 'rest-latest',
+      reportUrl: finalReportUrl,
+      policyAction: chosen.policyAction || fetched.data?.policyAction || null,
+      reportStage: chosen.stage || stage,
+      reportAgeHours: reportAgeHours != null ? Number(reportAgeHours.toFixed(2)) : null,
+      commitMatched,
+      discoveredRows,
+      warnings: []
+    };
+  };
+
   return {
     semaphore,
     unreachableOrigins,
     circuitBreaker: unreachableOrigins,
+    quarantineRegistry,
+    prefetchApplicationIndex,
+    prefetchQuarantineRegistry,
     getStats() {
       return {
         ...semaphore.getStats(),
+        ...stats,
         unreachableOrigins: Array.from(unreachableOrigins),
-        circuitBreaker: typeof unreachableOrigins.getSummary === 'function' ? unreachableOrigins.getSummary() : null
+        circuitBreaker: typeof unreachableOrigins.getSummary === 'function' ? unreachableOrigins.getSummary() : null,
+        quarantineRegistry: quarantineRegistry ? quarantineRegistry.getSummary() : null
       };
     },
 
     /**
-     * Runs build-time Sonatype IQ evaluation for one application inside the bounded IQ lane.
-     * Supports:
-     *   1. Custom `iqScanExecutor` (for deterministic tests or CI wrapper hooks)
-     *   2. Offline fixture `iqEvalMap[applicationId]`
-     *   3. Live language-adapted `clm-maven-plugin` / `nexus-iq-cli` execution (with transient retry)
-     *   4. Graceful fallback when Sonatype IQ is unreachable (`FALLBACK_OSV_DEGRADED`) + automatic HALF_OPEN recovery
+     * Runs Sonatype IQ discovery / post-remediation verification for one application:
+     *   - On `mode === 'discovery'`: tries **REST API v2 FIRST** (~200ms, 0 JVM, 1-call app index + bulk remediation)
+     *     and automatically falls back to live `clm-maven-plugin:evaluate` / `nexus-iq-cli` if missing/stale/drifted!
+     *   - On `mode === 'post-remediation'`: **ALWAYS executes live `clm-maven-plugin:evaluate`** (Maven) / `nexus-iq-cli`
+     *     against the patched workspace (never serving stale pre-patch REST reports!).
      */
     async discoverForApplication({
       repoDir,
@@ -401,76 +741,151 @@ export function createIqDiscoveryCoordinator({ maxIqConcurrency = 12, circuitBre
       iqServerUrl,
       stage = 'build',
       mode = 'discovery',
+      commitSha = null,
       iqEvalMap = {},
       iqScanExecutor = null,
       iqFetchImpl = undefined,
+      preferRestDiscovery = restDiscoveryFirst,
+      iqRestMaxAgeHours = restMaxAgeHours,
+      iqRestRequireCommitMatch = restRequireCommitMatch,
       timeoutMs = 120000,
       iqHttpTimeoutMs = 10000,
       signal = null,
       offline = false,
       env = process.env
     }) {
-      return appMutex.withLock(applicationId, () =>
-        semaphore.run(async () => {
-          // 1. Offline / pre-recorded fixture map by application_id
-          const fixture = iqEvalMap?.[applicationId] || iqEvalMap?.[String(applicationId).toLowerCase()];
-          if (fixture) {
-            const reportData =
-              typeof fixture === 'string' && fs.existsSync(fixture)
-                ? JSON.parse(fs.readFileSync(fixture, 'utf8'))
-                : fixture;
-            const resolvedReportId = reportData.reportId || 'fixture-latest';
-            const resolvedReportUrl = resolveSonatypeIqReportUrl({
-              reportData,
+      // Fast paths OUTSIDE semaphore so offline/fixture/circuit-breaker checks never hold IQ permits!
+      const fixture = iqEvalMap?.[applicationId] || iqEvalMap?.[String(applicationId).toLowerCase()];
+      if (fixture && mode !== 'post-remediation') {
+        const reportData =
+          typeof fixture === 'string' && fs.existsSync(fixture)
+            ? JSON.parse(fs.readFileSync(fixture, 'utf8'))
+            : fixture;
+        const resolvedReportId = reportData.reportId || 'fixture-latest';
+        const resolvedReportUrl = resolveSonatypeIqReportUrl({
+          reportData,
+          iqServerUrl,
+          applicationId,
+          reportId: reportData.reportId || null
+        });
+        const discoveredRows = extractAllCvesFromIqReport(reportData, {
+          repoUrl,
+          applicationId,
+          appName,
+          reportUrl: resolvedReportUrl
+        });
+        if (!offline && iqServerUrl && typeof iqFetchImpl === 'function') {
+          const missingRem = discoveredRows.filter((r) => !(r.fixedVersions?.length > 0) && r.packageUrl);
+          if (missingRem.length > 0) {
+            const remMap = await queryIqComponentRemediation({
               iqServerUrl,
               applicationId,
-              reportId: reportData.reportId || null
+              components: missingRem,
+              stage,
+              fetchImpl: iqFetchImpl,
+              timeoutMs: iqHttpTimeoutMs,
+              unreachableOrigins,
+              purlCache: purlRemediationCache,
+              env
             });
-            const discoveredRows = extractAllCvesFromIqReport(reportData, {
-              repoUrl,
-              applicationId,
-              appName,
-              reportUrl: resolvedReportUrl
-            });
-            // Enrich any findings lacking embedded IQ remediation versions via internal IQ Component Remediation API when live
-            if (!offline && iqServerUrl && typeof iqFetchImpl === 'function') {
-              const missingRem = discoveredRows.filter((r) => !(r.fixedVersions?.length > 0) && r.packageUrl);
-              if (missingRem.length > 0) {
-                const remMap = await queryIqComponentRemediation({
-                  iqServerUrl,
-                  applicationId,
-                  components: missingRem,
-                  stage,
-                  fetchImpl: iqFetchImpl,
-                  timeoutMs: iqHttpTimeoutMs,
-                  unreachableOrigins,
-                  env
-                });
-                for (const row of missingRem) {
-                  const hit = remMap.get(row.packageUrl);
-                  if (hit) {
-                    row.fixedVersions = hit.fixedVersions;
-                    row.iqDetail = { ...(row.iqDetail || {}), recommendedVersions: hit.recommendedVersions };
-                  }
-                }
+            for (const row of missingRem) {
+              const hit = remMap.get(row.packageUrl);
+              if (hit) {
+                row.fixedVersions = hit.fixedVersions;
+                row.iqDetail = { ...(row.iqDetail || {}), recommendedVersions: hit.recommendedVersions };
               }
             }
-            return {
-              discoverySource: 'SONATYPE_IQ_BUILD',
-              iqServerUrl: iqServerUrl || null,
-              reportId: resolvedReportId,
-              reportUrl: resolvedReportUrl,
-              policyAction: reportData.policyAction || null,
-              discoveredRows,
-              warnings: []
-            };
+          }
+        }
+        return {
+          discoverySource: 'SONATYPE_IQ_BUILD',
+          iqServerUrl: iqServerUrl || null,
+          reportId: resolvedReportId,
+          reportUrl: resolvedReportUrl,
+          policyAction: reportData.policyAction || null,
+          discoveredRows,
+          warnings: []
+        };
+      }
+
+      if (offline || (!iqServerUrl && typeof iqScanExecutor !== 'function')) {
+        return {
+          discoverySource: 'FALLBACK_OSV_DEGRADED',
+          iqServerUrl: iqServerUrl || null,
+          reportId: null,
+          reportUrl: null,
+          policyAction: null,
+          discoveredRows: [],
+          warnings: [
+            offline
+              ? 'Offline mode enabled: skipped live Sonatype IQ evaluation; using local catalog/manifest fallback.'
+              : 'Sonatype IQ server URL not configured in Agent.md / SONATYPE_IQ_URL; falling back to local catalog/OSV discovery.'
+          ]
+        };
+      }
+
+      return appMutex.withLock(applicationId, () =>
+        semaphore.run(async () => {
+          // 1. REST-API-First Discovery (ONLY for `mode === 'discovery'`, NEVER for `mode === 'post-remediation'`!)
+          let restFallbackReason = null;
+          const canTryRest =
+            mode === 'discovery' &&
+            preferRestDiscovery &&
+            !offline &&
+            Boolean(iqServerUrl) &&
+            (typeof iqFetchImpl === 'function' || (typeof iqScanExecutor !== 'function' && typeof globalThis.fetch === 'function'));
+
+          if (canTryRest) {
+            const effectiveFetch = iqFetchImpl || globalThis.fetch;
+            // Opportunistically bootstrap global Firewall quarantine map once at t=0 (non-blocking)
+            if (quarantineRegistry && !quarantineHydratedBases.has(String(iqServerUrl).trim().replace(/\/+$/, ''))) {
+              void prefetchQuarantineRegistry({
+                iqServerUrl,
+                fetchImpl: effectiveFetch,
+                timeoutMs: iqHttpTimeoutMs,
+                signal,
+                env
+              }).catch(() => {});
+            }
+            const restRes = await tryRestApiDiscovery({
+              iqServerUrl,
+              applicationId,
+              appName,
+              repoUrl,
+              stage,
+              commitSha,
+              fetchImpl: effectiveFetch,
+              timeoutMs: iqHttpTimeoutMs,
+              maxAgeHours: iqRestMaxAgeHours,
+              requireCommitMatch: iqRestRequireCommitMatch,
+              signal,
+              env
+            });
+            if (restRes.hit) {
+              stats.restDiscoveryHits += 1;
+              return restRes;
+            }
+            restFallbackReason = restRes.fallbackReason || 'REST_DISCOVERY_UNAVAILABLE';
           }
 
-          // 2. Custom async IQ scan executor (used in tests or custom CI runners)
+          // 2. Custom async IQ scan executor (live fallback on discovery OR mandatory live post-remediation scan!)
           if (typeof iqScanExecutor === 'function') {
-            const evalRes = await iqScanExecutor({ repoDir, repoUrl, ecosystem, applicationId, appName, iqServerUrl, stage, mode, signal });
+            if (mode === 'post-remediation') stats.livePostRemediationScans += 1;
+            else if (restFallbackReason) stats.liveFallbackScans += 1;
+            const evalRes = await iqScanExecutor({
+              repoDir,
+              repoUrl,
+              ecosystem,
+              applicationId,
+              appName,
+              iqServerUrl,
+              stage,
+              mode,
+              restFallbackReason,
+              signal
+            });
             const reportData = evalRes?.reportData || evalRes;
-            const resolvedReportId = evalRes?.reportId || reportData?.reportId || 'eval-latest';
+            const resolvedReportId = evalRes?.reportId || reportData?.reportId || (mode === 'post-remediation' ? 'post-eval' : 'eval-latest');
             const resolvedReportUrl = resolveSonatypeIqReportUrl({
               reportUrl: evalRes?.reportUrl || null,
               reportData,
@@ -490,33 +905,24 @@ export function createIqDiscoveryCoordinator({ maxIqConcurrency = 12, circuitBre
                   reportUrl: resolvedReportUrl
                 });
             return {
-              discoverySource: evalRes?.discoverySource || 'SONATYPE_IQ_BUILD',
+              discoverySource:
+                evalRes?.discoverySource ||
+                (mode === 'post-remediation'
+                  ? 'SONATYPE_IQ_POST_REMEDIATION_SCAN'
+                  : restFallbackReason
+                    ? 'SONATYPE_IQ_BUILD_FALLBACK'
+                    : 'SONATYPE_IQ_BUILD'),
               iqServerUrl: iqServerUrl || null,
               reportId: resolvedReportId,
               reportUrl: resolvedReportUrl,
               policyAction: evalRes?.policyAction || reportData?.policyAction || null,
+              ...(restFallbackReason ? { restFallbackReason } : {}),
               discoveredRows,
               warnings: evalRes?.warnings || []
             };
           }
 
-          // 3. Offline or missing IQ URL -> graceful degraded fallback
-          if (offline || !iqServerUrl) {
-            return {
-              discoverySource: 'FALLBACK_OSV_DEGRADED',
-              iqServerUrl: iqServerUrl || null,
-              reportId: null,
-              reportUrl: null,
-              policyAction: null,
-              discoveredRows: [],
-              warnings: [
-                offline
-                  ? 'Offline mode enabled: skipped live Sonatype IQ build evaluation; using local catalog/manifest fallback.'
-                  : 'Sonatype IQ server URL not configured in Agent.md / SONATYPE_IQ_URL; falling back to local catalog/OSV discovery.'
-              ]
-            };
-          }
-
+          // 3. Circuit breaker check before spawning live Maven/CLI process
           let origin = null;
           try {
             origin = new URL(iqServerUrl).origin;
@@ -539,7 +945,10 @@ export function createIqDiscoveryCoordinator({ maxIqConcurrency = 12, circuitBre
             };
           }
 
-          // 4. Execute language-adapted build-time IQ scanner with transient-only retries (502/503/504/Connection reset)
+          // 4. Execute LIVE `clm-maven-plugin:evaluate` (Maven) / `nexus-iq-cli` (fallback on discovery OR ALWAYS on post-remediation!)
+          if (mode === 'post-remediation') stats.livePostRemediationScans += 1;
+          else stats.liveFallbackScans += 1;
+
           const resultFile =
             mode === 'post-remediation'
               ? path.join(getStateDir(repoDir), 'iq-post-remediation-result.json')
@@ -587,11 +996,16 @@ export function createIqDiscoveryCoordinator({ maxIqConcurrency = 12, circuitBre
                 reportId: evalJson.reportId || null
               });
               let reportData = evalJson;
-              if (reportUrl) {
+              // Skip redundant HTTP fetch if evalJson already embeds component securityData!
+              const alreadyHasEmbeddedSecurity =
+                Array.isArray(evalJson?.components) &&
+                evalJson.components.some((c) => Array.isArray(c?.securityData?.securityIssues));
+              if (reportUrl && !alreadyHasEmbeddedSecurity) {
                 const fetched = await fetchSonatypeIqReport(reportUrl, {
                   iqBaseUrl: iqServerUrl,
                   timeoutMs: iqHttpTimeoutMs,
                   unreachableOrigins,
+                  cache: iqReportFetchCache,
                   signal,
                   ...(iqFetchImpl ? { fetchImpl: iqFetchImpl } : {})
                 });
@@ -614,7 +1028,6 @@ export function createIqDiscoveryCoordinator({ maxIqConcurrency = 12, circuitBre
                 appName,
                 reportUrl: finalReportUrl
               });
-              // Internal Sonatype IQ-first remediation triage: query IQ Component Remediation API for any missing fix versions
               const missingRem = discoveredRows.filter((r) => !(r.fixedVersions?.length > 0) && r.packageUrl);
               if (missingRem.length > 0 && mode !== 'post-remediation') {
                 const remMap = await queryIqComponentRemediation({
@@ -625,6 +1038,7 @@ export function createIqDiscoveryCoordinator({ maxIqConcurrency = 12, circuitBre
                   ...(iqFetchImpl ? { fetchImpl: iqFetchImpl } : {}),
                   timeoutMs: iqHttpTimeoutMs,
                   unreachableOrigins,
+                  purlCache: purlRemediationCache,
                   signal,
                   env
                 });
@@ -637,11 +1051,17 @@ export function createIqDiscoveryCoordinator({ maxIqConcurrency = 12, circuitBre
                 }
               }
               return {
-                discoverySource: mode === 'post-remediation' ? 'SONATYPE_IQ_POST_REMEDIATION_SCAN' : 'SONATYPE_IQ_BUILD',
+                discoverySource:
+                  mode === 'post-remediation'
+                    ? 'SONATYPE_IQ_POST_REMEDIATION_SCAN'
+                    : restFallbackReason
+                      ? 'SONATYPE_IQ_BUILD_FALLBACK'
+                      : 'SONATYPE_IQ_BUILD',
                 iqServerUrl,
                 reportId: finalReportId,
                 reportUrl: finalReportUrl,
                 policyAction: evalJson.policyAction || null,
+                ...(restFallbackReason ? { restFallbackReason } : {}),
                 discoveredRows,
                 warnings: []
               };

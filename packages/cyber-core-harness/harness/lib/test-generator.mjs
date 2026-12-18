@@ -3,8 +3,12 @@ import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
 import { queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { buildRepoMap, getCoverageMap, queryDependencySlice } from './repo-map.mjs';
-import { TRACKS, getStateDir, normalizeRelPath, sealBaselineFiles } from './state-machine.mjs';
+import { TRACKS, getStateDir, loadState, normalizeRelPath, sealBaselineFiles } from './state-machine.mjs';
 import { getEcosystemProfile } from './adapter-loader.mjs';
+import {
+  analyzeMajorUpgradeFailureModes,
+  renderMajorUpgradeFailureModesMarkdown
+} from './major-upgrade-failure-modes.mjs';
 import {
   buildMethodParamTestRequirements,
   renderRepoSpecificTestBriefMarkdown,
@@ -80,30 +84,42 @@ export function generateTestPlan({
   ecosystem,
   track,
   finding,
+  reachability = null,
+  advisoryInfo = null,
   apiDiffReport = null,
   ontologySafety = null,
   bankApprovedAlt = null,
-  reachabilityDossier = null
+  reachabilityDossier = null,
+  precomputedSlice = null,
+  scanContext = null,
+  precomputedArchitecturalImpact = null,
+  precomputedTestExemplar = undefined,
+  codeGraphPrebuilt = false
 }) {
   const isRemovalOrNoFix =
     track === TRACKS.NO_FIX_REMEDIATION_PLAN || track === TRACKS.DEAD_DEPENDENCY_REMOVAL;
   const mode = isRemovalOrNoFix ? 'NO_FIX_LIBRARY_REMOVAL_CONFIDENCE' : 'MAJOR_UPGRADE_CONFIDENCE';
 
-  const slice = queryDependencySlice(repoMap, {
-    repoDir,
-    importPrefixes: finding.importPrefixes || [],
-    symbolPatterns: finding.vulnerableSymbols || [],
-    maxTokens: 1500
-  });
+  const slice =
+    precomputedSlice ||
+    queryDependencySlice(repoMap, {
+      repoDir,
+      importPrefixes: finding.importPrefixes || [],
+      symbolPatterns: finding.vulnerableSymbols || [],
+      maxTokens: 1500,
+      scanContext
+    });
 
   const targetFiles = slice.callSites.map((s) => s.file);
   const coverageMap = getCoverageMap(repoMap, targetFiles);
-  const architecturalImpact = computeArchitecturalImpact({
-    repoMap,
-    slice,
-    finding,
-    track
-  });
+  const architecturalImpact =
+    precomputedArchitecturalImpact ||
+    computeArchitecturalImpact({
+      repoMap,
+      slice,
+      finding,
+      track
+    });
   const testCases = [];
   let tcSeq = 1;
   const nextId = () => `TC-${sanitizeId(finding.cveId)}-${String(tcSeq++).padStart(2, '0')}`;
@@ -231,6 +247,9 @@ export function generateTestPlan({
     track,
     mode,
     finding,
+    reachability,
+    advisoryInfo,
+    apiDiffReport,
     slice,
     targetFiles,
     testSpec,
@@ -238,20 +257,23 @@ export function generateTestPlan({
     coverageMap,
     ontologySafety,
     bankApprovedAlt,
-    reachabilityDossier
+    reachabilityDossier,
+    precomputedTestExemplar,
+    codeGraphPrebuilt
   });
   fs.writeFileSync(synthesisContextPath, JSON.stringify(synthesisContext, null, 2) + '\n', 'utf8');
   if (synthesisContext?.testingPrinciplesBrief) {
     const briefMd = renderRepoSpecificTestBriefMarkdown({
       brief: synthesisContext.testingPrinciplesBrief,
       methodParamContext: synthesisContext.methodParamContext,
-      existingTestExemplar: synthesisContext.existingTestExemplar
+      existingTestExemplar: synthesisContext.existingTestExemplar,
+      majorUpgradeFailureModes: synthesisContext.majorUpgradeFailureModes
     });
     fs.writeFileSync(synthesisBriefMdPath, briefMd, 'utf8');
   }
 
   const plan = {
-    schemaVersion: '2.0.0',
+    schemaVersion: '2.1.0',
     generatedAt: new Date().toISOString(),
     cveId: finding.cveId,
     ecosystem,
@@ -268,6 +290,7 @@ export function generateTestPlan({
     architecturalImpact,
     testSpec,
     methodParamContext: synthesisContext.methodParamContext || null,
+    majorUpgradeFailureModes: synthesisContext.majorUpgradeFailureModes || null,
     testingPrinciplesBrief: synthesisContext.testingPrinciplesBrief || null,
     synthesisContext,
     testCases,
@@ -296,6 +319,7 @@ export function generateTestPlan({
     '',
     '## Blast Radius & Code Paths Under Test',
     ...renderArchitecturalImpactMarkdown(architecturalImpact).slice(1),
+    ...renderMajorUpgradeFailureModesMarkdown(synthesisContext.majorUpgradeFailureModes),
     ...renderTestConfidenceMarkdown(narrative),
     '## Confidence Test Matrix',
     '| ID | Priority | Dimension | Target | Objective | Verification Oracle |',
@@ -454,6 +478,9 @@ export function buildTestSynthesisContext({
   track,
   mode,
   finding,
+  reachability = null,
+  advisoryInfo = null,
+  apiDiffReport = null,
   slice,
   targetFiles = [],
   testSpec = null,
@@ -461,7 +488,9 @@ export function buildTestSynthesisContext({
   coverageMap = null,
   ontologySafety = null,
   bankApprovedAlt = null,
-  reachabilityDossier = null
+  reachabilityDossier = null,
+  precomputedTestExemplar = undefined,
+  codeGraphPrebuilt = false
 } = {}) {
   const trigger = shouldSynthesizeTests({
     track,
@@ -470,9 +499,12 @@ export function buildTestSynthesisContext({
     kev: finding?.kev
   });
 
-  const existingTestExemplar = extractExistingTestExemplar(repoDir, repoMap, { maxChars: 1600 });
+  const existingTestExemplar =
+    precomputedTestExemplar !== undefined
+      ? precomputedTestExemplar
+      : extractExistingTestExemplar(repoDir, repoMap, { maxChars: 1600 });
 
-  // Query per-repo SQLite Code Knowledge Graph down to exact library -> class -> method -> parameter level!
+  // Query per-repo SQLite Code Knowledge Graph down to exact library -> class -> method -> parameter -> return-value usage level!
   let methodParamContext = null;
   try {
     if (repoDir && fs.existsSync(repoDir)) {
@@ -483,33 +515,61 @@ export function buildTestSynthesisContext({
         cveId: finding?.cveId || null,
         ecosystem: ecosystem || repoMap?.ecosystem || 'unknown',
         maxCallSites: 10,
-        maxTokens: 2800
+        maxTokens: 3200,
+        ensureBuilt: !codeGraphPrebuilt
       });
     }
   } catch {
     methodParamContext = null;
   }
 
-  // Exact enclosing method slices from code-graph.sqlite (eliminating naive raw.slice(0, 1200) truncation!)
+  // Exact enclosing method snippets from code-graph.sqlite showing methods, arguments, AND downstream return-value usage!
   const callSiteCodeSlices = [];
   if (methodParamContext?.callSiteGraph?.length > 0) {
     const seenFiles = new Set();
     for (const site of methodParamContext.callSiteGraph.slice(0, 6)) {
-      const k = `${site.file}:${site.enclosingMethod?.startLine || site.line}`;
+      const k = `${site.file}:${site.enclosingMethod?.startLine || site.line}:${site.invocation?.libraryMethod}`;
       if (seenFiles.has(k)) continue;
       seenFiles.add(k);
+      const ru = site.invocation?.returnUsage || {};
       callSiteCodeSlices.push({
         file: site.file,
         line: site.line,
         enclosingMethod: site.enclosingMethod?.signature || site.enclosingMethod?.fqcn || null,
+        enclosingParams: site.enclosingMethod?.params || [],
+        entryChains: site.entryChains || [],
         libraryCall: `${site.invocation?.libraryClass}.${site.invocation?.libraryMethod}`,
+        exactCallText: site.invocation?.exactCallText || null,
         args: site.invocation?.args || [],
         optionKeys: site.invocation?.optionKeys || [],
+        returnBinding: site.invocation?.returnBinding || null,
+        returnUsage: {
+          bindingVar: ru.bindingVar || null,
+          destructuredVars: ru.destructuredVars || [],
+          returnedDirectly: Boolean(ru.returnedDirectly),
+          inlineChainedCalls: ru.inlineChainedCalls || [],
+          usageKinds: ru.usageKinds || [],
+          accessedKeysOrProps: ru.accessedKeysOrProps || [],
+          expectedTypes: ru.expectedTypes || [],
+          nullGuards: ru.nullGuards || [],
+          downstreamLines: ru.downstreamLines || [],
+          callerUsageSnippets: ru.callerUsageSnippets || []
+        },
         caughtExceptions: site.invocation?.caughtExceptions || [],
         branchGuards: site.invocation?.branchGuards || [],
         dtoSchemas: site.dtoSchemas || [],
         diCollaboratorsToMock: site.diCollaboratorsToMock || [],
-        snippet: String(site.enclosingMethod?.body || site.invocation?.exactCallText || '').slice(0, 1600)
+        snippet: String(site.enclosingMethod?.body || site.invocation?.exactCallText || '').slice(0, 2200)
+      });
+    }
+  } else if (Array.isArray(slice?.snippets) && slice.snippets.length > 0) {
+    // Fallback to repo-map enclosing-block snippets (NEVER naive byte-0 header truncation!)
+    for (const sn of slice.snippets.slice(0, 4)) {
+      callSiteCodeSlices.push({
+        file: sn.file,
+        line: sn.startLine || 1,
+        endLine: sn.endLine || sn.startLine || 1,
+        snippet: String(sn.body || '').slice(0, 1800)
       });
     }
   } else {
@@ -520,7 +580,7 @@ export function buildTestSynthesisContext({
       callSiteCodeSlices.push({
         file: rel,
         totalLines: raw.split(/\r?\n/).length,
-        snippet: raw.slice(0, 1200)
+        snippet: raw.slice(0, 1600)
       });
     }
   }
@@ -529,6 +589,40 @@ export function buildTestSynthesisContext({
     reachabilityDossier?.verified && reachabilityDossier?.verdict === 'CONFIRMED_EXPLOITABLE'
       ? reachabilityDossier.attackPath || null
       : null;
+
+  const combinedBreakingChanges = Array.from(
+    new Set([
+      ...(finding?.breakingChanges || []),
+      ...(apiDiffReport
+        ? String(apiDiffReport)
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean)
+        : [])
+    ])
+  );
+
+  const cweId = finding?.iqDetail?.cwe || advisoryInfo?.cweId || finding?.cweId || null;
+  const cveDescription =
+    finding?.iqDetail?.description ||
+    advisoryInfo?.summary ||
+    finding?.summary ||
+    null;
+
+  // Deep library major-version upgrade failure-mode analysis intersected with THIS repo's exact call sites & return consumers!
+  const majorUpgradeFailureModes = analyzeMajorUpgradeFailureModes({
+    packageKey: finding?.packageKey || '',
+    installedVersion: finding?.installedVersion || null,
+    targetVersion: finding?.targetVersion || null,
+    ecosystem: ecosystem || repoMap?.ecosystem || 'unknown',
+    track,
+    cveId: finding?.cveId || null,
+    cweId,
+    cveDescription,
+    breakingChanges: combinedBreakingChanges,
+    methodParamContext,
+    reachability
+  });
 
   const spec = testSpec || buildTestSpecPacket({ repoDir, repoMap, ecosystem, finding, slice, targetFiles });
   const requiredDimensions = Array.from(new Set((testCases || []).map((tc) => tc.dimension)));
@@ -539,19 +633,103 @@ export function buildTestSynthesisContext({
     targetVersion: finding?.targetVersion || null,
     track,
     severity: finding?.severity || null,
-    kev: Boolean(finding?.kev),
-    cweId: finding?.iqDetail?.cwe || finding?.cweId || null,
-    cveDescription: finding?.iqDetail?.description || finding?.summary || null,
-    breakingChanges: finding?.breakingChanges || [],
+    kev: Boolean(finding?.kev || advisoryInfo?.kev),
+    cweId,
+    cveDescription,
+    breakingChanges: combinedBreakingChanges,
     methodParamContext,
+    majorUpgradeFailureModes,
     baselineCoverageRatio: coverageMap?.coverageRatio ?? 0,
     reachabilityDossier,
     bankApprovedAlt
   });
 
+  const cveReportContext = {
+    cveId: finding?.cveId || null,
+    packageKey: finding?.packageKey || null,
+    installedVersion: finding?.installedVersion || null,
+    targetVersion: finding?.targetVersion || null,
+    fixedVersions: finding?.fixedVersions || advisoryInfo?.fixedVersions || [],
+    track,
+    mode,
+    severity: finding?.severity || advisoryInfo?.severity || null,
+    cvss: finding?.cvss ?? advisoryInfo?.cvss ?? finding?.iqDetail?.cvss ?? null,
+    kev: Boolean(finding?.kev || advisoryInfo?.kev),
+    epss: finding?.epss ?? advisoryInfo?.epss ?? null,
+    cweId,
+    cveDescription,
+    advisorySource: advisoryInfo?.source || finding?.advisorySource || null,
+    advisoryReferences: (advisoryInfo?.references || finding?.references || []).slice(0, 5),
+    sonatypeIqReportUrl: finding?.sonatypeIqReport || finding?.iqReportUrl || null,
+    iqThreatLevel: finding?.iqDetail?.threatLevel ?? null,
+    iqPolicyActions: finding?.iqDetail?.policyActions || [],
+    iqRecommendedVersions: finding?.iqDetail?.recommendedVersions || [],
+    vulnerableSymbols: finding?.vulnerableSymbols || [],
+    reachabilityStatus: reachability?.status || null,
+    reachabilityEvidence: (reachability?.evidence || []).slice(0, 5),
+    breakingChanges: combinedBreakingChanges,
+    recommendedAlternatives: finding?.recommendedAlternatives || []
+  };
+
+  // Build concise inline return-value & code-snippet digest lines so the LLM receives exact repo call sites,
+  // arguments, return-value downstream usage, CVE context, and major-upgrade failure modes on Turn 1!
+  const inlineSiteLines = callSiteCodeSlices.slice(0, 3).flatMap((cs, idx) => {
+    const argStr = (cs.args || []).map((a) => `${a.expr} (${a.inferredKind})`).join(', ') || 'none';
+    const ru = cs.returnUsage || {};
+    const retUsageParts = [
+      cs.returnBinding ? `binding=${cs.returnBinding}` : null,
+      ru.accessedKeysOrProps?.length ? `accessedKeys=[${ru.accessedKeysOrProps.join(', ')}]` : null,
+      ru.expectedTypes?.length ? `expectedTypes=[${ru.expectedTypes.join(', ')}]` : null,
+      ru.usageKinds?.length ? `usage=[${ru.usageKinds.join(', ')}]` : null
+    ].filter(Boolean);
+    const downstreamText = (ru.downstreamLines || [])
+      .slice(0, 3)
+      .map((d) => `    -> L${d.line} [${(d.usageKinds || []).join(',')}]: ${d.code}`)
+      .join('\n');
+    const callerText = (ru.callerUsageSnippets || [])
+      .slice(0, 1)
+      .map((c) => `    -> Caller ${c.callerFqcn} (${c.file}): ${String(c.excerpt || '').replace(/\s+/g, ' ').slice(0, 220)}`)
+      .join('\n');
+    return [
+      `  Site #${idx + 1}: ${cs.file}:${cs.line} in ${cs.enclosingMethod || cs.file}`,
+      `    Call: ${cs.exactCallText || cs.libraryCall || 'see snippet'} | Args: ${argStr}${cs.optionKeys?.length ? ` | Options: [${cs.optionKeys.join(', ')}]` : ''}`,
+      ...(retUsageParts.length ? [`    Return Usage: ${retUsageParts.join(' ; ')}`] : []),
+      ...(downstreamText ? [downstreamText] : []),
+      ...(callerText ? [callerText] : []),
+      ...(cs.snippet ? [`    Repo Snippet:\n${String(cs.snippet).split(/\r?\n/).slice(0, 14).map((l) => `      ${l}`).join('\n')}`] : [])
+    ];
+  });
+
+  const inlineFailureModes = (majorUpgradeFailureModes?.failureModes || [])
+    .slice(0, 5)
+    .map(
+      (fm) =>
+        `  - [${fm.code} | ${fm.category} | ${fm.severity}] (${(fm.requiredSotaTestPatterns || []).join(',')}) ${fm.concreteFailureMechanism.slice(0, 210)} | Assert: ${(fm.mustAssert || [])[0] || ''}`
+    );
+
+  // 3-Zone KV-Cache-Friendly Prompt Digest (Zone 1 Static Rules -> Zone 2 CVE & Library Failure Modes -> Zone 3 Repo Call Sites & Return Usage)
   const compactPromptDigest = [
-    `[AGENTIC TEST SYNTHESIS CONTEXT v2 | ${finding?.cveId} | ${track} | trigger=${trigger.reason}]`,
-    `Package: ${finding?.packageKey}@${finding?.installedVersion} -> ${finding?.targetVersion || 'REMOVE / REPLACE'} (${ecosystem})`,
+    '[AGENTIC TEST SYNTHESIS RULES — STATIC PREFIX]',
+    'Hard Rules: NEVER emit generic templates, hardcoded demo values, or placeholder assertions (GR-010v2 / P3).',
+    'Ground EVERY test in: (1) the exact original repo method signature & arguments passed into the library, (2) how downstream code consumes the return value (keys, casts, null guards, caller contracts), (3) every matched major-version upgrade failure mode, and (4) the CVE exploit/removal proof (P10).',
+    'Mock ONLY external collaborators (diCollaboratorsToMock: DB, HTTP, MQ, FS). NEVER mock forbiddenMockPrefixes (P2 / GR-010v2). Pass baseline execution + GR-010v2 + P12 compile-safe call-site mutant check before sealing (GR-002).',
+    '',
+    `[CVE REPORT & UPGRADE FAILURE-MODE CONTEXT | ${finding?.cveId} | ${track} | trigger=${trigger.reason}]`,
+    `Package: ${finding?.packageKey}@${finding?.installedVersion} -> ${finding?.targetVersion || 'REMOVE / REPLACE'} (${ecosystem}) | Severity: ${cveReportContext.severity || 'UNKNOWN'}${cveReportContext.cvss != null ? ` (CVSS ${cveReportContext.cvss})` : ''}${cveReportContext.kev ? ' [CISA KEV]' : ''}${cveReportContext.epss != null ? ` | EPSS ${(Number(cveReportContext.epss) * 100).toFixed(1)}%` : ''}${cweId ? ` | ${cweId}` : ''}`,
+    ...(cveDescription ? [`CVE Summary: ${String(cveDescription).slice(0, 360)}`] : []),
+    ...(cveReportContext.sonatypeIqReportUrl ? [`Sonatype IQ Report: ${cveReportContext.sonatypeIqReportUrl}${cveReportContext.iqPolicyActions.length ? ` (Policy: ${cveReportContext.iqPolicyActions.join(', ')})` : ''}`] : []),
+    ...(ontologySafety?.weaknessClass ? [`Ontology Weakness & D3FEND: ${ontologySafety.weaknessClass}${ontologySafety.d3fendCountermeasure ? ` | ${ontologySafety.d3fendCountermeasure}` : ''}`] : []),
+    ...(bankApprovedAlt?.approvedPkg
+      ? [
+          `${bankApprovedAlt.verifiedInNexus ? 'Nexus-Verified Replacement (Golden Source)' : 'Confluence SOP Replacement Hint (Verify in Nexus)'}: ${bankApprovedAlt.approvedPkg}${bankApprovedAlt.goldenVersion && bankApprovedAlt.goldenVersion !== 'runtime-stdlib' ? `@${bankApprovedAlt.goldenVersion}` : ''}`
+        ]
+      : []),
+    ...(confirmedAttackPath
+      ? [`Confirmed Attack Path (Layer 3.5): ${confirmedAttackPath.entryPoint || '?'} -> ${confirmedAttackPath.sinkCall || '?'} (payload hint: ${confirmedAttackPath.suggestedOfflineExploitPayload || 'see dossier'})`]
+      : []),
+    ...(inlineFailureModes.length ? [`Major-Version Upgrade Failure Modes to Guard (${majorUpgradeFailureModes.totalFailureModes}):`, ...inlineFailureModes] : []),
+    '',
+    '[REPO-SPECIFIC CALL SITES, PARAMETERS, RETURN-VALUE USAGE & EXEMPLAR]',
     `Call-Site Files: ${(targetFiles || []).slice(0, 4).join(', ') || 'none'}`,
     ...(methodParamContext?.distinctLibraryMethods?.length
       ? [`Exact Library Methods Invoked: ${methodParamContext.distinctLibraryMethods.slice(0, 6).join(', ')}`]
@@ -562,58 +740,36 @@ export function buildTestSynthesisContext({
     `Discovered Endpoints: ${(spec.endpoints || []).slice(0, 4).map((e) => `${e.method} ${e.path}`).join(', ') || 'service boundary only'}`,
     `Existing Repo Test Style: ${existingTestExemplar ? `${existingTestExemplar.file} (${existingTestExemplar.detectedFramework}; mocks: ${existingTestExemplar.detectedMockTools.join(', ') || 'none'})` : 'none detected — follow idiomatic framework conventions'}`,
     `Testing Principles Required (${testingPrinciplesBrief.principleCodes.length}): ${testingPrinciplesBrief.principleCodes.join(', ')}${testingPrinciplesBrief.requiresMutationCheck ? ' [MUTATION_GATE P12 REQUIRED]' : ''}`,
-    ...(ontologySafety?.weaknessClass ? [`Ontology Weakness & D3FEND: ${ontologySafety.weaknessClass}${ontologySafety.d3fendCountermeasure ? ` | ${ontologySafety.d3fendCountermeasure}` : ''}`] : []),
-    ...(bankApprovedAlt?.approvedPkg
-      ? [
-          `${bankApprovedAlt.verifiedInNexus ? 'Nexus-Verified Replacement (Golden Source)' : 'Confluence SOP Replacement Hint (Verify in Nexus)'}: ${bankApprovedAlt.approvedPkg}${bankApprovedAlt.goldenVersion && bankApprovedAlt.goldenVersion !== 'runtime-stdlib' ? `@${bankApprovedAlt.goldenVersion}` : ''}`
-        ]
-      : []),
-    ...(confirmedAttackPath
-      ? [`Confirmed Attack Path (Layer 3.5): ${confirmedAttackPath.entryPoint || '?'} -> ${confirmedAttackPath.sinkCall || '?'} (payload hint: ${confirmedAttackPath.suggestedOfflineExploitPayload || 'see dossier'})`]
-      : []),
     `Required Dimensions: ${requiredDimensions.join(', ')}`,
     `FORBIDDEN to Mock (GR-010): ${(spec.forbiddenMockPrefixes || []).join(', ')}`,
-    `Hard Rules: NEVER emit generic templates or placeholder checks; ground EVERY test in the exact enclosing method, library method, parameter domain, DTOs & branch guards above; pass GR-010v2 + baseline execution + P12 mutant check before sealing (GR-002).`
-  ]
-    .slice(0, 40)
-    .join('\n');
+    ...(inlineSiteLines.length ? ['Original Repo Code & Return-Value Usage:', ...inlineSiteLines] : [])
+  ].join('\n');
 
   return {
-    schemaVersion: '2.0.0',
-    generatedAt: new Date().toISOString(),
+    schemaVersion: '2.1.0',
     trigger,
-    cve: {
-      cveId: finding?.cveId || null,
-      packageKey: finding?.packageKey || null,
-      installedVersion: finding?.installedVersion || null,
-      targetVersion: finding?.targetVersion || null,
-      track,
-      mode,
-      severity: finding?.severity || null,
-      kev: Boolean(finding?.kev),
-      cweId: finding?.iqDetail?.cwe || finding?.cweId || null,
-      cveDescription: finding?.iqDetail?.description || finding?.summary || null,
-      breakingChanges: finding?.breakingChanges || [],
-      recommendedAlternatives: finding?.recommendedAlternatives || []
-    },
+    cve: cveReportContext,
+    cveReport: cveReportContext,
     ontologySafety: ontologySafety || null,
     bankApprovedAlt: bankApprovedAlt || null,
     confirmedAttackPath,
     methodParamContext,
+    majorUpgradeFailureModes,
     testingPrinciplesBrief,
-    testingPrinciplesCatalog: TESTING_PRINCIPLES,
     testSpec: spec,
     callSiteCodeSlices,
     existingTestExemplar,
     requiredDimensions,
     testQualityRules: [
       'NEVER use generic scaffold patterns, hardcoded demo routes, or constant CVE string assertions (GR-010v2 / P3).',
-      'Ground every test in the exact call-site method, invoked library method, parameter domain, option keys, DTO schemas, and branch/exception paths from methodParamContext.',
+      'Ground every test in the exact call-site method, invoked library method, parameter domain, option keys, return-value downstream consumers, DTO schemas, and branch/exception paths from methodParamContext.',
+      'Cover every matched major-version upgrade failure mode (silent defaults, return-type drift, exception shifts, security hardening, transitive linkage).',
       'Write idiomatic tests matching existingTestExemplar conventions (P11).',
       'Mock ONLY external collaborators (diCollaboratorsToMock: DB, HTTP, MQ, FS). NEVER mock forbiddenMockPrefixes (P2 / GR-010v2).',
-      'Tests must execute green on unmodified baseline AND kill >= 1 call-site mutant on high-risk tracks before sealing (P6 / P12 / GR-002).'
+      'Tests must execute green on unmodified baseline AND kill >= 1 compile-safe call-site mutant on high-risk tracks before sealing (P6 / P12 / GR-002).'
     ],
-    compactPromptDigest
+    compactPromptDigest,
+    generatedAt: new Date().toISOString()
   };
 }
 
@@ -1622,6 +1778,7 @@ export async function runCallSiteMutationCheck({
       mutatedLines[lineIdx] = cand.mutatedLine;
 
       let killed = false;
+      let stillborn = false;
       let probeDetail = null;
       try {
         fs.writeFileSync(abs, mutatedLines.join('\n'), 'utf8');
@@ -1633,16 +1790,33 @@ export async function runCallSiteMutationCheck({
           origLine,
           mutatedLine: cand.mutatedLine
         });
-        killed = !Boolean(res?.passed);
-        probeDetail = killed ? 'KILLED (test suite detected call-site fault)' : 'SURVIVED (test suite still passed despite call-site fault)';
+        // Never count a syntax/compilation error (`compiled === false`) as a killed mutant!
+        if (res && res.compiled === false) {
+          stillborn = true;
+          killed = false;
+          probeDetail = 'STILLBORN_SKIP (mutant failed to compile — not counted as killed)';
+        } else {
+          killed = !Boolean(res?.passed);
+          probeDetail = killed ? 'KILLED (test suite detected call-site fault)' : 'SURVIVED (test suite still passed despite call-site fault)';
+        }
       } catch (err) {
-        killed = true;
-        probeDetail = `KILLED (probe threw: ${err.message})`;
+        if (/COMPILATION ERROR|SyntaxError|Cannot find symbol|TS\d{4}/i.test(String(err?.message || ''))) {
+          stillborn = true;
+          killed = false;
+          probeDetail = `STILLBORN_SKIP (compile error: ${err.message})`;
+        } else {
+          killed = true;
+          probeDetail = `KILLED (probe threw: ${err.message})`;
+        }
       } finally {
         fs.writeFileSync(abs, origContent, 'utf8');
       }
 
-      if (killed) mutantsKilled += 1;
+      if (stillborn) {
+        mutantsInjected = Math.max(0, mutantsInjected - 1);
+      } else if (killed) {
+        mutantsKilled += 1;
+      }
       mutantResults.push({
         mutantId,
         file: site.file,
@@ -1650,6 +1824,7 @@ export async function runCallSiteMutationCheck({
         libraryMethod: `${site.invocation?.libraryClass || ''}.${site.invocation?.libraryMethod || ''}`,
         mutationType: cand.type,
         killed,
+        stillborn,
         detail: probeDetail
       });
     }
@@ -1729,12 +1904,14 @@ export async function runAgenticTestSynthesis({
 
   const budget = Math.max(1, Math.min(3, Number(maxAttempts) || 3));
   const trace = [];
+  const failedAttemptHistory = [];
   let priorFeedback = null;
+  const sealedSet = new Set((loadState(repoDir)?.sealedBaselineFiles || []).map(normalizeRelPath));
 
   for (let attempt = 1; attempt <= budget; attempt++) {
     let proposal;
     try {
-      proposal = await synthesizerCallback(ctx, { attempt, maxAttempts: budget, priorFeedback });
+      proposal = await synthesizerCallback(ctx, { attempt, maxAttempts: budget, priorFeedback, failedAttemptHistory: [...failedAttemptHistory] });
     } catch (err) {
       trace.push({ attempt, passed: false, stage: 'SYNTHESIZER_ERROR', detail: err.message });
       break;
@@ -1743,11 +1920,12 @@ export async function runAgenticTestSynthesis({
     const candidateFiles = Array.isArray(proposal?.files) ? proposal.files : [];
     if (candidateFiles.length === 0) {
       priorFeedback = { attempt, stage: 'EMPTY_PROPOSAL', message: 'Return at least one test file in { files: [{ path, content }] }.' };
+      failedAttemptHistory.push(priorFeedback);
       trace.push({ attempt, passed: false, ...priorFeedback });
       continue;
     }
 
-    // Sensor 0: Strict Test-Directory-Only Write Fence
+    // Sensor 0: Strict Test-Directory-Only Write Fence + GR-002 Sealed Baseline Protection
     const badPaths = candidateFiles.filter((f) => !isSafeTestFilePath(f.path)).map((f) => f.path);
     if (badPaths.length > 0) {
       priorFeedback = {
@@ -1755,6 +1933,18 @@ export async function runAgenticTestSynthesis({
         stage: 'WRITE_SCOPE_VIOLATION',
         message: `GR-001/TEST-ONLY BLOCKED: Refusing to write non-test path(s): ${badPaths.join(', ')}. Author tests ONLY under test directories.`
       };
+      failedAttemptHistory.push(priorFeedback);
+      trace.push({ attempt, passed: false, ...priorFeedback });
+      continue;
+    }
+    const sealedTouches = candidateFiles.map((f) => normalizeRelPath(f.path)).filter((p) => sealedSet.has(p));
+    if (sealedTouches.length > 0) {
+      priorFeedback = {
+        attempt,
+        stage: 'GR-002_SEALED_BASELINE_VIOLATION',
+        message: `GR-002 BLOCKED: Refusing to overwrite already-sealed baseline test file(s): ${sealedTouches.join(', ')}.`
+      };
+      failedAttemptHistory.push(priorFeedback);
       trace.push({ attempt, passed: false, ...priorFeedback });
       continue;
     }

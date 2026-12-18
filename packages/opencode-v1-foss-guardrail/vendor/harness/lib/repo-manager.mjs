@@ -2,18 +2,25 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { createKeyedMutex, execFileAsync } from './exec-async.mjs';
+import { createAsyncSemaphore, createKeyedMutex, execFileAsync } from './exec-async.mjs';
 import { computeJitterBackoffMs, defaultSleep, TRANSIENT_SUBPROCESS_RE } from './resilience.mjs';
+import { isFicloneSupportedForPair, markFicloneUnsupportedForPair } from './runtime-context.mjs';
+
+const GIT_NON_INTERACTIVE_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+const copyConcurrencySem = createAsyncSemaphore(24);
+const mirrorLastFetched = new Map();
+const MIRROR_FETCH_TTL_MS = 5 * 60 * 1000;
 
 async function execGitWithTransientRetry(args, options = {}, { maxRetries = 2, baseDelayMs = 400 } = {}) {
   const attempts = Math.max(1, maxRetries + 1);
   let lastErr = null;
+  const gitOpts = { ...options, env: { ...GIT_NON_INTERACTIVE_ENV, ...(options.env || {}) } };
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      return await execFileAsync('git', args, options);
+      return await execFileAsync('git', args, gitOpts);
     } catch (err) {
       lastErr = err;
-      if (options?.signal?.aborted) throw err;
+      if (options?.signal?.aborted || err?.name === 'AbortError') throw err;
       const combined = `${err.stderr || ''} ${err.stdout || ''} ${err.message || ''}`;
       if (attempt < attempts && TRANSIENT_SUBPROCESS_RE.test(combined)) {
         const delayMs = computeJitterBackoffMs(attempt, { baseDelayMs, maxDelayMs: 3000 });
@@ -26,7 +33,28 @@ async function execGitWithTransientRetry(args, options = {}, { maxRetries = 2, b
   throw lastErr;
 }
 
-const IGNORE_COPY_NAMES = new Set(['.git', 'target', 'node_modules', '.foss-remediator']);
+const IGNORE_COPY_NAMES = new Set([
+  '.git',
+  'target',
+  'build',
+  'dist',
+  'node_modules',
+  '.foss-remediator',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.gradle',
+  '.next',
+  '.nuxt',
+  'vendor',
+  'bin',
+  'obj',
+  'coverage',
+  '.opencode',
+  '.tox',
+  '.cache'
+]);
 const mirrorInFlight = new Map();
 const mirrorMutex = createKeyedMutex();
 
@@ -64,7 +92,8 @@ function copyDirRecursive(src, dst) {
   }
 }
 
-async function copyDirRecursiveAsync(src, dst) {
+async function copyDirRecursiveAsync(src, dst, mountPair = null) {
+  const pair = mountPair || { srcRoot: path.parse(path.resolve(src)).root, dstRoot: path.parse(path.resolve(dst)).root };
   await fsp.mkdir(dst, { recursive: true });
   const entries = await fsp.readdir(src, { withFileTypes: true });
   await Promise.all(
@@ -73,7 +102,7 @@ async function copyDirRecursiveAsync(src, dst) {
         const ecoSrc = path.join(src, '.foss-remediator', 'ecosystem.json');
         if (fs.existsSync(ecoSrc)) {
           await fsp.mkdir(path.join(dst, '.foss-remediator'), { recursive: true });
-          await fsp.copyFile(ecoSrc, path.join(dst, '.foss-remediator', 'ecosystem.json'));
+          await copyConcurrencySem.run(() => fsp.copyFile(ecoSrc, path.join(dst, '.foss-remediator', 'ecosystem.json')));
         }
         return;
       }
@@ -81,13 +110,21 @@ async function copyDirRecursiveAsync(src, dst) {
       const srcPath = path.join(src, entry.name);
       const dstPath = path.join(dst, entry.name);
       if (entry.isDirectory()) {
-        await copyDirRecursiveAsync(srcPath, dstPath);
+        await copyDirRecursiveAsync(srcPath, dstPath, pair);
       } else if (entry.isFile()) {
-        try {
-          await fsp.copyFile(srcPath, dstPath, fs.constants.COPYFILE_FICLONE);
-        } catch {
+        await copyConcurrencySem.run(async () => {
+          if (isFicloneSupportedForPair(pair.srcRoot, pair.dstRoot)) {
+            try {
+              await fsp.copyFile(srcPath, dstPath, fs.constants.COPYFILE_FICLONE);
+              return;
+            } catch (err) {
+              if (err?.code === 'EOPNOTSUPP' || err?.code === 'ENOTSUP' || err?.code === 'EXDEV' || err?.code === 'EINVAL') {
+                markFicloneUnsupportedForPair(pair.srcRoot, pair.dstRoot);
+              }
+            }
+          }
           await fsp.copyFile(srcPath, dstPath);
-        }
+        });
       }
     })
   );
@@ -110,14 +147,33 @@ function resolveGitBaseRef(repoDir, preferredBranch = 'main') {
 
 async function resolveGitBaseRefAsync(repoDir, preferredBranch = 'main') {
   const candidates = Array.from(
-    new Set([preferredBranch, `origin/${preferredBranch}`, 'main', 'origin/main', 'master', 'origin/master', 'HEAD'].filter(Boolean))
+    new Set([preferredBranch, `origin/${preferredBranch}`, 'main', 'origin/main', 'master', 'origin/master'].filter(Boolean))
   );
-  for (const ref of candidates) {
-    try {
-      await execFileAsync('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: repoDir });
-      return ref;
-    } catch {
-      // Try next candidate
+  // Single git process (`for-each-ref`) instead of up to 7 sequential `rev-parse` spawns!
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes/origin'],
+      { cwd: repoDir, env: GIT_NON_INTERACTIVE_ENV }
+    );
+    const available = new Set(
+      String(stdout || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+    );
+    for (const ref of candidates) {
+      if (available.has(ref)) return ref;
+    }
+  } catch {
+    // Fall back to direct rev-parse
+    for (const ref of [...candidates, 'HEAD']) {
+      try {
+        await execFileAsync('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: repoDir, env: GIT_NON_INTERACTIVE_ENV });
+        return ref;
+      } catch {
+        // Try next candidate
+      }
     }
   }
   return 'HEAD';
@@ -133,13 +189,26 @@ async function ensureBareMirrorAsync(repoUrl, mirrorRoot, { signal = null } = {}
   const p = mirrorMutex.withLock(mirrorPath, async () => {
     await fsp.mkdir(path.dirname(mirrorPath), { recursive: true });
     if (fs.existsSync(mirrorPath)) {
-      try {
-        await execGitWithTransientRetry(['fetch', '--prune', 'origin'], { cwd: mirrorPath, signal });
-      } catch {
-        // Offline or unreachable remote: reuse existing mirror snapshot cleanly
+      const lastFetch = mirrorLastFetched.get(mirrorPath) || 0;
+      if (Date.now() - lastFetch >= MIRROR_FETCH_TTL_MS) {
+        try {
+          await execGitWithTransientRetry(['fetch', '--prune', 'origin'], { cwd: mirrorPath, signal });
+          mirrorLastFetched.set(mirrorPath, Date.now());
+        } catch (err) {
+          if (signal?.aborted || err?.name === 'AbortError') throw err;
+          // Offline or unreachable remote: reuse existing mirror snapshot cleanly
+        }
       }
     } else {
-      await execGitWithTransientRetry(['clone', '--mirror', repoUrl, mirrorPath], { signal });
+      try {
+        await execGitWithTransientRetry(['clone', '--bare', '--filter=blob:none', repoUrl, mirrorPath], { signal });
+      } catch (err) {
+        if (signal?.aborted || err?.name === 'AbortError') throw err;
+        // Fallback if server doesn't support partial clone filter
+        await fsp.rm(mirrorPath, { recursive: true, force: true }).catch(() => {});
+        await execGitWithTransientRetry(['clone', '--mirror', repoUrl, mirrorPath], { signal });
+      }
+      mirrorLastFetched.set(mirrorPath, Date.now());
     }
     return mirrorPath;
   });
@@ -176,28 +245,23 @@ export async function readFileFromBareMirrorAsync(mirrorPath, preferredBranch = 
 export async function cleanupWorkspaceAsync(repoDir, { mirrorPath = null } = {}) {
   if (!repoDir) return false;
   const absDir = path.resolve(repoDir);
+  // Delete workspace directory tree OUTSIDE mirrorMutex so heavy disk rm never blocks sibling worktree checkouts!
+  try {
+    await fsp.rm(absDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  } catch {
+    // ignore
+  }
   if (mirrorPath && fs.existsSync(mirrorPath)) {
     await mirrorMutex.withLock(mirrorPath, async () => {
       try {
-        await execFileAsync('git', ['worktree', 'remove', '--force', absDir], { cwd: mirrorPath });
-      } catch {
-        // Fallback to direct rm + prune
-      }
-      try {
-        await fsp.rm(absDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-        await execFileAsync('git', ['worktree', 'prune'], { cwd: mirrorPath });
+        await execFileAsync('git', ['worktree', 'prune'], { cwd: mirrorPath, env: GIT_NON_INTERACTIVE_ENV });
       } catch {
         // ignore cleanup errors
       }
     });
     return true;
   }
-  try {
-    await fsp.rm(absDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-    return true;
-  } catch {
-    return false;
-  }
+  return true;
 }
 
 /**

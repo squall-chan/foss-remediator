@@ -551,6 +551,7 @@ export async function fetchConfluencePage(
     timeoutMs = 15000,
     circuitBreaker = null,
     signal = null,
+    cache = null,
     env = process.env
   } = {}
 ) {
@@ -559,6 +560,12 @@ export async function fetchConfluencePage(
     return { loaded: false, source: 'invalid', url: rawRef || null, page: null, warning: 'Empty Confluence reference' };
   }
 
+  if (cache && cache.has(parsed.originalRef)) {
+    const hit = cache.get(parsed.originalRef);
+    return hit && typeof hit.then === 'function' ? await hit : hit;
+  }
+
+  const doFetch = async () => {
   const cached = resolveCachedConfluenceFile(parsed, { confluenceMap, cacheDir, baseDir });
   if (cached) {
     try {
@@ -639,6 +646,21 @@ export async function fetchConfluencePage(
     page: null,
     warning: `Could not fetch Confluence page (${parsed.originalRef}): ${errors.join(' | ')}`
   };
+  };
+
+  if (cache) {
+    const inflight = doFetch();
+    cache.set(parsed.originalRef, inflight);
+    try {
+      const resolved = await inflight;
+      cache.set(parsed.originalRef, resolved);
+      return resolved;
+    } catch (err) {
+      cache.delete(parsed.originalRef);
+      throw err;
+    }
+  }
+  return doFetch();
 }
 
 /**
@@ -657,6 +679,9 @@ export async function loadSdlcContext(
     cacheDir = process.env.CONFLUENCE_CACHE_DIR,
     fetchConfluence = false,
     fetchImpl = globalThis.fetch,
+    circuitBreaker = null,
+    signal = null,
+    cache = null,
     env = process.env,
     persist = true
   } = {}
@@ -705,6 +730,9 @@ export async function loadSdlcContext(
       baseDir: absRepo,
       fetchImpl,
       allowNetwork,
+      circuitBreaker,
+      signal,
+      cache,
       env
     })
   );

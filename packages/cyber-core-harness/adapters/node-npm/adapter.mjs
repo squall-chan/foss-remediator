@@ -2,11 +2,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
 import { spawnAsync } from '../../harness/lib/exec-async.mjs';
+import { FAST_FAIL_BUILD_ABORT_RE } from '../../harness/lib/nexus-quarantine.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
+
+const NODE_IGNORE_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.svelte-kit',
+  '.cache',
+  'out',
+  '.foss-remediator',
+  '.opencode',
+  'coverage'
+]);
 
 function walkCode(dir, acc = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (['node_modules', '.git', 'dist', 'build', '.foss-remediator', '.opencode', 'coverage'].includes(entry.name)) continue;
+    if (NODE_IGNORE_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) walkCode(full, acc);
     else if (/\.(ts|tsx|js|jsx|mjs|cjs|mts|cts)$/.test(entry.name)) acc.push(full);
@@ -19,29 +36,58 @@ function stripJsComments(source) {
   return noBlocks.replace(/(["'`])(?:\\.|(?!\1).)*\1|\/\/[^\r\n]*/g, (m, q) => (q ? m : ''));
 }
 
-async function runNpm(repoDir, args, { phase = 'npm', env = {} } = {}) {
+function formatDigestText(digest) {
+  if (!digest) return '';
+  const lines = digest.errorHighlights?.length ? digest.errorHighlights : digest.summaryLines || [];
+  return lines.join('\n');
+}
+
+function resolveNodePkgManager(repoDir) {
   const isWin = process.platform === 'win32';
-  const mergedEnv = { ...process.env, ...env };
-  const res = isWin
-    ? await spawnAsync('cmd.exe', ['/d', '/c', 'npm.cmd', ...args], {
-        cwd: repoDir,
-        env: mergedEnv,
-        maxBuffer: 15 * 1024 * 1024
-      })
-    : await spawnAsync('npm', args, {
-        cwd: repoDir,
-        env: mergedEnv,
-        maxBuffer: 15 * 1024 * 1024
-      });
+  if (fs.existsSync(path.join(repoDir, 'pnpm-lock.yaml'))) {
+    return { bin: isWin ? 'pnpm.cmd' : 'pnpm', isWinCmd: isWin };
+  }
+  return { bin: isWin ? 'npm.cmd' : 'npm', isWinCmd: isWin };
+}
+
+async function runNpm(repoDir, args, { phase = 'npm', env = {}, signal = null, timeoutMs = 300_000 } = {}) {
+  const { bin, isWinCmd } = resolveNodePkgManager(repoDir);
+  const mergedEnv = {
+    npm_config_audit: 'false',
+    npm_config_fund: 'false',
+    npm_config_prefer_offline: 'true',
+    npm_config_fetch_retries: '1',
+    npm_config_fetch_timeout: '30000',
+    ...process.env,
+    ...env
+  };
+  const spawnOpts = {
+    cwd: repoDir,
+    env: mergedEnv,
+    maxBuffer: 15 * 1024 * 1024,
+    signal,
+    timeoutMs,
+    abortOnOutputPattern: FAST_FAIL_BUILD_ABORT_RE
+  };
+  const res = isWinCmd
+    ? await spawnAsync('cmd.exe', ['/d', '/c', bin, ...args], spawnOpts)
+    : await spawnAsync(bin, args, spawnOpts);
 
   const digest = compactToolOutput({
     logDir: path.join(getStateDir(repoDir), 'logs'),
     phase,
-    stdout: res.stdout || '',
-    stderr: res.stderr || '',
+    rawStdout: res.stdout || '',
+    rawStderr: res.stderr || '',
     exitCode: res.status ?? 1
   });
-  return { exitCode: res.status ?? 1, stdout: res.stdout || '', stderr: res.stderr || '', digest };
+  return {
+    exitCode: res.status ?? 1,
+    stdout: res.stdout || '',
+    stderr: res.stderr || '',
+    earlyAborted: Boolean(res.earlyAborted),
+    digest,
+    compactText: formatDigestText(digest)
+  };
 }
 
 export async function detect(repoDir) {
@@ -60,7 +106,9 @@ export async function inventory(repoDir) {
     : {};
 
   const components = [];
+  const seenCompNames = new Set();
   const coConsumers = {};
+  const coConsumerSets = {};
 
   for (const [scope, deps] of [
     ['runtime', pkg.dependencies || {}],
@@ -71,7 +119,8 @@ export async function inventory(repoDir) {
     for (const [name, rawVer] of Object.entries(deps)) {
       const lockedVer = scope === 'override' ? null : lockPackages[`node_modules/${name}`]?.version;
       const version = lockedVer || String(rawVer).replace(/^[\^~>=<\s]+/, '');
-      if (!components.some((c) => c.name === name)) {
+      if (!seenCompNames.has(name)) {
+        seenCompNames.add(name);
         components.push({
           group: null,
           name,
@@ -89,9 +138,12 @@ export async function inventory(repoDir) {
     if (!pkgPathKey || pkgPathKey === '') continue;
     const parentName = pkgPathKey.replace(/^node_modules\//, '');
     for (const depName of Object.keys(meta.dependencies || {})) {
-      if (!coConsumers[depName]) coConsumers[depName] = [];
-      if (!coConsumers[depName].includes(parentName)) coConsumers[depName].push(parentName);
+      if (!coConsumerSets[depName]) coConsumerSets[depName] = new Set();
+      coConsumerSets[depName].add(parentName);
     }
+  }
+  for (const [depName, set] of Object.entries(coConsumerSets)) {
+    coConsumers[depName] = Array.from(set);
   }
 
   return {
@@ -178,13 +230,14 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   };
 }
 
-export async function characterize(repoDir) {
+export async function characterize(repoDir, { signal = null, timeoutMs = 300_000 } = {}) {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
   if (!pkg.scripts?.test) {
     return { passed: true, blueprint: true, message: 'No npm test script defined; add Vitest/Jest characterization tests.' };
   }
-  const run = await runNpm(repoDir, ['test', '--', '--run'], { phase: 'characterize' });
-  return { passed: run.exitCode === 0, exitCode: run.exitCode, logPath: run.digest.logPath, digest: run.digest.compact };
+  const testArgs = /\bvitest\b/i.test(String(pkg.scripts.test)) ? ['test', '--', '--run'] : ['test'];
+  const run = await runNpm(repoDir, testArgs, { phase: 'characterize', signal, timeoutMs });
+  return { passed: run.exitCode === 0, exitCode: run.exitCode, logPath: run.digest.logPath, digest: run.compactText };
 }
 
 export async function remediate(repoDir, plan) {
@@ -227,7 +280,7 @@ export async function remediate(repoDir, plan) {
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }
 
-export async function verify(repoDir, { verifyExploits = true } = {}) {
+export async function verify(repoDir, { verifyExploits = true, signal = null, timeoutMs = 300_000 } = {}) {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
   if (!pkg.scripts?.test && !pkg.scripts?.build) {
@@ -241,17 +294,19 @@ export async function verify(repoDir, { verifyExploits = true } = {}) {
   }
   let testRun = null;
   if (pkg.scripts?.test) {
-    testRun = await runNpm(repoDir, ['test', '--', '--run'], { phase: 'verify-test', env });
+    const testArgs = /\bvitest\b/i.test(String(pkg.scripts.test)) ? ['test', '--', '--run'] : ['test'];
+    testRun = await runNpm(repoDir, testArgs, { phase: 'verify-test', env, signal, timeoutMs });
   }
   let buildOk = true;
   let buildLog = null;
   let buildDigest = null;
   let buildExit = 0;
-  if (pkg.scripts?.build) {
-    const buildRun = await runNpm(repoDir, ['run', 'build'], { phase: 'verify-build', env });
+  // Fail-fast: skip `npm run build` if unit tests already failed (saves 15–60s on broken trials!)
+  if (pkg.scripts?.build && (!testRun || testRun.exitCode === 0)) {
+    const buildRun = await runNpm(repoDir, ['run', 'build'], { phase: 'verify-build', env, signal, timeoutMs });
     buildOk = buildRun.exitCode === 0;
     buildLog = buildRun.digest.logPath;
-    buildDigest = buildRun.digest.compact;
+    buildDigest = buildRun.compactText;
     buildExit = buildRun.exitCode;
   }
   const testsPassed = testRun ? testRun.exitCode === 0 : buildOk;
@@ -262,6 +317,6 @@ export async function verify(repoDir, { verifyExploits = true } = {}) {
     exitCode: testRun && testRun.exitCode !== 0 ? testRun.exitCode : buildExit,
     logPath: testRun?.digest?.logPath || buildLog,
     buildLogPath: buildLog,
-    digest: testRun?.digest?.compact || buildDigest || ''
+    digest: testRun?.compactText || buildDigest || ''
   };
 }

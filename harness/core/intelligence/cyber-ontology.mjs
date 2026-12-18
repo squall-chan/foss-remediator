@@ -9,6 +9,68 @@ const DATA_DIR = path.resolve(__dirname, 'data');
 
 let _cachedCore = null;
 let _cachedPacks = null;
+const _cachedExtraPacks = new Map();
+const _stmtCacheByDb = new WeakMap();
+const _certifiedOverlayCacheByDb = new WeakMap();
+
+function getDbStmts(db) {
+  let cached = _stmtCacheByDb.get(db);
+  if (cached) return cached;
+  cached = {
+    upsertKnowledgeDoc: db.prepare(
+      `INSERT INTO knowledge_docs (doc_id, doc_type, ecosystem, weakness_class, jurisdiction, title, content, provenance_json, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(doc_id) DO UPDATE SET
+         doc_type = excluded.doc_type,
+         ecosystem = excluded.ecosystem,
+         weakness_class = excluded.weakness_class,
+         jurisdiction = excluded.jurisdiction,
+         title = excluded.title,
+         content = excluded.content,
+         provenance_json = excluded.provenance_json,
+         updated_at = excluded.updated_at`
+    ),
+    upsertGraphNode: db.prepare(
+      `INSERT INTO graph_nodes (node_id, node_type, label, props_json, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(node_id) DO UPDATE SET
+         node_type = excluded.node_type,
+         label = excluded.label,
+         props_json = excluded.props_json,
+         updated_at = excluded.updated_at`
+    ),
+    registerEntityAlias: db.prepare(
+      `INSERT INTO entity_aliases (alias_key, canonical_node_id, source_system, confidence, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(alias_key) DO UPDATE SET
+         canonical_node_id = excluded.canonical_node_id,
+         source_system = excluded.source_system,
+         confidence = excluded.confidence,
+         updated_at = excluded.updated_at`
+    ),
+    selectEdge: db.prepare(
+      `SELECT first_seen_date, last_seen_date, weight, props_json FROM graph_edges_current WHERE src_id = ? AND dst_id = ? AND rel_type = ? AND task_type = ?`
+    ),
+    insertEdge: db.prepare(
+      `INSERT INTO graph_edges_current (src_id, dst_id, rel_type, task_type, first_seen_date, last_seen_date, weight, props_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ),
+    insertEdgeHistoryAdded: db.prepare(
+      `INSERT OR REPLACE INTO graph_edge_history (snapshot_date, change_type, src_id, dst_id, rel_type, task_type, props_json)
+       VALUES (?, 'ADDED', ?, ?, ?, ?, ?)`
+    ),
+    updateEdge: db.prepare(
+      `UPDATE graph_edges_current SET last_seen_date = ?, weight = ?, props_json = ?
+       WHERE src_id = ? AND dst_id = ? AND rel_type = ? AND task_type = ?`
+    ),
+    selectEdgesForSource: db.prepare(
+      `SELECT src_id, dst_id, rel_type, props_json FROM graph_edges_current WHERE src_id = ? AND task_type = ?`
+    ),
+    selectCertifiedOverlay: db.prepare(`SELECT value FROM ontology_meta WHERE key = 'certified_overlay_json'`)
+  };
+  _stmtCacheByDb.set(db, cached);
+  return cached;
+}
 
 function sha256Text(text) {
   return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
@@ -30,6 +92,7 @@ export function loadRegulatoryPacks({ extraDir = process.env.CYBER_REGULATORY_DI
     _cachedPacks = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'regulatory-packs.json'), 'utf8'));
   }
   if (!extraDir || !fs.existsSync(extraDir)) return _cachedPacks;
+  if (_cachedExtraPacks.has(extraDir)) return _cachedExtraPacks.get(extraDir);
 
   const merged = {
     ..._cachedPacks,
@@ -47,6 +110,7 @@ export function loadRegulatoryPacks({ extraDir = process.env.CYBER_REGULATORY_DI
       // Ignore invalid overlay JSON cleanly
     }
   }
+  _cachedExtraPacks.set(extraDir, merged);
   return merged;
 }
 
@@ -249,19 +313,7 @@ function rebuildClassClosure(db) {
 
 export function upsertKnowledgeDoc(db, doc) {
   const ts = doc.updatedAt || nowIso();
-  db.prepare(
-    `INSERT INTO knowledge_docs (doc_id, doc_type, ecosystem, weakness_class, jurisdiction, title, content, provenance_json, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(doc_id) DO UPDATE SET
-       doc_type = excluded.doc_type,
-       ecosystem = excluded.ecosystem,
-       weakness_class = excluded.weakness_class,
-       jurisdiction = excluded.jurisdiction,
-       title = excluded.title,
-       content = excluded.content,
-       provenance_json = excluded.provenance_json,
-       updated_at = excluded.updated_at`
-  ).run(
+  getDbStmts(db).upsertKnowledgeDoc.run(
     String(doc.docId),
     String(doc.docType || 'POLICY_CHUNK'),
     doc.ecosystem || null,
@@ -275,54 +327,32 @@ export function upsertKnowledgeDoc(db, doc) {
 }
 
 export function upsertGraphNode(db, { nodeId, nodeType, label, props = {}, updatedAt = nowIso() }) {
-  db.prepare(
-    `INSERT INTO graph_nodes (node_id, node_type, label, props_json, updated_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(node_id) DO UPDATE SET
-       node_type = excluded.node_type,
-       label = excluded.label,
-       props_json = excluded.props_json,
-       updated_at = excluded.updated_at`
-  ).run(String(nodeId), String(nodeType), String(label || nodeId), JSON.stringify(props || {}), updatedAt);
+  getDbStmts(db).upsertGraphNode.run(String(nodeId), String(nodeType), String(label || nodeId), JSON.stringify(props || {}), updatedAt);
 }
 
 export function registerEntityAlias(db, { aliasKey, canonicalNodeId, sourceSystem, confidence = 1.0, updatedAt = nowIso() }) {
   if (!aliasKey || !canonicalNodeId) return;
-  db.prepare(
-    `INSERT INTO entity_aliases (alias_key, canonical_node_id, source_system, confidence, updated_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(alias_key) DO UPDATE SET
-       canonical_node_id = excluded.canonical_node_id,
-       source_system = excluded.source_system,
-       confidence = excluded.confidence,
-       updated_at = excluded.updated_at`
-  ).run(String(aliasKey), String(canonicalNodeId), String(sourceSystem || 'catalog'), Number(confidence), updatedAt);
+  getDbStmts(db).registerEntityAlias.run(String(aliasKey), String(canonicalNodeId), String(sourceSystem || 'catalog'), Number(confidence), updatedAt);
 }
 
 export function upsertCurrentEdge(db, { srcId, dstId, relType, taskType = 'foss-remediation', snapshotDate, weight = 1.0, props = {} }) {
-  const existing = db
-    .prepare(
-      `SELECT first_seen_date FROM graph_edges_current WHERE src_id = ? AND dst_id = ? AND rel_type = ? AND task_type = ?`
-    )
-    .get(srcId, dstId, relType, taskType);
+  const stmts = getDbStmts(db);
+  const propsJson = JSON.stringify(props || {});
+  const numWeight = Number(weight);
+  const existing = stmts.selectEdge.get(srcId, dstId, relType, taskType);
 
   if (!existing) {
-    db.prepare(
-      `INSERT INTO graph_edges_current (src_id, dst_id, rel_type, task_type, first_seen_date, last_seen_date, weight, props_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(srcId, dstId, relType, taskType, snapshotDate, snapshotDate, Number(weight), JSON.stringify(props || {}));
-
-    db.prepare(
-      `INSERT OR REPLACE INTO graph_edge_history (snapshot_date, change_type, src_id, dst_id, rel_type, task_type, props_json)
-       VALUES (?, 'ADDED', ?, ?, ?, ?, ?)`
-    ).run(snapshotDate, srcId, dstId, relType, taskType, JSON.stringify(props || {}));
+    stmts.insertEdge.run(srcId, dstId, relType, taskType, snapshotDate, snapshotDate, numWeight, propsJson);
+    stmts.insertEdgeHistoryAdded.run(snapshotDate, srcId, dstId, relType, taskType, propsJson);
     return 'ADDED';
   }
 
-  db.prepare(
-    `UPDATE graph_edges_current SET last_seen_date = ?, weight = ?, props_json = ?
-     WHERE src_id = ? AND dst_id = ? AND rel_type = ? AND task_type = ?`
-  ).run(snapshotDate, Number(weight), JSON.stringify(props || {}), srcId, dstId, relType, taskType);
+  // Skip no-op UPDATE when identical edge already recorded for the same snapshotDate & properties
+  if (existing.last_seen_date === snapshotDate && Number(existing.weight) === numWeight && existing.props_json === propsJson) {
+    return 'UNCHANGED';
+  }
+
+  stmts.updateEdge.run(snapshotDate, numWeight, propsJson, srcId, dstId, relType, taskType);
   return 'UNCHANGED';
 }
 
@@ -340,9 +370,7 @@ export function syncEdgesForSource(db, { srcId, taskType = 'foss-remediation', s
     if (st === 'ADDED') added += 1;
   }
 
-  const prevRows = db
-    .prepare(`SELECT src_id, dst_id, rel_type, props_json FROM graph_edges_current WHERE src_id = ? AND task_type = ?`)
-    .all(srcId, taskType);
+  const prevRows = getDbStmts(db).selectEdgesForSource.all(srcId, taskType);
 
   let removed = 0;
   for (const row of prevRows) {
@@ -696,6 +724,7 @@ export function persistCertifiedOntology(db, ontologyDir, draftOrDoc, { certifie
       compileCertifiedOverlayToDb(db, certifiedDoc, { snapshotDate: dateSlug });
       db.prepare(`INSERT OR REPLACE INTO ontology_meta (key, value) VALUES ('certified_overlay_file_sha256', ?)`).run(fileSha);
       db.exec('COMMIT;');
+      _certifiedOverlayCacheByDb.delete(db);
     } catch (err) {
       try {
         db.exec('ROLLBACK;');
@@ -721,9 +750,18 @@ export function persistCertifiedOntology(db, ontologyDir, draftOrDoc, { certifie
  */
 export function getCertifiedOverlay(db, ontologyDir = null) {
   if (db) {
+    if (_certifiedOverlayCacheByDb.has(db)) {
+      const cached = _certifiedOverlayCacheByDb.get(db);
+      if (cached !== undefined) return cached;
+    }
     try {
-      const row = db.prepare(`SELECT value FROM ontology_meta WHERE key = 'certified_overlay_json'`).get();
-      if (row?.value) return JSON.parse(row.value);
+      const row = getDbStmts(db).selectCertifiedOverlay.get();
+      if (row?.value) {
+        const parsed = JSON.parse(row.value);
+        _certifiedOverlayCacheByDb.set(db, parsed);
+        return parsed;
+      }
+      _certifiedOverlayCacheByDb.set(db, null);
     } catch {
       // fall through
     }

@@ -2,7 +2,31 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
 import { spawnAsync } from '../../harness/lib/exec-async.mjs';
+import { FAST_FAIL_BUILD_ABORT_RE } from '../../harness/lib/nexus-quarantine.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
+
+const PY_IGNORE_DIRS = new Set([
+  '.git',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.tox',
+  'node_modules',
+  'build',
+  'dist',
+  'site-packages',
+  '.foss-remediator',
+  '.opencode'
+]);
+
+function formatDigestText(digest) {
+  if (!digest) return '';
+  const lines = digest.errorHighlights?.length ? digest.errorHighlights : digest.summaryLines || [];
+  return lines.join('\n');
+}
 
 function resolvePythonExecutable(repoDir) {
   const isWin = process.platform === 'win32';
@@ -19,21 +43,30 @@ function stripPythonComments(source) {
   return noDoc.replace(/(["'])(?:\\.|(?!\1).)*\1|#[^\r\n]*/g, (m, q) => (q ? m : ''));
 }
 
-async function runPytest(repoDir, args, { phase = 'pytest', env = {} } = {}) {
+async function runPytest(repoDir, args, { phase = 'pytest', env = {}, signal = null, timeoutMs = 300_000 } = {}) {
   const py = resolvePythonExecutable(repoDir);
   const res = await spawnAsync(py, ['-m', 'pytest', ...args], {
     cwd: repoDir,
     env: { ...process.env, ...env },
-    maxBuffer: 15 * 1024 * 1024
+    maxBuffer: 15 * 1024 * 1024,
+    signal,
+    timeoutMs,
+    abortOnOutputPattern: FAST_FAIL_BUILD_ABORT_RE
   });
   const digest = compactToolOutput({
     logDir: path.join(getStateDir(repoDir), 'logs'),
     phase,
-    stdout: res.stdout || '',
-    stderr: res.stderr || '',
+    rawStdout: res.stdout || '',
+    rawStderr: res.stderr || '',
     exitCode: res.status ?? 1
   });
-  return { exitCode: res.status ?? 1, stdout: res.stdout || '', stderr: res.stderr || '', digest };
+  return {
+    exitCode: res.status ?? 1,
+    stdout: res.stdout || '',
+    stderr: res.stderr || '',
+    digest,
+    compactText: formatDigestText(digest)
+  };
 }
 
 export async function detect(repoDir) {
@@ -85,6 +118,9 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
       evidence: []
     };
   }
+  const prefixImportRegexes = prefixes.map(
+    (p) => new RegExp(`\\b(?:import|from)\\s+${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
+  );
   const symRes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
   const refRes = (finding.reflectionSinks || []).map((s) => new RegExp(s));
   const evidence = [];
@@ -95,7 +131,7 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
 
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      if (['.git', '.venv', 'venv', '__pycache__', '.pytest_cache', '.foss-remediator', '.opencode'].includes(e.name)) continue;
+      if (PY_IGNORE_DIRS.has(e.name)) continue;
       const full = path.join(d, e.name);
       if (e.isDirectory()) walk(full);
       else if (e.name.endsWith('.py')) {
@@ -106,7 +142,7 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
         const codeLines = stripPythonComments(raw).split(/\r?\n/);
         let imp = false;
         codeLines.forEach((line, idx) => {
-          const isImportLine = prefixes.some((p) => new RegExp(`\\b(?:import|from)\\s+${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(line));
+          const isImportLine = prefixImportRegexes.some((re) => re.test(line));
           if (isImportLine) {
             imp = true;
             packageReferenceCount++;
@@ -162,13 +198,13 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   };
 }
 
-export async function characterize(repoDir) {
+export async function characterize(repoDir, { signal = null, timeoutMs = 300_000 } = {}) {
   const testsDir = path.join(repoDir, 'tests');
   if (!fs.existsSync(testsDir)) {
     return { passed: true, blueprint: true, message: 'No tests/ directory found; add pytest characterization tests.' };
   }
-  const run = await runPytest(repoDir, ['-q'], { phase: 'characterize' });
-  return { passed: run.exitCode === 0, exitCode: run.exitCode, logPath: run.digest.logPath, digest: run.digest.compact };
+  const run = await runPytest(repoDir, ['-q'], { phase: 'characterize', signal, timeoutMs });
+  return { passed: run.exitCode === 0, exitCode: run.exitCode, logPath: run.digest.logPath, digest: run.compactText };
 }
 
 export async function remediate(repoDir, plan) {
@@ -209,22 +245,28 @@ export async function remediate(repoDir, plan) {
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }
 
-export async function verify(repoDir, { verifyExploits = true } = {}) {
+export async function verify(repoDir, { verifyExploits = true, failFast = false, signal = null, timeoutMs = 300_000 } = {}) {
   const testsDir = path.join(repoDir, 'tests');
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
   if (!fs.existsSync(testsDir)) {
-    // Best-effort compile check when no tests/ directory exists (NEVER fake a pass without executing Python!)
+    // Best-effort compile check excluding .venv/venv/.git/node_modules so compileall finishes in <0.5s!
     const py = resolvePythonExecutable(repoDir);
-    const compileRes = await spawnAsync(py, ['-m', 'compileall', '-q', '.'], {
-      cwd: repoDir,
-      env: { ...process.env, ...env },
-      maxBuffer: 15 * 1024 * 1024
-    });
+    const compileRes = await spawnAsync(
+      py,
+      ['-m', 'compileall', '-q', '-x', '(\\.venv|venv|\\.git|node_modules|__pycache__|\\.foss-remediator|\\.tox)', '.'],
+      {
+        cwd: repoDir,
+        env: { ...process.env, ...env },
+        maxBuffer: 15 * 1024 * 1024,
+        signal,
+        timeoutMs
+      }
+    );
     const digest = compactToolOutput({
       logDir: path.join(getStateDir(repoDir), 'logs'),
       phase: 'verify-compileall',
-      stdout: compileRes.stdout || '',
-      stderr: compileRes.stderr || '',
+      rawStdout: compileRes.stdout || '',
+      rawStderr: compileRes.stderr || '',
       exitCode: compileRes.status ?? 1
     });
     const ok = (compileRes.status ?? 1) === 0;
@@ -234,16 +276,17 @@ export async function verify(repoDir, { verifyExploits = true } = {}) {
       exploitBlocked: false,
       exitCode: compileRes.status ?? 1,
       logPath: digest.logPath,
-      digest: digest.compact
+      digest: formatDigestText(digest)
     };
   }
-  const run = await runPytest(repoDir, ['-q'], { phase: 'verify', env });
+  const pytestArgs = failFast ? ['-q', '-x'] : ['-q'];
+  const run = await runPytest(repoDir, pytestArgs, { phase: 'verify', env, signal, timeoutMs });
   return {
     compiled: run.exitCode === 0,
     testsPassed: run.exitCode === 0,
     exploitBlocked: run.exitCode === 0 && verifyExploits,
     exitCode: run.exitCode,
     logPath: run.digest.logPath,
-    digest: run.digest.compact
+    digest: run.compactText
   };
 }

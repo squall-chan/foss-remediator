@@ -1,7 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withSingleFlight } from './perf-cache.mjs';
 import { adaptCircuitBreaker, classifyHttpFailure, fetchWithResilience, mapWithConcurrency } from './resilience.mjs';
+
+const _healthyIqOriginsByScope = new WeakMap();
+
+function getHealthyOriginSet(scopeObj) {
+  if (!scopeObj || (typeof scopeObj !== 'object' && typeof scopeObj !== 'function')) return null;
+  let set = _healthyIqOriginsByScope.get(scopeObj);
+  if (!set) {
+    set = new Set();
+    _healthyIqOriginsByScope.set(scopeObj, set);
+  }
+  return set;
+}
 
 function slugifyRef(ref) {
   return String(ref || 'iq-report')
@@ -99,9 +112,11 @@ export function parseSonatypeIqRef(rawRef, { iqBaseUrl = process.env.SONATYPE_IQ
     const apiBase = cleanBaseUrl || derivedBase;
     const rawUrl = `${apiBase}/api/v2/applications/${encodeURIComponent(appPublicId)}/reports/${encodeURIComponent(reportId)}/raw`;
     const policyUrl = `${apiBase}/api/v2/applications/${encodeURIComponent(appPublicId)}/reports/${encodeURIComponent(reportId)}/policy`;
-    const candidates = effectiveRef.endsWith('/raw') || effectiveRef.endsWith('/policy')
+    // Skip HTML SPA UI URLs (/ui/links/... or /assets/index.html#...) so we never burn a wasted non-JSON round-trip
+    const isApiRef = /\/api\/v2\//i.test(effectiveRef);
+    const candidates = isApiRef
       ? Array.from(new Set([rawUrl, policyUrl, effectiveRef]))
-      : Array.from(new Set([rawUrl, policyUrl, effectiveRef]));
+      : Array.from(new Set([rawUrl, policyUrl]));
     return {
       kind: 'http-iq',
       originalRef: ref,
@@ -215,10 +230,13 @@ export async function fetchSonatypeIqReport(
     return { loaded: false, source: 'invalid', reportUrl: rawRef || null, data: null, warning: 'Empty Sonatype IQ reference' };
   }
 
-  if (cache && cache.has(parsed.originalRef)) {
-    return cache.get(parsed.originalRef);
+  const cacheKey = parsed.originalRef;
+  if (cache && cache.has(cacheKey)) {
+    const hit = cache.get(cacheKey);
+    return hit && typeof hit.then === 'function' ? await hit : hit;
   }
 
+  const executeFetch = async () => {
   const localPath = resolveCachedFile(parsed, { iqReportMap, cacheDir, intelDir, baseDir });
   if (localPath) {
     try {
@@ -320,7 +338,13 @@ export async function fetchSonatypeIqReport(
   let trippedNetworkError = false;
   let circuitOpenTripped = false;
 
-  for (const url of parsed.candidateUrls) {
+  // Probe-first on unproven IQ origin (so unreachable/sandboxed origins trip the circuit breaker in 1 call!),
+  // then fetch /raw and /policy concurrently on proven-healthy origins to halve RTT across all subsequent apps.
+  const urlsToFetch = parsed.candidateUrls.slice(0, 2);
+  const extraUrls = parsed.candidateUrls.slice(2);
+  const healthyOrigins = getHealthyOriginSet(unreachableOrigins || fetchImpl);
+  const originAlreadyProven = Boolean(originKey && healthyOrigins && healthyOrigins.has(originKey));
+  const runUrlFetch = async (url) => {
     try {
       const resp = await fetchWithResilience(
         url,
@@ -340,45 +364,92 @@ export async function fetchSonatypeIqReport(
       );
 
       if (resp.status === 401 || resp.status === 403) {
-        errors.push(`${url}: HTTP ${resp.status} (set SONATYPE_IQ_USER + SONATYPE_IQ_PASSWORD or SONATYPE_IQ_TOKEN)`);
-        break;
+        return { ok: false, authError: true, error: `${url}: HTTP ${resp.status} (set SONATYPE_IQ_USER + SONATYPE_IQ_PASSWORD or SONATYPE_IQ_TOKEN)` };
       }
       if (!resp.ok) {
-        errors.push(`${url}: HTTP ${resp.status}`);
-        continue;
+        return { ok: false, error: `${url}: HTTP ${resp.status}` };
       }
       const ct = String(resp.headers?.get?.('content-type') || '');
       const text = await resp.text();
       if (!ct.includes('json') && !text.trim().startsWith('{') && !text.trim().startsWith('[')) {
-        errors.push(`${url}: returned non-JSON content`);
-        continue;
+        return { ok: false, error: `${url}: returned non-JSON content` };
       }
       const json = JSON.parse(text);
-      if (url.endsWith('/policy')) {
-        mergedPolicy = json;
-      } else {
-        mergedRaw = json;
-      }
-      if (mergedRaw && (mergedPolicy || parsed.candidateUrls.length === 1)) break;
+      return { ok: true, isPolicy: url.endsWith('/policy'), json };
     } catch (err) {
       if (err?.circuitOpen || err?.code === 'CIRCUIT_OPEN') {
-        circuitOpenTripped = true;
-        errors.push(`${url}: ${err.message}`);
-        break;
+        return { ok: false, circuitOpen: true, error: `${url}: ${err.message}` };
       }
-      errors.push(`${url}: ${err.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : err.message}`);
       const cls = classifyHttpFailure({ error: err });
-      if (cls.hardUnreachable || cls.isTimeout || isNetworkOrSandboxError(err)) {
+      return {
+        ok: false,
+        networkError: Boolean(cls.hardUnreachable || cls.isTimeout || isNetworkOrSandboxError(err)),
+        error: `${url}: ${err.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : err.message}`
+      };
+    }
+  };
+
+  let primaryOutcomes = [];
+  if (originAlreadyProven && urlsToFetch.length > 1) {
+    primaryOutcomes = await Promise.all(urlsToFetch.map((u) => runUrlFetch(u)));
+  } else if (urlsToFetch.length > 0) {
+    const first = await runUrlFetch(urlsToFetch[0]);
+    primaryOutcomes.push(first);
+    if (first.ok) {
+      if (originKey && healthyOrigins) healthyOrigins.add(originKey);
+      if (urlsToFetch.length > 1) {
+        primaryOutcomes.push(await runUrlFetch(urlsToFetch[1]));
+      }
+    } else if (!first.networkError && !first.circuitOpen && !first.authError && urlsToFetch.length > 1) {
+      // Non-network 404/non-JSON on primary endpoint: try secondary endpoint (e.g. /policy)
+      const second = await runUrlFetch(urlsToFetch[1]);
+      primaryOutcomes.push(second);
+      if (second.ok && originKey && healthyOrigins) healthyOrigins.add(originKey);
+    }
+  }
+  let authFailed = false;
+  for (const o of primaryOutcomes) {
+    if (o.ok) {
+      if (o.isPolicy) mergedPolicy = o.json;
+      else mergedRaw = o.json;
+    } else {
+      if (o.error) errors.push(o.error);
+      if (o.circuitOpen) {
+        circuitOpenTripped = true;
+        if (originKey && healthyOrigins) healthyOrigins.delete(originKey);
+      }
+      if (o.networkError) {
         trippedNetworkError = true;
-        // Fail fast across candidate URLs so a single hanging/unreachable IQ origin does not burn 3x timeouts!
+        if (originKey && healthyOrigins) healthyOrigins.delete(originKey);
+      }
+      if (o.authError) authFailed = true;
+    }
+  }
+
+  if (!mergedRaw && !mergedPolicy && !authFailed && !trippedNetworkError && !circuitOpenTripped) {
+    for (const url of extraUrls) {
+      const o = await runUrlFetch(url);
+      if (o.ok) {
+        if (o.isPolicy) mergedPolicy = o.json;
+        else mergedRaw = o.json;
         break;
       }
+      if (o.error) errors.push(o.error);
+      if (o.circuitOpen) {
+        circuitOpenTripped = true;
+        break;
+      }
+      if (o.networkError) {
+        trippedNetworkError = true;
+        break;
+      }
+      if (o.authError) break;
     }
   }
 
   if (mergedRaw || mergedPolicy) {
     const data = mergeIqRawAndPolicy(mergedRaw, mergedPolicy);
-    const res = {
+    return {
       loaded: true,
       source: 'http-api',
       reportUrl: parsed.originalRef,
@@ -387,11 +458,9 @@ export async function fetchSonatypeIqReport(
       data,
       warning: null
     };
-    if (cache) cache.set(parsed.originalRef, res);
-    return res;
   }
 
-  const res = {
+  return {
     loaded: false,
     source: circuitOpenTripped ? 'circuit-breaker-unreachable' : trippedNetworkError ? 'sandbox-unreachable' : 'http-error',
     reportUrl: parsed.originalRef,
@@ -400,8 +469,12 @@ export async function fetchSonatypeIqReport(
     data: null,
     warning: `Could not reach Sonatype IQ (${parsed.originalRef}): ${errors.join(' | ')}`
   };
-  if (cache) cache.set(parsed.originalRef, res);
-  return res;
+  };
+
+  if (cache) {
+    return withSingleFlight(cache, cacheKey, executeFetch);
+  }
+  return executeFetch();
 }
 
 function mergeIqRawAndPolicy(rawJson, policyJson) {
@@ -617,7 +690,7 @@ export function summarizeSonatypeIqReport(iqJson, { reportUrl = null } = {}) {
  * once per unique report URL/path and merging CVE intelligence into each row.
  */
 export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
-  const cache = new Map();
+  const cache = options.cache instanceof Map ? options.cache : new Map();
   const warnings = [];
   const isAlreadyBuildEnriched = (r) => r?.scanner === 'SONATYPE-IQ-BUILD' && Boolean(r?.iqDetail);
   const rowsNeedingFetch = (rows || []).filter((r) => r.sonatypeIqReport && !isAlreadyBuildEnriched(r));

@@ -103,6 +103,15 @@ export function diffGoldenMaster(baselinePath, candidatePath, scrubRules = {}) {
   const candRecords = (candDoc.records || candDoc).map((r) => scrubPayload(r, scrubRules));
   const baselineHash = hashCanonical(baseRecords);
   const candidateHash = hashCanonical(candRecords);
+  // O(1) hash short-circuit: skip recursive deepDiff completely when canonical hashes match!
+  if (baselineHash === candidateHash) {
+    return {
+      matched: true,
+      baselineHash,
+      candidateHash,
+      diffs: []
+    };
+  }
   const diffs = deepDiff(baseRecords, candRecords);
   return {
     matched: diffs.length === 0,

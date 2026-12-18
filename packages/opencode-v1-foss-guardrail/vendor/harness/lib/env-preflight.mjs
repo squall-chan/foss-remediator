@@ -6,17 +6,26 @@ import { detectAdapter } from './adapter-loader.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { getStateDir } from './state-machine.mjs';
 
+const _probeCache = new Map();
+
 function probeCommand(cmd, args = ['--version']) {
+  if (cmd === 'node' && (args[0] === '-v' || args[0] === '--version')) {
+    return { available: true, version: process.version };
+  }
+  const cacheKey = `${cmd}::${args.join(' ')}`;
+  if (_probeCache.has(cacheKey)) return _probeCache.get(cacheKey);
   const isWin = process.platform === 'win32';
   const res = isWin
     ? spawnSync('cmd.exe', ['/d', '/c', cmd, ...args], { encoding: 'utf8', timeout: 8000 })
     : spawnSync(cmd, args, { encoding: 'utf8', timeout: 8000 });
   const text = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
   const firstLine = text.split(/\r?\n/).find((l) => l.trim()) || '';
-  return {
+  const result = {
     available: res.status === 0,
     version: firstLine.slice(0, 120) || null
   };
+  _probeCache.set(cacheKey, result);
+  return result;
 }
 
 function ecosystemPrepSteps(ecosystem, repoDir) {

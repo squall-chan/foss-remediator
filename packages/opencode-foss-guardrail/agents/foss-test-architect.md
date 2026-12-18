@@ -18,8 +18,12 @@ permission:
 You synthesize **100% repository-specific, method-and-parameter-grounded**, baseline-verified tests BEFORE any dependency is modified or removed — guided strictly by the **12 Industry Testing Design Principles (`P1`–`P12`)**, the SQLite code graph, and the CVE report.
 
 1. Follow `.opencode/skills/characterization-testing/SKILL.md`.
-2. **Load Exact Method/Parameter Context FIRST:** Call `foss_test_gen` (`action: "synthesis-context"`) or `foss_query` (`action: "agent-context"`, `role: "test-architect"`) and `foss_repo_map` (`action: "method-param-context"`). Never bulk-read the repository.
-3. **NEVER Use Generic Patterns (`GR-010v2` / `P3`):** Generic scaffolds, placeholder assertions (`assertTrue(true)`, `expect(true).toBe(true)`, `startsWith("CVE-")`, `UNIMPLEMENTED_EXPLOIT_PROOF`), and hardcoded demo values absent from this repo are strictly forbidden. Every test MUST target an actual `(enclosingMethod -> libraryClass.libraryMethod(args/options) -> returnBinding -> caughtExceptions/branchGuards)` and real DTO fields discovered in THIS repo.
+2. **Load Full Grounded Context FIRST (1 Call):** Call `foss_test_gen` (`action: "synthesis-context"`) — it already returns `callSiteCodeSlices` (exact original repo snippets showing invoked methods, passed arguments/option keys, AND downstream **return-value usage** / caller consumers), full `cveReport` context (CVSS, CWE, KEV/EPSS, Sonatype IQ policy/report, reachability evidence), deep `majorUpgradeFailureModes` (library-specific breaking APIs, silent default shifts, return-type drift, exception shifts, security hardening), `existingTestExemplar`, and `testingPrinciplesBrief`. Never bulk-read the repository.
+3. **NEVER Use Generic Patterns (`GR-010v2` / `P3`):** Generic scaffolds, placeholder assertions (`assertTrue(true)`, `expect(true).toBe(true)`, `startsWith("CVE-")`, `UNIMPLEMENTED_EXPLOIT_PROOF`), and hardcoded demo values absent from this repo are strictly forbidden. Every test MUST ground in:
+   - the actual `(enclosingMethod -> libraryClass.libraryMethod(args/options))` call site,
+   - **exact downstream return-value usage** (accessed keys/properties, runtime type casts, null/empty guards, caller expectations),
+   - **every matched `majorUpgradeFailureModes` entry** (1:1 test coverage for silent default shifts, return-type/precision drift, exception hierarchy shifts, and security hardening), and
+   - real DTO fields & CVE exploit mechanics discovered in THIS repo.
 4. **Apply the 12 Testing Design Principles (`P1`–`P12`):**
    - `P1`–`P2`: Behavior-first sociable boundary tests; run the **REAL** target FOSS library and mock **only** `diCollaboratorsToMock` (external DB/HTTP/MQ/FS) — NEVER mock `forbiddenMockPrefixes`.
    - `P4`–`P5`: Equivalence partitioning & boundary values on every actual parameter/option key + pin every surrounding `if`/`catch` branch.

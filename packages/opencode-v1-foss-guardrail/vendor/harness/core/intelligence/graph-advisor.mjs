@@ -28,6 +28,33 @@ function shaShort(text) {
   return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex').slice(0, 12);
 }
 
+const _weaknessCacheByDb = new WeakMap();
+const _advisorStmtsByDb = new WeakMap();
+
+function getAdvisorStmts(db) {
+  let cached = _advisorStmtsByDb.get(db);
+  if (cached) return cached;
+  cached = {
+    findingPointers: db.prepare(
+      `SELECT e.rel_type, n.node_id, n.label, n.props_json
+       FROM graph_edges_current e
+       JOIN graph_nodes n ON n.node_id = e.dst_id
+       WHERE e.src_id = ? AND e.rel_type IN ('WAIVED_BY', 'ADDRESSED_BY', 'TRACKED_BY')`
+    ),
+    parentJira: db.prepare(
+      `SELECT j.label, j.props_json, b.label AS bom_label
+       FROM graph_edges_current pe
+       JOIN graph_nodes b ON b.node_id = pe.dst_id AND b.node_type = 'CorpParentBOM'
+       JOIN graph_edges_current je ON je.src_id = b.node_id AND je.rel_type = 'TRACKED_BY'
+       JOIN graph_nodes j ON j.node_id = je.dst_id
+       WHERE pe.src_id = ? AND pe.rel_type IN ('INHERITS_PARENT', 'IMPORTS_BOM')
+       LIMIT 1`
+    )
+  };
+  _advisorStmtsByDb.set(db, cached);
+  return cached;
+}
+
 /**
  * Checks via precomputed O(1) `ontology_class_closure` whether a CWE ID inherits from
  * `HighRiskRuntimeWeakness` (e.g., DeserializationWeakness CWE-502, InjectionWeakness CWE-94/917)
@@ -47,6 +74,13 @@ export function resolveOntologyWeaknessSafety(db, { cweId = null } = {}) {
   const normCwe = String(cweId).trim().toUpperCase().startsWith('CWE-')
     ? String(cweId).trim().toUpperCase()
     : `CWE-${String(cweId).trim().toUpperCase()}`;
+
+  let cweCache = _weaknessCacheByDb.get(db);
+  if (!cweCache) {
+    cweCache = new Map();
+    _weaknessCacheByDb.set(db, cweCache);
+  }
+  if (cweCache.has(normCwe)) return cweCache.get(normCwe);
 
   const core = loadOntologyCore();
   const cweNode = db.prepare(`SELECT node_type, props_json FROM graph_nodes WHERE node_id = ?`).get(`cwe:${normCwe}`);
@@ -86,7 +120,7 @@ export function resolveOntologyWeaknessSafety(db, { cweId = null } = {}) {
     )
     .get(`cwe:${normCwe}`);
 
-  return {
+  const result = {
     cweId: normCwe,
     weaknessClass,
     isHighRiskRuntimeWeakness: isHighRisk,
@@ -94,6 +128,8 @@ export function resolveOntologyWeaknessSafety(db, { cweId = null } = {}) {
     forbiddenActions,
     d3fendCountermeasure: d3fEdge?.label || d3fendFromCore || null
   };
+  cweCache.set(normCwe, result);
+  return result;
 }
 
 /**
@@ -182,71 +218,35 @@ export function getPreRemediationContext(
   const findingNodeId = `finding:${appId}:${cleanCve}`;
   const appNodeId = `app:${appId}`;
 
-  // #2A. Check WAIVED_BY (active unexpired waiver vs. expired waiver auto-reopen!)
+  // #2A/#2B/#2C combined into 1 indexed SQL query for WAIVED_BY, ADDRESSED_BY, and TRACKED_BY!
   let activeWaiver = null;
   let expiredWaiver = null;
-  const waiverRows = db
-    .prepare(
-      `SELECT n.node_id, n.label, n.props_json
-       FROM graph_edges_current e
-       JOIN graph_nodes n ON n.node_id = e.dst_id
-       WHERE e.src_id = ? AND e.rel_type = 'WAIVED_BY'`
-    )
-    .all(findingNodeId);
+  let openPr = null;
+  let existingJira = null;
+  const stmts = getAdvisorStmts(db);
+  const pointerRows = stmts.findingPointers.all(findingNodeId);
 
-  for (const wr of waiverRows) {
-    const props = safeJsonParse(wr.props_json, {});
-    const expiry = props.expiryDate || null;
-    if (expiry && expiry >= snapshotDate) {
-      activeWaiver = { waiverId: props.waiverId || wr.label, expiryDate: expiry, nodeId: wr.node_id };
-    } else if (expiry && expiry < snapshotDate) {
-      expiredWaiver = { waiverId: props.waiverId || wr.label, expiryDate: expiry, nodeId: wr.node_id, reason: 'WAIVER_EXPIRED_AUTO_REOPEN' };
+  for (const row of pointerRows) {
+    const props = safeJsonParse(row.props_json, {});
+    if (row.rel_type === 'WAIVED_BY') {
+      const expiry = props.expiryDate || null;
+      if (expiry && expiry >= snapshotDate) {
+        activeWaiver = { waiverId: props.waiverId || row.label, expiryDate: expiry, nodeId: row.node_id };
+      } else if (expiry && expiry < snapshotDate) {
+        expiredWaiver = { waiverId: props.waiverId || row.label, expiryDate: expiry, nodeId: row.node_id, reason: 'WAIVER_EXPIRED_AUTO_REOPEN' };
+      }
+    } else if (row.rel_type === 'ADDRESSED_BY' && !openPr) {
+      if (String(props.state || '').toUpperCase() === 'OPEN') {
+        openPr = { url: props.url || row.label, state: props.state || 'OPEN', author: props.author || null, syncedAt: props.syncedAt || null };
+      }
+    } else if (row.rel_type === 'TRACKED_BY' && !existingJira) {
+      existingJira = { jiraKey: props.jiraKey || row.label, status: props.status || 'OPEN', scope: 'DIRECT_FINDING' };
     }
   }
 
-  // #2B. Check ADDRESSED_BY (already-open PullRequest -> avoid duplicate PR spam!)
-  let openPr = null;
-  const prRow = db
-    .prepare(
-      `SELECT n.node_id, n.label, n.props_json
-       FROM graph_edges_current e
-       JOIN graph_nodes n ON n.node_id = e.dst_id
-       WHERE e.src_id = ? AND e.rel_type = 'ADDRESSED_BY'
-         AND UPPER(COALESCE(json_extract(n.props_json, '$.state'), '')) = 'OPEN'
-       LIMIT 1`
-    )
-    .get(findingNodeId);
-  if (prRow) {
-    const props = safeJsonParse(prRow.props_json, {});
-    openPr = { url: props.url || prRow.label, state: props.state || 'OPEN', author: props.author || null, syncedAt: props.syncedAt || null };
-  }
-
-  // #2C. Check TRACKED_BY Jira ticket (direct finding ticket OR inherited from CorpParentBOM escalation!)
-  let existingJira = null;
-  const directJira = db
-    .prepare(
-      `SELECT n.label, n.props_json
-       FROM graph_edges_current e
-       JOIN graph_nodes n ON n.node_id = e.dst_id
-       WHERE e.src_id = ? AND e.rel_type = 'TRACKED_BY' LIMIT 1`
-    )
-    .get(findingNodeId);
-  if (directJira) {
-    const props = safeJsonParse(directJira.props_json, {});
-    existingJira = { jiraKey: props.jiraKey || directJira.label, status: props.status || 'OPEN', scope: 'DIRECT_FINDING' };
-  } else {
+  if (!existingJira) {
     // Check if an inherited CorpParentBOM already has an open Platform escalation Jira ticket!
-    const parentJira = db
-      .prepare(
-        `SELECT j.label, j.props_json, b.label AS bom_label
-         FROM graph_edges_current pe
-         JOIN graph_nodes b ON b.node_id = pe.dst_id AND b.node_type = 'CorpParentBOM'
-         JOIN graph_edges_current je ON je.src_id = b.node_id AND je.rel_type = 'TRACKED_BY'
-         JOIN graph_nodes j ON j.node_id = je.dst_id
-         WHERE pe.src_id = ? AND pe.rel_type IN ('INHERITS_PARENT', 'IMPORTS_BOM')
-         LIMIT 1`
-      )
-      .get(appNodeId);
+    const parentJira = stmts.parentJira.get(appNodeId);
     if (parentJira) {
       const props = safeJsonParse(parentJira.props_json, {});
       existingJira = {
@@ -397,9 +397,39 @@ export function seedSchedulerFromGraph(ledger, entries = [], { snapshotDate = nu
   const latestDate =
     snapshotDate || db.prepare(`SELECT MAX(snapshot_date) AS d FROM app_snapshots`).get()?.d || null;
 
+  // Batch lookups (0 N+1 queries!): reuse already-loaded appNodes + 1 query for latest snapshots & historical AVG(duration_ms) for HEFT!
+  const appNodeById = new Map(appNodes.map((n) => [n.node_id, n]));
+  const snapByAppId = new Map();
+  if (latestDate) {
+    const snapRows = db
+      .prepare(`SELECT application_id, open_critical, open_high FROM app_snapshots WHERE snapshot_date = ? AND task_type = 'foss-remediation'`)
+      .all(latestDate);
+    for (const sr of snapRows) snapByAppId.set(sr.application_id, sr);
+  }
+  const avgDurationByAppId = new Map();
+  try {
+    const durRows = db
+      .prepare(
+        `SELECT application_id, AVG(duration_ms) AS avg_ms
+         FROM app_snapshots
+         WHERE task_type = 'foss-remediation' AND duration_ms > 0
+         GROUP BY application_id`
+      )
+      .all();
+    for (const dr of durRows) avgDurationByAppId.set(dr.application_id, Math.round(Number(dr.avg_ms || 0)));
+  } catch {
+    // non-fatal
+  }
+
+  const outgoingCountByRepo = new Map();
+  for (const ed of persistedEdges) {
+    outgoingCountByRepo.set(ed.fromRepo, (outgoingCountByRepo.get(ed.fromRepo) || 0) + 1);
+  }
+  const durationByApp = {};
+
   for (const e of entries) {
     const appId = String(e.appEntry?.applicationId || e.appName || e.repoUrl || '');
-    const appNode = db.prepare(`SELECT node_type, props_json FROM graph_nodes WHERE node_id = ?`).get(`app:${appId}`);
+    const appNode = appNodeById.get(`app:${appId}`) || null;
     const props = safeJsonParse(appNode?.props_json, {});
     const tier = Number(e.appEntry?.tier ?? props.tier ?? 2);
     let score = 0;
@@ -413,20 +443,18 @@ export function seedSchedulerFromGraph(ledger, entries = [], { snapshotDate = nu
       score += 80;
       reasons.push('TOXIC_COMBO_P0');
     }
-    const outgoingConsumers = persistedEdges.filter((ed) => ed.fromRepo === e.repoUrl).length;
+    const outgoingConsumers = outgoingCountByRepo.get(e.repoUrl) || 0;
     if (outgoingConsumers > 0) {
       score += outgoingConsumers * 15;
       reasons.push(`BOM_LEVERAGE(${outgoingConsumers})`);
     }
-    if (latestDate) {
-      const snap = db
-        .prepare(`SELECT open_critical, open_high FROM app_snapshots WHERE snapshot_date = ? AND application_id = ? AND task_type = 'foss-remediation'`)
-        .get(latestDate, appId);
-      if (snap?.open_critical) {
-        score += snap.open_critical * 5;
-        reasons.push(`OPEN_CRIT(${snap.open_critical})`);
-      }
+    const snap = snapByAppId.get(appId);
+    if (snap?.open_critical) {
+      score += snap.open_critical * 5;
+      reasons.push(`OPEN_CRIT(${snap.open_critical})`);
     }
+    const avgMs = avgDurationByAppId.get(appId);
+    if (avgMs > 0) durationByApp[e.repoUrl] = avgMs;
 
     priorityByApp[e.repoUrl] = { score, tier, reasons };
   }
@@ -434,6 +462,7 @@ export function seedSchedulerFromGraph(ledger, entries = [], { snapshotDate = nu
   return {
     persistedEdges,
     priorityByApp,
+    durationByApp,
     seededEdgeCount: persistedEdges.length
   };
 }
@@ -697,66 +726,77 @@ export function persistReachabilitySubgraph(
     }
   }
   const endpoints = collectedEndpoints.slice(0, 25);
-  const testFileCount = (repoMap?.files || []).filter((f) => f.role === 'TEST').length;
-
-  // Stamp testFileCount & commitSha onto the App node for Canary scoring & incremental diff checks
-  const appNode = db.prepare(`SELECT node_type, label, props_json FROM graph_nodes WHERE node_id = ?`).get(appNodeId);
-  if (appNode) {
-    const mergedProps = { ...safeJsonParse(appNode.props_json, {}), testFileCount, lastIndexedCommitSha: commitSha || null };
-    upsertGraphNode(db, { nodeId: appNodeId, nodeType: appNode.node_type, label: appNode.label, props: mergedProps, updatedAt: ts });
-  }
+  const testFileCount = (repoMap?.files || []).filter((f) => String(f.role || '').toLowerCase() === 'test').length;
 
   let edgesWritten = 0;
-  for (const ep of endpoints) {
-    if (edgesWritten >= 50) break;
-    const epLabel = `${ep.method || 'HTTP'} ${ep.path || ep.route || ep.file || 'endpoint'}`;
-    const epNodeId = `endpoint:${applicationId}:${shaShort(epLabel)}`;
-    upsertGraphNode(db, {
-      nodeId: epNodeId,
-      nodeType: 'Asset',
-      label: epLabel,
-      props: {
-        kind: 'Endpoint',
-        applicationId,
-        method: ep.method || null,
-        route: ep.path || ep.route || null,
-        file: ep.file || null,
-        commitSha: commitSha || null
-      },
-      updatedAt: ts
-    });
-    upsertCurrentEdge(db, {
-      srcId: appNodeId,
-      dstId: epNodeId,
-      relType: 'EXPOSES_ENDPOINT',
-      taskType: 'reachability-subgraph',
-      snapshotDate,
-      props: { commitSha: commitSha || null }
-    });
-    edgesWritten += 1;
+  db.exec('SAVEPOINT sp_reachability_subgraph;');
+  try {
+    // Stamp testFileCount & commitSha onto the App node for Canary scoring & incremental diff checks
+    const appNode = db.prepare(`SELECT node_type, label, props_json FROM graph_nodes WHERE node_id = ?`).get(appNodeId);
+    if (appNode) {
+      const mergedProps = { ...safeJsonParse(appNode.props_json, {}), testFileCount, lastIndexedCommitSha: commitSha || null };
+      upsertGraphNode(db, { nodeId: appNodeId, nodeType: appNode.node_type, label: appNode.label, props: mergedProps, updatedAt: ts });
+    }
 
-    // Link endpoint to every reachable/potentially-reachable finding in this app
-    for (const cve of cveRecords || []) {
+    for (const ep of endpoints) {
       if (edgesWritten >= 50) break;
-      if (cve.reachability === 'UNREACHABLE' || cve.reachability === 'UNUSED') continue;
-      const fid = String(cve.cveId || cve.findingId || '').toUpperCase();
-      if (!fid) continue;
-      const findingNodeId = `finding:${applicationId}:${fid}`;
+      const epLabel = `${ep.method || 'HTTP'} ${ep.path || ep.route || ep.file || 'endpoint'}`;
+      const epNodeId = `endpoint:${applicationId}:${shaShort(epLabel)}`;
+      upsertGraphNode(db, {
+        nodeId: epNodeId,
+        nodeType: 'Asset',
+        label: epLabel,
+        props: {
+          kind: 'Endpoint',
+          applicationId,
+          method: ep.method || null,
+          route: ep.path || ep.route || null,
+          file: ep.file || null,
+          commitSha: commitSha || null
+        },
+        updatedAt: ts
+      });
       upsertCurrentEdge(db, {
-        srcId: epNodeId,
-        dstId: findingNodeId,
-        relType: 'ENDPOINT_REACHES',
+        srcId: appNodeId,
+        dstId: epNodeId,
+        relType: 'EXPOSES_ENDPOINT',
         taskType: 'reachability-subgraph',
         snapshotDate,
-        props: {
-          reachability: cve.reachability || 'REACHABLE',
-          packageKey: cve.packageKey || null,
-          ecosystem: ecosystem || null,
-          commitSha: commitSha || null
-        }
+        props: { commitSha: commitSha || null }
       });
       edgesWritten += 1;
+
+      // Link endpoint to every reachable/potentially-reachable finding in this app
+      for (const cve of cveRecords || []) {
+        if (edgesWritten >= 50) break;
+        if (cve.reachability === 'UNREACHABLE' || cve.reachability === 'UNUSED') continue;
+        const fid = String(cve.cveId || cve.findingId || '').toUpperCase();
+        if (!fid) continue;
+        const findingNodeId = `finding:${applicationId}:${fid}`;
+        upsertCurrentEdge(db, {
+          srcId: epNodeId,
+          dstId: findingNodeId,
+          relType: 'ENDPOINT_REACHES',
+          taskType: 'reachability-subgraph',
+          snapshotDate,
+          props: {
+            reachability: cve.reachability || 'REACHABLE',
+            packageKey: cve.packageKey || null,
+            ecosystem: ecosystem || null,
+            commitSha: commitSha || null
+          }
+        });
+        edgesWritten += 1;
+      }
     }
+    db.exec('RELEASE SAVEPOINT sp_reachability_subgraph;');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK TO SAVEPOINT sp_reachability_subgraph; RELEASE SAVEPOINT sp_reachability_subgraph;');
+    } catch {
+      // ignore
+    }
+    throw err;
   }
 
   return { edgesWritten, endpointCount: endpoints.length, testFileCount };

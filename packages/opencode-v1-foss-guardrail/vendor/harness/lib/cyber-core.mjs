@@ -7,6 +7,7 @@ import { parseOrgRepoCatalogFile } from './csv-intake.mjs';
 import { execFileAsync } from './exec-async.mjs';
 import { openCyberLedger, resolveLedgerPaths } from './ledger-store.mjs';
 import { seedSchedulerFromGraph } from '../core/intelligence/graph-advisor.mjs';
+import { SharedQuarantineRegistry } from './nexus-quarantine.mjs';
 import { createRunNotifier } from './notifier.mjs';
 import { emitWakeUpEvent } from './opencode-v1-wakeup.mjs';
 import {
@@ -23,6 +24,7 @@ import { createPortfolioProgressTracker } from './progress-logger.mjs';
 import { exportRepoEvidencePackage } from './repo-evidence-packager.mjs';
 import { acquireRepoAsync, cleanupWorkspaceAsync, slugifyRepoUrl } from './repo-manager.mjs';
 import { classifyFailureKind, OriginCircuitBreaker } from './resilience.mjs';
+import { resolveContextAwarePaths } from './runtime-context.mjs';
 import { resolveSonatypeIqServerUrl } from './sdlc-context.mjs';
 import { createIqDiscoveryCoordinator } from './sonatype-iq-scanner.mjs';
 import { normalizeRelPath } from './state-machine.mjs';
@@ -138,9 +140,63 @@ export function getCyberTask(taskId) {
   return CYBER_TASKS.get(String(taskId || 'foss-remediation').trim().toLowerCase()) || null;
 }
 
+function readGitHeadFast(repoDir) {
+  try {
+    let gitDir = path.join(repoDir, '.git');
+    if (!fs.existsSync(gitDir)) return null;
+    const st = fs.statSync(gitDir);
+    if (st.isFile()) {
+      // git worktree `.git` pointer file: `gitdir: /path/to/actual/gitdir`
+      const ptr = fs.readFileSync(gitDir, 'utf8').trim();
+      const m = ptr.match(/^gitdir:\s*(.+)$/i);
+      if (!m) return null;
+      gitDir = path.resolve(repoDir, m[1].trim());
+    }
+    const headPath = path.join(gitDir, 'HEAD');
+    if (!fs.existsSync(headPath)) return null;
+    const headRaw = fs.readFileSync(headPath, 'utf8').trim();
+    if (/^[0-9a-f]{40,64}$/i.test(headRaw)) return headRaw;
+    const refMatch = headRaw.match(/^ref:\s*(.+)$/i);
+    if (!refMatch) return null;
+    const refName = refMatch[1].trim();
+    const refFile = path.join(gitDir, ...refName.split('/'));
+    if (fs.existsSync(refFile)) {
+      const sha = fs.readFileSync(refFile, 'utf8').trim();
+      if (/^[0-9a-f]{40,64}$/i.test(sha)) return sha;
+    }
+    // Check commondir for worktrees / packed-refs
+    let commonDir = gitDir;
+    const commonFile = path.join(gitDir, 'commondir');
+    if (fs.existsSync(commonFile)) {
+      commonDir = path.resolve(gitDir, fs.readFileSync(commonFile, 'utf8').trim());
+      const commonRef = path.join(commonDir, ...refName.split('/'));
+      if (fs.existsSync(commonRef)) {
+        const sha = fs.readFileSync(commonRef, 'utf8').trim();
+        if (/^[0-9a-f]{40,64}$/i.test(sha)) return sha;
+      }
+    }
+    const packedPath = path.join(commonDir, 'packed-refs');
+    if (fs.existsSync(packedPath)) {
+      const lines = fs.readFileSync(packedPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+        const parts = line.trim().split(/\s+/);
+        if (parts.length >= 2 && parts[1] === refName && /^[0-9a-f]{40,64}$/i.test(parts[0])) {
+          return parts[0];
+        }
+      }
+    }
+  } catch {
+    // Fall back to git rev-parse
+  }
+  return null;
+}
+
 async function resolveCommitShaAsync(repoDir) {
   if (!repoDir || !fs.existsSync(repoDir)) return null;
   if (fs.existsSync(path.join(repoDir, '.git'))) {
+    const fastSha = readGitHeadFast(repoDir);
+    if (fastSha) return fastSha;
     try {
       const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir });
       if (stdout.trim()) return stdout.trim();
@@ -227,10 +283,13 @@ registerCyberTask('foss-remediation', {
     iqCoordinator,
     signal,
     options,
-    progress
+    progress,
+    preDetectedAdapter = null,
+    activeWorkers = 1,
+    onEarlyUpstreamOutcome = null
   }) {
     const startedAt = Date.now();
-    const det = await detectAdapter(workDir);
+    const det = preDetectedAdapter || (await detectAdapter(workDir));
     const iqResolved = resolveSonatypeIqServerUrl({
       cliIqUrl: options.iqBaseUrl || null,
       repoDir: workDir,
@@ -240,7 +299,7 @@ registerCyberTask('foss-remediation', {
     progress?.appStage({
       appName: appEntry.applicationId,
       stage: 'INTEL_TRIAGE',
-      detail: `Sonatype IQ build discovery (${det.ecosystem}, server=${iqResolved.url || 'fallback'})`
+      detail: `Sonatype IQ discovery (${det.ecosystem}, mode=${options.iqRestDiscoveryFirst === false ? 'live-build' : 'rest-first'}, server=${iqResolved.url || 'fallback'})`
     });
 
     const discovery = await iqCoordinator.discoverForApplication({
@@ -251,6 +310,11 @@ registerCyberTask('foss-remediation', {
       appName: appEntry.appName,
       iqServerUrl: iqResolved.url,
       stage: iqResolved.stage || 'build',
+      mode: 'discovery',
+      commitSha,
+      preferRestDiscovery: options.iqRestDiscoveryFirst !== false,
+      iqRestMaxAgeHours: options.iqRestMaxAgeHours,
+      iqRestRequireCommitMatch: options.iqRestRequireCommitMatch,
       iqEvalMap: options.iqEvalMap || {},
       iqScanExecutor: options.iqScanExecutor || null,
       iqFetchImpl: options.iqFetchImpl,
@@ -284,6 +348,9 @@ registerCyberTask('foss-remediation', {
       nexusFetchImpl: options.nexusFetchImpl,
       sharedAdvisoryCache: options.sharedAdvisoryCache,
       sharedNexusCache: options.sharedNexusCache,
+      sharedIqCache: options.sharedIqCache,
+      sharedConfluenceCache: options.sharedConfluenceCache,
+      quarantineRegistry: options.quarantineRegistry || iqCoordinator?.quarantineRegistry || null,
       networkCircuitBreaker: options.networkCircuitBreaker || null,
       verifyBuild: options.verifyBuild !== false,
       baselineProbe: options.baselineProbe || null,
@@ -294,10 +361,19 @@ registerCyberTask('foss-remediation', {
       iqScanExecutor: options.iqScanExecutor || null,
       upstreamOutcomes: options.upstreamOutcomes || {},
       waveIndex: options.waveIndex || 0,
+      hasDownstreamDependents: Boolean(options.hasDownstreamDependents),
+      onEarlyUpstreamOutcome,
+      preDetectedAdapter: det,
+      activeWorkers,
+      localRepoPrefix: options.localRepoPrefix || null,
       offline: Boolean(options.offline),
       advisoryCacheDir: options.diskCacheDir || null,
       nexusCacheDir: options.diskCacheDir || null,
       playbookDir: options.playbookDir || null,
+      testSynthesizer: options.testSynthesizer || null,
+      reachabilityReasoner: options.reachabilityReasoner || null,
+      buildRecoveryReasoner: options.buildRecoveryReasoner || null,
+      trackEBlueprintReasoner: options.trackEBlueprintReasoner || null,
       ledger: options.ledger || null,
       applicationId: appEntry.applicationId,
       tier: appEntry.tier ?? 2,
@@ -464,6 +540,10 @@ export async function runDailyCyberOrgScan({
   iqScanExecutor = null,
   iqFetchImpl = undefined,
   maxIqConcurrency = 12,
+  iqRestDiscoveryFirst = true,
+  iqRestMaxAgeHours = Number(process.env.SONATYPE_IQ_REST_MAX_AGE_HOURS || 72),
+  iqRestRequireCommitMatch = process.env.SONATYPE_IQ_REST_REQUIRE_COMMIT_MATCH === 'true',
+  enableHyperVStorageOpt = true,
   advisoryMap = {},
   allowLiveAdvisory = false,
   advisoryFetchImpl = undefined,
@@ -529,7 +609,14 @@ export async function runDailyCyberOrgScan({
   const resolvedDataDir = ledgerPaths.dataDir;
   const resolvedDbPath = ledgerPaths.dbPath;
   const resolvedOntologyDir = ledgerPaths.ontologyDir;
-  const resolvedWorkRoot = path.resolve(workRoot || path.join(resolvedDataDir, 'workspaces'));
+  const runtimePaths = resolveContextAwarePaths({
+    explicitWorkRoot: workRoot || null,
+    fallbackWorkRoot: path.join(resolvedDataDir, 'workspaces'),
+    persistentDir: resolvedDataDir,
+    dbPath: resolvedDbPath,
+    env: enableHyperVStorageOpt ? process.env : { ...process.env, FOSS_DISABLE_AUTO_SCRATCH: 'true' }
+  });
+  const resolvedWorkRoot = runtimePaths.workRoot;
   const resolvedPlaybookDir = path.join(resolvedDataDir, 'playbooks');
   const resolvedRunId = runId || `daily-${snapshotDate}-${Date.now().toString(36)}`;
   const startedAtIso = new Date().toISOString();
@@ -581,7 +668,11 @@ export async function runDailyCyberOrgScan({
     appEntry: a
   }));
 
-  const ledger = openCyberLedger(resolvedDataDir, { dbPath: resolvedDbPath, ontologyDir: resolvedOntologyDir });
+  const ledger = openCyberLedger(resolvedDataDir, {
+    dbPath: resolvedDbPath,
+    ontologyDir: resolvedOntologyDir,
+    sqliteStrategy: runtimePaths.sqliteStrategy
+  });
   let executionPlan;
   let graphSeed;
   let entryById;
@@ -591,6 +682,9 @@ export async function runDailyCyberOrgScan({
   let iqCoordinator;
   const sharedAdvisoryCache = new Map();
   const sharedNexusCache = new Map();
+  const sharedIqCache = new Map();
+  const sharedConfluenceCache = new Map();
+  const quarantineRegistry = new SharedQuarantineRegistry();
   const networkCircuitBreaker = new OriginCircuitBreaker({
     transientFailureThreshold: 3,
     hardFailureThreshold: 1,
@@ -711,7 +805,19 @@ export async function runDailyCyberOrgScan({
     });
     notifier.notifyStart({ maxConcurrency: controller.maxConcurrency, schedulingStrategy: executionPlan.strategy });
 
-    iqCoordinator = createIqDiscoveryCoordinator({ maxIqConcurrency });
+    iqCoordinator = createIqDiscoveryCoordinator({
+      maxIqConcurrency,
+      quarantineRegistry,
+      restDiscoveryFirst: Boolean(iqRestDiscoveryFirst),
+      restMaxAgeHours: iqRestMaxAgeHours,
+      restRequireCommitMatch: Boolean(iqRestRequireCommitMatch)
+    });
+    // Non-blocking t=0 portfolio-wide bootstrap: 1 call to /api/v2/applications + 1 call to /reports/components/quarantined
+    if (!offline && iqBaseUrl && iqRestDiscoveryFirst && (typeof iqFetchImpl === 'function' || typeof iqScanExecutor !== 'function')) {
+      const effectiveIqFetch = iqFetchImpl || globalThis.fetch;
+      void iqCoordinator.prefetchApplicationIndex({ iqServerUrl: iqBaseUrl, fetchImpl: effectiveIqFetch }).catch(() => {});
+      void iqCoordinator.prefetchQuarantineRegistry({ iqServerUrl: iqBaseUrl, fetchImpl: effectiveIqFetch }).catch(() => {});
+    }
     const supportsDecoupledPostScan =
       typeof driver.executeAppCore === 'function' && typeof driver.finalizeAppPostScan === 'function';
 
@@ -747,6 +853,7 @@ export async function runDailyCyberOrgScan({
       watchdogOptions,
       watchdogSupervisor,
       watchdogDiskProbe,
+      watchdogDiskProbePath: resolvedWorkRoot,
       watchdogHealthProbe,
       onWatchdogEvent,
       onDeadLetter: ({ job, result, dlqRecord }) => {
@@ -799,7 +906,7 @@ export async function runDailyCyberOrgScan({
       speculativeAcquireFn: speculativePrefetch
         ? ({ job }) => acquireAppForDaily(job.appEntry)
         : null,
-      workerFn: async ({ job, planNode, waveIndex, upstreamOutcomes, preAcquired, signal }) => {
+      workerFn: async ({ job, planNode, waveIndex, upstreamOutcomes, preAcquired, activeWorkers, onEarlyUpstreamOutcome, signal }) => {
         const appEntry = job.appEntry;
         const jobStart = Date.now();
         progress.appStart({
@@ -816,6 +923,8 @@ export async function runDailyCyberOrgScan({
           acquired = preAcquired || (await acquireAppForDaily(appEntry, signal));
           const targetDir = appEntry.subpath ? path.join(acquired.repoDir, appEntry.subpath) : acquired.repoDir;
           const commitSha = acquired.commitSha || (await resolveCommitShaAsync(acquired.repoDir));
+          const hasDownstreamDependents = (planNode?.downstreamCount || 0) > 0;
+          const localRepoPrefix = `foss-run/${resolvedRunId}`;
 
           const execPayload = {
             appEntry,
@@ -826,12 +935,17 @@ export async function runDailyCyberOrgScan({
             iqCoordinator,
             signal,
             progress,
+            activeWorkers: Math.max(1, Number(activeWorkers) || 1),
+            onEarlyUpstreamOutcome,
             options: {
               iqBaseUrl,
               orgAgentMdPath,
               iqEvalMap,
               iqScanExecutor,
               iqFetchImpl,
+              iqRestDiscoveryFirst,
+              iqRestMaxAgeHours,
+              iqRestRequireCommitMatch,
               advisoryMap,
               allowLiveAdvisory,
               advisoryFetchImpl,
@@ -842,6 +956,9 @@ export async function runDailyCyberOrgScan({
               confluenceMap,
               sharedAdvisoryCache,
               sharedNexusCache,
+              sharedIqCache,
+              sharedConfluenceCache,
+              quarantineRegistry,
               networkCircuitBreaker,
               verifyBuild,
               baselineProbe,
@@ -852,6 +969,8 @@ export async function runDailyCyberOrgScan({
               skipBuildExec,
               upstreamOutcomes,
               waveIndex,
+              hasDownstreamDependents,
+              localRepoPrefix,
               snapshotDate,
               offline,
               diskCacheDir,
@@ -1080,6 +1199,13 @@ export async function runDailyCyberOrgScan({
         appTimeouts: dagExec.appTimeouts || 0,
         deadLetterCount: dagExec.deadLetterCount || 0,
         cleanupPoolStats: dagExec.cleanupPoolStats || null,
+        runtimeStorage: {
+          workRootRelocated: runtimePaths.autoRelocatedWorkRoot,
+          workRootClass: runtimePaths.workRootStorage?.storageClass || null,
+          dataDirClass: runtimePaths.persistentStorage?.storageClass || null,
+          sqliteStrategy: runtimePaths.sqliteStrategy
+        },
+        quarantineRegistry: quarantineRegistry.getSummary(),
         concurrencyControl: controller.getSummary()
       },
       iqConcurrencyStats: iqCoordinator.getStats(),

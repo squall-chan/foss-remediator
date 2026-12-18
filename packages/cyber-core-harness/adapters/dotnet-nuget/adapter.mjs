@@ -34,7 +34,7 @@ export async function reachability(repoDir, finding) {
 
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      if (['.git', 'bin', 'obj', '.foss-remediator'].includes(e.name)) continue;
+      if (['.git', 'bin', 'obj', 'packages', 'TestResults', '.vs', 'node_modules', '.foss-remediator'].includes(e.name)) continue;
       const full = path.join(d, e.name);
       if (e.isDirectory()) walk(full);
       else if (e.name.endsWith('.cs') && !e.name.endsWith('Tests.cs')) {
@@ -79,8 +79,9 @@ export async function remediate(repoDir, plan) {
   const target = path.join(repoDir, files[0]);
   let xml = fs.readFileSync(target, 'utf8');
   if (plan.action === 'UPDATE_VERSION' && plan.targetVersion) {
+    const escapedPkg = String(plan.packageKey).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     xml = xml.replace(
-      new RegExp(`(<PackageReference\\s+Include="${plan.packageKey}"\\s+Version=")([^"]+)(")`),
+      new RegExp(`(<PackageReference\\s+Include="${escapedPkg}"\\s+Version=")([^"]+)(")`),
       `$1${plan.targetVersion}$3`
     );
     fs.writeFileSync(target, xml, 'utf8');

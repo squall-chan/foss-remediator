@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createKeyedMutex } from './exec-async.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { atomicWriteFileSync } from './perf-cache.mjs';
 import { slugifyRepoUrl } from './repo-manager.mjs';
+import { mapWithConcurrency } from './resilience.mjs';
 import { getStateDir } from './state-machine.mjs';
 
 const bundleMutex = createKeyedMutex();
@@ -22,21 +24,63 @@ export function canonicalGitRepoSlug(gitRepoUrl, fallbackId = 'repo') {
   return slugifyRepoUrl(cleaned) || safeSlug(fallbackId, 'repo');
 }
 
-function copyTreeSync(srcDir, dstDir) {
-  if (!srcDir || !fs.existsSync(srcDir)) return 0;
-  fs.mkdirSync(dstDir, { recursive: true });
-  let count = 0;
-  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    const src = path.join(srcDir, entry.name);
-    const dst = path.join(dstDir, entry.name);
-    if (entry.isDirectory()) {
-      count += copyTreeSync(src, dst);
-    } else if (entry.isFile()) {
-      fs.copyFileSync(src, dst);
-      count += 1;
-    }
+async function copyFileAndHashAsync(srcPath, dstPath, bundleDir, hashMap) {
+  const buf = await fsp.readFile(srcPath);
+  await fsp.mkdir(path.dirname(dstPath), { recursive: true });
+  await fsp.writeFile(dstPath, buf);
+  if (hashMap && bundleDir) {
+    const rel = path.relative(bundleDir, dstPath).replace(/\\/g, '/');
+    hashMap.set(rel, crypto.createHash('sha256').update(buf).digest('hex'));
   }
-  return count;
+}
+
+async function copyTreeAndHashAsync(srcDir, dstDir, bundleDir, hashMap) {
+  if (!srcDir || !fs.existsSync(srcDir)) return 0;
+  await fsp.mkdir(dstDir, { recursive: true });
+  const files = [];
+  const walk = async (curSrc, curDst) => {
+    const entries = await fsp.readdir(curSrc, { withFileTypes: true });
+    for (const entry of entries) {
+      const s = path.join(curSrc, entry.name);
+      const d = path.join(curDst, entry.name);
+      if (entry.isDirectory()) {
+        await walk(s, d);
+      } else if (entry.isFile()) {
+        files.push({ s, d });
+      }
+    }
+  };
+  await walk(srcDir, dstDir);
+  await mapWithConcurrency(files, 16, ({ s, d }) => copyFileAndHashAsync(s, d, bundleDir, hashMap));
+  return files.length;
+}
+
+async function promoteTreeToLatestAsync(srcDir, dstDir) {
+  await fsp.rm(dstDir, { recursive: true, force: true });
+  await fsp.mkdir(dstDir, { recursive: true });
+  const files = [];
+  const walk = async (curSrc, curDst) => {
+    const entries = await fsp.readdir(curSrc, { withFileTypes: true });
+    for (const entry of entries) {
+      const s = path.join(curSrc, entry.name);
+      const d = path.join(curDst, entry.name);
+      if (entry.isDirectory()) {
+        await fsp.mkdir(d, { recursive: true });
+        await walk(s, d);
+      } else if (entry.isFile()) {
+        files.push({ s, d });
+      }
+    }
+  };
+  await walk(srcDir, dstDir);
+  // Zero-copy hardlink promotion on same mount, falling back cleanly to async copyFile across mounts
+  await mapWithConcurrency(files, 16, async ({ s, d }) => {
+    try {
+      await fsp.link(s, d);
+    } catch {
+      await fsp.copyFile(s, d);
+    }
+  });
 }
 
 function collectFilesRecursive(rootDir, baseDir = rootDir, out = []) {
@@ -54,10 +98,13 @@ function collectFilesRecursive(rootDir, baseDir = rootDir, out = []) {
   return out;
 }
 
-function writeSha256Manifest(bundleDir) {
+async function writeSha256ManifestAsync(bundleDir, precomputedHashes = new Map()) {
   const files = collectFilesRecursive(bundleDir).sort((a, b) => a.rel.localeCompare(b.rel));
-  const lines = files.map((f) => {
-    const hash = crypto.createHash('sha256').update(fs.readFileSync(f.abs)).digest('hex');
+  const lines = await mapWithConcurrency(files, 16, async (f) => {
+    const cached = precomputedHashes.get(f.rel);
+    if (cached) return `${cached}  ${f.rel}`;
+    const buf = await fsp.readFile(f.abs);
+    const hash = crypto.createHash('sha256').update(buf).digest('hex');
     return `${hash}  ${f.rel}`;
   });
   const manifestPath = path.join(bundleDir, 'manifest.sha256');
@@ -215,32 +262,32 @@ export async function exportRepoEvidencePackage({
     fs.mkdirSync(dstEvidenceDir, { recursive: true });
 
     const sourceWorkDir = workDir || appResult.repoDir || repoDir || null;
+    const precomputedHashes = new Map();
     let srcEvidenceDir = null;
     if (sourceWorkDir && fs.existsSync(sourceWorkDir)) {
       const stateDir = getStateDir(sourceWorkDir);
       srcEvidenceDir = path.join(stateDir, 'evidence');
       if (fs.existsSync(srcEvidenceDir)) {
-        copyTreeSync(srcEvidenceDir, dstEvidenceDir);
+        await copyTreeAndHashAsync(srcEvidenceDir, dstEvidenceDir, bundleDir, precomputedHashes);
       }
 
-      // Copy guardrail audit trail, SDLC context, & session state into the permanent bundle
+      // Copy guardrail audit trail, SDLC context, & session state into the permanent bundle (hashed in-flight!)
       for (const fileName of ['audit-log.jsonl', 'sdlc-context.json', 'state.json']) {
         const srcFile = path.join(stateDir, fileName);
         if (fs.existsSync(srcFile)) {
-          fs.copyFileSync(srcFile, path.join(appBundleBase, fileName));
+          await copyFileAndHashAsync(srcFile, path.join(appBundleBase, fileName), bundleDir, precomputedHashes);
         }
       }
 
       // Copy real build & test verification logs (STOP-003 proof) so they survive `--prune-workspaces`!
       const srcLogsDir = path.join(stateDir, 'logs');
       if (fs.existsSync(srcLogsDir)) {
-        copyTreeSync(srcLogsDir, dstBuildLogsDir);
+        await copyTreeAndHashAsync(srcLogsDir, dstBuildLogsDir, bundleDir, precomputedHashes);
       }
       for (const relLog of [appResult.buildEvidence?.logPath, appResult.buildEvidence?.buildLogPath].filter(Boolean)) {
         const absLog = path.isAbsolute(relLog) ? relLog : path.join(sourceWorkDir, relLog);
         if (fs.existsSync(absLog) && fs.statSync(absLog).isFile()) {
-          fs.mkdirSync(dstBuildLogsDir, { recursive: true });
-          fs.copyFileSync(absLog, path.join(dstBuildLogsDir, path.basename(absLog)));
+          await copyFileAndHashAsync(absLog, path.join(dstBuildLogsDir, path.basename(absLog)), bundleDir, precomputedHashes);
         }
       }
     }
@@ -401,30 +448,34 @@ export async function exportRepoEvidencePackage({
       applications: mergedApps
     };
 
-    atomicWriteFileSync(pkgJsonPath, JSON.stringify(pkgDoc, null, 2) + '\n');
+    const pkgJsonText = JSON.stringify(pkgDoc, null, 2) + '\n';
+    atomicWriteFileSync(pkgJsonPath, pkgJsonText);
+    precomputedHashes.set('repo-evidence-package.json', crypto.createHash('sha256').update(pkgJsonText, 'utf8').digest('hex'));
 
     // Write repo-level consolidated junior-friendly review report at <bundleDir>/REPO_REVIEW_REPORT.md
     // AND copy/write <bundleDir>/HUMAN_REVIEW_REPORT.md so opening the repo bundle root always works in 1 click!
     const repoReportPath = path.join(bundleDir, 'REPO_REVIEW_REPORT.md');
-    atomicWriteFileSync(repoReportPath, renderRepoConsolidatedReportMd(pkgDoc, bundleDir));
+    const repoReportMd = renderRepoConsolidatedReportMd(pkgDoc, bundleDir);
+    atomicWriteFileSync(repoReportPath, repoReportMd);
+    precomputedHashes.set('REPO_REVIEW_REPORT.md', crypto.createHash('sha256').update(repoReportMd, 'utf8').digest('hex'));
+
     const rootHumanPath = path.join(bundleDir, 'HUMAN_REVIEW_REPORT.md');
+    let rootHumanMd = repoReportMd;
     if (mergedApps.length === 1 && remappedReviewPath && fs.existsSync(remappedReviewPath)) {
       // Rewrite relative links (`./CVE-ID/...`) to `./evidence/CVE-ID/...` for the root convenience copy
-      const inner = fs.readFileSync(remappedReviewPath, 'utf8');
-      const adjusted = inner.replace(/\]\(\.\/(CVE-[A-Za-z0-9-]+|SEC-[A-Za-z0-9-]+)/g, '](./evidence/$1');
-      atomicWriteFileSync(rootHumanPath, adjusted);
-    } else {
-      atomicWriteFileSync(rootHumanPath, renderRepoConsolidatedReportMd(pkgDoc, bundleDir));
+      const inner = await fsp.readFile(remappedReviewPath, 'utf8');
+      rootHumanMd = inner.replace(/\]\(\.\/(CVE-[A-Za-z0-9-]+|SEC-[A-Za-z0-9-]+)/g, '](./evidence/$1');
     }
+    atomicWriteFileSync(rootHumanPath, rootHumanMd);
+    precomputedHashes.set('HUMAN_REVIEW_REPORT.md', crypto.createHash('sha256').update(rootHumanMd, 'utf8').digest('hex'));
 
-    const { manifestPath, fileCount } = writeSha256Manifest(bundleDir);
+    const { manifestPath, fileCount } = await writeSha256ManifestAsync(bundleDir, precomputedHashes);
 
-    // Optional atomic promotion into latest/evidence-bundles/<repoSlug>/
+    // Optional atomic zero-copy hardlink promotion into latest/evidence-bundles/<repoSlug>/
     let latestBundleDir = null;
     if (latestEvidenceRootDir) {
       latestBundleDir = path.join(path.resolve(latestEvidenceRootDir), repoSlug);
-      fs.rmSync(latestBundleDir, { recursive: true, force: true });
-      copyTreeSync(bundleDir, latestBundleDir);
+      await promoteTreeToLatestAsync(bundleDir, latestBundleDir);
     }
 
     // Update parent evidence-bundles/index.json cleanly under index-level mutex so concurrent repos never race

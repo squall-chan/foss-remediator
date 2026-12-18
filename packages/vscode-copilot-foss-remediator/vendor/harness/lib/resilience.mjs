@@ -567,6 +567,7 @@ export async function fetchWithResilience(
   const effectiveBudgetMs = totalBudgetMs != null ? Math.max(timeoutMs, Number(totalBudgetMs)) : Math.max(timeoutMs, 100);
   const attemptsCap = Math.max(1, Number(maxAttempts) || 1);
 
+  let reservedHalfOpenProbe = false;
   if (breaker && origin) {
     const gate = breaker.canAttempt(origin, { reserveProbe: true });
     if (!gate.allowed) {
@@ -577,11 +578,14 @@ export async function fetchWithResilience(
       err.retryInMs = gate.retryInMs;
       throw err;
     }
+    reservedHalfOpenProbe = gate.state === 'HALF_OPEN';
   }
 
   let lastResponse = null;
   let lastError = null;
+  let breakerNotified = false;
 
+  try {
   for (let attempt = 1; attempt <= attemptsCap; attempt++) {
     if (signal?.aborted) {
       const abortErr = new Error('Request aborted by caller signal');
@@ -621,7 +625,10 @@ export async function fetchWithResilience(
       signal?.removeEventListener?.('abort', onParentAbort);
 
       if (resp.ok) {
-        if (breaker && origin) breaker.recordSuccess(origin);
+        if (breaker && origin) {
+          breakerNotified = true;
+          breaker.recordSuccess(origin);
+        }
         return resp;
       }
 
@@ -630,7 +637,10 @@ export async function fetchWithResilience(
 
       if (!cls.retryable) {
         // Client/auth/quarantine 4xx: origin IS alive and reachable; fail fast with 0 retries.
-        if (breaker && origin) breaker.recordSuccess(origin);
+        if (breaker && origin) {
+          breakerNotified = true;
+          breaker.recordSuccess(origin);
+        }
         return resp;
       }
 
@@ -651,6 +661,7 @@ export async function fetchWithResilience(
 
       // Final attempt exhausted on transient 5xx/429/408
       if (breaker && origin) {
+        breakerNotified = true;
         breaker.recordFailure(origin, { hard: false, retryAfterMs: retryAfterMs || 0, reason: cls.reason });
       }
       return resp;
@@ -667,6 +678,7 @@ export async function fetchWithResilience(
       const cls = classifyHttpFailure({ error: err });
       if (cls.hardUnreachable) {
         if (breaker && origin) {
+          breakerNotified = true;
           breaker.recordFailure(origin, { hard: true, reason: cls.reason });
         }
         throw err;
@@ -683,6 +695,7 @@ export async function fetchWithResilience(
           continue;
         }
         if (breaker && origin) {
+          breakerNotified = true;
           breaker.recordFailure(origin, { hard: Boolean(tripBreakerOnTimeout), reason: 'timeout' });
         }
         throw err;
@@ -699,6 +712,7 @@ export async function fetchWithResilience(
           continue;
         }
         if (breaker && origin) {
+          breakerNotified = true;
           breaker.recordFailure(origin, { hard: false, reason: cls.reason });
         }
         throw err;
@@ -710,6 +724,13 @@ export async function fetchWithResilience(
 
   if (lastResponse) return lastResponse;
   throw lastError || new Error(`Request failed for ${url}`);
+  } finally {
+    // Prevent halfOpenInFlight slot leak if caller aborted mid-probe without settling breaker
+    if (reservedHalfOpenProbe && !breakerNotified && breaker && origin) {
+      const st = breaker._states?.get?.(origin);
+      if (st && st.halfOpenInFlight > 0) st.halfOpenInFlight -= 1;
+    }
+  }
 }
 
 /**
@@ -719,7 +740,9 @@ export async function fetchWithResilience(
 export function isTransientSubprocessResult(res, { retryOnTimeout = false } = {}) {
   if (!res || res.status === 0 || res.aborted) return false;
   if (res.timedOut) return Boolean(retryOnTimeout);
-  const combined = `${res.stderr || ''} ${res.stdout || ''} ${res.error?.message || ''}`;
+  const tailOut = String(res.stdout || '').slice(-16384);
+  const tailErr = String(res.stderr || '').slice(-16384);
+  const combined = `${tailErr} ${tailOut} ${res.error?.message || ''}`;
   if (DETERMINISTIC_BUILD_ERROR_RE.test(combined) && !TRANSIENT_SUBPROCESS_RE.test(combined)) {
     return false;
   }

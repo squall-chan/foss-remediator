@@ -67,20 +67,27 @@ export function spawnAsync(
     timeoutMs = 0,
     maxBuffer = 15 * 1024 * 1024,
     windowsHide = true,
-    signal = null
+    signal = null,
+    abortOnOutputPattern = null,
+    onChunk = null
   } = {}
 ) {
   return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutLen = 0;
+    let stderrLen = 0;
     let settled = false;
     let timedOut = false;
     let aborted = false;
+    let earlyAborted = false;
+    let earlyAbortMatch = null;
+    let tailWindow = '';
 
     if (signal?.aborted) {
       const err = new Error(`Process aborted before start: ${command}`);
       err.name = 'AbortError';
-      resolve({ status: 130, stdout: '', stderr: '', timedOut: false, aborted: true, error: err });
+      resolve({ status: 130, stdout: '', stderr: '', timedOut: false, aborted: true, earlyAborted: false, earlyAbortMatch: null, error: err });
       return;
     }
 
@@ -102,12 +109,41 @@ export function spawnAsync(
       if (signal) signal.removeEventListener?.('abort', onAbort);
       resolve({
         status: status ?? (error ? 1 : 0),
-        stdout,
-        stderr,
+        stdout: stdoutChunks.join(''),
+        stderr: stderrChunks.join(''),
         timedOut,
         aborted,
+        earlyAborted,
+        earlyAbortMatch,
         error
       });
+    };
+
+    const checkEarlyAbort = (chunk, streamName) => {
+      if (typeof onChunk === 'function') {
+        try {
+          onChunk(chunk, streamName);
+        } catch {
+          // non-fatal
+        }
+      }
+      if (!abortOnOutputPattern || settled || earlyAborted) return;
+      tailWindow = (tailWindow + chunk).slice(-4096);
+      let matched = null;
+      if (typeof abortOnOutputPattern === 'function') {
+        matched = abortOnOutputPattern(tailWindow, chunk, streamName);
+      } else if (abortOnOutputPattern instanceof RegExp) {
+        const m = tailWindow.match(abortOnOutputPattern);
+        if (m) matched = m[0];
+      }
+      if (matched) {
+        earlyAborted = true;
+        earlyAbortMatch = typeof matched === 'string' ? matched : String(matched);
+        if (child) killProcessTree(child);
+        const err = new Error(`Process early-aborted on fatal output (${earlyAbortMatch.slice(0, 120)}): ${command}`);
+        err.code = 'EARLY_ABORT';
+        finish(1, err);
+      }
     };
 
     try {
@@ -139,18 +175,24 @@ export function spawnAsync(
     if (child.stdout) {
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk) => {
-        if (stdout.length < maxBuffer) {
-          stdout += chunk.slice(0, Math.max(0, maxBuffer - stdout.length));
+        if (stdoutLen < maxBuffer) {
+          const piece = chunk.slice(0, Math.max(0, maxBuffer - stdoutLen));
+          stdoutChunks.push(piece);
+          stdoutLen += piece.length;
         }
+        checkEarlyAbort(chunk, 'stdout');
       });
     }
 
     if (child.stderr) {
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (chunk) => {
-        if (stderr.length < maxBuffer) {
-          stderr += chunk.slice(0, Math.max(0, maxBuffer - stderr.length));
+        if (stderrLen < maxBuffer) {
+          const piece = chunk.slice(0, Math.max(0, maxBuffer - stderrLen));
+          stderrChunks.push(piece);
+          stderrLen += piece.length;
         }
+        checkEarlyAbort(chunk, 'stderr');
       });
     }
 
@@ -160,53 +202,29 @@ export function spawnAsync(
 }
 
 /**
- * Non-blocking async execFile wrapper that rejects on non-zero exit (matching execFileSync ergonomics).
- * Supports `signal` (AbortSignal) with full process-tree termination on abort.
+ * Non-blocking async execFile wrapper built on detached `spawnAsync` so process-group kills
+ * cleanly terminate descendant subprocess trees on Linux/Hyper-V VMs and Windows alike.
  */
-export function execFileAsync(command, args = [], options = {}) {
-  const { signal, ...rest } = options || {};
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      const err = new Error(`Command aborted before start: ${command}`);
-      err.name = 'AbortError';
-      reject(err);
-      return;
-    }
-    let settled = false;
-    const child = execFile(
-      command,
-      args,
-      {
-        encoding: 'utf8',
-        windowsHide: true,
-        maxBuffer: 15 * 1024 * 1024,
-        ...rest
-      },
-      (err, stdout, stderr) => {
-        if (settled) return;
-        settled = true;
-        if (signal) signal.removeEventListener?.('abort', onAbort);
-        if (err) {
-          err.stdout = stdout;
-          err.stderr = stderr;
-          reject(err);
-          return;
-        }
-        resolve({ stdout: stdout || '', stderr: stderr || '' });
-      }
-    );
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      killProcessTree(child);
-      const err = new Error(`Command aborted by signal: ${command}`);
-      err.name = 'AbortError';
-      reject(err);
-    };
-    if (signal) {
-      signal.addEventListener?.('abort', onAbort, { once: true });
-    }
+export async function execFileAsync(command, args = [], options = {}) {
+  const { signal = null, timeout = 0, timeoutMs = 0, cwd = process.cwd(), env = process.env, maxBuffer = 15 * 1024 * 1024, windowsHide = true } = options || {};
+  const res = await spawnAsync(command, args, {
+    cwd,
+    env,
+    timeoutMs: Number(timeoutMs || timeout || 0),
+    maxBuffer,
+    windowsHide,
+    signal
   });
+  if (res.status !== 0 || res.error) {
+    const err = res.error || new Error(`Command failed (${res.status}): ${command} ${args.join(' ')}`);
+    err.code = err.code ?? res.status;
+    err.stdout = res.stdout;
+    err.stderr = res.stderr;
+    err.timedOut = res.timedOut;
+    err.aborted = res.aborted;
+    throw err;
+  }
+  return { stdout: res.stdout || '', stderr: res.stderr || '' };
 }
 
 /**

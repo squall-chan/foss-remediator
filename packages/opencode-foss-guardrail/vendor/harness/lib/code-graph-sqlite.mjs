@@ -757,43 +757,293 @@ function extractSymbolsAndFields(rawContent, strippedLines, relPath, ext, role) 
 }
 
 /**
+ * Extracts how a third-party library call's return value is consumed downstream inside the enclosing
+ * method (property/map key dereferences, type casts, null guards, method chains, collection iteration,
+ * persistence/state sinks, or direct return / HTTP serialization).
+ */
+export function extractReturnValueUsage({
+  rawLines = [],
+  strippedLines = [],
+  callLineNo = 1,
+  enclosing = null,
+  returnBinding = null,
+  exactCallText = ''
+} = {}) {
+  const usageKinds = new Set();
+  const accessedKeysOrProps = new Set();
+  const expectedTypes = new Set();
+  const nullGuards = [];
+  const inlineChainedCalls = [];
+  const downstreamLines = [];
+
+  const rawCallLine = String(rawLines[callLineNo - 1] || '').trim();
+  const returnedDirectly = returnBinding === 'returned_directly' || /^\s*return\b/.test(rawCallLine);
+  if (returnedDirectly) {
+    usageKinds.add('DIRECT_RETURN_OR_HTTP_RESPONSE');
+  }
+
+  // Capture inline chained calls immediately after the target call on the same line (e.g. `createInterpolator().replace(s)` or `axios.get(u).then(...)`)
+  if (exactCallText) {
+    const idx = rawCallLine.indexOf(exactCallText);
+    if (idx >= 0) {
+      const tail = rawCallLine.slice(idx + exactCallText.length);
+      for (const cm of tail.matchAll(/\.([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]{0,80})\)/g)) {
+        inlineChainedCalls.push(`.${cm[1]}(${cm[2].trim()})`);
+        usageKinds.add('METHOD_CHAIN_CALL');
+        if (cm[1] === 'get' || cm[1] === 'getOrDefault' || cm[1] === 'path' || cm[1] === 'findValue') {
+          const keyM = cm[2].match(/['"`]([^'"`]+)['"`]/);
+          if (keyM) {
+            accessedKeysOrProps.add(keyM[1]);
+            usageKinds.add('FIELD_OR_KEY_ACCESS');
+          }
+        }
+      }
+      for (const pm of tail.matchAll(/(?:\?\.|\.)([A-Za-z_][A-Za-z0-9_]*)(?!\s*\()/g)) {
+        accessedKeysOrProps.add(pm[1]);
+        usageKinds.add('FIELD_OR_KEY_ACCESS');
+      }
+      for (const bm of tail.matchAll(/\[\s*['"`]([^'"`]+)['"`]\s*\]/g)) {
+        accessedKeysOrProps.add(bm[1]);
+        usageKinds.add('FIELD_OR_KEY_ACCESS');
+      }
+    }
+  }
+
+  // Extract bound identifier(s): Java `Map<String, Object> parsed`, JS `const { data, status }`, Python `resp`
+  let bindingVar = null;
+  const destructuredVars = [];
+  const trackedVars = new Set();
+  if (returnBinding && returnBinding !== 'returned_directly') {
+    const cleanBind = String(returnBinding).replace(/\b(?:final|const|let|var|val|mut|auto)\b/g, '').trim();
+    const destructM = cleanBind.match(/^\{([^}]+)\}$/) || cleanBind.match(/^\[([^\]]+)\]$/);
+    if (destructM) {
+      for (const part of destructM[1].split(',')) {
+        const piece = part.trim();
+        if (!piece) continue;
+        const colonParts = piece.split(':').map((x) => x.trim());
+        const propName = colonParts[0].split('=')[0].trim();
+        const localName = (colonParts[1] || colonParts[0]).split('=')[0].trim();
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(propName)) {
+          destructuredVars.push(propName);
+          accessedKeysOrProps.add(propName);
+          usageKinds.add('FIELD_OR_KEY_ACCESS');
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(localName)) trackedVars.add(localName);
+      }
+    } else {
+      // Check declared type prefix in Java/C#/Kotlin (e.g., `Map<String, Object> cfg` or `BigDecimal rate`)
+      const typedDecl = cleanBind.match(/^([A-Z][A-Za-z0-9_.<>,\s?[\]]*?)\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+      if (typedDecl) {
+        expectedTypes.add(typedDecl[1].trim().slice(0, 60));
+        bindingVar = typedDecl[2];
+        trackedVars.add(bindingVar);
+      } else {
+        const simpleId = cleanBind.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
+        if (simpleId && !CONTROL_KEYWORDS.has(simpleId[1])) {
+          bindingVar = simpleId[1];
+          trackedVars.add(bindingVar);
+        }
+      }
+    }
+    // Check explicit cast on the call line itself (e.g., `(Map<String, Object>) yaml.load(...)` or `as ResponseDto`)
+    const javaCast = rawCallLine.match(/=\s*\(\s*([A-Z][A-Za-z0-9_.<>,\s?[\]]{1,50})\s*\)/);
+    if (javaCast) {
+      expectedTypes.add(javaCast[1].trim());
+      usageKinds.add('TYPE_CAST_OR_COERCION');
+    }
+    const tsCast = rawCallLine.match(/\bas\s+([A-Z][A-Za-z0-9_.<>,\s[\]]{1,50})/);
+    if (tsCast) {
+      expectedTypes.add(tsCast[1].trim());
+      usageKinds.add('TYPE_CAST_OR_COERCION');
+    }
+  }
+
+  // Scan downstream statements inside the enclosing method body (tracking 1-hop derived aliases like `Object rawFee = parsed.get("feeRate"); return new BigDecimal(String.valueOf(rawFee));`)
+  if (trackedVars.size > 0) {
+    const endLine = enclosing ? Math.min(rawLines.length, enclosing.endLine) : Math.min(rawLines.length, callLineNo + 25);
+    const buildVarAlts = () =>
+      Array.from(trackedVars)
+        .map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+        .join('|');
+
+    for (let ln = callLineNo + 1; ln <= endLine && downstreamLines.length < 10; ln++) {
+      const stripped = String(strippedLines[ln - 1] || '');
+      const varAlts = buildVarAlts();
+      const varRe = new RegExp(`\\b(?:${varAlts})\\b`);
+      if (!varRe.test(stripped)) continue;
+      const rawLine = String(rawLines[ln - 1] || '').trim();
+      const lineKinds = [];
+
+      // Track derived local alias assigned from a tracked return variable (multi-step return consumption!)
+      const eqIdx = stripped.indexOf('=');
+      if (eqIdx > 0 && stripped[eqIdx + 1] !== '=' && stripped[eqIdx - 1] !== '!' && stripped[eqIdx - 1] !== '<' && stripped[eqIdx - 1] !== '>') {
+        const rhs = stripped.slice(eqIdx + 1);
+        if (varRe.test(rhs)) {
+          const lhsClean = stripped.slice(0, eqIdx).replace(/\b(?:final|const|let|var|val)\b/g, '').trim();
+          const lhsId = lhsClean.match(/([a-zA-Z_][a-zA-Z0-9_]*)$/)?.[1];
+          if (lhsId && !CONTROL_KEYWORDS.has(lhsId) && trackedVars.size < 8) {
+            trackedVars.add(lhsId);
+          }
+        }
+      }
+
+      // 1. Key / property access: v.get("k"), v["k"], v.prop, v?.prop
+      for (const gm of stripped.matchAll(new RegExp(`\\b(?:${varAlts})(?:\\?\\.|\\.)(?:get|getOrDefault|opt|path|findValue|prop|attr)\\s*\\(\\s*['"\`]([^'"\`]+)['"\`]`, 'g'))) {
+        accessedKeysOrProps.add(gm[1]);
+        usageKinds.add('FIELD_OR_KEY_ACCESS');
+        lineKinds.push('FIELD_OR_KEY_ACCESS');
+      }
+      for (const bm of stripped.matchAll(new RegExp(`\\b(?:${varAlts})\\s*\\[\\s*['"\`]([^'"\`]+)['"\`]\\s*\\]`, 'g'))) {
+        accessedKeysOrProps.add(bm[1]);
+        usageKinds.add('FIELD_OR_KEY_ACCESS');
+        lineKinds.push('FIELD_OR_KEY_ACCESS');
+      }
+      for (const pm of stripped.matchAll(new RegExp(`\\b(?:${varAlts})(?:\\?\\.|\\.)([A-Za-z_][A-Za-z0-9_]*)(?!\\s*\\()`, 'g'))) {
+        accessedKeysOrProps.add(pm[1]);
+        usageKinds.add('FIELD_OR_KEY_ACCESS');
+        lineKinds.push('FIELD_OR_KEY_ACCESS');
+      }
+
+      // 2. Method calls on bound return value: v.method(...)
+      for (const mm of stripped.matchAll(new RegExp(`\\b(?:${varAlts})(?:\\?\\.|\\.)([A-Za-z_][A-Za-z0-9_]*)\\s*\\(`, 'g'))) {
+        if (!['get', 'getOrDefault'].includes(mm[1])) {
+          usageKinds.add('METHOD_CHAIN_CALL');
+          lineKinds.push(`METHOD_CALL:${mm[1]}`);
+        }
+        if (/^(?:map|forEach|filter|reduce|stream|iterator|entries|keys|values|items)$/i.test(mm[1])) {
+          usageKinds.add('COLLECTION_ITERATION');
+        }
+      }
+
+      // 3. Explicit type cast or numeric/string coercion
+      if (/\b(?:new\s+BigDecimal|BigDecimal\.valueOf|Integer\.parseInt|Long\.parseLong|Double\.parseDouble|Number|parseInt|parseFloat|Decimal|int|float|str|bool)\s*\(/.test(stripped) || /\(\s*[A-Z][A-Za-z0-9_<>]+\s*\)/.test(stripped)) {
+        usageKinds.add('TYPE_CAST_OR_COERCION');
+        lineKinds.push('TYPE_CAST_OR_COERCION');
+        const castHit = stripped.match(/\b(BigDecimal|Integer|Long|Double|Decimal|Number|String|Map|List)\b/);
+        if (castHit) expectedTypes.add(castHit[1]);
+      }
+
+      // 4. Null / emptiness guards
+      if (
+        new RegExp(`(?:==|!=|===|!==)\\s*(?:null|undefined|None)|\\b(?:isEmpty|requireNonNull|Optional\\.ofNullable)\\b|\\bif\\s+not\\s+(?:${varAlts})\\b|\\b(?:${varAlts})\\?\\.`).test(stripped)
+      ) {
+        usageKinds.add('NULL_OR_EMPTY_GUARD');
+        lineKinds.push('NULL_OR_EMPTY_GUARD');
+        if (nullGuards.length < 4) nullGuards.push(`L${ln}: ${rawLine.slice(0, 120)}`);
+      }
+
+      // 5. Collection iteration
+      if (new RegExp(`\\bfor\\s*(?:\\([^)]*\\b(?:${varAlts})\\b|[^:]+\\bin\\s+(?:${varAlts})\\b)|\\blen\\s*\\(\\s*(?:${varAlts})\\s*\\)`).test(stripped)) {
+        usageKinds.add('COLLECTION_ITERATION');
+        lineKinds.push('COLLECTION_ITERATION');
+      }
+
+      // 6. State mutation / repository persistence / outbound sink
+      if (/\b(?:save|saveAll|persist|insert|update|put|set|publish|send|emit|write|dispatch)\s*\(/.test(stripped)) {
+        usageKinds.add('MUTATION_OR_STORE');
+        lineKinds.push('MUTATION_OR_STORE');
+      }
+
+      // 7. Returned to caller / serialized to HTTP response
+      if (/^\s*return\b/.test(stripped) || /\b(?:ResponseEntity|jsonify|res\.json|res\.send|HttpResponse|Ok|JsonResponse)\b/.test(stripped)) {
+        usageKinds.add('DIRECT_RETURN_OR_HTTP_RESPONSE');
+        lineKinds.push('DIRECT_RETURN_OR_HTTP_RESPONSE');
+      }
+
+      downstreamLines.push({
+        line: ln,
+        usageKinds: Array.from(new Set(lineKinds.length > 0 ? lineKinds : ['REFERENCED'])),
+        code: rawLine.slice(0, 180)
+      });
+    }
+  }
+
+  return {
+    bindingVar,
+    destructuredVars,
+    returnedDirectly: returnedDirectly || usageKinds.has('DIRECT_RETURN_OR_HTTP_RESPONSE'),
+    inlineChainedCalls: inlineChainedCalls.slice(0, 6),
+    usageKinds: Array.from(usageKinds),
+    accessedKeysOrProps: Array.from(accessedKeysOrProps).slice(0, 15),
+    expectedTypes: Array.from(expectedTypes).slice(0, 8),
+    nullGuards,
+    downstreamLines
+  };
+}
+
+/**
  * Extracts exact third-party library method & constructor invocations with:
- * - resolved library class & package hint (handling aliases & local variable type bindings!)
+ * - resolved library class & package hint (handling aliases, wildcard imports, `this.`/`self.` fields & chained calls!)
  * - individual parsed argument expressions + parameter origin tracing
  * - option/flag keys + stable fingerprint hash
- * - return-value binding, surrounding caught exceptions, branch guards, and risk flags
+ * - return-value binding + downstream return-value usage tracing, caught exceptions, branch guards, and risk flags
  */
 function extractLibraryCallSites({ rawContent, strippedLines, imports, symbols, ext }) {
   const rawLines = rawContent.split(/\r?\n/);
   const callSites = [];
 
-  // Map local alias -> import record
+  // Map local alias -> import record (plus wildcard imports for Java/Python packages)
   const aliasToImport = new Map();
+  const wildcardImports = [];
   for (const imp of imports) {
+    if (imp.isWildcard) wildcardImports.push(imp);
     if (imp.localAlias) aliasToImport.set(imp.localAlias, imp);
     if (imp.importedSymbol && imp.importedSymbol !== '*' && imp.importedSymbol !== 'default') {
       if (!aliasToImport.has(imp.importedSymbol)) aliasToImport.set(imp.importedSymbol, imp);
     }
   }
-  if (aliasToImport.size === 0 && !imports.some((i) => i.isWildcard)) {
+  if (aliasToImport.size === 0 && wildcardImports.length === 0) {
     return callSites;
   }
 
-  // Track variable -> imported type bindings inside the file (e.g. `Yaml yaml = new Yaml();`, `client = HttpClient()`, `const s = axios.create(...)`)
+  // Known class -> wildcard package hint heuristic when a file uses `import pkg.*;`
+  const resolveWildcardClass = (clsName) => {
+    if (!clsName || wildcardImports.length === 0) return null;
+    const lowerCls = clsName.toLowerCase();
+    // Prefer a wildcard import whose package path shares a stem with the class (e.g. `Yaml`/`SafeConstructor` -> `org.yaml.snakeyaml`)
+    const directHint = wildcardImports.find((w) => {
+      const hint = String(w.packageHint || w.rawImport || '').toLowerCase();
+      return (
+        hint.includes(lowerCls) ||
+        (lowerCls.includes('yaml') && hint.includes('yaml')) ||
+        (lowerCls.includes('constructor') && hint.includes('snakeyaml')) ||
+        (lowerCls.includes('loaderoptions') && hint.includes('snakeyaml')) ||
+        (lowerCls.includes('objectmapper') && hint.includes('jackson')) ||
+        (lowerCls.includes('json') && hint.includes('jackson')) ||
+        (lowerCls.includes('httpclient') && hint.includes('httpclient')) ||
+        (lowerCls.includes('substitutor') && hint.includes('commons.text'))
+      );
+    });
+    if (directHint) return directHint;
+    // If file has only 1 non-JDK wildcard import, associate unknown capitalized third-party constructor/static class with it
+    const nonStdWildcards = wildcardImports.filter((w) => !/^(?:java|javax|kotlin|scala)\./i.test(String(w.rawImport || '')));
+    if (nonStdWildcards.length === 1 && !/^(?:String|Object|Integer|Long|Double|Boolean|List|Map|Set|ArrayList|HashMap|HashSet|BigDecimal|Optional|RuntimeException|IllegalArgumentException|Exception|System|Math|Objects|Collections|Arrays|Paths|Files|UUID|Instant|LocalDate)$/.test(clsName)) {
+      return nonStdWildcards[0];
+    }
+    return null;
+  };
+
+  // Track variable & `this.`/`self.` field -> imported type bindings inside the file
   const varToImport = new Map();
   for (const line of strippedLines) {
-    // Java / C# typed declaration: Yaml yaml = ... or private HttpClient client;
+    // Java / C# typed declaration or field: Yaml yaml = ... or private final ObjectMapper mapper;
     const javaDecl = line.match(/\b([A-Z][A-Za-z0-9_]*)(?:<[^>]+>)?\s+([a-zA-Z_][A-Za-z0-9_]*)\s*(?:=|;|,|\))/);
-    if (javaDecl && aliasToImport.has(javaDecl[1])) {
-      varToImport.set(javaDecl[2], { imp: aliasToImport.get(javaDecl[1]), typeName: javaDecl[1] });
+    if (javaDecl) {
+      const impHit = aliasToImport.get(javaDecl[1]) || resolveWildcardClass(javaDecl[1]);
+      if (impHit) {
+        varToImport.set(javaDecl[2], { imp: impHit, typeName: javaDecl[1] });
+      }
     }
-    // JS/TS / Python assignment from constructor/factory: const client = new Foo(...) | s = requests.Session()
-    const assignM = line.match(/(?:const|let|var)?\s*([a-zA-Z_][A-Za-z0-9_]*)\s*=\s*(?:new\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s*\(/);
-    if (assignM && aliasToImport.has(assignM[2])) {
-      varToImport.set(assignM[1], {
-        imp: aliasToImport.get(assignM[2]),
-        typeName: assignM[3] ? `${assignM[2]}.${assignM[3]}` : assignM[2]
-      });
+    // JS/TS / Python assignment from constructor/factory (including `this.client = ...` / `self.session = ...`)
+    const assignM = line.match(/(?:const|let|var|this\.|self\.)?\s*([a-zA-Z_][A-Za-z0-9_]*)\s*=\s*(?:new\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s*\(/);
+    if (assignM) {
+      const impHit = aliasToImport.get(assignM[2]) || resolveWildcardClass(assignM[2]);
+      if (impHit) {
+        varToImport.set(assignM[1], {
+          imp: impHit,
+          typeName: assignM[3] ? `${assignM[2]}.${assignM[3]}` : assignM[2]
+        });
+      }
     }
   }
 
@@ -881,6 +1131,14 @@ function extractLibraryCallSites({ rawContent, strippedLines, imports, symbols, 
       }
 
       const { caughtExceptions, branchGuards } = extractSurroundingContext(enclosing, lineNo);
+      const returnUsage = extractReturnValueUsage({
+        rawLines,
+        strippedLines,
+        callLineNo: lineNo,
+        enclosing,
+        returnBinding,
+        exactCallText: (matchText || rawLineTrim).slice(0, 260)
+      });
 
       // Risk flags computed deterministically from call-site anatomy
       const riskFlags = [];
@@ -899,6 +1157,12 @@ function extractLibraryCallSites({ rawContent, strippedLines, imports, symbols, 
       if (sortedOptKeys.some((k) => /verify|ssl|tls|redirect|timeout|mangle|sanitize|allow|constructor|loader/i.test(k))) {
         riskFlags.push('SECURITY_RELEVANT_OPTIONS');
       }
+      if (returnUsage.usageKinds.includes('TYPE_CAST_OR_COERCION')) {
+        riskFlags.push('RETURN_VALUE_TYPE_CAST');
+      }
+      if (returnUsage.accessedKeysOrProps.length > 0) {
+        riskFlags.push('RETURN_VALUE_STRUCTURED_DEREF');
+      }
 
       callSites.push({
         enclosingFqcn: enclosing?.fqcn || null,
@@ -915,6 +1179,7 @@ function extractLibraryCallSites({ rawContent, strippedLines, imports, symbols, 
         optionKeys: sortedOptKeys,
         optionKeysHash,
         returnBinding,
+        returnUsage,
         caughtExceptions,
         branchGuards,
         riskFlags,
@@ -924,30 +1189,48 @@ function extractLibraryCallSites({ rawContent, strippedLines, imports, symbols, 
       });
     };
 
-    // Pattern 1: Constructor invocation `new ClassName(args)`
+    // Pattern 1: Constructor invocation `new ClassName(args)` + immediate chained call `new ClassName(args).method(args2)`
     for (const m of codeLine.matchAll(/\bnew\s+([A-Z][A-Za-z0-9_]*)(?:<[^>]*>)?\s*\(/g)) {
       const clsName = m[1];
-      const imp = aliasToImport.get(clsName);
+      const imp = aliasToImport.get(clsName) || resolveWildcardClass(clsName);
       if (!imp) continue;
       const openIdx = joinedWindow.indexOf('(', m.index);
       const bal = openIdx >= 0 ? extractBalancedParens(joinedWindow, openIdx) : null;
+      const libCls = imp.rawImport.endsWith(`.${clsName}`) ? imp.rawImport : `${imp.packageHint || imp.rawImport.replace(/\.\*$/, '')}.${clsName}`;
       recordSite({
         imp,
         receiverExpr: `new ${clsName}`,
         receiverType: clsName,
-        libraryClass: imp.rawImport.endsWith(`.${clsName}`) ? imp.rawImport : `${imp.packageHint}.${clsName}`,
+        libraryClass: libCls,
         libraryMethod: '<init>',
         bal,
         matchText: `new ${clsName}${bal ? bal.full : '()'}`
       });
+      if (bal && bal.endIdx + 1 < joinedWindow.length) {
+        const afterCtor = joinedWindow.slice(bal.endIdx + 1);
+        const chainM = afterCtor.match(/^\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+        if (chainM && !CONTROL_KEYWORDS.has(chainM[1])) {
+          const cOpen = bal.endIdx + 1 + afterCtor.indexOf('(', chainM.index);
+          const cBal = extractBalancedParens(joinedWindow, cOpen);
+          recordSite({
+            imp,
+            receiverExpr: `new ${clsName}${bal.full}`,
+            receiverType: clsName,
+            libraryClass: libCls,
+            libraryMethod: chainM[1],
+            bal: cBal,
+            matchText: `new ${clsName}${bal.full}.${chainM[1]}${cBal ? cBal.full : '()'}`
+          });
+        }
+      }
     }
 
-    // Pattern 2: Receiver method invocation `receiver.method(args)` (including imported namespace or typed local variable)
-    for (const m of codeLine.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+    // Pattern 2: Receiver method invocation `(this.|self.)?receiver.method(args)` + chained factory `.method2(args2)`
+    for (const m of codeLine.matchAll(/(?:(?:this|self)\.)?\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
       const recv = m[1];
       const meth = m[2];
-      if (CONTROL_KEYWORDS.has(meth)) continue;
-      const imp = aliasToImport.get(recv) || varToImport.get(recv)?.imp || null;
+      if (CONTROL_KEYWORDS.has(meth) || recv === 'this' || recv === 'self') continue;
+      const imp = aliasToImport.get(recv) || varToImport.get(recv)?.imp || resolveWildcardClass(recv);
       if (!imp) continue;
       const recType = varToImport.get(recv)?.typeName || imp.importedSymbol || recv;
       const libCls =
@@ -955,8 +1238,11 @@ function extractLibraryCallSites({ rawContent, strippedLines, imports, symbols, 
           ? imp.rawImport.includes(imp.importedSymbol)
             ? imp.rawImport
             : `${imp.packageHint}.${imp.importedSymbol}`
-          : imp.rawImport;
-      const openIdx = joinedWindow.indexOf('(', m.index + recv.length + 1);
+          : imp.isWildcard
+            ? `${imp.packageHint || imp.rawImport.replace(/\.\*$/, '')}.${recType}`
+            : imp.rawImport;
+      const dotPos = codeLine.indexOf(`${recv}.${meth}`, m.index);
+      const openIdx = dotPos >= 0 ? joinedWindow.indexOf('(', dotPos + recv.length + 1) : -1;
       const bal = openIdx >= 0 ? extractBalancedParens(joinedWindow, openIdx) : null;
       recordSite({
         imp,
@@ -967,6 +1253,24 @@ function extractLibraryCallSites({ rawContent, strippedLines, imports, symbols, 
         bal,
         matchText: `${recv}.${meth}${bal ? bal.full : '()'}`
       });
+      // Capture chained invocation on factory/builder result (e.g. `StringSubstitutor.createInterpolator().replace(s)`)
+      if (bal && bal.endIdx + 1 < joinedWindow.length) {
+        const afterCall = joinedWindow.slice(bal.endIdx + 1);
+        const chainM = afterCall.match(/^\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
+        if (chainM && !CONTROL_KEYWORDS.has(chainM[1]) && !/^(?:toString|equals|hashCode|trim|length|size|isEmpty)$/.test(chainM[1])) {
+          const cOpen = bal.endIdx + 1 + afterCall.indexOf('(', chainM.index);
+          const cBal = extractBalancedParens(joinedWindow, cOpen);
+          recordSite({
+            imp,
+            receiverExpr: `${recv}.${meth}${bal.full}`,
+            receiverType: recType,
+            libraryClass: libCls,
+            libraryMethod: chainM[1],
+            bal: cBal,
+            matchText: `${recv}.${meth}${bal.full}.${chainM[1]}${cBal ? cBal.full : '()'}`
+          });
+        }
+      }
     }
 
     // Pattern 3: Direct imported function/class call `importedFn(args)` (Python / JS / TS)
@@ -1019,6 +1323,8 @@ export function initCodeGraphSchema(db) {
       ext           TEXT NOT NULL,
       role          TEXT NOT NULL,
       sha256        TEXT NOT NULL,
+      mtime_ms      REAL,
+      file_size     INTEGER,
       line_count    INTEGER NOT NULL,
       module_or_pkg TEXT
     );
@@ -1093,6 +1399,7 @@ export function initCodeGraphSchema(db) {
       option_keys_json       TEXT NOT NULL DEFAULT '[]',
       option_keys_hash       TEXT DEFAULT 'default',
       return_binding         TEXT,
+      return_usage_json      TEXT NOT NULL DEFAULT '{}',
       caught_exceptions_json TEXT NOT NULL DEFAULT '[]',
       branch_guards_json     TEXT NOT NULL DEFAULT '[]',
       risk_flags_json        TEXT NOT NULL DEFAULT '[]',
@@ -1118,14 +1425,26 @@ export function initCodeGraphSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_cg_sym_file ON code_symbols(file_id, kind);
     CREATE INDEX IF NOT EXISTS idx_cg_sym_name ON code_symbols(name, kind);
     CREATE INDEX IF NOT EXISTS idx_cg_sym_fqcn ON code_symbols(fqcn);
+    CREATE INDEX IF NOT EXISTS idx_cg_params_sym ON symbol_params(symbol_id, position);
+    CREATE INDEX IF NOT EXISTS idx_cg_imp_file ON file_imports(file_id);
     CREATE INDEX IF NOT EXISTS idx_cg_imp_pkg ON file_imports(package_hint, file_id);
+    CREATE INDEX IF NOT EXISTS idx_cg_lcs_file ON library_call_sites(file_id);
     CREATE INDEX IF NOT EXISTS idx_cg_lcs_pkg ON library_call_sites(package_hint, library_method);
     CREATE INDEX IF NOT EXISTS idx_cg_lcs_enc ON library_call_sites(enclosing_symbol_id);
     CREATE INDEX IF NOT EXISTS idx_cg_edges_src ON code_edges(src_symbol_id, edge_type);
     CREATE INDEX IF NOT EXISTS idx_cg_edges_dst ON code_edges(dst_symbol_id, edge_type);
+    CREATE INDEX IF NOT EXISTS idx_cg_dto_file ON dto_fields(file_id);
     CREATE INDEX IF NOT EXISTS idx_cg_dto_cls ON dto_fields(dto_class);
     CREATE INDEX IF NOT EXISTS idx_cg_di_file ON di_collaborators(file_id);
   `);
+  // Backward-compatible column migration for pre-existing code-graph.sqlite files
+  const cfCols = db.prepare('PRAGMA table_info(code_files)').all();
+  if (!cfCols.some((c) => c.name === 'mtime_ms')) db.exec('ALTER TABLE code_files ADD COLUMN mtime_ms REAL;');
+  if (!cfCols.some((c) => c.name === 'file_size')) db.exec('ALTER TABLE code_files ADD COLUMN file_size INTEGER;');
+  const lcsCols = db.prepare('PRAGMA table_info(library_call_sites)').all();
+  if (!lcsCols.some((c) => c.name === 'return_usage_json')) {
+    db.exec("ALTER TABLE library_call_sites ADD COLUMN return_usage_json TEXT NOT NULL DEFAULT '{}';");
+  }
 }
 
 /**
@@ -1141,6 +1460,7 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
 
   const db = new DatabaseSync(dbPath);
   try {
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY;');
     initCodeGraphSchema(db);
 
     const extraIgnore = new Set(activeProfile?.ignoreDirs || []);
@@ -1153,27 +1473,45 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
     const walked = walkRepoFiles(absRoot, absRoot, [], extraIgnore, extraExts);
     const walkedRelSet = new Set(walked.map((w) => w.rel));
 
-    const existingRows = db.prepare('SELECT file_id, rel_path, sha256 FROM code_files').all();
+    const existingRows = db.prepare('SELECT file_id, rel_path, sha256, mtime_ms, file_size FROM code_files').all();
     const existingByRel = new Map(existingRows.map((r) => [r.rel_path, r]));
+
+    // Stat-first pre-check: skip readFileSync + SHA-256 + write transaction completely when 0 files changed!
+    const deletedRows = existingRows.filter((row) => !walkedRelSet.has(row.rel_path));
+    const candidateFiles = [];
+    for (const item of walked) {
+      let st;
+      try {
+        st = fs.statSync(item.full);
+      } catch {
+        continue;
+      }
+      if (st.size > 512 * 1024) continue; // Skip >512 KB generated/minified bundles
+      const prev = existingByRel.get(item.rel);
+      if (prev && prev.mtime_ms != null && prev.file_size != null && Math.abs(prev.mtime_ms - st.mtimeMs) < 1 && prev.file_size === st.size) {
+        continue;
+      }
+      candidateFiles.push({ ...item, mtimeMs: st.mtimeMs, fileSize: st.size, prev });
+    }
 
     let filesAddedOrUpdated = 0;
     let filesDeleted = 0;
     const changedFileIds = [];
 
+    if (deletedRows.length > 0 || candidateFiles.length > 0) {
     db.exec('BEGIN');
     try {
       // Remove deleted files cleanly (CASCADE removes their symbols, params, imports, call sites & edges)
       const delFileStmt = db.prepare('DELETE FROM code_files WHERE file_id = ?');
-      for (const row of existingRows) {
-        if (!walkedRelSet.has(row.rel_path)) {
-          delFileStmt.run(row.file_id);
-          filesDeleted += 1;
-        }
+      for (const row of deletedRows) {
+        delFileStmt.run(row.file_id);
+        filesDeleted += 1;
       }
 
       const insertFile = db.prepare(
-        'INSERT INTO code_files (rel_path, ext, role, sha256, line_count, module_or_pkg) VALUES (?, ?, ?, ?, ?, ?)'
+        'INSERT INTO code_files (rel_path, ext, role, sha256, mtime_ms, file_size, line_count, module_or_pkg) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
       );
+      const updateFileStat = db.prepare('UPDATE code_files SET mtime_ms = ?, file_size = ? WHERE file_id = ?');
       const insertSymbol = db.prepare(
         `INSERT INTO code_symbols
          (file_id, parent_symbol_id, kind, name, fqcn, signature, return_type, endpoint, start_line, end_line, annotations_json, body_excerpt)
@@ -1194,16 +1532,19 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
       const insertCallSite = db.prepare(
         `INSERT INTO library_call_sites
          (file_id, enclosing_symbol_id, package_hint, receiver_expr, receiver_type, library_class, library_method,
-          arg_arity, args_json, option_keys_json, option_keys_hash, return_binding, caught_exceptions_json,
+          arg_arity, args_json, option_keys_json, option_keys_hash, return_binding, return_usage_json, caught_exceptions_json,
           branch_guards_json, risk_flags_json, line, end_line, exact_call_text)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
-      for (const item of walked) {
+      for (const item of candidateFiles) {
         const raw = fs.readFileSync(item.full, 'utf8');
         const hash = sha256(raw);
-        const prev = existingByRel.get(item.rel);
-        if (prev && prev.sha256 === hash) continue;
+        const prev = item.prev;
+        if (prev && prev.sha256 === hash) {
+          updateFileStat.run(item.mtimeMs, item.fileSize, prev.file_id);
+          continue;
+        }
 
         filesAddedOrUpdated += 1;
         if (prev) {
@@ -1231,7 +1572,7 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
             ? extractLibraryCallSites({ rawContent: raw, strippedLines, imports, symbols: extracted.symbols, ext: item.ext })
             : []);
 
-        const fileInfo = insertFile.run(item.rel, item.ext, role, hash, lineCount, extracted.pkgMatch || null);
+        const fileInfo = insertFile.run(item.rel, item.ext, role, hash, item.mtimeMs, item.fileSize, lineCount, extracted.pkgMatch || null);
         const fileId = Number(fileInfo.lastInsertRowid);
         changedFileIds.push(fileId);
 
@@ -1285,6 +1626,7 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
             JSON.stringify(cs.optionKeys || []),
             cs.optionKeysHash || 'default',
             cs.returnBinding,
+            JSON.stringify(cs.returnUsage || {}),
             JSON.stringify(cs.caughtExceptions || []),
             JSON.stringify(cs.branchGuards || []),
             JSON.stringify(cs.riskFlags || []),
@@ -1354,6 +1696,8 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
           for (const name of invokedNames) {
             const targets = targetSymsByName.get(name);
             if (!targets) continue;
+            // Cap generic method-name fan-out (e.g. get/set/init/toString) to prevent O(S^2) edge explosion!
+            if (targets.length > 8 && src.role !== 'test' && src.kind !== 'test_case') continue;
             for (const dst of targets) {
               if (dst.symbol_id === src.symbol_id) continue;
               if (src.role === 'test' || src.kind === 'test_case') {
@@ -1403,6 +1747,7 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
       db.exec('ROLLBACK');
       throw err;
     }
+    }
 
     const stats = {
       dbPath,
@@ -1449,6 +1794,11 @@ export function queryMethodParamContext(
 
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
+    try {
+      db.exec('PRAGMA busy_timeout = 5000;');
+    } catch {
+      // ignore
+    }
     const pkgTokens = new Set();
     for (const p of importPrefixes || []) {
       const clean = String(p || '').trim().toLowerCase();
@@ -1518,6 +1868,14 @@ export function queryMethodParamContext(
        JOIN code_symbols s ON s.symbol_id = e.dst_symbol_id
        JOIN code_files f ON f.file_id = s.file_id
        WHERE e.src_symbol_id = ? AND e.edge_type = 'TESTED_BY'`
+    );
+    const directCallersStmt = db.prepare(
+      `SELECT DISTINCT p.fqcn, p.name, p.signature, p.endpoint, p.start_line, p.body_excerpt, pf.rel_path
+       FROM code_edges e
+       JOIN code_symbols p ON p.symbol_id = e.src_symbol_id
+       JOIN code_files pf ON pf.file_id = p.file_id
+       WHERE e.dst_symbol_id = ? AND e.edge_type = 'CALLS' AND pf.role != 'test'
+       LIMIT 2`
     );
     // Recursive CTE to trace inbound caller chains up to depth 4 (Endpoint -> Controller -> Service -> Target Method)
     const reverseChainStmt = db.prepare(`
@@ -1597,9 +1955,36 @@ export function queryMethodParamContext(
 
       const args = JSON.parse(row.args_json || '[]');
       const optionKeys = JSON.parse(row.option_keys_json || '[]');
+      const returnUsage = (() => {
+        try {
+          const parsed = JSON.parse(row.return_usage_json || '{}');
+          return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch {
+          return {};
+        }
+      })();
       const caughtExceptions = JSON.parse(row.caught_exceptions_json || '[]');
       const branchGuards = JSON.parse(row.branch_guards_json || '[]');
       const riskFlags = JSON.parse(row.risk_flags_json || '[]');
+
+      // When the enclosing method returns the library output directly (or wraps it), include up to 2 direct caller excerpts
+      // so test generation sees how upstream Controllers/Services consume the returned value!
+      const callerUsageSnippets = [];
+      if (row.enc_id && (returnUsage.returnedDirectly || row.return_binding === 'returned_directly')) {
+        for (const caller of directCallersStmt.all(row.enc_id)) {
+          if (!caller.body_excerpt) continue;
+          callerUsageSnippets.push({
+            callerFqcn: caller.fqcn,
+            file: caller.rel_path,
+            endpoint: caller.endpoint || null,
+            signature: caller.signature || null,
+            excerpt: String(caller.body_excerpt).slice(0, 700)
+          });
+        }
+      }
+      if (callerUsageSnippets.length > 0) {
+        returnUsage.callerUsageSnippets = callerUsageSnippets;
+      }
 
       distinctLibraryMethods.add(`${row.library_class}.${row.library_method}`);
 
@@ -1640,6 +2025,7 @@ export function queryMethodParamContext(
           optionKeys,
           optionKeysHash: row.option_keys_hash || 'default',
           returnBinding: row.return_binding,
+          returnUsage,
           caughtExceptions,
           branchGuards,
           riskFlags,
@@ -1688,6 +2074,11 @@ export function queryCodeGraphBySymbol(repoDir, { query, limit = 10, ecosystem =
 
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
+    try {
+      db.exec('PRAGMA busy_timeout = 5000;');
+    } catch {
+      // ignore
+    }
     const tokens = clean
       .split(/\s+/)
       .filter((t) => t.length >= 2)

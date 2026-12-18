@@ -29,6 +29,20 @@ const CODE_EXTS = new Set([
 ]);
 const CONFIG_EXTS = new Set(['.xml', '.yml', '.yaml', '.properties', '.json', '.toml', '.csproj', '.gradle', '.kts', '.mod']);
 
+const SKIP_LARGE_FILENAMES = new Set([
+  'package-lock.json',
+  'npm-shrinkwrap.json',
+  'yarn.lock',
+  'pnpm-lock.yaml',
+  'cargo.lock',
+  'poetry.lock',
+  'composer.lock',
+  'gemfile.lock',
+  'bom.json',
+  'cyclonedx.json',
+  'sbom.json'
+]);
+
 function walkFiles(rootDir, currentDir = rootDir, acc = [], extraIgnore = new Set(), extraExts = new Set(), manifestNames = new Set()) {
   for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
     if (IGNORE_DIRS.has(entry.name) || extraIgnore.has(entry.name)) continue;
@@ -36,6 +50,8 @@ function walkFiles(rootDir, currentDir = rootDir, acc = [], extraIgnore = new Se
     if (entry.isDirectory()) {
       walkFiles(rootDir, full, acc, extraIgnore, extraExts, manifestNames);
     } else if (entry.isFile()) {
+      const lowerName = entry.name.toLowerCase();
+      if (SKIP_LARGE_FILENAMES.has(lowerName) || lowerName.endsWith('.min.js') || lowerName.endsWith('.map')) continue;
       const ext = path.extname(entry.name).toLowerCase();
       if (
         CODE_EXTS.has(ext) ||
@@ -46,7 +62,14 @@ function walkFiles(rootDir, currentDir = rootDir, acc = [], extraIgnore = new Se
         entry.name === 'go.mod' ||
         manifestNames.has(entry.name)
       ) {
-        acc.push({ full, rel: normalizeRelPath(path.relative(rootDir, full)), ext });
+        let st;
+        try {
+          st = fs.statSync(full);
+        } catch {
+          continue;
+        }
+        if (st.size > 512 * 1024) continue;
+        acc.push({ full, rel: normalizeRelPath(path.relative(rootDir, full)), ext, mtimeMs: st.mtimeMs, size: st.size });
       }
     }
   }
@@ -230,12 +253,17 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown', profile = null } 
   let anyChanged = !prevCache || (prevCache.files || []).length !== walked.length;
 
   for (const item of walked) {
+    const cached = prevByPath.get(item.rel);
+    // Stat-first fast-path: if mtimeMs & size match cache, skip readFileSync & SHA-256 completely!
+    if (cached && cached.mtimeMs != null && cached.size != null && Math.abs(cached.mtimeMs - item.mtimeMs) < 1 && cached.size === item.size) {
+      files.push(cached);
+      continue;
+    }
     const raw = fs.readFileSync(item.full, 'utf8');
     const hash = crypto.createHash('sha256').update(raw).digest('hex');
     rawContents.set(item.rel, raw);
-    const cached = prevByPath.get(item.rel);
     if (cached && cached.sha256 === hash) {
-      files.push(cached);
+      files.push({ ...cached, mtimeMs: item.mtimeMs, size: item.size });
       continue;
     }
 
@@ -252,6 +280,8 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown', profile = null } 
       ext: item.ext,
       role,
       sha256: hash,
+      mtimeMs: item.mtimeMs,
+      size: item.size,
       lineCount: lines.length,
       primaryType,
       imports,
@@ -345,6 +375,8 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown', profile = null } 
 
   fs.mkdirSync(path.dirname(mapPath), { recursive: true });
   fs.writeFileSync(mapPath, JSON.stringify(repoMap, null, 2) + '\n', 'utf8');
+  // Attach already-read file contents as non-enumerable property so createRepoScanContext starts pre-warmed (0 double disk reads!)
+  Object.defineProperty(repoMap, '_rawContents', { value: rawContents, enumerable: false, configurable: true });
   return repoMap;
 }
 
@@ -364,7 +396,7 @@ function stripCommentsPreservingLines(source, ext) {
  */
 export function createRepoScanContext(repoDir, repoMap = null) {
   const absRoot = path.resolve(repoDir || repoMap?.repoDir || '.');
-  const rawTextCache = new Map();
+  const rawTextCache = repoMap?._rawContents instanceof Map ? new Map(repoMap._rawContents) : new Map();
   const linesCache = new Map();
   const strippedLinesCache = new Map();
   const extras = new Map();
@@ -579,10 +611,11 @@ export function queryDependencySlice(
   const seenEndpoint = new Set();
 
   for (const site of callSites) {
-    const queue = [site.file];
+    const queue = [{ path: site.file, depth: 0 }];
     const visited = new Set([site.file]);
-    while (queue.length > 0) {
-      const curPath = queue.shift();
+    let head = 0;
+    while (head < queue.length) {
+      const { path: curPath, depth } = queue[head++];
       const node = byPath.get(curPath);
       if (!node) continue;
       for (const ep of node.httpEndpoints || []) {
@@ -592,6 +625,7 @@ export function queryDependencySlice(
           reachingEndpoints.push({ file: node.path, endpoint: ep });
         }
       }
+      if (depth >= 2) continue;
       for (const callerPath of node.inboundRefs || []) {
         const caller = byPath.get(callerPath);
         if (!caller) continue;
@@ -599,7 +633,7 @@ export function queryDependencySlice(
           coveringTests.add(caller.path);
         } else if (!visited.has(callerPath)) {
           visited.add(callerPath);
-          queue.push(callerPath);
+          queue.push({ path: callerPath, depth: depth + 1 });
         }
       }
     }
@@ -673,6 +707,23 @@ export function queryDependencySlice(
 export function getCoverageMap(repoMap, targetFiles = []) {
   const byPath = new Map(repoMap.files.map((f) => [f.path, f]));
   const testFiles = repoMap.files.filter((f) => f.role === 'test');
+  const testBodies = new Map();
+  const getTestBody = (tfPath) => {
+    if (testBodies.has(tfPath)) return testBodies.get(tfPath);
+    const cached = repoMap?._rawContents?.get?.(tfPath);
+    if (typeof cached === 'string') {
+      testBodies.set(tfPath, cached);
+      return cached;
+    }
+    const abs = path.join(repoMap.repoDir, tfPath);
+    if (!fs.existsSync(abs)) {
+      testBodies.set(tfPath, null);
+      return null;
+    }
+    const body = fs.readFileSync(abs, 'utf8');
+    testBodies.set(tfPath, body);
+    return body;
+  };
   const details = [];
 
   for (const target of targetFiles) {
@@ -684,15 +735,14 @@ export function getCoverageMap(repoMap, targetFiles = []) {
         const caller = byPath.get(ref);
         if (caller?.role === 'test') directTests.add(caller.path);
       }
-      // Check endpoint-level tests for controllers calling this service
+      // Check endpoint-level tests for controllers calling this service (reads each test file at most ONCE!)
       const endpoints = [
         ...(node.httpEndpoints || []),
         ...(node.inboundRefs || []).flatMap((r) => byPath.get(r)?.httpEndpoints || [])
       ];
       for (const tf of testFiles) {
-        const abs = path.join(repoMap.repoDir, tf.path);
-        if (!fs.existsSync(abs)) continue;
-        const body = fs.readFileSync(abs, 'utf8');
+        const body = getTestBody(tf.path);
+        if (!body) continue;
         if (
           body.includes(node.primaryType) ||
           endpoints.some((ep) => {

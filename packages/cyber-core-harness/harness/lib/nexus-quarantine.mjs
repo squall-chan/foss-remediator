@@ -43,7 +43,9 @@ function extractQuarantinedArtifacts(text) {
  * Artifactory Xray / corporate repository quarantine blocks (HTTP 403 / Policy Quarantine).
  */
 export function detectNexusQuarantine({ output = '', errorMessage = '', ecosystem = null } = {}) {
-  const combined = [errorMessage, output].filter(Boolean).join('\n');
+  const tailOut = String(output || '').slice(-32768);
+  const tailErr = String(errorMessage || '').slice(-8192);
+  const combined = [tailErr, tailOut].filter(Boolean).join('\n');
   const matchedSignatures = [];
   let vendor = null;
 
@@ -69,6 +71,159 @@ export function detectNexusQuarantine({ output = '', errorMessage = '', ecosyste
     quarantinedArtifacts,
     rawExcerpt: excerptLines.join('\n') || combined.slice(0, 400)
   };
+}
+
+/**
+ * Real-time early-abort output matcher for Maven/Gradle/npm/pip subprocesses:
+ * triggers immediate `<2s` subprocess termination when Nexus Firewall 403 quarantine,
+ * 401 auth failure, or non-resolvable parent POM hits stdout/stderr, preventing 10–30m hangs.
+ */
+export const FAST_FAIL_BUILD_ABORT_RE =
+  /(?:status\s+code:\s*403|return\s+code\s+is:\s*403|HTTP\s+error\s+403|E403\b|quarantin(?:e|ed)\s+by\s+(?:sonatype|nexus|firewall|iq|xray)|blocked\s+by\s+(?:sonatype|nexus|iq|jfrog|repository)\s+(?:firewall|policy|xray)|return\s+code\s+is:\s*401|Non-resolvable\s+parent\s+POM)/i;
+
+/**
+ * Portfolio-Wide Shared Quarantine & Negative Artifact Registry:
+ * - Pre-populated at `t = 0` via 1 single REST call (`GET /api/v2/reports/components/quarantined`)
+ * - Updated live the millisecond ANY worker sees a Nexus `403` quarantine during build/resolve
+ * - Consulted before manifest edits & Stage 0B/0C recovery so sibling apps skip quarantined GAVs in 0ms!
+ */
+export class SharedQuarantineRegistry {
+  constructor({ ttlMs = 6 * 60 * 60 * 1000, nowFn = () => Date.now() } = {}) {
+    this.ttlMs = Math.max(60_000, Number(ttlMs) || 6 * 60 * 60 * 1000);
+    this.nowFn = nowFn;
+    this.entries = new Map(); // `${pkgLower}@${ver}` -> { packageKey, version, ecosystem, source, reason, recordedAt }
+    this.versionsByPkg = new Map(); // pkgLower -> Set<version>
+    this.verdictsByKey = new Map(); // `${eco}::${pkgLower}@${ver}` -> { status: 'WORKS'|'QUARANTINED_403'|'BUILD_FAILED', detail, at }
+  }
+
+  recordQuarantined(packageKey, version, { ecosystem = null, source = 'build-403', reason = 'Nexus 403 Quarantine' } = {}) {
+    const pkg = String(packageKey || '').trim();
+    const ver = String(version || '').trim();
+    if (!pkg || !ver) return false;
+    const pkgLower = pkg.toLowerCase();
+    const key = `${pkgLower}@${ver}`;
+    const isNew = !this.entries.has(key);
+    this.entries.set(key, {
+      packageKey: pkg,
+      version: ver,
+      ecosystem: ecosystem || null,
+      source,
+      reason: String(reason || '').slice(0, 220),
+      recordedAt: this.nowFn()
+    });
+    if (!this.versionsByPkg.has(pkgLower)) this.versionsByPkg.set(pkgLower, new Set());
+    this.versionsByPkg.get(pkgLower).add(ver);
+    this.recordVerdict(pkg, ver, { ecosystem, status: 'QUARANTINED_403', detail: reason });
+    return isNew;
+  }
+
+  recordFromBuildLog({ output = '', errorMessage = '', ecosystem = null, patchedPackages = [] } = {}) {
+    const q = detectNexusQuarantine({ output, errorMessage, ecosystem });
+    if (!q.quarantined) return { recorded: 0, artifacts: [] };
+    const recordedList = [];
+    for (const art of q.quarantinedArtifacts || []) {
+      const atIdx = art.lastIndexOf('@');
+      if (atIdx > 0) {
+        const pkg = art.slice(0, atIdx);
+        const ver = art.slice(atIdx + 1);
+        if (this.recordQuarantined(pkg, ver, { ecosystem, source: q.vendor || 'build-403', reason: q.rawExcerpt })) {
+          recordedList.push(art);
+        }
+      }
+    }
+    // If 403 log didn't echo full GAV coordinates but only 1 package was patched in this attempt, record it conservatively
+    if (q.quarantinedArtifacts.length === 0 && patchedPackages.length === 1 && patchedPackages[0]?.packageKey && patchedPackages[0]?.targetVersion) {
+      const p = patchedPackages[0];
+      if (this.recordQuarantined(p.packageKey, p.targetVersion, { ecosystem, source: q.vendor || 'build-403', reason: q.rawExcerpt })) {
+        recordedList.push(`${p.packageKey}@${p.targetVersion}`);
+      }
+    }
+    return { recorded: recordedList.length, artifacts: recordedList, quarantine: q };
+  }
+
+  /**
+   * Hydrates registry in 0ms from Sonatype IQ Server `GET /api/v2/reports/components/quarantined` JSON payload.
+   */
+  hydrateFromIqQuarantineReport(reportJson) {
+    let added = 0;
+    const addEntry = (item, fallbackFormat = '') => {
+      const comp = item?.component || item || {};
+      const format = String(comp?.componentIdentifier?.format || fallbackFormat || '').toLowerCase();
+      const eco = format.includes('maven') ? 'java-maven' : format.includes('npm') ? 'node-npm' : format.includes('pypi') ? 'python-pip' : null;
+      const coords = comp?.componentIdentifier?.coordinates || {};
+      const pkgKey =
+        coords.groupId && coords.artifactId
+          ? `${coords.groupId}:${coords.artifactId}`
+          : coords.packageId || coords.name || null;
+      const ver = coords.version || null;
+      if (!pkgKey || !ver) return;
+      const reason =
+        item?.reason ||
+        item?.policyViolations?.[0]?.policyName ||
+        item?.policyViolations?.[0]?.constraintViolations?.[0]?.reasons?.[0]?.reason ||
+        'Quarantined in Sonatype Nexus Firewall';
+      if (this.recordQuarantined(pkgKey, ver, { ecosystem: eco, source: 'iq-quarantine-api', reason })) {
+        added += 1;
+      }
+    };
+
+    const repos = Array.isArray(reportJson?.componentsInQuarantine) ? reportJson.componentsInQuarantine : [];
+    for (const repoBlock of repos) {
+      const format = String(repoBlock?.repository?.format || '').toLowerCase();
+      for (const item of repoBlock?.components || []) {
+        addEntry(item, format);
+      }
+    }
+    const flatResults = Array.isArray(reportJson?.results) ? reportJson.results : [];
+    for (const item of flatResults) {
+      addEntry(item);
+    }
+    return { added, totalQuarantined: this.entries.size };
+  }
+
+  isQuarantined(packageKey, version) {
+    if (!packageKey || !version) return false;
+    const key = `${String(packageKey).trim().toLowerCase()}@${String(version).trim()}`;
+    const rec = this.entries.get(key);
+    if (!rec) return false;
+    if (this.nowFn() - rec.recordedAt > this.ttlMs) {
+      this.entries.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  getQuarantinedVersions(packageKey) {
+    if (!packageKey) return [];
+    const set = this.versionsByPkg.get(String(packageKey).trim().toLowerCase());
+    if (!set) return [];
+    return Array.from(set).filter((v) => this.isQuarantined(packageKey, v));
+  }
+
+  recordVerdict(packageKey, version, { ecosystem = null, status = 'WORKS', detail = null } = {}) {
+    if (!packageKey || !version) return;
+    const key = `${String(ecosystem || '').toLowerCase()}::${String(packageKey).trim().toLowerCase()}@${String(version).trim()}`;
+    this.verdictsByKey.set(key, { status, detail: detail ? String(detail).slice(0, 180) : null, at: this.nowFn() });
+  }
+
+  getVerdict(packageKey, version, { ecosystem = null } = {}) {
+    if (!packageKey || !version) return null;
+    const pkgLower = String(packageKey).trim().toLowerCase();
+    const ver = String(version).trim();
+    return (
+      this.verdictsByKey.get(`${String(ecosystem || '').toLowerCase()}::${pkgLower}@${ver}`) ||
+      this.verdictsByKey.get(`::${pkgLower}@${ver}`) ||
+      null
+    );
+  }
+
+  getSummary() {
+    return {
+      totalQuarantinedArtifacts: this.entries.size,
+      totalCandidateVerdicts: this.verdictsByKey.size,
+      quarantinedPackages: this.versionsByPkg.size
+    };
+  }
 }
 
 /**

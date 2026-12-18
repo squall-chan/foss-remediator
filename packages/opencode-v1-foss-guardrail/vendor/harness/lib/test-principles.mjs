@@ -196,6 +196,7 @@ export function buildMethodParamTestRequirements({
   cveDescription = null,
   breakingChanges = [],
   methodParamContext = null,
+  majorUpgradeFailureModes = null,
   baselineCoverageRatio = 0,
   reachabilityDossier = null,
   bankApprovedAlt = null
@@ -211,13 +212,33 @@ export function buildMethodParamTestRequirements({
   let seq = 1;
   const nextId = () => `REQ-${String(cveId || 'CVE').replace(/[^A-Za-z0-9]+/g, '_')}-${String(seq++).padStart(2, '0')}`;
 
+  // Deduplicate sites by (enclosingMethodFqcn, libraryClass.libraryMethod) so repeated lines don't spam duplicate requirements
+  const seenMethodTargets = new Set();
   for (const site of sites) {
     const inv = site.invocation || {};
     const enc = site.enclosingMethod || {};
+    const dedupKey = `${enc.fqcn || site.file}::${inv.libraryClass || packageKey}.${inv.libraryMethod || ''}`;
+    if (seenMethodTargets.has(dedupKey)) continue;
+    seenMethodTargets.add(dedupKey);
+
     const partitions = buildParamPartitionsForSite(site);
     const mocks = (site.diCollaboratorsToMock || []).map((d) => `${d.fieldType} ${d.fieldName}`);
+    const retUsage = inv.returnUsage || {};
+    const retKeys = retUsage.accessedKeysOrProps || [];
+    const retTypes = retUsage.expectedTypes || [];
+    const retDownstream = (retUsage.downstreamLines || []).map((d) => `L${d.line}: ${d.code}`);
+    const retSummary =
+      retKeys.length > 0 || retTypes.length > 0 || retDownstream.length > 0
+        ? ` and verify downstream return-value consumption (${[
+            retUsage.bindingVar ? `var=${retUsage.bindingVar}` : retUsage.returnedDirectly ? 'returned_directly' : null,
+            retKeys.length ? `keys/props=[${retKeys.join(', ')}]` : null,
+            retTypes.length ? `types=[${retTypes.join(', ')}]` : null
+          ]
+            .filter(Boolean)
+            .join(', ')})`
+        : '';
 
-    // 1. Method + Parameter Characterization & EP/BVA Requirement (P1, P2, P3, P4, P6, P7, P11)
+    // 1. Method + Parameter + Return-Value Consumer Characterization & EP/BVA Requirement (P1, P2, P3, P4, P6, P7, P11)
     requirements.push({
       id: nextId(),
       siteKey: site.siteKey,
@@ -233,8 +254,17 @@ export function buildMethodParamTestRequirements({
       parameterPartitions: partitions,
       collaboratorsToMock: mocks,
       returnBinding: inv.returnBinding || null,
-      objective: `Characterize ${enc.fqcn || site.file} invoking ${inv.libraryClass}.${inv.libraryMethod} (${inv.exactCallText}) across nominal and boundary parameter partitions using real ${packageKey}${mocks.length ? ` while mocking only [${mocks.join(', ')}]` : ''}.`,
-      verificationOracle: `Exact return/output parity${inv.returnBinding ? ` on "${inv.returnBinding}"` : ''} before & after change with 0 target-library mocks (GR-010v2).`
+      returnUsage: {
+        bindingVar: retUsage.bindingVar || null,
+        returnedDirectly: Boolean(retUsage.returnedDirectly),
+        usageKinds: retUsage.usageKinds || [],
+        accessedKeysOrProps: retKeys,
+        expectedTypes: retTypes,
+        nullGuards: retUsage.nullGuards || [],
+        downstreamLines: retDownstream.slice(0, 6)
+      },
+      objective: `Characterize ${enc.fqcn || site.file} invoking ${inv.libraryClass}.${inv.libraryMethod} (${inv.exactCallText}) across nominal and boundary parameter partitions using real ${packageKey}${mocks.length ? ` while mocking only [${mocks.join(', ')}]` : ''}${retSummary}.`,
+      verificationOracle: `Exact return/output parity${inv.returnBinding ? ` on "${inv.returnBinding}"` : ''}${retKeys.length ? ` including keys/props [${retKeys.join(', ')}]` : ''}${retTypes.length ? ` & runtime types [${retTypes.join(', ')}]` : ''} before & after change with 0 target-library mocks (GR-010v2).`
     });
 
     // 2. Branch & Exception Contract Requirement (P4, P5, P8)
@@ -276,24 +306,45 @@ export function buildMethodParamTestRequirements({
     }
   }
 
-  // 4. Breaking API Delta Requirement (Track D — P3, P7, P8)
-  if (track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
-    const deltas = breakingChanges.length > 0
-      ? breakingChanges
-      : [`Major upgrade behavioral compatibility for ${packageKey} (${installedVersion} -> ${targetVersion}) across discovered call sites`];
-    requirements.push({
-      id: nextId(),
-      siteKey: sites[0]?.siteKey || null,
-      file: sites[0]?.file || null,
-      enclosingMethodFqcn: sites[0]?.enclosingMethod?.fqcn || null,
-      libraryTarget: `${packageKey} (${installedVersion} -> ${targetVersion})`,
-      principles: ['P3', 'P7', 'P8'].filter((p) => principlePlan.principles.includes(p)),
-      dimension: 'BREAKING_API_DELTA',
-      priority: 'P0',
-      breakingDeltas: deltas,
-      objective: `Verify exact repo call-site compatibility against breaking API deltas: ${deltas.join('; ')}.`,
-      verificationOracle: `Clean compilation and differential behavioral parity on all safe repo inputs.`
-    });
+  // 4. Breaking API Delta & Deep Major-Upgrade Failure-Mode Requirements (Track D — P3, P4, P5, P7, P8, P9, P12)
+  if (track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE || (majorUpgradeFailureModes?.failureModes?.length > 0 && track === TRACKS.NO_FIX_REMEDIATION_PLAN)) {
+    const fmList = majorUpgradeFailureModes?.failureModes || [];
+    if (fmList.length > 0) {
+      for (const fm of fmList.slice(0, 6)) {
+        requirements.push({
+          id: nextId(),
+          siteKey: sites[0]?.siteKey || null,
+          file: sites[0]?.file || null,
+          enclosingMethodFqcn: sites[0]?.enclosingMethod?.fqcn || null,
+          libraryTarget: `${packageKey} (${installedVersion} -> ${targetVersion || 'REPLACE'})`,
+          failureModeCode: fm.code,
+          failureModeCategory: fm.category,
+          principles: (fm.requiredSotaTestPatterns || ['P3', 'P7', 'P8']).filter((p) => principlePlan.principles.includes(p)),
+          dimension: 'BREAKING_API_DELTA',
+          priority: fm.severity === 'CRITICAL' ? 'P0' : 'P1',
+          breakingDeltas: fm.mustAssert || [],
+          objective: `[${fm.code} | ${fm.category}] Guard against upgrade failure mode: ${fm.concreteFailureMechanism}`,
+          verificationOracle: (fm.mustAssert || ['Compiles cleanly and preserves exact runtime semantics under upgraded major API.']).join(' ')
+        });
+      }
+    } else if (track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
+      const deltas = breakingChanges.length > 0
+        ? breakingChanges
+        : [`Major upgrade behavioral compatibility for ${packageKey} (${installedVersion} -> ${targetVersion}) across discovered call sites`];
+      requirements.push({
+        id: nextId(),
+        siteKey: sites[0]?.siteKey || null,
+        file: sites[0]?.file || null,
+        enclosingMethodFqcn: sites[0]?.enclosingMethod?.fqcn || null,
+        libraryTarget: `${packageKey} (${installedVersion} -> ${targetVersion})`,
+        principles: ['P3', 'P7', 'P8'].filter((p) => principlePlan.principles.includes(p)),
+        dimension: 'BREAKING_API_DELTA',
+        priority: 'P0',
+        breakingDeltas: deltas,
+        objective: `Verify exact repo call-site compatibility against breaking API deltas: ${deltas.join('; ')}.`,
+        verificationOracle: `Clean compilation and differential behavioral parity on all safe repo inputs.`
+      });
+    }
   }
 
   // 5. CVE-Driven Offline Exploit Regression or Post-Removal Proof (P10)
@@ -362,12 +413,12 @@ export function buildMethodParamTestRequirements({
  * Renders a concise, 100% repo-specific `TEST_SYNTHESIS_BRIEF.md` (zero generic boilerplate)
  * guiding `@foss-test-architect` or a human engineer when running headless without an inline LLM callback.
  */
-export function renderRepoSpecificTestBriefMarkdown({ brief, methodParamContext = null, existingTestExemplar = null } = {}) {
+export function renderRepoSpecificTestBriefMarkdown({ brief, methodParamContext = null, existingTestExemplar = null, majorUpgradeFailureModes = null } = {}) {
   const sites = methodParamContext?.callSiteGraph || [];
   const lines = [
     `# Repo-Specific Test Synthesis Brief — ${brief.cveId} (\`${brief.packageKey}@${brief.installedVersion}\`)`,
     '',
-    '> **Zero Generic Patterns Policy (`GR-010v2` / `P3`):** Do NOT emit generic scaffolds or hardcoded demo payloads. Author idiomatic tests strictly grounded in the exact repository call sites, method signatures, parameter domains, DTOs, and CVE mechanics below.',
+    '> **Zero Generic Patterns Policy (`GR-010v2` / `P3`):** Do NOT emit generic scaffolds or hardcoded demo payloads. Author idiomatic tests strictly grounded in the exact repository call sites, method signatures, parameter domains, return-value downstream consumers, major-upgrade failure modes, DTOs, and CVE mechanics below.',
     '',
     `- **Track:** \`${brief.track}\` | **Intensity:** \`${brief.intensity}\` | **Mutation Gate (\`P12\`):** ${brief.requiresMutationCheck ? '**REQUIRED (`mutantsKilled >= 1`)**' : 'Optional'}`,
     `- **Discovered Call Sites:** **${sites.length}** | **Distinct Library Methods:** ${(brief.distinctLibraryMethods || []).map((m) => `\`${m}\``).join(', ') || 'None detected statically'}`,
@@ -378,7 +429,7 @@ export function renderRepoSpecificTestBriefMarkdown({ brief, methodParamContext 
     '| :---: | :--- | :--- |',
     ...(brief.principlesApplied || []).map((p) => mdTableRow([`**${p.code}**`, p.name, p.rule])),
     '',
-    '## 2. Exact Repository Call-Site & Parameter Anatomy (from `code-graph.sqlite`)',
+    '## 2. Exact Repository Call-Site, Parameter & Return-Value Usage Anatomy (from `code-graph.sqlite`)',
     ''
   ];
 
@@ -386,12 +437,21 @@ export function renderRepoSpecificTestBriefMarkdown({ brief, methodParamContext 
     lines.push('- No direct source call sites found in `code-graph.sqlite` (check transitive/config wiring or runtime trace).', '');
   } else {
     lines.push(
-      '| Call Site | Enclosing Method | Library Method & Arity | Args / Option Keys | Caught Exceptions / Guards | Collaborators Safe to Mock |',
-      '| :--- | :--- | :--- | :--- | :--- | :--- |'
+      '| Call Site | Enclosing Method | Library Method & Arity | Args / Option Keys | Return Binding & Downstream Usage | Caught Exceptions / Guards | Collaborators Safe to Mock |',
+      '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
     );
     for (const s of sites.slice(0, 10)) {
       const inv = s.invocation || {};
       const argDesc = (inv.args || []).map((a) => `${a.expr} (${a.inferredKind})`).join(', ') || 'none';
+      const ru = inv.returnUsage || {};
+      const retDesc = [
+        inv.returnBinding ? `\`${inv.returnBinding}\`` : null,
+        ru.accessedKeysOrProps?.length ? `keys:[${ru.accessedKeysOrProps.join(', ')}]` : null,
+        ru.expectedTypes?.length ? `types:[${ru.expectedTypes.join(', ')}]` : null,
+        ru.usageKinds?.length ? ru.usageKinds.join(', ') : null
+      ]
+        .filter(Boolean)
+        .join(' / ') || '-';
       const exDesc = [...(inv.caughtExceptions || []), ...(inv.branchGuards || []).slice(0, 2)].join('; ') || '-';
       const diDesc = (s.diCollaboratorsToMock || []).map((d) => `${d.fieldType} ${d.fieldName}`).join(', ') || 'none';
       lines.push(
@@ -400,12 +460,31 @@ export function renderRepoSpecificTestBriefMarkdown({ brief, methodParamContext 
           `\`${s.enclosingMethod?.signature || s.enclosingMethod?.fqcn || s.file}\``,
           `\`${inv.libraryClass}.${inv.libraryMethod}\` (${inv.argArity ?? 0})`,
           argDesc,
+          retDesc,
           exDesc,
           diDesc
         ])
       );
     }
     lines.push('');
+  }
+
+  if (majorUpgradeFailureModes?.failureModes?.length > 0) {
+    lines.push(
+      '## 2B. Library Major-Version Upgrade Failure Modes Intersected With This Repo',
+      '| Code | Category | Severity | SOTA Patterns | Failure Mechanism & Must-Assert Contract |',
+      '| :--- | :--- | :---: | :---: | :--- |',
+      ...majorUpgradeFailureModes.failureModes.map((fm) =>
+        mdTableRow([
+          `**${fm.code}**`,
+          `\`${fm.category}\``,
+          fm.severity,
+          (fm.requiredSotaTestPatterns || []).join(', '),
+          `${fm.concreteFailureMechanism} *(Assert: ${(fm.mustAssert || []).slice(0, 2).join(' ; ')})*`
+        ])
+      ),
+      ''
+    );
   }
 
   lines.push(

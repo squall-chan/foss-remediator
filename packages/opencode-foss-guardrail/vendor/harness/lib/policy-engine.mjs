@@ -158,24 +158,40 @@ function extractTargetPath(args = {}, cwd = process.cwd()) {
   return path.isAbsolute(candidate) ? path.resolve(candidate) : path.resolve(cwd, candidate);
 }
 
+const _stateRootCache = new Map(); // dir -> { root, expiresAt }
+const STATE_ROOT_TTL_MS = 2000;
+
 /**
  * Walks upward from a file/directory path to find the nearest active .foss-remediator/state.json.
- * Supports both central hub mode and repo-local installation cleanly.
+ * Caches directory -> stateRoot resolutions for 2s to eliminate repeated stat syscalls on every tool call!
  */
 export function findTargetStateRoot(absPath) {
   if (!absPath) return null;
   let cur = path.resolve(absPath);
-  if (fs.existsSync(cur) && fs.statSync(cur).isFile()) {
+  try {
+    const st = fs.statSync(cur);
+    if (st.isFile()) cur = path.dirname(cur);
+  } catch {
     cur = path.dirname(cur);
-  } else if (!fs.existsSync(cur)) {
-    cur = path.dirname(cur);
+  }
+  const startDir = cur;
+  const now = Date.now();
+  const cached = _stateRootCache.get(startDir);
+  if (cached && cached.expiresAt > now) {
+    if (!cached.root || fs.existsSync(getStatePath(cached.root))) {
+      return cached.root;
+    }
   }
   while (true) {
     if (fs.existsSync(getStatePath(cur))) {
+      _stateRootCache.set(startDir, { root: cur, expiresAt: now + STATE_ROOT_TTL_MS });
       return cur;
     }
     const parent = path.dirname(cur);
-    if (parent === cur) return null;
+    if (parent === cur) {
+      _stateRootCache.set(startDir, { root: null, expiresAt: now + STATE_ROOT_TTL_MS });
+      return null;
+    }
     cur = parent;
   }
 }
@@ -353,9 +369,11 @@ export function evaluateAfterTool({ tool, args = {}, cwd = process.cwd(), agent 
     const relPath = normalizeRelPath(path.relative(targetRoot, absTarget));
     if (!relPath.startsWith('.foss-remediator/') && !isTestFile(relPath)) {
       const files = new Set((activeCve.modifiedNonTestFiles || []).map(normalizeRelPath));
-      files.add(relPath);
-      activeCve.modifiedNonTestFiles = Array.from(files);
-      saveState(targetRoot, state);
+      if (!files.has(relPath)) {
+        files.add(relPath);
+        activeCve.modifiedNonTestFiles = Array.from(files);
+        saveState(targetRoot, state);
+      }
 
       const maxFiles = state.policy?.maxNonTestFiles ?? 5;
       if (files.size > maxFiles) {

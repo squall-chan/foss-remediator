@@ -6,6 +6,7 @@ import { detectNexusQuarantine } from './nexus-quarantine.mjs';
 import { buildNexusMinorCandidateLadder } from './nexus-registry.mjs';
 import { atomicWriteFileSync } from './perf-cache.mjs';
 import { queryDependencySlice } from './repo-map.mjs';
+import { mapWithConcurrency } from './resilience.mjs';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
 import { getStateDir } from './state-machine.mjs';
 import { lookupBuildRepairHint, recordBuildErrorRecoveryRecipe } from '../core/intelligence/graph-advisor.mjs';
@@ -69,9 +70,17 @@ const MANIFEST_CANDIDATES = [
   'Directory.Packages.props'
 ];
 
-export function captureManifestSnapshot(repoDir, extraRelPaths = []) {
+export function captureManifestSnapshot(repoDir, extraRelPaths = [], repoMap = null) {
   const snapshot = new Map();
   const rels = new Set([...MANIFEST_CANDIDATES, ...(extraRelPaths || [])]);
+  // Include nested sub-module manifests discovered in repoMap (multi-module Maven/Gradle/npm workspaces)
+  if (repoMap && Array.isArray(repoMap.files)) {
+    const manifestNameRe = /(?:^|\/)(?:pom\.xml|build\.gradle(?:\.kts)?|package\.json|requirements\.txt|pyproject\.toml|go\.mod|Directory\.Packages\.props)$/i;
+    for (const f of repoMap.files) {
+      const p = String(f?.path || '').replace(/\\/g, '/');
+      if (p && manifestNameRe.test(p)) rels.add(p);
+    }
+  }
   for (const rel of rels) {
     const abs = path.join(repoDir, rel);
     if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
@@ -79,6 +88,43 @@ export function captureManifestSnapshot(repoDir, extraRelPaths = []) {
     }
   }
   return snapshot;
+}
+
+/**
+ * Consolidates multiple CVEs targeting the same `packageKey` into one canonical `PackagePatchUnit`.
+ * Prevents duplicate Stage 0B trials, prevents manifest version downgrade races, and shrinks
+ * Stage 0C bisection from O(CVEs) to O(log2(uniquePackages)).
+ */
+export function consolidatePatchUnitsByPackageKey(patchedQuickWins = []) {
+  const byPkg = new Map();
+  for (const cve of patchedQuickWins || []) {
+    const pkgKey = String(cve?.packageKey || '').trim();
+    if (!pkgKey || !cve?.targetVersion) continue;
+    const normKey = pkgKey.toLowerCase();
+    const existing = byPkg.get(normKey);
+    if (!existing) {
+      byPkg.set(normKey, {
+        packageKey: pkgKey,
+        normKey,
+        targetVersion: cve.targetVersion,
+        installedVersion: cve.installedVersion || null,
+        minSameMajorFixFloor: cve.minSameMajorFixFloor || cve.minFixedVersion || cve.minFixFloor || null,
+        cveIds: [cve.cveId].filter(Boolean),
+        cves: [cve]
+      });
+    } else {
+      if (cve.cveId && !existing.cveIds.includes(cve.cveId)) existing.cveIds.push(cve.cveId);
+      existing.cves.push(cve);
+      if (compareVersions(cve.targetVersion, existing.targetVersion) > 0) {
+        existing.targetVersion = cve.targetVersion;
+      }
+      const floor = cve.minSameMajorFixFloor || cve.minFixedVersion || cve.minFixFloor || null;
+      if (floor && (!existing.minSameMajorFixFloor || compareVersions(floor, existing.minSameMajorFixFloor) > 0)) {
+        existing.minSameMajorFixFloor = floor;
+      }
+    }
+  }
+  return Array.from(byPkg.values());
 }
 
 export function restoreManifestSnapshot(repoDir, snapshot) {
@@ -644,6 +690,7 @@ export async function runBestEffortBuildRecovery({
   buildProbe,
   nexusResultsByKey = new Map(),
   queryNexusFn = null,
+  quarantineRegistry = null,
   ledger = null,
   repoMap = null,
   reasonerCallback = null,
@@ -669,7 +716,12 @@ export async function runBestEffortBuildRecovery({
   const initialOutput = String(initialBuildResult?.output || '');
   const initialError = String(initialBuildResult?.error || '');
 
-  // Query Nexus for any newly implicated transitive/companion packages seen in the build error
+  // Broadcast any freshly discovered 403 quarantined artifacts to the portfolio-wide SharedQuarantineRegistry
+  if (quarantineRegistry && typeof quarantineRegistry.recordFromBuildLog === 'function') {
+    quarantineRegistry.recordFromBuildLog({ ecosystem, output: initialOutput, errorMessage: initialError });
+  }
+
+  // Query Nexus in parallel for any newly implicated transitive/companion packages seen in the build error
   const initialImplicated = extractImplicatedPackagesFromBuildError({
     output: initialOutput,
     error: initialError,
@@ -678,9 +730,13 @@ export async function runBestEffortBuildRecovery({
   });
   const enrichedNexusMap = new Map(nexusResultsByKey instanceof Map ? nexusResultsByKey.entries() : []);
   if (typeof queryNexusFn === 'function') {
-    for (const imp of initialImplicated) {
+    const missingImplicated = initialImplicated.filter((imp) => {
       const k = imp.packageKey.toLowerCase();
-      if (!enrichedNexusMap.has(k) && !enrichedNexusMap.has(`${ecosystem || ''}::${k}`)) {
+      return !enrichedNexusMap.has(k) && !enrichedNexusMap.has(`${ecosystem || ''}::${k}`);
+    });
+    if (missingImplicated.length > 0) {
+      await mapWithConcurrency(missingImplicated, 8, async (imp) => {
+        const k = imp.packageKey.toLowerCase();
         try {
           const info = await queryNexusFn({ ecosystem, packageKey: imp.packageKey });
           if (info) {
@@ -690,7 +746,7 @@ export async function runBestEffortBuildRecovery({
         } catch {
           // non-fatal
         }
-      }
+      });
     }
   }
 
@@ -733,8 +789,15 @@ export async function runBestEffortBuildRecovery({
     eolCatalog
   });
 
-  const failedSnapshot = captureManifestSnapshot(repoDir);
+  const failedSnapshot = captureManifestSnapshot(repoDir, [], repoMap);
   const patchedQuickWins = (appliedCves || []).filter((c) => c.patched && c.targetVersion);
+  const patchUnits = consolidatePatchUnitsByPackageKey(patchedQuickWins);
+  const logImplicatedPkgSet = new Set(
+    (currentPacket.implicatedPackages || [])
+      .filter((p) => (p.reasons || []).some((r) => !String(r).startsWith('direct-cve:')))
+      .map((p) => String(p.packageKey || '').toLowerCase())
+  );
+  const testedPackageVersions = new Set(patchUnits.map((u) => `${u.normKey}@${u.targetVersion}`));
 
   const persistVerifiedRecoveryToFts5 = (recipe, summaryText) => {
     if (!ledger) return;
@@ -805,19 +868,33 @@ export async function runBestEffortBuildRecovery({
     }
   }
 
-  // ── Stage 0B (0 LLM Tokens): Computational Same-Major Minor Candidate Ladder ──
+  // ── Stage 0B (0 LLM Tokens): Deduplicated, Implicated-First Same-Major Minor Candidate Ladder ──
   if (currentPacket.recoverableByMinorSourcing && adapter) {
-    for (const cve of patchedQuickWins) {
-      const menuEntry = currentPacket.verifiedCandidateMenu?.[cve.packageKey];
-      const ladder = (menuEntry?.sameMajorCandidateLadder || []).filter((v) => v !== cve.targetVersion);
+    const orderedUnits = [...patchUnits].sort((a, b) => {
+      const aImp = logImplicatedPkgSet.has(a.normKey) ? 0 : 1;
+      const bImp = logImplicatedPkgSet.has(b.normKey) ? 0 : 1;
+      return aImp - bImp;
+    });
+    for (const unit of orderedUnits) {
+      const menuEntry =
+        currentPacket.verifiedCandidateMenu?.[unit.packageKey] ||
+        Object.entries(currentPacket.verifiedCandidateMenu || {}).find(([k]) => k.toLowerCase() === unit.normKey)?.[1];
+      const ladder = (menuEntry?.sameMajorCandidateLadder || []).filter((v) => {
+        if (v === unit.targetVersion) return false;
+        if (testedPackageVersions.has(`${unit.normKey}@${v}`)) return false;
+        if (quarantineRegistry?.isQuarantined?.(unit.packageKey, v)) return false;
+        return true;
+      });
       for (const altVer of ladder.slice(0, 2)) {
+        testedPackageVersions.add(`${unit.normKey}@${altVer}`);
+        const primaryCveId = unit.cveIds[0] || 'BUILD-RECOVERY';
         const hyp = {
           action:
-            compareVersions(altVer, cve.targetVersion) > 0
+            compareVersions(altVer, unit.targetVersion) > 0
               ? RECOVERY_ACTIONS.UPGRADE_TO_LATEST_SAFE_MINOR
               : RECOVERY_ACTIONS.STEP_DOWN_COMPATIBLE_MINOR,
-          changes: [{ cveId: cve.cveId, packageKey: cve.packageKey, targetVersion: altVer }],
-          rationale: `Computational same-major Nexus ladder candidate ${cve.packageKey}@${altVer} (replacing ${cve.targetVersion})`
+          changes: [{ cveId: primaryCveId, packageKey: unit.packageKey, targetVersion: altVer }],
+          rationale: `Computational same-major Nexus ladder candidate ${unit.packageKey}@${altVer} (replacing ${unit.targetVersion}, covers ${unit.cveIds.join(', ')})`
         };
         const check = validateRecoveryHypothesis({
           hypothesis: hyp,
@@ -828,29 +905,43 @@ export async function runBestEffortBuildRecovery({
         });
         if (!check.valid) continue;
 
-        const beforeTry = captureManifestSnapshot(repoDir);
+        const beforeTry = captureManifestSnapshot(repoDir, [], repoMap);
         try {
           await applyVersionChangesViaAdapter({ repoDir, adapter, changes: hyp.changes });
-          const probeRes = await buildProbe({ attempt: `stage-0b-ladder-${altVer}`, recoveryAction: hyp.action });
+          const probeRes = await buildProbe({
+            attempt: `stage-0b-ladder-${altVer}`,
+            recoveryAction: hyp.action,
+            trial: true,
+            skipQualityPlugins: true
+          });
+          if (!probeRes?.passed && quarantineRegistry?.recordFromBuildLog) {
+            quarantineRegistry.recordFromBuildLog({
+              ecosystem,
+              output: probeRes?.output || '',
+              errorMessage: probeRes?.error || ''
+            });
+          }
           trace.push({
             stage: 'STAGE_0B_MINOR_LADDER',
             tokensUsed: 0,
             hypothesis: hyp,
             passed: Boolean(probeRes?.passed),
             detail: probeRes?.passed
-              ? `Same-major Nexus ladder candidate ${cve.packageKey}@${altVer} passed build at 0 LLM tokens.`
+              ? `Same-major Nexus ladder candidate ${unit.packageKey}@${altVer} passed build at 0 LLM tokens.`
               : String(probeRes?.error || probeRes?.output || '').slice(0, 200)
           });
           if (probeRes?.passed) {
-            persistVerifiedRecoveryToFts5(hyp, `Same-major ladder resolved ${cve.packageKey} -> ${altVer}`);
+            persistVerifiedRecoveryToFts5(hyp, `Same-major ladder resolved ${unit.packageKey} -> ${altVer}`);
+            const updatedTargetVersions = {};
+            for (const cid of unit.cveIds) updatedTargetVersions[cid] = altVer;
             return {
               recovered: true,
               partialQuickWinsPreserved: false,
               recoveredBy: 'COMPUTATIONAL_MINOR_LADDER_ZERO_TOKEN',
               appliedChanges: hyp.changes,
-              updatedTargetVersions: { [cve.cveId]: altVer },
+              updatedTargetVersions,
               buildStatus: 'BUILD_PASSED_AFTER_AUTO_RECOVERY',
-              buildDetail: `Build recovered at 0 LLM tokens by selecting compatible non-quarantined Nexus minor ${cve.packageKey}@${altVer} (instead of ${cve.targetVersion}).`,
+              buildDetail: `Build recovered at 0 LLM tokens by selecting compatible non-quarantined Nexus minor ${unit.packageKey}@${altVer} (instead of ${unit.targetVersion}).`,
               buildResult: probeRes,
               trace,
               packet: currentPacket
@@ -864,56 +955,148 @@ export async function runBestEffortBuildRecovery({
     }
   }
 
-  // ── Stage 0C (0 LLM Tokens): Computational Poison-Pill Bisection (Multi-CVE Partial Quick-Win Preservation) ──
+  // ── Stage 0C (0 LLM Tokens): Error-Guided 1-Build Removal + Binary ddmin Bisection over Unique Package Units ──
   let partialPreservation = null;
-  if (patchedQuickWins.length > 1 && prePatchSnapshot instanceof Map && adapter) {
+  if (patchUnits.length > 1 && prePatchSnapshot instanceof Map && adapter) {
     progress?.appStage?.({
       appName,
       stage: 'BUILD_RECOVERY_BISECT',
-      detail: `Isolating clean Quick Wins across ${patchedQuickWins.length} patched CVEs (0 tokens)`
+      detail: `Isolating clean Quick Wins across ${patchUnits.length} unique package unit(s) / ${patchedQuickWins.length} CVE(s) (0 tokens)`
     });
-    const cleanCves = [];
-    const breakingCves = [];
 
-    for (const cve of patchedQuickWins) {
-      restoreManifestSnapshot(repoDir, prePatchSnapshot);
-      try {
-        await applyVersionChangesViaAdapter({
-          repoDir,
-          adapter,
-          changes: [{ cveId: cve.cveId, packageKey: cve.packageKey, targetVersion: cve.targetVersion }]
-        });
-        const soloRes = await buildProbe({ attempt: `stage-0c-solo-${cve.cveId}`, cveId: cve.cveId });
-        if (soloRes?.passed) cleanCves.push(cve);
-        else breakingCves.push({ cve, error: soloRes?.error || soloRes?.output || 'Build failed in solo probe' });
-      } catch (err) {
-        breakingCves.push({ cve, error: err.message });
-      }
-    }
-
-    if (cleanCves.length > 0 && breakingCves.length > 0) {
+    const applyUnitsAndProbe = async (units, attemptLabel) => {
       restoreManifestSnapshot(repoDir, prePatchSnapshot);
       await applyVersionChangesViaAdapter({
         repoDir,
         adapter,
-        changes: cleanCves.map((c) => ({ cveId: c.cveId, packageKey: c.packageKey, targetVersion: c.targetVersion }))
+        changes: units.map((u) => ({ cveId: u.cveIds[0], packageKey: u.packageKey, targetVersion: u.targetVersion }))
       });
-      const combinedCleanRes = await buildProbe({ attempt: 'stage-0c-clean-batch' });
-      if (combinedCleanRes?.passed) {
-        partialPreservation = {
-          cleanSnapshot: captureManifestSnapshot(repoDir),
-          cleanCveIds: cleanCves.map((c) => c.cveId),
-          breakingCveIds: breakingCves.map((b) => b.cve.cveId),
-          breakingDetails: breakingCves.map((b) => ({ cveId: b.cve.cveId, packageKey: b.cve.packageKey, error: String(b.error).slice(0, 220) })),
-          buildResult: combinedCleanRes
-        };
-        trace.push({
-          stage: 'STAGE_0C_POISON_PILL_BISECT',
-          tokensUsed: 0,
-          passed: true,
-          detail: `Isolated ${cleanCves.length} clean Quick Win(s) (${partialPreservation.cleanCveIds.join(', ')}) from ${breakingCves.length} breaking CVE(s) (${partialPreservation.breakingCveIds.join(', ')}).`
+      const res = await buildProbe({
+        attempt: attemptLabel,
+        cveId: units.length === 1 ? units[0].cveIds[0] : undefined,
+        trial: true,
+        skipQualityPlugins: true
+      });
+      if (!res?.passed && quarantineRegistry?.recordFromBuildLog) {
+        quarantineRegistry.recordFromBuildLog({
+          ecosystem,
+          output: res?.output || '',
+          errorMessage: res?.error || ''
         });
       }
+      return res;
+    };
+
+    const cleanUnits = [];
+    const breakingUnits = [];
+    let alreadyVerifiedCleanBuild = null;
+
+    // Step 0C.1: Fast 1-Build Error-Guided Removal — if the build error/403 log explicitly named suspect package(s),
+    // drop ONLY those suspect package(s) and test all remaining units in ONE build!
+    const suspectUnits = patchUnits.filter((u) => logImplicatedPkgSet.has(u.normKey));
+    const nonSuspectUnits = patchUnits.filter((u) => !logImplicatedPkgSet.has(u.normKey));
+    if (suspectUnits.length > 0 && nonSuspectUnits.length > 0) {
+      try {
+        const guidedRes = await applyUnitsAndProbe(nonSuspectUnits, 'stage-0c-error-guided-exclude');
+        if (guidedRes?.passed) {
+          cleanUnits.push(...nonSuspectUnits);
+          for (const su of suspectUnits) {
+            breakingUnits.push({
+              unit: su,
+              error: initialError || initialOutput.slice(0, 220) || 'Implicated culprit excluded by error-guided Stage 0C.1'
+            });
+          }
+          alreadyVerifiedCleanBuild = {
+            snapshot: captureManifestSnapshot(repoDir, [], repoMap),
+            res: guidedRes
+          };
+        }
+      } catch {
+        // Fall through to binary ddmin bisection
+      }
+    }
+
+    // Step 0C.2: Binary ddmin Bisection (O(log2 U) builds instead of O(N) linear solo CVE builds!)
+    if (!alreadyVerifiedCleanBuild) {
+      let lastSoloCleanSnapshot = null;
+      let lastSoloCleanRes = null;
+      const bisectUnits = async (subset, depth = 0) => {
+        if (subset.length === 0) return;
+        if (subset.length === 1) {
+          const u = subset[0];
+          try {
+            const soloRes = await applyUnitsAndProbe([u], `stage-0c-solo-${u.cveIds[0]}`);
+            if (soloRes?.passed) {
+              cleanUnits.push(u);
+              lastSoloCleanSnapshot = captureManifestSnapshot(repoDir, [], repoMap);
+              lastSoloCleanRes = soloRes;
+            } else {
+              breakingUnits.push({ unit: u, error: soloRes?.error || soloRes?.output || 'Build failed in solo probe' });
+            }
+          } catch (err) {
+            breakingUnits.push({ unit: u, error: err.message });
+          }
+          return;
+        }
+        // Only probe full subset when depth > 0 (depth === 0 is the full set which ALREADY failed in initialBuildResult!)
+        if (depth > 0) {
+          try {
+            const groupRes = await applyUnitsAndProbe(subset, `stage-0c-ddmin-d${depth}-n${subset.length}`);
+            if (groupRes?.passed) {
+              cleanUnits.push(...subset);
+              lastSoloCleanSnapshot = captureManifestSnapshot(repoDir, [], repoMap);
+              lastSoloCleanRes = groupRes;
+              return;
+            }
+          } catch {
+            // Split further
+          }
+        }
+        const mid = Math.ceil(subset.length / 2);
+        await bisectUnits(subset.slice(0, mid), depth + 1);
+        await bisectUnits(subset.slice(mid), depth + 1);
+      };
+
+      await bisectUnits(patchUnits, 0);
+
+      if (cleanUnits.length > 0 && breakingUnits.length > 0) {
+        if (cleanUnits.length === 1 && lastSoloCleanSnapshot && lastSoloCleanRes?.passed) {
+          alreadyVerifiedCleanBuild = { snapshot: lastSoloCleanSnapshot, res: lastSoloCleanRes };
+        } else {
+          const combinedCleanRes = await applyUnitsAndProbe(cleanUnits, 'stage-0c-clean-batch');
+          if (combinedCleanRes?.passed) {
+            alreadyVerifiedCleanBuild = {
+              snapshot: captureManifestSnapshot(repoDir, [], repoMap),
+              res: combinedCleanRes
+            };
+          }
+        }
+      }
+    }
+
+    if (alreadyVerifiedCleanBuild && cleanUnits.length > 0 && breakingUnits.length > 0) {
+      const cleanCveIds = cleanUnits.flatMap((u) => u.cveIds);
+      const breakingCveIds = breakingUnits.flatMap((b) => b.unit.cveIds);
+      const breakingDetails = breakingUnits.flatMap((b) =>
+        b.unit.cveIds.map((cid) => ({
+          cveId: cid,
+          packageKey: b.unit.packageKey,
+          error: String(b.error).slice(0, 220)
+        }))
+      );
+      partialPreservation = {
+        cleanSnapshot: alreadyVerifiedCleanBuild.snapshot,
+        cleanCveIds,
+        breakingCveIds,
+        breakingDetails,
+        buildResult: alreadyVerifiedCleanBuild.res
+      };
+      trace.push({
+        stage: 'STAGE_0C_POISON_PILL_BISECT',
+        tokensUsed: 0,
+        passed: true,
+        detail: `Isolated ${cleanCveIds.length} clean Quick Win(s) (${cleanCveIds.join(', ')}) from ${breakingCveIds.length} breaking CVE(s) (${breakingCveIds.join(', ')}).`
+      });
     }
     // Restore failed snapshot before entering Stage 1-3 so inferential reasoner can attempt full recovery first
     restoreManifestSnapshot(repoDir, failedSnapshot);

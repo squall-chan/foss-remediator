@@ -9,16 +9,33 @@ function sha256Short(text) {
   return crypto.createHash('sha256').update(String(text || '')).digest('hex').slice(0, 16);
 }
 
+function runInSavepoint(db, spName, fn) {
+  db.exec(`SAVEPOINT ${spName};`);
+  try {
+    const out = fn();
+    db.exec(`RELEASE SAVEPOINT ${spName};`);
+    return out;
+  } catch (err) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${spName}; RELEASE SAVEPOINT ${spName};`);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
 /**
  * Initializes the v5.0 structured SQLite analysis schema, covering & partial indexes,
  * unified FTS5 index, materialized context snapshot cache, PRAGMA tuning, and
  * 5 pre-aggregated `v_agent_*` / `v_org_library_method_exposure` semantic context views.
  */
-export function initStructuredAnalysisSchema(db) {
+export function initStructuredAnalysisSchema(db, { disableMmap = false } = {}) {
+  const mmapSize = disableMmap ? 0 : 268435456;
   db.exec(`
     PRAGMA temp_store = MEMORY;
     PRAGMA cache_size = -64000;
-    PRAGMA mmap_size = 268435456;
+    PRAGMA mmap_size = ${mmapSize};
 
     -- 1. Provenance & Reproducibility Metadata Envelope
     CREATE TABLE IF NOT EXISTS analysis_runs (
@@ -203,8 +220,13 @@ export function initStructuredAnalysisSchema(db) {
       entity_type, application_id, cve_id, package_key, library_method, error_signature_id, semantic_text
     );
 
-    -- Covering Composite Indexes
+    -- Covering Composite Indexes & Leading analysis_id FK Indexes (for fast v_agent_* view joins!)
     CREATE INDEX IF NOT EXISTS idx_ar_app_date ON analysis_runs(application_id, snapshot_date DESC, status);
+    CREATE INDEX IF NOT EXISTS idx_acs_analysis ON analysis_call_sites(analysis_id, cve_id);
+    CREATE INDEX IF NOT EXISTS idx_ard_analysis ON analysis_reachability_dossiers(analysis_id, cve_id);
+    CREATE INDEX IF NOT EXISTS idx_aib_analysis ON analysis_impact_blueprints(analysis_id, cve_id);
+    CREATE INDEX IF NOT EXISTS idx_atc_analysis ON analysis_test_contracts(analysis_id, cve_id, site_id);
+    CREATE INDEX IF NOT EXISTS idx_arp_analysis ON analysis_remediation_passes(analysis_id, pass_number DESC);
     CREATE INDEX IF NOT EXISTS idx_acs_app_cve_pkg ON analysis_call_sites(application_id, cve_id, package_key, library_method);
     CREATE INDEX IF NOT EXISTS idx_acs_pkg_method_fp ON analysis_call_sites(package_key, library_class, library_method, option_keys_hash);
     CREATE INDEX IF NOT EXISTS idx_ard_app_cve_verdict ON analysis_reachability_dossiers(application_id, cve_id, verdict_status, layer35_semantic_verdict);
@@ -454,15 +476,24 @@ export function initStructuredAnalysisSchema(db) {
 
 function indexAnalysisFts(db, { entityType, applicationId, cveId = '', packageKey = '', libraryMethod = '', errorSignatureId = '', semanticText = '' }) {
   if (!semanticText) return;
+  const eType = String(entityType || 'analysis');
+  const appId = String(applicationId || '');
+  const cve = String(cveId || '');
+  const pkg = String(packageKey || '');
+  const libMeth = String(libraryMethod || '');
+  // Deduplicate existing FTS5 row for the same entity before inserting so re-runs never bloat analysis_fts!
+  db.prepare(
+    `DELETE FROM analysis_fts WHERE entity_type = ? AND application_id = ? AND cve_id = ? AND package_key = ? AND library_method = ?`
+  ).run(eType, appId, cve, pkg, libMeth);
   db.prepare(
     `INSERT INTO analysis_fts (entity_type, application_id, cve_id, package_key, library_method, error_signature_id, semantic_text)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(
-    String(entityType || 'analysis'),
-    String(applicationId || ''),
-    String(cveId || ''),
-    String(packageKey || ''),
-    String(libraryMethod || ''),
+    eType,
+    appId,
+    cve,
+    pkg,
+    libMeth,
     String(errorSignatureId || ''),
     String(semanticText).slice(0, 4000)
   );
@@ -541,6 +572,7 @@ export function createStructuredAnalysisStore(db) {
       const siteIds = [];
       const appNodeId = `app:${applicationId}`;
 
+      runInSavepoint(db, 'sp_record_call_sites', () => {
       for (const site of callSiteGraph || []) {
         const inv = site.invocation || site;
         const enc = site.enclosingMethod || {};
@@ -610,6 +642,7 @@ export function createStructuredAnalysisStore(db) {
           semanticText: `${filePath} ${encFqcn} ${enc.signature || ''} ${libClass}.${libMethod} ${inv.exactCallText || ''} ${(inv.riskFlags || []).join(' ')}`
         });
       }
+      });
       return { recordedCount: siteIds.length, siteIds };
     },
 

@@ -5,6 +5,7 @@ import { readTtlDiskCache, withSingleFlight, writeTtlDiskCache } from './perf-ca
 import { fetchWithResilience } from './resilience.mjs';
 
 const NEXUS_TTL_MS = 6 * 60 * 60 * 1000; // 6h persistent disk TTL for Nexus/Artifactory availability snapshots
+const _originRestUnsupported = new Set(); // Remember Artifactory/raw mirror origins returning 404/405 for Nexus REST v1
 
 function buildNexusAuthHeaders(env = process.env) {
   const headers = { Accept: 'application/json' };
@@ -126,7 +127,7 @@ async function querySingleRegistryUrl({
   const quarSet = new Set();
   const errors = [];
 
-  // 1. Nexus Repository REST API v1 search (with transient 429/502/503/504 full-jitter retries)
+  // 1. Nexus Repository REST API v1 search (with pagination up to 5 pages + per-origin protocol memory!)
   let searchUrl;
   if ((ecosystem === 'java-maven' || ecosystem === 'java-gradle') && pkg.includes(':')) {
     const [groupId, artifactId] = pkg.split(':');
@@ -135,57 +136,76 @@ async function querySingleRegistryUrl({
     searchUrl = `${resolvedNexusUrl}/service/rest/v1/search?name=${encodeURIComponent(pkg)}`;
   }
 
-  try {
-    const resp = await fetchWithResilience(
-      searchUrl,
-      { method: 'GET', headers },
-      {
-        fetchImpl,
-        timeoutMs,
-        totalBudgetMs: Math.max(timeoutMs, 10_000),
-        maxAttempts,
-        baseDelayMs: 250,
-        maxDelayMs: 2500,
-        circuitBreaker,
-        signal
-      }
-    );
-    if (resp.ok) {
-      const json = JSON.parse(await resp.text());
-      for (const item of json.items || []) {
-        const ver = item.version;
-        if (!ver) continue;
-        const isQuarantined = Boolean(
-          item.quarantined ||
-            String(item.repository || '').toLowerCase().includes('quarantine') ||
-            (item.assets || []).some((a) => a.quarantined || String(a.path || '').includes('-quarantine'))
+  if (!_originRestUnsupported.has(resolvedNexusUrl)) {
+    try {
+      let pageUrl = searchUrl;
+      let pages = 0;
+      let restOk = false;
+      while (pageUrl && pages < 5) {
+        pages += 1;
+        const resp = await fetchWithResilience(
+          pageUrl,
+          { method: 'GET', headers },
+          {
+            fetchImpl,
+            timeoutMs,
+            totalBudgetMs: Math.max(timeoutMs, 10_000),
+            maxAttempts,
+            baseDelayMs: 250,
+            maxDelayMs: 2500,
+            circuitBreaker,
+            signal
+          }
         );
-        if (isQuarantined) quarSet.add(String(ver));
-        else availSet.add(String(ver));
+        if (resp.ok) {
+          restOk = true;
+          const json = JSON.parse(await resp.text());
+          for (const item of json.items || []) {
+            const ver = item.version;
+            if (!ver) continue;
+            const isQuarantined = Boolean(
+              item.quarantined ||
+                String(item.repository || '').toLowerCase().includes('quarantine') ||
+                (item.assets || []).some((a) => a.quarantined || String(a.path || '').includes('-quarantine'))
+            );
+            if (isQuarantined) quarSet.add(String(ver));
+            else availSet.add(String(ver));
+          }
+          pageUrl = json.continuationToken
+            ? `${searchUrl}&continuationToken=${encodeURIComponent(String(json.continuationToken))}`
+            : null;
+        } else {
+          if (pages === 1 && (resp.status === 404 || resp.status === 405)) {
+            _originRestUnsupported.add(resolvedNexusUrl);
+          }
+          errors.push(`HTTP ${resp.status} from ${pageUrl}`);
+          break;
+        }
       }
-      return {
-        queried: true,
-        registryUrl: resolvedNexusUrl,
-        source: 'nexus-rest-v1',
-        availableVersions: Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions),
-        quarantinedVersions: Array.from(quarSet).sort(compareVersions),
-        versionTimestamps: {},
-        errors
-      };
-    }
-    errors.push(`HTTP ${resp.status} from ${searchUrl}`);
-  } catch (err) {
-    errors.push(`${resolvedNexusUrl}: ${err.name === 'AbortError' ? 'timeout' : err.message}`);
-    if (err?.circuitOpen || err?.code === 'CIRCUIT_OPEN') {
-      return {
-        queried: false,
-        registryUrl: resolvedNexusUrl,
-        source: 'circuit-breaker-open',
-        availableVersions: [],
-        quarantinedVersions: [],
-        versionTimestamps: {},
-        errors
-      };
+      if (restOk) {
+        return {
+          queried: true,
+          registryUrl: resolvedNexusUrl,
+          source: 'nexus-rest-v1',
+          availableVersions: Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions),
+          quarantinedVersions: Array.from(quarSet).sort(compareVersions),
+          versionTimestamps: {},
+          errors
+        };
+      }
+    } catch (err) {
+      errors.push(`${resolvedNexusUrl}: ${err.name === 'AbortError' ? 'timeout' : err.message}`);
+      if (err?.circuitOpen || err?.code === 'CIRCUIT_OPEN') {
+        return {
+          queried: false,
+          registryUrl: resolvedNexusUrl,
+          source: 'circuit-breaker-open',
+          availableVersions: [],
+          quarantinedVersions: [],
+          versionTimestamps: {},
+          errors
+        };
+      }
     }
   }
 
@@ -450,7 +470,12 @@ export function buildNexusMinorCandidateLadder({
     ...(quarantinedVersions || []).map(String)
   ]);
   const versionTimestamps = nexusInfo?.versionTimestamps || {};
-  const nowMs = referenceDate ? new Date(`${referenceDate}T23:59:59Z`).getTime() : Date.now();
+  const nowMs =
+    referenceDate instanceof Date
+      ? referenceDate.getTime()
+      : referenceDate
+        ? new Date(String(referenceDate).includes('T') ? String(referenceDate) : `${referenceDate}T23:59:59Z`).getTime()
+        : Date.now();
 
   const ladder = [];
   const rejected = [];
@@ -538,7 +563,12 @@ export function reconcileFixWithNexus({
     ...(quarantinedVersions || []).map(String)
   ]);
   const versionTimestamps = nexusInfo?.versionTimestamps || {};
-  const nowMs = referenceDate ? new Date(`${referenceDate}T23:59:59Z`).getTime() : Date.now();
+  const nowMs =
+    referenceDate instanceof Date
+      ? referenceDate.getTime()
+      : referenceDate
+        ? new Date(String(referenceDate).includes('T') ? String(referenceDate) : `${referenceDate}T23:59:59Z`).getTime()
+        : Date.now();
   const allowPre = isPrereleaseVersion(installedVersion) || reliableSorted.some(isPrereleaseVersion);
 
   const checkReleaseAge = (ver) => {
@@ -1065,16 +1095,23 @@ export async function resolveGoldenApprovedReplacement({
     }
   }
 
-  // If Confluence hint was absent, stale/quarantined, missing in Nexus, or unverified offline, evaluate candidate alternatives against Nexus!
+  // If Confluence hint was absent, stale/quarantined, missing in Nexus, or unverified offline, evaluate candidate alternatives in parallel against Nexus!
   if (!selected || !selected.verifiedInNexus) {
-    for (const alt of candidateAlternatives || []) {
-      const altStr = String(alt || '').trim();
-      if (!altStr) continue;
-      if (confluenceHint?.approvedPkg && altStr.toLowerCase() === String(confluenceHint.approvedPkg).toLowerCase()) continue;
-      const check = await verifyReplacementLibraryAgainstNexus({
-        ...verifyOpts,
-        replacement: altStr
-      });
+    const filteredAlts = (candidateAlternatives || [])
+      .map((alt) => String(alt || '').trim())
+      .filter((altStr) => altStr && !(confluenceHint?.approvedPkg && altStr.toLowerCase() === String(confluenceHint.approvedPkg).toLowerCase()));
+
+    const altChecks = await Promise.all(
+      filteredAlts.map(async (altStr) => {
+        const check = await verifyReplacementLibraryAgainstNexus({
+          ...verifyOpts,
+          replacement: altStr
+        });
+        return { altStr, check };
+      })
+    );
+
+    for (const { altStr, check } of altChecks) {
       const entry = {
         approvedPkg: check.packageKey || altStr,
         purl: altStr,

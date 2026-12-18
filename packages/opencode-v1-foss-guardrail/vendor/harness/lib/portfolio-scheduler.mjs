@@ -14,6 +14,7 @@ import {
   SchedulerControlPlane,
   createSchedulerWatchdog
 } from './scheduler-watchdog.mjs';
+import { probeRuntimeHeadroom } from './runtime-context.mjs';
 
 /**
  * Estimates per-worker RAM footprint based on repo ecosystem and whether native builds run.
@@ -43,12 +44,7 @@ export function computeAdaptiveConcurrencyFromHeadroom({
   const sample =
     typeof systemProbe === 'function'
       ? systemProbe()
-      : {
-          cpuCount: typeof os.availableParallelism === 'function' ? os.availableParallelism() : (os.cpus()?.length || 2),
-          totalMemMb: Math.round(os.totalmem() / (1024 * 1024)),
-          freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
-          loadAvg1m: os.loadavg?.()?.[0] || 0
-        };
+      : probeRuntimeHeadroom();
 
   const cpuCount = Math.max(1, Number(sample.cpuCount) || 2);
   const totalMemMb = Math.max(512, Number(sample.totalMemMb) || 4096);
@@ -108,7 +104,9 @@ export function computeAdaptiveConcurrencyFromHeadroom({
     hardCeiling: effectiveCeiling,
     headroomMax,
     requestedConcurrency: explicitCap,
-    computedConcurrency
+    computedConcurrency,
+    memSource: sample.memSource || (typeof systemProbe === 'function' ? 'systemProbe' : 'os.freemem'),
+    cgroupClamped: Boolean(sample.cgroupClamped)
   };
 }
 
@@ -375,20 +373,30 @@ export function buildPortfolioExecutionPlan(
     remainingInDegree.set(e.downstreamRepoUrl, (remainingInDegree.get(e.downstreamRepoUrl) || 0) + 1);
   }
 
-  // Compute critical-path depth (longest downstream chain, HEFT / Coffman-Graham priority)
-  // so high-depth parent BOM chains always launch first and minimize portfolio makespan.
+  // Compute weighted HEFT upward rank (historical avg duration from SQLite + downstream chain)
+  // AND hop-based critical-path depth so heavy Parent BOMs & slow monoliths always launch first!
   const criticalPathMemo = new Map();
+  const heftRankMemo = new Map();
   const visiting = new Set();
+  const getNodeWeightMs = (repoUrl) => {
+    const hist = Number(graphSeed?.durationByApp?.[repoUrl] || 0);
+    if (hist > 0) return hist;
+    const eco = nodes.get(repoUrl)?.ecosystem || 'unknown';
+    return eco === 'java-maven' || eco === 'java-gradle' ? 30_000 : 8_000;
+  };
   const computeCriticalPath = (repoUrl) => {
     if (criticalPathMemo.has(repoUrl)) return criticalPathMemo.get(repoUrl);
     if (visiting.has(repoUrl)) return 0; // cycle safety
     visiting.add(repoUrl);
     let maxChild = 0;
+    let maxChildRank = 0;
     for (const e of adj.get(repoUrl) || []) {
       maxChild = Math.max(maxChild, 1 + computeCriticalPath(e.downstreamRepoUrl));
+      maxChildRank = Math.max(maxChildRank, heftRankMemo.get(e.downstreamRepoUrl) || 0);
     }
     visiting.delete(repoUrl);
     criticalPathMemo.set(repoUrl, maxChild);
+    heftRankMemo.set(repoUrl, getNodeWeightMs(repoUrl) + maxChildRank);
     return maxChild;
   };
   for (const repoUrl of nodes.keys()) {
@@ -450,6 +458,8 @@ export function buildPortfolioExecutionPlan(
       if (nb.downstreamConsumers.length !== na.downstreamConsumers.length) {
         return nb.downstreamConsumers.length - na.downstreamConsumers.length;
       }
+      const heftDiff = (heftRankMemo.get(b) || 0) - (heftRankMemo.get(a) || 0);
+      if (heftDiff !== 0) return heftDiff;
       return na.appName.localeCompare(nb.appName);
     });
 
@@ -498,6 +508,7 @@ export function buildPortfolioExecutionPlan(
         })),
         downstreamCount: n.downstreamConsumers.length,
         criticalPathDepth: criticalPathMemo.get(n.repoUrl) || 0,
+        heftRankMs: heftRankMemo.get(n.repoUrl) || 0,
         graphPriorityScore: graphSeed?.priorityByApp?.[n.repoUrl]?.score || 0,
         estimatedMemoryMb: estimateWorkerMemoryMb(n.ecosystem, verifyBuild)
       }))
@@ -963,6 +974,7 @@ export async function executeDagWithAdaptiveConcurrency({
   watchdogOptions = null,
   watchdogSupervisor = null,
   watchdogDiskProbe = null,
+  watchdogDiskProbePath = null,
   watchdogHealthProbe = null,
   watchdogNowFn = null,
   onWatchdogEvent = null,
@@ -1035,6 +1047,8 @@ export async function executeDagWithAdaptiveConcurrency({
     if (gpDiff !== 0) return gpDiff;
     const dsDiff = (b.planNode.downstreamCount || 0) - (a.planNode.downstreamCount || 0);
     if (dsDiff !== 0) return dsDiff;
+    const heftDiff = (b.planNode.heftRankMs || 0) - (a.planNode.heftRankMs || 0);
+    if (heftDiff !== 0) return heftDiff;
     return a.planNode.appName.localeCompare(b.planNode.appName);
   };
 
@@ -1043,13 +1057,20 @@ export async function executeDagWithAdaptiveConcurrency({
   };
   sortReady();
 
-  // Lane 1 (IO_ACQUIRE): Eager speculative lookahead pre-acquisition for BOTH queued Wave 0 items AND blocked downstream repos!
+  const resultsByRepoUrl = new Map();
+  const activeStartByUrl = new Map();
+
+  // Lane 1 (IO_ACQUIRE): Eager speculative lookahead pre-acquisition bounded by ready buffer cap
+  // so 500-repo scans never exhaust Hyper-V / OverlayFS disk ahead of Lane 3 consumption!
   const speculativePromises = new Map();
+  const speculativeAcquiredUrls = new Set();
   let speculativePrefetchedCount = 0;
+  let bufferedUnconsumedClones = 0;
   const specLimit = Math.max(
     1,
     Number(maxSpeculativeIo) || Math.max(12, Math.min(32, (controller.maxConcurrency || 8) * 2))
   );
+  const maxBufferedClones = Math.max(specLimit, (controller.maxConcurrency || 8) * 3);
   let activeSpecIo = 0;
 
   const pumpSpeculativeAcquire = () => {
@@ -1058,13 +1079,35 @@ export async function executeDagWithAdaptiveConcurrency({
     const candidates = [...readyQueue, ...blockedDownstream];
     for (const target of candidates) {
       if (activeSpecIo >= specLimit) break;
+      if (bufferedUnconsumedClones + activeSpecIo >= maxBufferedClones) break;
       const url = target.planNode.repoUrl;
-      if (speculativePromises.has(url)) continue;
+      if (speculativeAcquiredUrls.has(url) || speculativePromises.has(url)) continue;
+      if (activeStartByUrl.has(url) || resultsByRepoUrl.has(url)) continue;
+      speculativeAcquiredUrls.add(url);
       activeSpecIo += 1;
       const p = Promise.resolve()
         .then(() => speculativeAcquireFn(target))
         .then((acq) => {
-          if (acq) speculativePrefetchedCount += 1;
+          if (acq) {
+            speculativePrefetchedCount += 1;
+            bufferedUnconsumedClones += 1;
+            // Refine unknown remote repo ecosystem & RAM estimate dynamically as soon as clone finishes!
+            if (target.planNode.ecosystem === 'unknown' && acq.repoDir) {
+              try {
+                const probed = inspectRepoManifestGraph(acq.repoDir, {
+                  repoUrl: url,
+                  appName: target.planNode.appName
+                });
+                if (probed.ecosystem && probed.ecosystem !== 'unknown') {
+                  target.planNode.ecosystem = probed.ecosystem;
+                  target.planNode.estimatedMemoryMb = estimateWorkerMemoryMb(probed.ecosystem, verifyBuild);
+                  target.planNode.isParentOrBomRepo = target.planNode.isParentOrBomRepo || probed.isParentOrBomRepo;
+                }
+              } catch {
+                // non-fatal
+              }
+            }
+          }
           return acq;
         })
         .catch(() => null)
@@ -1090,7 +1133,6 @@ export async function executeDagWithAdaptiveConcurrency({
   // Lane 5 (PERSIST_AND_CLEANUP): Non-blocking background workspace cleanup pool (drained cleanly on exit)
   const cleanupPool = createBackgroundPool(cleanupConcurrency);
 
-  const resultsByRepoUrl = new Map();
   const upstreamOutcomes = {};
   const retryAttemptsByUrl = new Map();
   const retryHistoryByUrl = new Map();
@@ -1123,7 +1165,6 @@ export async function executeDagWithAdaptiveConcurrency({
   let active = 0;
   let activeMemMb = 0;
   const activeByEcosystem = new Map();
-  const activeStartByUrl = new Map();
   const unblockedUpstreams = new Set();
   const runtimeDagMutations = [];
   let finalizedCount = 0;
@@ -1291,6 +1332,8 @@ export async function executeDagWithAdaptiveConcurrency({
         inDegree.set(dsUrl, nextDeg);
         if (nextDeg === 0) {
           const dsEntry = nodeByRepoUrl.get(dsUrl);
+          const bIdx = blockedDownstream.indexOf(dsEntry);
+          if (bIdx !== -1) blockedDownstream.splice(bIdx, 1);
           readyQueue.push(dsEntry);
           unblockedApps.push(dsEntry.job.appName);
           unblockedAny = true;
@@ -1329,16 +1372,27 @@ export async function executeDagWithAdaptiveConcurrency({
       unblockDownstream(entry, syntheticRes, ws);
     };
 
+    let baselineAvailMemMb = controller?.initialHeadroom?.availableForWorkersMb ?? Infinity;
+
     const launch = () => {
       if (controlPlane.isLaunchPaused()) return;
       const sample =
         typeof controller.refreshFromHeadroom === 'function' ? controller.refreshFromHeadroom() : null;
-      const availMemMb = sample?.availableForWorkersMb ?? Infinity;
+      const liveAvailMemMb = sample?.availableForWorkersMb ?? Infinity;
+      if (Number.isFinite(liveAvailMemMb)) {
+        baselineAvailMemMb = Number.isFinite(baselineAvailMemMb)
+          ? Math.max(baselineAvailMemMb, liveAvailMemMb)
+          : liveAvailMemMb;
+      }
       const effectiveGlobalLimit = controlPlane.getEffectiveGlobalLimit(controller.currentLimit);
 
       while (active < effectiveGlobalLimit && readyQueue.length > 0 && !controlPlane.isLaunchPaused()) {
         // Pick the highest-priority ready item respecting per-ecosystem caps, OOM isolation, and remaining RAM headroom
+        // Without double-counting already-allocated JVM memory against live MemAvailable!
         const halfLimit = Math.max(1, Math.ceil(effectiveGlobalLimit / 2));
+        const effectiveRemainingMemMb = Number.isFinite(liveAvailMemMb)
+          ? Math.min(liveAvailMemMb, Math.max(0, baselineAvailMemMb - activeMemMb))
+          : Infinity;
         const pickIdx = readyQueue.findIndex((cand) => {
           const eco = String(cand.planNode.ecosystem || 'unknown').toLowerCase();
           const ecoCap = controlPlane.getEffectiveEcosystemCap(eco);
@@ -1348,9 +1402,9 @@ export async function executeDagWithAdaptiveConcurrency({
             if (preferLowConcurrencyByUrl.has(cand.planNode.repoUrl) && active >= halfLimit) {
               return false;
             }
-            if (Number.isFinite(availMemMb)) {
+            if (Number.isFinite(effectiveRemainingMemMb)) {
               const need = cand.planNode.estimatedMemoryMb || estimateWorkerMemoryMb(cand.planNode.ecosystem, verifyBuild);
-              if (activeMemMb + need > availMemMb) return false;
+              if (need > effectiveRemainingMemMb) return false;
             }
           }
           return true;
@@ -1386,19 +1440,35 @@ export async function executeDagWithAdaptiveConcurrency({
         pumpSpeculativeAcquire();
 
         const preAcquiredPromise = speculativePromises.get(url) || null;
+        if (preAcquiredPromise) {
+          speculativePromises.delete(url);
+        }
         const appAbortController = new AbortController();
         let timeoutHandle = null;
+
+        const onEarlyUpstreamOutcome = (earlySyntheticResult) => {
+          if (entry.planNode.downstreamCount > 0 && !unblockedUpstreams.has(url)) {
+            unblockDownstream(entry, earlySyntheticResult, ws);
+            launch();
+          }
+        };
 
         const runWorkerWithDeadline = async () => {
           const workPromise = Promise.resolve().then(async () => {
             const preAcquired = preAcquiredPromise ? await preAcquiredPromise : null;
+            if (preAcquired) {
+              bufferedUnconsumedClones = Math.max(0, bufferedUnconsumedClones - 1);
+              pumpSpeculativeAcquire();
+            }
             return workerFn({
               ...entry,
               upstreamOutcomes: { ...upstreamOutcomes },
               preAcquired,
               signal: appAbortController.signal,
               attempt: attemptNum,
-              timeoutMs: effectiveAppTimeoutMs
+              timeoutMs: effectiveAppTimeoutMs,
+              activeWorkers: active,
+              onEarlyUpstreamOutcome
             });
           });
 
@@ -1695,6 +1765,7 @@ export async function executeDagWithAdaptiveConcurrency({
         onWakeAgent: onAgentWakeEvent,
         supervisorCallback: watchdogSupervisor,
         diskProbe: watchdogDiskProbe,
+        ...(watchdogDiskProbePath ? { diskProbePath: watchdogDiskProbePath } : {}),
         nowFn: clockNow,
         ...(watchdogOptions || {})
       });

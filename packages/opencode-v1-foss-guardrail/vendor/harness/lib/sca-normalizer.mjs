@@ -6,28 +6,46 @@ import { TRACKS } from './state-machine.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.resolve(__dirname, '../data');
 
-export function loadCatalogData(overlayDir = null) {
-  const cveCatalog = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'cve-catalog.json'), 'utf8'));
-  const eolLifecycle = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'eol-lifecycle.json'), 'utf8'));
-  const vulnerableSymbols = JSON.parse(
-    fs.readFileSync(path.join(DATA_DIR, 'vulnerable-symbols.json'), 'utf8')
-  );
+let _baseCatalogsCache = null;
+function getBaseCatalogs() {
+  if (!_baseCatalogsCache) {
+    _baseCatalogsCache = {
+      cveCatalog: JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'cve-catalog.json'), 'utf8')),
+      eolLifecycle: JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'eol-lifecycle.json'), 'utf8')),
+      vulnerableSymbols: JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'vulnerable-symbols.json'), 'utf8'))
+    };
+  }
+  return _baseCatalogsCache;
+}
 
-  // Merge optional enterprise/repo catalog overlays (FOSS_CATALOG_DIR or <repo>/.foss-remediator/)
-  // so new CVEs, internal packages, or EOL feeds require ZERO code edits.
+export function loadCatalogData(overlayDir = null) {
+  const base = getBaseCatalogs();
   const dirs = [process.env.FOSS_CATALOG_DIR, overlayDir].filter(Boolean);
+  const existingOverlays = [];
   for (const d of dirs) {
     const cveOverlay = path.join(d, 'cve-catalog.json');
+    const eolOverlay = path.join(d, 'eol-lifecycle.json');
+    const symOverlay = path.join(d, 'vulnerable-symbols.json');
+    if (fs.existsSync(cveOverlay) || fs.existsSync(eolOverlay) || fs.existsSync(symOverlay)) {
+      existingOverlays.push({ cveOverlay, eolOverlay, symOverlay });
+    }
+  }
+  // Zero-copy fast path when no custom repo/enterprise overlay files exist!
+  if (existingOverlays.length === 0) return base;
+
+  const cveCatalog = { ...base.cveCatalog, cves: { ...base.cveCatalog.cves } };
+  const eolLifecycle = { ...base.eolLifecycle, packages: { ...base.eolLifecycle.packages } };
+  const vulnerableSymbols = { ...base.vulnerableSymbols, symbols: { ...base.vulnerableSymbols.symbols } };
+
+  for (const { cveOverlay, eolOverlay, symOverlay } of existingOverlays) {
     if (fs.existsSync(cveOverlay)) {
       const ov = JSON.parse(fs.readFileSync(cveOverlay, 'utf8'));
       Object.assign(cveCatalog.cves, ov.cves || ov);
     }
-    const eolOverlay = path.join(d, 'eol-lifecycle.json');
     if (fs.existsSync(eolOverlay)) {
       const ov = JSON.parse(fs.readFileSync(eolOverlay, 'utf8'));
       Object.assign(eolLifecycle.packages, ov.packages || ov);
     }
-    const symOverlay = path.join(d, 'vulnerable-symbols.json');
     if (fs.existsSync(symOverlay)) {
       const ov = JSON.parse(fs.readFileSync(symOverlay, 'utf8'));
       Object.assign(vulnerableSymbols.symbols, ov.symbols || ov);
@@ -78,7 +96,12 @@ export function evaluateEolHorizon(packageKey, version, { referenceDate, minEolM
   if (!info?.eolDate) {
     return { known: false, safe: true, eolDate: null, remainingDays: null };
   }
-  const ref = referenceDate ? new Date(`${referenceDate}T00:00:00Z`) : new Date();
+  const ref =
+    referenceDate instanceof Date
+      ? referenceDate
+      : referenceDate
+        ? new Date(String(referenceDate).includes('T') ? String(referenceDate) : `${referenceDate}T00:00:00Z`)
+        : new Date();
   const eol = new Date(`${info.eolDate}T00:00:00Z`);
   const remainingDays = Math.floor((eol.getTime() - ref.getTime()) / (1000 * 60 * 60 * 24));
   const minDays = minEolMonths * 30;

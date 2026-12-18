@@ -19,7 +19,7 @@ import { captureGoldenMaster, diffGoldenMaster, triageGoldenMasterDiff } from '.
 import { createCheckpoint, measureBlastRadius, rollbackCheckpoint } from './blast-radius.mjs';
 import { writeEvidenceBundle, writeHumanReviewReport, writeSessionSummary } from './evidence-bundler.mjs';
 import { computeArchitecturalImpact } from './architectural-narrative.mjs';
-import { evaluateTestConfidence, generateTestPlan, scaffoldTestCases, auditTestSuiteQuality } from './test-generator.mjs';
+import { evaluateTestConfidence, generateTestPlan, runCallSiteMutationCheck, scaffoldTestCases, auditTestSuiteQuality } from './test-generator.mjs';
 import { executeDeterministicCodemod } from './codemod-executor.mjs';
 import { runEnvPreflight } from './env-preflight.mjs';
 import {
@@ -248,7 +248,9 @@ export const FOSS_TOOL_SCHEMAS = [
         cveId: { type: 'string' },
         writeToTestDir: { type: 'boolean' },
         threshold: { type: 'number' },
-        apiDiffReport: { type: 'string' }
+        apiDiffReport: { type: 'string' },
+        strictMethodTraceability: { type: 'boolean' },
+        enableMutationCheck: { type: 'boolean' }
       },
       required: ['action', 'targetDir', 'cveId']
     }
@@ -529,35 +531,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
   if (name === 'foss_repo_map') {
     const dir = resolveDir(input.targetDir);
     const det = await detectAdapter(dir);
-    const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem, profile: det.profile });
-    if (input.action === 'build') {
-      return {
-        ecosystem: det.ecosystem,
-        summary: repoMap.summary,
-        topCentralFiles: [...repoMap.files]
-          .sort((a, b) => b.centralityScore - a.centralityScore)
-          .slice(0, 10)
-          .map((f) => ({ path: f.path, role: f.role, centralityScore: f.centralityScore, endpoints: f.httpEndpoints }))
-      };
-    }
-    if (input.action === 'slice') {
-      let importPrefixes = input.importPrefixes || [];
-      let symbolPatterns = [];
-      if (input.cveId) {
-        const enriched = normalizeScaInput([{ cveId: input.cveId }], { format: 'csv' })[0];
-        if (!importPrefixes.length) importPrefixes = enriched.importPrefixes;
-        symbolPatterns = enriched.vulnerableSymbols;
-      }
-      return queryDependencySlice(repoMap, {
-        repoDir: dir,
-        importPrefixes,
-        symbolPatterns,
-        maxTokens: input.maxTokens || 1500
-      });
-    }
-    if (input.action === 'coverage-map') {
-      return getCoverageMap(repoMap, input.targetFiles || []);
-    }
+    // Code-graph actions read/write `.foss-remediator/code-graph.sqlite` directly — skip unused buildRepoMap()!
     if (input.action === 'code-graph-build') {
       return buildCodeGraphSqlite(dir, { ecosystem: det.ecosystem, profile: det.profile });
     }
@@ -586,6 +560,36 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         limit: Number(input.limit || 10),
         ecosystem: det.ecosystem
       });
+    }
+
+    const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem, profile: det.profile });
+    if (input.action === 'build') {
+      return {
+        ecosystem: det.ecosystem,
+        summary: repoMap.summary,
+        topCentralFiles: [...repoMap.files]
+          .sort((a, b) => b.centralityScore - a.centralityScore)
+          .slice(0, 10)
+          .map((f) => ({ path: f.path, role: f.role, centralityScore: f.centralityScore, endpoints: f.httpEndpoints }))
+      };
+    }
+    if (input.action === 'slice') {
+      let importPrefixes = input.importPrefixes || [];
+      let symbolPatterns = [];
+      if (input.cveId) {
+        const enriched = normalizeScaInput([{ cveId: input.cveId }], { format: 'csv' })[0];
+        if (!importPrefixes.length) importPrefixes = enriched.importPrefixes;
+        symbolPatterns = enriched.vulnerableSymbols;
+      }
+      return queryDependencySlice(repoMap, {
+        repoDir: dir,
+        importPrefixes,
+        symbolPatterns,
+        maxTokens: input.maxTokens || 1500
+      });
+    }
+    if (input.action === 'coverage-map') {
+      return getCoverageMap(repoMap, input.targetFiles || []);
     }
     throw new Error(`Unsupported action: ${input.action}`);
   }
@@ -1205,6 +1209,12 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       [{ cveId, packageKey: persisted.packageKey, installedVersion: persisted.installedVersion }],
       { format: 'csv', repoInventory: inv, overlayDir: getStateDir(dir) }
     )[0];
+    if (persisted.severity && !finding.severity) finding.severity = persisted.severity;
+    if (persisted.cvss != null && finding.cvss == null) finding.cvss = persisted.cvss;
+    if (persisted.kev) finding.kev = true;
+    if (persisted.epss != null && finding.epss == null) finding.epss = persisted.epss;
+    if (persisted.sonatypeIqReport && !finding.sonatypeIqReport) finding.sonatypeIqReport = persisted.sonatypeIqReport;
+    if (persisted.iqDetail && !finding.iqDetail) finding.iqDetail = persisted.iqDetail;
     const reach = await det.adapter.reachability(dir, finding, { coConsumers: inv.coConsumers });
     const route = classifyTrack(finding, reach, { minEolMonths: state?.policy?.minEolMonths ?? 3 });
     const track = persisted.track || route.track;
@@ -1216,6 +1226,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       ecosystem: det.ecosystem,
       track,
       finding,
+      reachability: reach,
       apiDiffReport: input.apiDiffReport || null
     });
     if (input.action === 'plan') return plan;
@@ -1223,6 +1234,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       return {
         cveId,
         synthesisContextPath: plan.synthesisContextPath,
+        synthesisBriefMdPath: plan.synthesisBriefMdPath,
         synthesisContext: plan.synthesisContext
       };
     }
@@ -1242,12 +1254,24 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       return evaluateTestConfidence({ repoDir: dir, repoMap, plan, threshold: Number(input.threshold || 80) });
     }
     if (input.action === 'audit-quality') {
-      return auditTestSuiteQuality({
+      const audit = auditTestSuiteQuality({
         repoDir: dir,
         repoMap,
         plan,
         strictMethodTraceability: Boolean(input.strictMethodTraceability)
       });
+      if (input.enableMutationCheck) {
+        const mutRes = await runCallSiteMutationCheck({
+          repoDir: dir,
+          methodParamContext: plan.methodParamContext,
+          testProbe: async () => {
+            const run = await det.adapter.characterize(dir);
+            return { passed: Boolean(run?.passed), compiled: run?.compiled !== false };
+          }
+        });
+        return { ...audit, mutationCheck: mutRes, passed: audit.passed && mutRes.passed };
+      }
+      return audit;
     }
     throw new Error(`Unsupported action: ${input.action}`);
   }

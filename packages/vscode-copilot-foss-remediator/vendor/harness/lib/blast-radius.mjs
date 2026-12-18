@@ -3,7 +3,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getStateDir, normalizeRelPath } from './state-machine.mjs';
 
-const IGNORE_DIRS = new Set(['.git', 'node_modules', 'target', 'build', '.foss-remediator', '.superpowers', 'remediation-reference']);
+const IGNORE_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'target',
+  'build',
+  'dist',
+  'bin',
+  'obj',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.gradle',
+  'coverage',
+  '.next',
+  '.opencode',
+  '.foss-remediator',
+  '.superpowers',
+  'remediation-reference'
+]);
 
 function isTestPath(relPath) {
   const norm = normalizeRelPath(relPath).toLowerCase();
@@ -87,7 +105,7 @@ function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBas
 
   // Also include untracked newly generated test files from git status --porcelain
   try {
-    const statusOut = execFileSync('git', ['status', '--porcelain', '-uall'], {
+    const statusOut = execFileSync('git', ['status', '--porcelain'], {
       cwd: absRoot,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe']

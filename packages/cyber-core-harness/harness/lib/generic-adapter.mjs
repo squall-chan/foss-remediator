@@ -2,7 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
 import { spawnAsync } from './exec-async.mjs';
+import { FAST_FAIL_BUILD_ABORT_RE } from './nexus-quarantine.mjs';
 import { getStateDir, normalizeRelPath } from './state-machine.mjs';
+
+function formatDigestText(digest) {
+  if (!digest) return '';
+  const lines = digest.errorHighlights?.length ? digest.errorHighlights : digest.summaryLines || [];
+  return lines.join('\n');
+}
 
 export function stripCommentsByStyle(source, commentStyle = 'c-style') {
   if (commentStyle === 'hash') {
@@ -210,27 +217,27 @@ function parseManifestInventory(repoDir, profile, manifests) {
   return components;
 }
 
-async function runShellCommand(repoDir, cmdLine, { phase = 'generic-cmd', env = {} } = {}) {
+async function runShellCommand(repoDir, cmdLine, { phase = 'generic-cmd', env = {}, signal = null, timeoutMs = 300_000 } = {}) {
   const isWin = process.platform === 'win32';
+  const spawnOpts = {
+    cwd: repoDir,
+    env: { DOTNET_CLI_TELEMETRY_OPTOUT: '1', ...process.env, ...env },
+    maxBuffer: 15 * 1024 * 1024,
+    signal,
+    timeoutMs,
+    abortOnOutputPattern: FAST_FAIL_BUILD_ABORT_RE
+  };
   const res = isWin
-    ? await spawnAsync('cmd.exe', ['/d', '/c', cmdLine], {
-        cwd: repoDir,
-        env: { ...process.env, ...env },
-        maxBuffer: 15 * 1024 * 1024
-      })
-    : await spawnAsync('/bin/sh', ['-c', cmdLine], {
-        cwd: repoDir,
-        env: { ...process.env, ...env },
-        maxBuffer: 15 * 1024 * 1024
-      });
+    ? await spawnAsync('cmd.exe', ['/d', '/c', cmdLine], spawnOpts)
+    : await spawnAsync('/bin/sh', ['-c', cmdLine], spawnOpts);
   const digest = compactToolOutput({
     logDir: path.join(getStateDir(repoDir), 'logs'),
     phase,
-    stdout: res.stdout || '',
-    stderr: res.stderr || '',
+    rawStdout: res.stdout || '',
+    rawStderr: res.stderr || '',
     exitCode: res.status ?? 1
   });
-  return { exitCode: res.status ?? 1, digest };
+  return { exitCode: res.status ?? 1, earlyAborted: Boolean(res.earlyAborted), digest, compactText: formatDigestText(digest) };
 }
 
 /**
@@ -301,6 +308,9 @@ export function createGenericAdapter(ecosystemId, profile) {
           evidence: []
         };
       }
+      const prefixImportRegexes = prefixes.map(
+        (p) => new RegExp(`\\b(?:import|from|use|using|require)\\b[^\\r\\n]*\\b${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
+      );
       const symRes = (finding.vulnerableSymbols || []).map((s) => new RegExp(s));
       const refRes = (finding.reflectionSinks || []).map((s) => new RegExp(s));
 
@@ -318,12 +328,12 @@ export function createGenericAdapter(ecosystemId, profile) {
         let imported = false;
         codeLines.forEach((line, idx) => {
           const isImportHit = prefixes.some(
-            (p) =>
+            (p, pIdx) =>
               line.includes(`"${p}"`) ||
               line.includes(`'${p}'`) ||
               line.includes(`"${p}/`) ||
               line.includes(`'${p}/`) ||
-              new RegExp(`\\b(?:import|from|use|using|require)\\b[^\\r\\n]*\\b${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(line)
+              prefixImportRegexes[pIdx].test(line)
           );
           if (isImportHit) {
             imported = true;
@@ -361,7 +371,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       };
     },
 
-    async characterize(repoDir) {
+    async characterize(repoDir, { signal = null, timeoutMs = 300_000 } = {}) {
       const cmd = profile.commands?.test;
       if (!cmd) {
         return {
@@ -372,8 +382,8 @@ export function createGenericAdapter(ecosystemId, profile) {
           message: 'No test command configured in ecosystem profile — static verification alone is not allowed.'
         };
       }
-      const res = await runShellCommand(repoDir, cmd, { phase: 'characterize' });
-      return { passed: res.exitCode === 0, exitCode: res.exitCode, logPath: res.digest.logPath, digest: res.digest.compact };
+      const res = await runShellCommand(repoDir, cmd, { phase: 'characterize', signal, timeoutMs });
+      return { passed: res.exitCode === 0, exitCode: res.exitCode, logPath: res.digest.logPath, digest: res.compactText };
     },
 
     async remediate(repoDir, plan) {
@@ -423,9 +433,10 @@ export function createGenericAdapter(ecosystemId, profile) {
       return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
     },
 
-    async verify(repoDir, { verifyExploits = true } = {}) {
-      const cmd = profile.commands?.build || profile.commands?.test;
-      if (!cmd) {
+    async verify(repoDir, { verifyExploits = true, signal = null, timeoutMs = 300_000 } = {}) {
+      const buildCmd = profile.commands?.build || null;
+      const testCmd = profile.commands?.test || null;
+      if (!buildCmd && !testCmd) {
         return {
           compiled: false,
           testsPassed: false,
@@ -437,14 +448,16 @@ export function createGenericAdapter(ecosystemId, profile) {
         };
       }
       const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
-      const res = await runShellCommand(repoDir, cmd, { phase: 'verify', env });
+      // Execute test command (which compiles & tests in Go/Rust/.NET/Gradle) when distinct from compile-only buildCmd
+      const primaryCmd = testCmd || buildCmd;
+      const res = await runShellCommand(repoDir, primaryCmd, { phase: 'verify', env, signal, timeoutMs });
       return {
         compiled: res.exitCode === 0,
         testsPassed: res.exitCode === 0,
         exploitBlocked: res.exitCode === 0 && verifyExploits,
         exitCode: res.exitCode,
         logPath: res.digest.logPath,
-        digest: res.digest.compact
+        digest: res.compactText
       };
     }
   };

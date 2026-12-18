@@ -50,6 +50,8 @@ function safeFileSlug(key) {
   return `${cleaned}__${suffix}.json`;
 }
 
+const _ensuredDirs = new Set();
+
 /**
  * Concurrency-safe atomic write using a unique PID+nonce temp file + rename.
  * Eliminates partial/corrupt JSON writes and Windows EBUSY collisions when parallel
@@ -57,7 +59,10 @@ function safeFileSlug(key) {
  */
 export function atomicWriteFileSync(filePath, content) {
   const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
+  if (!_ensuredDirs.has(dir) || !fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+    _ensuredDirs.add(dir);
+  }
   const nonce = crypto.randomBytes(4).toString('hex');
   const tmpPath = `${filePath}.${process.pid}.${nonce}.tmp`;
   fs.writeFileSync(tmpPath, content, 'utf8');

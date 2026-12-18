@@ -72,6 +72,7 @@ const DESERIALIZATION_SINKS = {
 
 const RESOLVED_GRAPH_SOURCES = new Set([
   'mvn-dependency-tree',
+  'maven-dependency-tree',
   'package-lock.json',
   'pnpm-lock.yaml',
   'yarn.lock',
@@ -239,7 +240,7 @@ export function scanNonCodeAssets(repoDir, finding, { ecosystem = null, scanCont
  * Catches the classic false-UNREACHABLE trap where File A imports/wraps/re-exports the library
  * and File B imports File A and invokes the vulnerable function without importing the library directly.
  */
-export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseReachability }) {
+export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseReachability, scanContext = null }) {
   if (!repoMap?.files?.length) return { hits: [], reexportHits: [] };
   const symRes = (finding?.vulnerableSymbols || []).map((s) => new RegExp(s));
   const prefixes = (finding?.importPrefixes?.length ? finding.importPrefixes : [finding?.packageKey]).filter(Boolean);
@@ -254,9 +255,13 @@ export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseRea
 
   const reexportHits = [];
   for (const rel of directImportFiles) {
-    const abs = path.resolve(repoDir, rel);
-    if (!fs.existsSync(abs)) continue;
-    const text = fs.readFileSync(abs, 'utf8');
+    let text = scanContext ? scanContext.getText(rel) : null;
+    if (text == null && !scanContext) {
+      const abs = path.resolve(repoDir, rel);
+      if (!fs.existsSync(abs)) continue;
+      text = fs.readFileSync(abs, 'utf8');
+    }
+    if (text == null) continue;
     const isReexport = prefixes.some((p) => {
       const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       return (
@@ -285,7 +290,7 @@ export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseRea
     for (const seed of frontier) {
       const seedStem = path.basename(seed, path.extname(seed));
       for (const f of repoMap.files) {
-        if (f.role === 'TEST' || visited.has(f.path)) continue;
+        if (String(f.role || '').toLowerCase() === 'test' || visited.has(f.path)) continue;
         const importsSeed = (f.imports || []).some(
           (imp) =>
             imp.includes(seedStem) ||
@@ -305,9 +310,13 @@ export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseRea
   const hits = [];
   if (symRes.length > 0) {
     for (const callerRel of callerCandidates) {
-      const abs = path.resolve(repoDir, callerRel);
-      if (!fs.existsSync(abs)) continue;
-      const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+      let lines = scanContext ? scanContext.getLines(callerRel) : null;
+      if (lines == null && !scanContext) {
+        const abs = path.resolve(repoDir, callerRel);
+        if (!fs.existsSync(abs)) continue;
+        lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+      }
+      if (!lines) continue;
       lines.forEach((line, idx) => {
         if (symRes.some((re) => re.test(line))) {
           hits.push({
@@ -513,13 +522,21 @@ function tryJavaJdeps(repoDir, finding, { spawnImpl = spawnSync, timeoutMs = 100
   }
 }
 
-async function tryGoVulnCheckAsync(repoDir, cveId, { timeoutMs = 15000 } = {}) {
+async function tryGoVulnCheckAsync(repoDir, cveId, { timeoutMs = 15000, scanContext = null } = {}) {
   try {
-    const res = await spawnAsync('govulncheck', ['-json', './...'], { cwd: repoDir, timeoutMs });
-    if (res.error || !res.stdout) return null;
+    const stdout = scanContext
+      ? await scanContext.getOrCompute('native:govulncheck', async () => {
+          const res = await spawnAsync('govulncheck', ['-json', './...'], { cwd: repoDir, timeoutMs });
+          return !res.error && res.stdout ? res.stdout : null;
+        })
+      : await (async () => {
+          const res = await spawnAsync('govulncheck', ['-json', './...'], { cwd: repoDir, timeoutMs });
+          return !res.error && res.stdout ? res.stdout : null;
+        })();
+    if (!stdout) return null;
     const upper = String(cveId || '').toUpperCase();
-    const mentionsCve = res.stdout.toUpperCase().includes(upper);
-    const hasCallStack = /"frames"\s*:\s*\[/.test(res.stdout);
+    const mentionsCve = stdout.toUpperCase().includes(upper);
+    const hasCallStack = /"frames"\s*:\s*\[/.test(stdout);
     return {
       tool: 'govulncheck',
       executed: true,
@@ -533,15 +550,23 @@ async function tryGoVulnCheckAsync(repoDir, cveId, { timeoutMs = 15000 } = {}) {
   }
 }
 
-async function tryJavaJdepsAsync(repoDir, finding, { timeoutMs = 10000 } = {}) {
+async function tryJavaJdepsAsync(repoDir, finding, { timeoutMs = 10000, scanContext = null } = {}) {
   const classesDir = path.join(repoDir, 'target', 'classes');
   if (!fs.existsSync(classesDir)) return null;
   const prefixes = finding?.importPrefixes || [];
   if (prefixes.length === 0) return null;
   try {
-    const res = await spawnAsync('jdeps', ['-verbose:class', classesDir], { cwd: repoDir, timeoutMs });
-    if (res.error || res.status !== 0 || !res.stdout) return null;
-    const matched = prefixes.some((p) => res.stdout.includes(p));
+    const stdout = scanContext
+      ? await scanContext.getOrCompute('native:jdeps', async () => {
+          const res = await spawnAsync('jdeps', ['-verbose:class', classesDir], { cwd: repoDir, timeoutMs });
+          return !res.error && res.status === 0 && res.stdout ? res.stdout : null;
+        })
+      : await (async () => {
+          const res = await spawnAsync('jdeps', ['-verbose:class', classesDir], { cwd: repoDir, timeoutMs });
+          return !res.error && res.status === 0 && res.stdout ? res.stdout : null;
+        })();
+    if (!stdout) return null;
+    const matched = prefixes.some((p) => stdout.includes(p));
     return {
       tool: 'jdeps',
       executed: true,
@@ -557,16 +582,17 @@ async function tryJavaJdepsAsync(repoDir, finding, { timeoutMs = 10000 } = {}) {
 
 /**
  * Non-blocking async version of enhanceReachability(): runs Layer 4 native tools
- * (`govulncheck`, `jdeps`) via `spawnAsync` without freezing the Node.js event loop.
+ * (`govulncheck`, `jdeps`) via `spawnAsync` without freezing the Node.js event loop,
+ * caching 1x native tool output per repo via `scanContext`.
  */
 export async function enhanceReachabilityAsync(opts) {
-  const { repoDir, ecosystem, finding, enableNativeTools = false } = opts || {};
+  const { repoDir, ecosystem, finding, enableNativeTools = false, scanContext = null } = opts || {};
   let precomputedNative = null;
   if (enableNativeTools) {
     if (ecosystem === 'go-mod') {
-      precomputedNative = await tryGoVulnCheckAsync(repoDir, finding?.cveId);
+      precomputedNative = await tryGoVulnCheckAsync(repoDir, finding?.cveId, { scanContext });
     } else if (ecosystem === 'java-maven' || ecosystem === 'java-gradle') {
-      precomputedNative = await tryJavaJdepsAsync(repoDir, finding);
+      precomputedNative = await tryJavaJdepsAsync(repoDir, finding, { scanContext });
     }
   }
   const base = enhanceReachability({ ...opts, enableNativeTools: false });
@@ -656,7 +682,7 @@ export function enhanceReachability({
 
   // Layer 2: Multi-hop cross-file call-graph & re-export propagation
   if (repoMap) {
-    const cross = analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseReachability });
+    const cross = analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseReachability, scanContext });
     if (cross.hits.length > 0) {
       status = 'REACHABLE';
       symbolMatchCount += cross.hits.length;

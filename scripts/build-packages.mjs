@@ -13,6 +13,7 @@
  *   6. packages/vscode-copilot-foss-remediator/     (VS Code GitHub Copilot — MCP Server + Pre/Post Hooks + Agents + Prompts)
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -25,6 +26,42 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
+// Cross-process lock so parallel test workers invoking build-packages.mjs never race on fs.rmSync/cpSync
+const LOCK_PATH = path.join(os.tmpdir(), 'foss-remediator-build-packages.lock');
+function acquireBuildLock(timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(LOCK_PATH, 'wx');
+      fs.writeFileSync(fd, `${process.pid}:${Date.now()}`, 'utf8');
+      fs.closeSync(fd);
+      return true;
+    } catch {
+      try {
+        const st = fs.statSync(LOCK_PATH);
+        if (Date.now() - st.mtimeMs > 30000) {
+          fs.unlinkSync(LOCK_PATH);
+          continue;
+        }
+      } catch {
+        // already released
+      }
+      Atomics.wait(sleepBuf, 0, 0, 40);
+    }
+  }
+  return false;
+}
+function releaseBuildLock() {
+  try {
+    fs.unlinkSync(LOCK_PATH);
+  } catch {
+    // ignore
+  }
+}
+acquireBuildLock();
+process.on('exit', releaseBuildLock);
+
 const SKILL_DIR = path.join(ROOT, 'packages', 'foss-remediator-skill');
 const EXTRA_SKILLS_DIR = path.join(ROOT, 'packages', 'skills');
 const CORE_HARNESS_DIR = path.join(ROOT, 'packages', 'cyber-core-harness');
@@ -33,16 +70,25 @@ const PLUGIN_V1_DIR = path.join(ROOT, 'packages', 'opencode-v1-foss-guardrail');
 const COPILOT_DIR = path.join(ROOT, 'packages', 'vscode-copilot-foss-remediator');
 
 function copyCleanDir(src, dst, { exclude = new Set() } = {}) {
-  fs.rmSync(dst, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // Sync in-place (overwrite existing files + prune only removed entries) so concurrent test readers on Windows
+  // never hit ENOENT or EPERM from whole-directory rmSync!
   fs.mkdirSync(dst, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+  const srcEntries = fs.readdirSync(src, { withFileTypes: true });
+  const keepNames = new Set();
+  for (const entry of srcEntries) {
     if (exclude.has(entry.name)) continue;
+    keepNames.add(entry.name);
     const s = path.join(src, entry.name);
     const d = path.join(dst, entry.name);
     if (entry.isDirectory()) {
       copyCleanDir(s, d, { exclude });
     } else if (entry.isFile()) {
       fs.copyFileSync(s, d);
+    }
+  }
+  for (const existing of fs.readdirSync(dst, { withFileTypes: true })) {
+    if (!keepNames.has(existing.name)) {
+      fs.rmSync(path.join(dst, existing.name), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 }

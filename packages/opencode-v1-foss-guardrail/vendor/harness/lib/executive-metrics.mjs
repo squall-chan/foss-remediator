@@ -358,27 +358,27 @@ function pct(part, total) {
   return Number(((part * 100) / total).toFixed(1));
 }
 
-function simulateSprintCapacity(findings, { days, developersCount, effectiveHoursPerDay, capacityMultiplier = 1.0, allowTiers }) {
+const SPRINT_TIER_ORDER = {
+  [EFFORT_TIERS.EASY_AUTO_PR_VERIFIED]: 1,
+  [EFFORT_TIERS.EASY_OPENVEX_ATTESTATION]: 2,
+  [EFFORT_TIERS.EASY_QUICK_WIN_NEEDS_UNBLOCK]: 3,
+  [EFFORT_TIERS.COMPLEX_MAJOR_UPGRADE]: 4,
+  [EFFORT_TIERS.COMPLEX_NO_FIX_OR_PLATFORM]: 5
+};
+
+function compareFindingsForSprint(a, b) {
+  const tDiff = (SPRINT_TIER_ORDER[a.effortTier] || 9) - (SPRINT_TIER_ORDER[b.effortTier] || 9);
+  if (tDiff !== 0) return tDiff;
+  if (Boolean(b.kev) !== Boolean(a.kev)) return b.kev ? 1 : -1;
+  const sDiff = (SEVERITY_PRIORITY[b.severity] || 0) - (SEVERITY_PRIORITY[a.severity] || 0);
+  if (sDiff !== 0) return sDiff;
+  return (a.estimatedDevHours || 1) - (b.estimatedDevHours || 1);
+}
+
+function simulateSprintCapacity(findings, { days, developersCount, effectiveHoursPerDay, capacityMultiplier = 1.0, allowTiers, presorted = false }) {
   const totalBudgetHours = Number((days * developersCount * effectiveHoursPerDay * capacityMultiplier).toFixed(2));
-
-  const tierOrder = {
-    [EFFORT_TIERS.EASY_AUTO_PR_VERIFIED]: 1,
-    [EFFORT_TIERS.EASY_OPENVEX_ATTESTATION]: 2,
-    [EFFORT_TIERS.EASY_QUICK_WIN_NEEDS_UNBLOCK]: 3,
-    [EFFORT_TIERS.COMPLEX_MAJOR_UPGRADE]: 4,
-    [EFFORT_TIERS.COMPLEX_NO_FIX_OR_PLATFORM]: 5
-  };
-
-  const candidates = findings
-    .filter((f) => allowTiers.has(f.effortTier))
-    .sort((a, b) => {
-      const tDiff = (tierOrder[a.effortTier] || 9) - (tierOrder[b.effortTier] || 9);
-      if (tDiff !== 0) return tDiff;
-      if (Boolean(b.kev) !== Boolean(a.kev)) return b.kev ? 1 : -1;
-      const sDiff = (SEVERITY_PRIORITY[b.severity] || 0) - (SEVERITY_PRIORITY[a.severity] || 0);
-      if (sDiff !== 0) return sDiff;
-      return (a.estimatedDevHours || 1) - (b.estimatedDevHours || 1);
-    });
+  const filtered = findings.filter((f) => allowTiers.has(f.effortTier));
+  const candidates = presorted ? filtered : filtered.sort(compareFindingsForSprint);
 
   let usedHours = 0;
   let fixedTotal = 0;
@@ -473,7 +473,10 @@ export function queryExecutiveKpiReport(
 
   const rawFindings = db
     .prepare(
-      `SELECT f.*, s.build_verified, s.build_status
+      `SELECT f.application_id, f.finding_id, f.package_key, f.severity, f.kev, f.track, f.status,
+              f.cleared, f.pr_ready, f.blast_risk_tier, f.subsumed_by_parent, f.quarantined,
+              f.nexus_status, f.effort_tier, f.estimated_dev_hours, f.blocker_category,
+              s.build_verified, s.build_status
        FROM findings f
        LEFT JOIN app_snapshots s
          ON s.snapshot_date = f.snapshot_date AND s.task_type = f.task_type AND s.application_id = f.application_id
@@ -586,33 +589,39 @@ export function queryExecutiveKpiReport(
     EFFORT_TIERS.COMPLEX_MAJOR_UPGRADE
   ]);
 
+  normalizedFindings.sort(compareFindingsForSprint);
+
   const forecast3dConservative = simulateSprintCapacity(normalizedFindings, {
     days: 3,
     developersCount: effectiveDevs,
     effectiveHoursPerDay: hrsPerDay,
     capacityMultiplier: 0.7,
-    allowTiers: day3TiersConservative
+    allowTiers: day3TiersConservative,
+    presorted: true
   });
   const forecast3dExpected = simulateSprintCapacity(normalizedFindings, {
     days: 3,
     developersCount: effectiveDevs,
     effectiveHoursPerDay: hrsPerDay,
     capacityMultiplier: 1.0,
-    allowTiers: day3TiersExpected
+    allowTiers: day3TiersExpected,
+    presorted: true
   });
   const forecast7dConservative = simulateSprintCapacity(normalizedFindings, {
     days: 7,
     developersCount: effectiveDevs,
     effectiveHoursPerDay: hrsPerDay,
     capacityMultiplier: 0.7,
-    allowTiers: day7TiersExpected
+    allowTiers: day7TiersExpected,
+    presorted: true
   });
   const forecast7dExpected = simulateSprintCapacity(normalizedFindings, {
     days: 7,
     developersCount: effectiveDevs,
     effectiveHoursPerDay: hrsPerDay,
     capacityMultiplier: 1.0,
-    allowTiers: day7TiersExpected
+    allowTiers: day7TiersExpected,
+    presorted: true
   });
 
   const report = {

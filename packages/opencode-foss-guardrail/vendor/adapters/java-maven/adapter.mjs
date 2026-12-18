@@ -7,51 +7,178 @@ import {
   matchFindingToBomRole,
   parsePomHierarchy
 } from '../../harness/lib/maven-bom-resolver.mjs';
+import { FAST_FAIL_BUILD_ABORT_RE } from '../../harness/lib/nexus-quarantine.mjs';
+import { computePerWorkerThreadBudget } from '../../harness/lib/runtime-context.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
+
+let cachedMvndAvailable = null;
+
+function isMvndAvailable() {
+  if (cachedMvndAvailable !== null) return cachedMvndAvailable;
+  const mode = String(process.env.FOSS_USE_MVND || 'auto').toLowerCase();
+  if (mode === '0' || mode === 'false' || mode === 'off') {
+    cachedMvndAvailable = false;
+    return false;
+  }
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat'] : [''];
+  const pathDirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const d of pathDirs) {
+    for (const ext of exts) {
+      if (fs.existsSync(path.join(d, `mvnd${ext}`))) {
+        cachedMvndAvailable = true;
+        return true;
+      }
+    }
+  }
+  cachedMvndAvailable = false;
+  return false;
+}
 
 function resolveMavenExecutable(repoDir) {
   const isWin = process.platform === 'win32';
   const wrapper = path.join(repoDir, isWin ? 'mvnw.cmd' : 'mvnw');
-  if (fs.existsSync(wrapper)) return wrapper;
-  return isWin ? 'mvn.cmd' : 'mvn';
+  if (fs.existsSync(wrapper)) return { exe: wrapper, isMvnd: false };
+  if (isMvndAvailable()) return { exe: isWin ? 'mvnd.cmd' : 'mvnd', isMvnd: true };
+  return { exe: isWin ? 'mvn.cmd' : 'mvn', isMvnd: false };
 }
 
-function buildParallelMavenFlags(repoDir, args) {
-  const extra = [];
-  // Prevent ~/.m2/repository resolver-status lock contention under concurrent Maven workers (Maven 3.9+, harmless on 3.8)
-  if (!args.some((a) => String(a).includes('aether.syncContext'))) {
-    extra.push('-Daether.syncContext.named.factory=file-lock');
-  }
-  // Auto-enable Maven parallel reactor (-T 1C) on multi-module aggregator repos
+function hasPomModules(repoDir) {
   try {
     const pomPath = path.join(repoDir, 'pom.xml');
-    if (
-      !args.includes('-T') &&
-      !args.some((a) => String(a).startsWith('-T')) &&
-      fs.existsSync(pomPath) &&
-      /<modules>[\s\S]*?<module>/i.test(fs.readFileSync(pomPath, 'utf8'))
-    ) {
-      extra.push('-T', '1C');
+    if (fs.existsSync(pomPath)) {
+      return /<modules>[\s\S]*?<module>/i.test(fs.readFileSync(pomPath, 'utf8'));
     }
   } catch {
-    // Ignore pom read errors
+    // ignore
+  }
+  return false;
+}
+
+export function isPomOnlyParentRepo(repoDir) {
+  try {
+    const pomPath = path.join(repoDir, 'pom.xml');
+    if (!fs.existsSync(pomPath)) return false;
+    const pom = fs.readFileSync(pomPath, 'utf8');
+    if (!/<packaging>\s*pom\s*<\/packaging>/i.test(pom)) return false;
+    if (/<modules>[\s\S]*?<module>/i.test(pom)) return false;
+    return !fs.existsSync(path.join(repoDir, 'src', 'main', 'java')) && !fs.existsSync(path.join(repoDir, 'src', 'test', 'java'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Builds hardened Maven 3.9+ Resolver fast-fail & parallelism flags:
+ * - Caps HTTP read timeout at 45s (down from Maven's 30-MINUTE 1800000ms default!) and retries at 1
+ * - Boosts Aether connector & metadata threads to 16 + `-ntp` + `-nsu`
+ * - Enables Split Local Repository + optional run-scoped `localPrefix` (for Wave 0 Parent BOM overlay)
+ * - Dynamically scales `-T` inversely with `activeWorkers` (and NEVER passes `-T` to `dependency:tree`!)
+ */
+export function buildParallelMavenFlags(
+  repoDir,
+  args,
+  {
+    activeWorkers = 1,
+    allowParallelReactor = true,
+    localRepoPrefix = null,
+    skipQualityPlugins = false,
+    isMvnd = false
+  } = {}
+) {
+  const extra = [];
+  const hasFlag = (needle) => args.some((a) => String(a).includes(needle));
+  if (!args.includes('-B') && !args.includes('--batch-mode')) extra.push('-B');
+  if (!args.includes('-ntp') && !args.includes('--no-transfer-progress')) extra.push('-ntp');
+  if (!args.includes('-nsu') && !args.includes('--no-snapshot-updates')) extra.push('-nsu');
+
+  if (!hasFlag('aether.syncContext')) {
+    extra.push('-Daether.syncContext.named.factory=file-lock');
+  }
+  if (!hasFlag('aether.connector.basic.threads')) {
+    extra.push('-Daether.connector.basic.threads=16');
+  }
+  if (!hasFlag('aether.metadataResolver.threads')) {
+    extra.push('-Daether.metadataResolver.threads=16');
+  }
+  if (!hasFlag('aether.connector.connectTimeout')) {
+    extra.push('-Daether.connector.connectTimeout=15000');
+  }
+  if (!hasFlag('aether.transport.http.requestTimeout')) {
+    extra.push('-Daether.transport.http.requestTimeout=45000');
+    extra.push('-Daether.connector.http.requestTimeout=45000');
+  }
+  if (!hasFlag('aether.transport.http.retryHandler.count')) {
+    extra.push('-Daether.transport.http.retryHandler.count=1');
+    extra.push('-Daether.connector.http.retryHandler.count=1');
+  }
+  if (!hasFlag('aether.enhancedLocalRepository.split')) {
+    extra.push('-Daether.enhancedLocalRepository.split=true');
+    extra.push('-Daether.enhancedLocalRepository.splitLocal=true');
+    extra.push('-Daether.enhancedLocalRepository.splitRemote=true');
+  }
+  if (localRepoPrefix && !hasFlag('aether.enhancedLocalRepository.localPrefix')) {
+    extra.push(`-Daether.enhancedLocalRepository.localPrefix=${localRepoPrefix}`);
+  }
+  if (skipQualityPlugins) {
+    extra.push(
+      '-Dcheckstyle.skip=true',
+      '-Dspotbugs.skip=true',
+      '-Dpmd.skip=true',
+      '-Djacoco.skip=true',
+      '-Dmaven.javadoc.skip=true',
+      '-DskipITs=true'
+    );
+  }
+
+  // Never pass -T to dependency:tree (interleaves stdout and breaks parser!); cap threads by activeWorkers!
+  const isDepTree = args.some((a) => String(a).includes('dependency:tree'));
+  if (
+    allowParallelReactor &&
+    !isDepTree &&
+    !isMvnd &&
+    !args.includes('-T') &&
+    !args.some((a) => String(a).startsWith('-T')) &&
+    hasPomModules(repoDir)
+  ) {
+    const budget = computePerWorkerThreadBudget({ activeWorkers });
+    extra.push('-T', String(budget));
   }
   return [...extra, ...args];
 }
 
-async function runMaven(repoDir, args, phase = 'maven') {
-  const exe = resolveMavenExecutable(repoDir);
-  const fullArgs = buildParallelMavenFlags(repoDir, args);
+async function runMaven(
+  repoDir,
+  args,
+  phase = 'maven',
+  {
+    signal = null,
+    timeoutMs = 300_000,
+    activeWorkers = 1,
+    allowParallelReactor = true,
+    localRepoPrefix = null,
+    skipQualityPlugins = false,
+    fastFailOnQuarantine = true
+  } = {}
+) {
+  const { exe, isMvnd } = resolveMavenExecutable(repoDir);
+  const fullArgs = buildParallelMavenFlags(repoDir, args, {
+    activeWorkers,
+    allowParallelReactor,
+    localRepoPrefix,
+    skipQualityPlugins,
+    isMvnd
+  });
   const isWinCmd = process.platform === 'win32' && exe.toLowerCase().endsWith('.cmd');
+  const spawnOpts = {
+    cwd: repoDir,
+    maxBuffer: 15 * 1024 * 1024,
+    signal,
+    timeoutMs,
+    ...(fastFailOnQuarantine ? { abortOnOutputPattern: FAST_FAIL_BUILD_ABORT_RE } : {})
+  };
   const res = isWinCmd
-    ? await spawnAsync('cmd.exe', ['/d', '/c', exe, ...fullArgs], {
-        cwd: repoDir,
-        maxBuffer: 15 * 1024 * 1024
-      })
-    : await spawnAsync(exe, fullArgs, {
-        cwd: repoDir,
-        maxBuffer: 15 * 1024 * 1024
-      });
+    ? await spawnAsync('cmd.exe', ['/d', '/c', exe, ...fullArgs], spawnOpts)
+    : await spawnAsync(exe, fullArgs, spawnOpts);
   const digest = compactToolOutput({
     logDir: path.join(getStateDir(repoDir), 'logs'),
     phase,
@@ -65,6 +192,9 @@ async function runMaven(repoDir, args, phase = 'maven') {
     exitCode: res.status ?? 1,
     stdout: res.stdout || '',
     stderr: res.stderr || '',
+    timedOut: Boolean(res.timedOut),
+    earlyAborted: Boolean(res.earlyAborted),
+    earlyAbortMatch: res.earlyAbortMatch || null,
     digest
   };
 }
@@ -120,8 +250,10 @@ function collectJavaFiles(dir, acc = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
+      // Avoid double-scanning src/main/resources (handled cleanly by collectResourceFiles!)
+      if (entry.name === 'resources' && path.basename(dir) === 'main') continue;
       collectJavaFiles(full, acc);
-    } else if (entry.isFile() && /\.(java|kt|properties|yml|yaml|xml)$/i.test(entry.name)) {
+    } else if (entry.isFile() && /\.(java|kt)$/i.test(entry.name)) {
       acc.push(full);
     }
   }
@@ -141,7 +273,7 @@ export async function detect(repoDir) {
   return { matched: false, confidence: 0, buildTool: null, manifests: [] };
 }
 
-export async function inventory(repoDir, { skipMavenExec = false } = {}) {
+export async function inventory(repoDir, { skipMavenExec = false, signal = null, timeoutMs = 120_000, localRepoPrefix = null } = {}) {
   const pomPath = path.join(repoDir, 'pom.xml');
   const pomText = fs.readFileSync(pomPath, 'utf8');
   const { deps } = parsePomDependencies(pomText);
@@ -169,7 +301,12 @@ export async function inventory(repoDir, { skipMavenExec = false } = {}) {
   let resolutionSource = 'pom-static';
 
   if (!skipMavenExec) {
-    const tree = await runMaven(repoDir, ['-B', 'dependency:tree', '-DoutputType=text'], 'inventory-tree');
+    const tree = await runMaven(repoDir, ['-B', 'dependency:tree', '-DoutputType=text'], 'inventory-tree', {
+      signal,
+      timeoutMs,
+      allowParallelReactor: false,
+      localRepoPrefix
+    });
     if (tree.ok) {
       resolutionSource = 'maven-dependency-tree';
       const stack = [];
@@ -410,13 +547,54 @@ export async function reachability(repoDir, finding, { coConsumers = {}, bomGrap
   };
 }
 
-export async function characterize(repoDir, { testClass = null } = {}) {
+export async function characterize(repoDir, { testClass = null, signal = null, timeoutMs = 300_000, activeWorkers = 1, localRepoPrefix = null } = {}) {
+  if (!testClass && isPomOnlyParentRepo(repoDir)) {
+    const run = await runMaven(repoDir, ['-B', 'validate'], 'characterize-pom-only', {
+      signal,
+      timeoutMs: Math.min(timeoutMs, 60_000),
+      activeWorkers,
+      localRepoPrefix
+    });
+    return {
+      passed: run.ok,
+      exitCode: run.exitCode,
+      pomOnlyFastPath: true,
+      earlyAborted: run.earlyAborted,
+      earlyAbortMatch: run.earlyAbortMatch,
+      digest: run.digest
+    };
+  }
   const args = ['-B', 'test'];
   if (testClass) args.push(`-Dtest=${testClass}`);
-  const run = await runMaven(repoDir, args, 'characterize');
+  const run = await runMaven(repoDir, args, 'characterize', { signal, timeoutMs, activeWorkers, localRepoPrefix });
   return {
     passed: run.ok,
     exitCode: run.exitCode,
+    earlyAborted: run.earlyAborted,
+    earlyAbortMatch: run.earlyAbortMatch,
+    digest: run.digest
+  };
+}
+
+/**
+ * Fast 3–8s Maven dependency pre-resolution gate (`dependency:resolve -DincludeScope=test`)
+ * that catches Nexus 403 quarantine or missing transitive POMs BEFORE javac / Spring Boot tests start!
+ */
+export async function resolveDependencies(repoDir, { signal = null, timeoutMs = 45_000, activeWorkers = 1, localRepoPrefix = null } = {}) {
+  const run = await runMaven(repoDir, ['-B', 'dependency:resolve', '-DincludeScope=test'], 'pre-resolve', {
+    signal,
+    timeoutMs,
+    activeWorkers,
+    localRepoPrefix,
+    fastFailOnQuarantine: true
+  });
+  return {
+    ok: run.ok,
+    exitCode: run.exitCode,
+    earlyAborted: run.earlyAborted,
+    earlyAbortMatch: run.earlyAbortMatch,
+    stdout: run.stdout,
+    stderr: run.stderr,
     digest: run.digest
   };
 }
@@ -769,17 +947,61 @@ export async function remediate(repoDir, plan) {
   return { applied: false, tier: null, changedFiles: [], summary: `Unsupported manifest action: ${plan.action}` };
 }
 
-export async function verify(repoDir, { verifyExploits = true } = {}) {
-  const args = ['-B', 'clean', 'test'];
-  if (verifyExploits) {
+export async function verify(
+  repoDir,
+  {
+    verifyExploits = true,
+    clean = false,
+    compileOnly = false,
+    skipQualityPlugins = false,
+    installPomOverlay = false,
+    localRepoPrefix = null,
+    activeWorkers = 1,
+    signal = null,
+    timeoutMs = 300_000
+  } = {}
+) {
+  // POM-only Parent BOM fast-path (<2s): validate + install -N into run-scoped Split Local Repo overlay
+  // so downstream Wave 1 consumers compile & pass real `mvn test` against the patched corporate parent POM!
+  if (isPomOnlyParentRepo(repoDir)) {
+    const pomGoals = installPomOverlay ? ['-B', 'validate', 'install', '-N'] : ['-B', 'validate'];
+    const run = await runMaven(repoDir, pomGoals, 'verify-pom-only', {
+      signal,
+      timeoutMs: Math.min(timeoutMs, 60_000),
+      activeWorkers,
+      localRepoPrefix
+    });
+    return {
+      compiled: run.ok,
+      testsPassed: run.ok,
+      exploitBlocked: run.ok && verifyExploits,
+      pomOnlyFastPath: true,
+      exitCode: run.exitCode,
+      earlyAborted: run.earlyAborted,
+      earlyAbortMatch: run.earlyAbortMatch,
+      digest: run.digest
+    };
+  }
+
+  const goals = clean ? ['clean', compileOnly ? 'test-compile' : 'test'] : [compileOnly ? 'test-compile' : 'test'];
+  const args = ['-B', ...goals];
+  if (verifyExploits && !compileOnly) {
     args.push('-Dfoss.verify.exploits=true');
   }
-  const run = await runMaven(repoDir, args, 'verify');
+  const run = await runMaven(repoDir, args, compileOnly ? 'verify-compile' : 'verify', {
+    signal,
+    timeoutMs,
+    activeWorkers,
+    localRepoPrefix,
+    skipQualityPlugins
+  });
   return {
     compiled: run.ok,
-    testsPassed: run.ok,
-    exploitBlocked: run.ok && verifyExploits,
+    testsPassed: compileOnly ? false : run.ok,
+    exploitBlocked: !compileOnly && run.ok && verifyExploits,
     exitCode: run.exitCode,
+    earlyAborted: run.earlyAborted,
+    earlyAbortMatch: run.earlyAbortMatch,
     digest: run.digest
   };
 }

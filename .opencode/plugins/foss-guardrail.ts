@@ -5,7 +5,8 @@ import path from "node:path";
 import { evaluateAfterTool, evaluateBeforeTool, evaluateSessionCompletion } from "../../harness/lib/policy-engine.mjs";
 import { detectAdapter } from "../../harness/lib/adapter-loader.mjs";
 import { groupByRepo, parseCiCsvFile } from "../../harness/lib/csv-intake.mjs";
-import { acquireRepo } from "../../harness/lib/repo-manager.mjs";
+import { acquireRepoAsync } from "../../harness/lib/repo-manager.mjs";
+import { mapWithConcurrency } from "../../harness/lib/resilience.mjs";
 import { buildRepoMap, getCoverageMap, queryDependencySlice } from "../../harness/lib/repo-map.mjs";
 import { classifyTrack, compareVersions, normalizeScaInput } from "../../harness/lib/sca-normalizer.mjs";
 import { analyzeMajorUpgradeImpact, generateNoFixProposal } from "../../harness/lib/impact-analyzer.mjs";
@@ -187,71 +188,18 @@ export default Plugin.define({
         }
       });
 
-      tools.add({
-        name: "foss_repo_map",
-        options: pinnedOpts,
-        description:
-          "Context-efficient structural source map tool. Builds cached .foss-remediator/repo-map.json and returns dependency-ranked, token-budgeted call-graph slices (<=1500 tokens) instead of reading whole repos.",
-        input: {
-          type: "object",
-          properties: {
-            action: { type: "string", enum: ["build", "slice", "coverage-map"] },
-            targetDir: { type: "string" },
-            cveId: { type: "string" },
-            importPrefixes: { type: "array", items: { type: "string" } },
-            targetFiles: { type: "array", items: { type: "string" } },
-            maxTokens: { type: "number" }
-          },
-          required: ["action", "targetDir"]
-        },
-        async execute(input: any) {
-          const dir = path.resolve(workspaceDir, input.targetDir);
-          const det = await detectAdapter(dir);
-          const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem });
-
-          if (input.action === "build") {
-            return {
-              content: compactJson(
-                {
-                  ecosystem: det.ecosystem,
-                  summary: repoMap.summary,
-                  topCentralFiles: [...repoMap.files]
-                    .sort((a, b) => b.centralityScore - a.centralityScore)
-                    .slice(0, 10)
-                    .map((f) => ({
-                      path: f.path,
-                      role: f.role,
-                      centralityScore: f.centralityScore,
-                      endpoints: f.httpEndpoints
-                    }))
-                },
-                null,
-                2
-              )
-            };
+      const fossRepoMapSchema = FOSS_TOOL_SCHEMAS.find((s: any) => s.name === "foss_repo_map");
+      if (fossRepoMapSchema) {
+        tools.add({
+          name: "foss_repo_map",
+          options: pinnedOpts,
+          description: fossRepoMapSchema.description,
+          input: fossRepoMapSchema.inputSchema as any,
+          async execute(input: any) {
+            return { content: compactJson(await executeFossTool("foss_repo_map", input, workspaceDir)) };
           }
-          if (input.action === "slice") {
-            let importPrefixes = input.importPrefixes || [];
-            let symbolPatterns: string[] = [];
-            if (input.cveId) {
-              const enriched = normalizeScaInput([{ cveId: input.cveId }], { format: "csv" })[0];
-              if (!importPrefixes.length) importPrefixes = enriched.importPrefixes;
-              symbolPatterns = enriched.vulnerableSymbols;
-            }
-            const slice = queryDependencySlice(repoMap, {
-              repoDir: dir,
-              importPrefixes,
-              symbolPatterns,
-              maxTokens: input.maxTokens || 1500
-            });
-            return { content: JSON.stringify(slice) };
-          }
-          if (input.action === "coverage-map") {
-            return { content: compactJson(getCoverageMap(repoMap, input.targetFiles || [])) };
-          }
-          throw new Error(`Unsupported action: ${input.action}`);
-        }
-      });
+        });
+      }
 
       tools.add({
         name: "foss_sca",
@@ -302,14 +250,14 @@ export default Plugin.define({
               : {};
             const workRoot = path.resolve(workspaceDir, ".foss-remediator/workspaces");
             const runId = new Date().toISOString().slice(0, 10);
-            const repos = [];
-            for (const [repoUrl, repoRows] of grouped.entries()) {
-              const acq = acquireRepo(repoUrl, { workRoot, repoMap, runId });
+            const batchConc = input.concurrency && input.concurrency !== "auto" ? Math.max(1, Number(input.concurrency) || 12) : 12;
+            const repos = await mapWithConcurrency(Array.from(grouped.entries()), batchConc, async ([repoUrl, repoRows]) => {
+              const acq = await acquireRepoAsync(repoUrl, { workRoot, repoMap, runId });
               if (!loadState(acq.repoDir)) {
                 initSession(acq.repoDir, { ecosystem: "pending", repoUrl, branch: acq.branch });
               }
-              repos.push({ ...acq, cves: repoRows.map((r) => r.cveId) });
-            }
+              return { ...acq, cves: repoRows.map((r) => r.cveId) };
+            });
             return { content: compactJson({ runId, totalRows: rows.length, warnings, repositories: repos }) };
           }
 
@@ -350,18 +298,20 @@ export default Plugin.define({
             const nexusVersionMap = input.nexusMapPath
               ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.nexusMapPath), "utf8"))
               : {};
-            const advisory = await lookupReliableCveFix(input.cveId, {
-              packageKey: input.packageKey,
-              ecosystem: input.ecosystem || null,
-              advisoryMap,
-              allowNetwork: Boolean(input.allowLiveAdvisory)
-            });
-            const nexusInfo = await queryNexusAvailableVersions({
-              ecosystem: input.ecosystem || null,
-              packageKey: input.packageKey,
-              nexusUrl: input.nexusUrl || null,
-              nexusVersionMap
-            });
+            const [advisory, nexusInfo] = await Promise.all([
+              lookupReliableCveFix(input.cveId, {
+                packageKey: input.packageKey,
+                ecosystem: input.ecosystem || null,
+                advisoryMap,
+                allowNetwork: Boolean(input.allowLiveAdvisory)
+              }),
+              queryNexusAvailableVersions({
+                ecosystem: input.ecosystem || null,
+                packageKey: input.packageKey,
+                nexusUrl: input.nexusUrl || null,
+                nexusVersionMap
+              })
+            ]);
             const reconciliation = reconcileFixWithNexus({
               packageKey: input.packageKey,
               installedVersion: input.installedVersion || "0.0.0",
@@ -459,7 +409,7 @@ export default Plugin.define({
               csvPath: path.resolve(workspaceDir, input.csvPath),
               outDir: path.resolve(workspaceDir, input.outDir || ".foss-remediator/portfolio"),
               repoMap,
-              concurrency: Number(input.concurrency || 4),
+              concurrency: input.concurrency && input.concurrency !== "auto" ? Number(input.concurrency) : "auto",
               runId: input.runId || null,
               skipAggregate: Boolean(input.skipAggregate)
             });
@@ -923,78 +873,18 @@ export default Plugin.define({
         }
       });
 
-      tools.add({
-        name: "foss_test_gen",
-        options: pinnedOpts,
-        description:
-          "Polyglot test-case generator & confidence scorer for Track D major version upgrades and Track E no-fix/EOL library removal or replacement. Actions: plan (6-dimension test matrix), scaffold (runnable ecosystem-native test code), confidence (0-100% upgrade/removal readiness score).",
-        input: {
-          type: "object",
-          properties: {
-            action: { type: "string", enum: ["plan", "scaffold", "confidence"] },
-            targetDir: { type: "string", description: "Target repository directory" },
-            cveId: { type: "string", description: "CVE identifier" },
-            writeToTestDir: {
-              type: "boolean",
-              description: "When true on scaffold, writes the test directly into the repo's test directory (never overwrites sealed baseline files)"
-            },
-            threshold: { type: "number", description: "Confidence readiness threshold percentage (default 80)" },
-            apiDiffReport: { type: "string", description: "Optional upstream API diff snippet for Track D breaking changes" }
-          },
-          required: ["action", "targetDir", "cveId"]
-        },
-        async execute(input: any) {
-          const dir = path.resolve(workspaceDir, input.targetDir);
-          const cveId = String(input.cveId).toUpperCase();
-          const det = await detectAdapter(dir);
-          const repoMap = buildRepoMap(dir, { ecosystem: det.ecosystem });
-          const inv = await det.adapter.inventory(dir, { skipMavenExec: true });
-          const state = loadState(dir);
-          const persisted = state?.cves?.[cveId] || {};
-          const finding = normalizeScaInput(
-            [{ cveId, packageKey: persisted.packageKey, installedVersion: persisted.installedVersion }],
-            { format: "csv", repoInventory: inv }
-          )[0];
-          const reach = await det.adapter.reachability(dir, finding, { coConsumers: inv.coConsumers });
-          const route = classifyTrack(finding, reach, { minEolMonths: state?.policy?.minEolMonths ?? 3 });
-          const track = persisted.track || route.track;
-          finding.targetVersion = persisted.targetVersion || route.targetVersion;
-
-          const plan = generateTestPlan({
-            repoDir: dir,
-            repoMap,
-            ecosystem: det.ecosystem,
-            track,
-            finding,
-            apiDiffReport: input.apiDiffReport || null
-          });
-
-          if (input.action === "plan") {
-            return { content: JSON.stringify(plan) };
+      const fossTestGenSchema = FOSS_TOOL_SCHEMAS.find((s: any) => s.name === "foss_test_gen");
+      if (fossTestGenSchema) {
+        tools.add({
+          name: "foss_test_gen",
+          options: pinnedOpts,
+          description: fossTestGenSchema.description,
+          input: fossTestGenSchema.inputSchema as any,
+          async execute(input: any) {
+            return { content: compactJson(await executeFossTool("foss_test_gen", input, workspaceDir)) };
           }
-          if (input.action === "scaffold") {
-            const scaf = scaffoldTestCases({
-              repoDir: dir,
-              repoMap,
-              ecosystem: det.ecosystem,
-              plan,
-              writeToTestDir: Boolean(input.writeToTestDir),
-              sealedBaselineFiles: state?.sealedBaselineFiles || []
-            });
-            return { content: compactJson({ ...scaf, planMdPath: plan.planMdPath }) };
-          }
-          if (input.action === "confidence") {
-            const conf = evaluateTestConfidence({
-              repoDir: dir,
-              repoMap,
-              plan,
-              threshold: Number(input.threshold || 80)
-            });
-            return { content: compactJson(conf) };
-          }
-          throw new Error(`Unsupported action: ${input.action}`);
-        }
-      });
+        });
+      }
 
       const fossQuerySchema = FOSS_TOOL_SCHEMAS.find((s: any) => s.name === "foss_query");
       if (fossQuerySchema) {

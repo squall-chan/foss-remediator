@@ -3,6 +3,7 @@ import path from 'node:path';
 import { normalizeMarkdown } from './markdown-lint.mjs';
 import { atomicWriteFileSync } from './perf-cache.mjs';
 import { queryDependencySlice } from './repo-map.mjs';
+import { queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { getStateDir, normalizeRelPath, TRACKS } from './state-machine.mjs';
 
 export const SEMANTIC_VERDICTS = Object.freeze({
@@ -107,15 +108,56 @@ export function buildReachabilityTriagePacket({
     ])
   ).slice(0, 5);
 
+  let methodParamCtx = null;
+  try {
+    if (repoDir && fs.existsSync(repoDir)) {
+      methodParamCtx = queryMethodParamContext(repoDir, {
+        packageKey: finding?.packageKey || null,
+        importPrefixes: finding?.importPrefixes || [],
+        symbolPatterns: finding?.vulnerableSymbols || [],
+        cveId: finding?.cveId || null,
+        ecosystem: ecosystem || repoMap?.ecosystem || 'unknown',
+        maxCallSites: 6,
+        maxTokens,
+        ensureBuilt: true
+      });
+    }
+  } catch {
+    methodParamCtx = null;
+  }
+
   const codeSlices = [];
-  for (const rel of targetFiles) {
-    const abs = path.join(repoDir, rel);
-    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-    const raw = fs.readFileSync(abs, 'utf8');
-    codeSlices.push({
-      file: normalizeRelPath(rel),
-      snippet: raw.slice(0, 1200)
-    });
+  if (methodParamCtx?.callSiteGraph?.length > 0) {
+    for (const site of methodParamCtx.callSiteGraph.slice(0, 5)) {
+      codeSlices.push({
+        file: normalizeRelPath(site.file),
+        line: site.line,
+        enclosingMethod: site.enclosingMethod?.signature || site.enclosingMethod?.fqcn || null,
+        libraryCall: `${site.invocation?.libraryClass}.${site.invocation?.libraryMethod}`,
+        args: site.invocation?.args || [],
+        returnBinding: site.invocation?.returnBinding || null,
+        returnUsage: site.invocation?.returnUsage || {},
+        snippet: String(site.enclosingMethod?.body || site.invocation?.exactCallText || '').slice(0, 1600)
+      });
+    }
+  } else if (Array.isArray(slice?.snippets) && slice.snippets.length > 0) {
+    for (const sn of slice.snippets.slice(0, 5)) {
+      codeSlices.push({
+        file: normalizeRelPath(sn.file),
+        line: sn.startLine || 1,
+        snippet: String(sn.body || '').slice(0, 1400)
+      });
+    }
+  } else {
+    for (const rel of targetFiles) {
+      const abs = path.join(repoDir, rel);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const raw = fs.readFileSync(abs, 'utf8');
+      codeSlices.push({
+        file: normalizeRelPath(rel),
+        snippet: raw.slice(0, 1200)
+      });
+    }
   }
 
   const compactPromptDigest = [

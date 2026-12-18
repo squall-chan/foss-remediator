@@ -386,11 +386,18 @@ function ensureColumn(db, tableName, colName, colDef) {
   }
 }
 
-function initSchema(db) {
+const LEDGER_SCHEMA_VERSION = 6;
+
+function initSchema(db, { sqliteStrategy = null } = {}) {
+  const preferJournal = sqliteStrategy?.preferJournalMode === 'DELETE' ? 'DELETE' : 'WAL';
+  const mmapSize = sqliteStrategy?.disableMmap ? 0 : 268435456;
   db.exec(`
-    PRAGMA journal_mode = WAL;
+    PRAGMA journal_mode = ${preferJournal};
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 5000;
+    PRAGMA temp_store = MEMORY;
+    PRAGMA cache_size = -64000;
+    PRAGMA mmap_size = ${mmapSize};
 
     CREATE TABLE IF NOT EXISTS runs (
       run_id TEXT PRIMARY KEY,
@@ -484,7 +491,10 @@ function initSchema(db) {
 
     CREATE INDEX IF NOT EXISTS idx_findings_app_date ON findings (application_id, snapshot_date);
     CREATE INDEX IF NOT EXISTS idx_findings_id_date ON findings (finding_id, snapshot_date);
+    CREATE INDEX IF NOT EXISTS idx_findings_prior_seen ON findings (task_type, application_id, finding_id, resource_key, snapshot_date);
     CREATE INDEX IF NOT EXISTS idx_app_snapshots_date ON app_snapshots (snapshot_date, task_type);
+    CREATE INDEX IF NOT EXISTS idx_app_snapshots_task_date ON app_snapshots (task_type, snapshot_date);
+    CREATE INDEX IF NOT EXISTS idx_runs_date_task ON runs (snapshot_date, task_type);
     CREATE INDEX IF NOT EXISTS idx_daily_diffs_date ON daily_diffs (snapshot_date, task_type);
 
     CREATE TABLE IF NOT EXISTS repo_evidence_bundles (
@@ -719,7 +729,10 @@ export function resolveLedgerPaths({ dataDir = null, dbPath = null, ontologyDir 
  * Structured, queryable SQLite WAL Cyber Ledger + Operational Ontology + Delta-Edge Knowledge Graph +
  * Built-in FTS5 Index + Immutable Daily Snapshot Manager.
  */
-export function openCyberLedger(dataDir = null, { readonly = false, dbPath = null, ontologyDir = null, env = process.env } = {}) {
+export function openCyberLedger(
+  dataDir = null,
+  { readonly = false, dbPath = null, ontologyDir = null, sqliteStrategy = null, env = process.env } = {}
+) {
   const resolved = resolveLedgerPaths({ dataDir, dbPath, ontologyDir, env });
   const absDir = resolved.dataDir;
   const finalDbPath = resolved.dbPath;
@@ -732,14 +745,29 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
   const db = new DatabaseSync(finalDbPath, readonly ? { readOnly: true } : {});
   let ontologyHydration = null;
   if (!readonly) {
-    initSchema(db);
-    initOntologyAndGraphSchema(db);
-    initStructuredAnalysisSchema(db);
-    initDurableWorkflowSchema(db);
+    const preferJournal = sqliteStrategy?.preferJournalMode === 'DELETE' ? 'DELETE' : 'WAL';
+    const mmapSize = sqliteStrategy?.disableMmap ? 0 : 268435456;
+    db.exec(`
+      PRAGMA journal_mode = ${preferJournal};
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = -64000;
+      PRAGMA mmap_size = ${mmapSize};
+    `);
+    const currentSchemaVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version || 0);
+    if (currentSchemaVersion < LEDGER_SCHEMA_VERSION) {
+      initSchema(db, { sqliteStrategy });
+      initOntologyAndGraphSchema(db);
+      initStructuredAnalysisSchema(db, { disableMmap: Boolean(sqliteStrategy?.disableMmap) });
+      initDurableWorkflowSchema(db);
+      db.exec(`PRAGMA user_version = ${LEDGER_SCHEMA_VERSION};`);
+    }
     ontologyHydration = hydrateOntologyFromMountedDir(db, finalOntologyDir, { readonly: false });
   } else {
     try {
       db.exec('PRAGMA busy_timeout = 5000;');
+      if (sqliteStrategy?.disableMmap) db.exec('PRAGMA mmap_size = 0;');
     } catch {
       // ignore on read-only
     }
@@ -747,25 +775,91 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
   const durable = createDurableWorkflowStore(db);
   const analysis = createStructuredAnalysisStore(db);
 
-  const getAppSnapshotWithFindings = (snapshotDate, taskType) => {
+  const promoteFileToLatest = (srcPath, dstPath, fallbackContent) => {
+    try {
+      const tmpLink = `${dstPath}.tmp-${process.pid}-${Date.now()}`;
+      try {
+        if (fs.existsSync(tmpLink)) fs.unlinkSync(tmpLink);
+        fs.linkSync(srcPath, tmpLink);
+        fs.renameSync(tmpLink, dstPath);
+        return;
+      } catch {
+        try {
+          if (fs.existsSync(tmpLink)) fs.unlinkSync(tmpLink);
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // Fall through to atomic write
+    }
+    atomicWriteFileSync(dstPath, fallbackContent);
+  };
+
+  const getAppSnapshotWithFindings = (
+    snapshotDate,
+    taskType,
+    { applicationId = null, orgUnit = null, onlyOpen = false, includeBlobs = true } = {}
+  ) => {
+    const appConds = ['s.snapshot_date = ?', 's.task_type = ?'];
+    const appParams = [snapshotDate, taskType];
+    if (applicationId) {
+      appConds.push('LOWER(s.application_id) = LOWER(?)');
+      appParams.push(String(applicationId));
+    }
+    if (orgUnit) {
+      appConds.push('LOWER(COALESCE(a.org_unit, \'\')) = LOWER(?)');
+      appParams.push(String(orgUnit));
+    }
+
+    const appCols = includeBlobs
+      ? `s.*, a.app_name, a.git_repo_url, a.subpath, a.default_branch, a.ecosystem, a.org_unit, a.owner_team, a.iq_server_url, a.latest_iq_report_url`
+      : `s.snapshot_date, s.task_type, s.application_id, s.run_id, s.commit_sha, s.discovery_source, s.iq_report_id, s.iq_report_url, s.post_iq_report_url, s.build_status, s.build_verified, s.build_exit_code, s.build_log_path, s.review_report_path, s.evidence_bundle_dir, s.total_findings, s.cleared_findings, s.open_critical, s.open_high, s.open_medium, s.open_low, s.duration_ms, a.app_name, a.git_repo_url, a.subpath, a.default_branch, a.ecosystem, a.org_unit, a.owner_team, a.iq_server_url, a.latest_iq_report_url`;
+
     const appRows = db
       .prepare(
-        `SELECT s.*, a.app_name, a.git_repo_url, a.subpath, a.default_branch, a.ecosystem, a.org_unit, a.owner_team, a.iq_server_url, a.latest_iq_report_url
+        `SELECT ${appCols}
          FROM app_snapshots s
          LEFT JOIN applications a ON a.application_id = s.application_id
-         WHERE s.snapshot_date = ? AND s.task_type = ?
+         WHERE ${appConds.join(' AND ')}
          ORDER BY s.application_id`
       )
-      .all(snapshotDate, taskType);
+      .all(...appParams);
 
-    const findingStmt = db.prepare(
-      `SELECT * FROM findings WHERE snapshot_date = ? AND task_type = ? AND application_id = ? ORDER BY finding_id, resource_key`
-    );
+    if (appRows.length === 0) return [];
+
+    // 1 single batched query for all findings across all returned apps (eliminates N+1 query storm!)
+    const fConds = ['snapshot_date = ?', 'task_type = ?'];
+    const fParams = [snapshotDate, taskType];
+    if (applicationId) {
+      fConds.push('LOWER(application_id) = LOWER(?)');
+      fParams.push(String(applicationId));
+    }
+    if (onlyOpen) {
+      fConds.push('cleared = 0');
+    }
+    const fCols = includeBlobs
+      ? '*'
+      : `application_id, finding_id, resource_key, package_key, installed_version, target_version, severity, cvss, kev, epss, cwe, reachability, track, status, cleared, pr_ready, first_seen_date, age_days, iq_policy_action, iq_report_url, blast_risk_tier, blast_score, confidence_score, advisory_status, nexus_status, recommended_action, plain_english_summary, evidence_path, deep_dive_path, proposal_path, vex_path`;
+
+    const allFindingRows = db
+      .prepare(`SELECT ${fCols} FROM findings WHERE ${fConds.join(' AND ')} ORDER BY application_id, finding_id, resource_key`)
+      .all(...fParams);
+
+    const findingsByApp = new Map();
+    for (const f of allFindingRows) {
+      let arr = findingsByApp.get(f.application_id);
+      if (!arr) {
+        arr = [];
+        findingsByApp.set(f.application_id, arr);
+      }
+      arr.push(f);
+    }
 
     return appRows.map((row) => {
-      const fRows = findingStmt.all(snapshotDate, taskType, row.application_id);
-      const iqSummaryObj = safeJsonParse(row.iq_summary_json, null);
-      const postScanObj = safeJsonParse(row.post_scan_json, null);
+      const fRows = findingsByApp.get(row.application_id) || [];
+      const iqSummaryObj = includeBlobs ? safeJsonParse(row.iq_summary_json, null) : null;
+      const postScanObj = includeBlobs ? safeJsonParse(row.post_scan_json, null) : null;
       const effectiveIqReportUrl =
         row.iq_report_url ||
         row.latest_iq_report_url ||
@@ -798,13 +892,13 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         buildLogPath: row.build_log_path || null,
         reviewReportPath: row.review_report_path || null,
         evidenceBundleDir: row.evidence_bundle_dir || null,
-        buildEvidence: safeJsonParse(row.build_evidence_json, null),
+        buildEvidence: includeBlobs ? safeJsonParse(row.build_evidence_json, null) : null,
         postRemediationScan: postScanObj,
-        bomSummary: safeJsonParse(row.bom_summary_json, null),
+        bomSummary: includeBlobs ? safeJsonParse(row.bom_summary_json, null) : null,
         iqSummary: iqSummaryObj,
-        sdlcContextSummary: safeJsonParse(row.sdlc_context_json, null),
-        quarantineInfo: safeJsonParse(row.quarantine_info_json, null),
-        structuredReport: safeJsonParse(row.structured_report_json, null),
+        sdlcContextSummary: includeBlobs ? safeJsonParse(row.sdlc_context_json, null) : null,
+        quarantineInfo: includeBlobs ? safeJsonParse(row.quarantine_info_json, null) : null,
+        structuredReport: includeBlobs ? safeJsonParse(row.structured_report_json, null) : null,
         totalFindings: row.total_findings,
         clearedFindings: row.cleared_findings,
         openByCriticality: {
@@ -847,7 +941,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
           deepDivePath: f.deep_dive_path || null,
           proposalPath: f.proposal_path || null,
           vexPath: f.vex_path || null,
-          detail: safeJsonParse(f.detail_json, null)
+          detail: includeBlobs ? safeJsonParse(f.detail_json, null) : null
         }))
       };
     });
@@ -909,6 +1003,9 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         null;
       const resolvedPostIqReportUrl = app.postIqReportUrl || app.postRemediationScan?.reportUrl || null;
 
+      // Wrap entire app snapshot + findings + ontology/graph + FTS5 upsert in ONE atomic SQLite transaction (1 WAL sync instead of 50-300!)
+      db.exec('BEGIN IMMEDIATE;');
+      try {
       db.prepare(
         `INSERT INTO applications (application_id, app_name, git_repo_url, subpath, default_branch, ecosystem, org_unit, owner_team, iq_server_url, latest_iq_report_url, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1067,11 +1164,21 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
       );
 
       // Replace today's findings for this (snapshot_date, task_type, application_id) idempotently,
-      // carrying forward earliest `first_seen_date` from prior snapshots!
-      const priorFirstSeenStmt = db.prepare(
-        `SELECT MIN(first_seen_date) AS first_seen FROM findings
-         WHERE task_type = ? AND application_id = ? AND finding_id = ? AND resource_key = ? AND snapshot_date < ?`
-      );
+      // loading ALL prior `first_seen_date` values for this app in ONE batched SQL query!
+      const priorFirstSeenMap = new Map();
+      if (findings.length > 0) {
+        const priorRows = db
+          .prepare(
+            `SELECT finding_id, resource_key, MIN(first_seen_date) AS first_seen
+             FROM findings
+             WHERE task_type = ? AND application_id = ? AND snapshot_date < ?
+             GROUP BY finding_id, resource_key`
+          )
+          .all(taskType, appId, snapshotDate);
+        for (const pr of priorRows) {
+          priorFirstSeenMap.set(`${pr.finding_id}::${pr.resource_key}`, pr.first_seen);
+        }
+      }
       db.prepare(`DELETE FROM findings WHERE snapshot_date = ? AND task_type = ? AND application_id = ?`).run(
         snapshotDate,
         taskType,
@@ -1094,8 +1201,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
       for (const f of findings) {
         const findingId = String(f.findingId || f.cveId || 'UNKNOWN').toUpperCase();
         const resourceKey = String(f.packageUrl || f.resourceKey || f.packageKey || 'unknown');
-        const prior = priorFirstSeenStmt.get(taskType, appId, findingId, resourceKey, snapshotDate);
-        const firstSeenDate = prior?.first_seen || snapshotDate;
+        const firstSeenDate = priorFirstSeenMap.get(`${findingId}::${resourceKey}`) || snapshotDate;
         const ageDays = diffDays(firstSeenDate, snapshotDate);
         const findingIqReportUrl = f.iqReportUrl || f.sonatypeIqReport || resolvedIqReportUrl || null;
         const detailPayload = f.detail || (f.juniorGuide || f.graphIntelligence || f.iqDetail
@@ -1377,6 +1483,15 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
           updatedAt: nowIso
         });
       }
+      db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
     },
 
     /**
@@ -1403,7 +1518,9 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
         .prepare(`SELECT MAX(snapshot_date) AS prev_date FROM app_snapshots WHERE task_type = ? AND snapshot_date < ?`)
         .get(taskType, snapshotDate);
       const prevSnapshotDate = prevRow?.prev_date || null;
-      const previousApps = prevSnapshotDate ? getAppSnapshotWithFindings(prevSnapshotDate, taskType) : [];
+      const previousApps = prevSnapshotDate
+        ? getAppSnapshotWithFindings(prevSnapshotDate, taskType, { includeBlobs: false })
+        : [];
 
       const diffReport = computeDailyDiff({
         snapshotDate,
@@ -1434,6 +1551,8 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
       const zeroTokenApps = Number(tokenRollup?.zero_tok_apps || 0);
       const autoRatePct = currentApps.length > 0 ? Number(((zeroTokenApps * 100) / currentApps.length).toFixed(1)) : 100;
 
+      db.exec('BEGIN IMMEDIATE;');
+      try {
       db.prepare(
         `INSERT INTO runs (
            run_id, snapshot_date, task_type, started_at, finished_at, status,
@@ -1502,6 +1621,15 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
           d.prevKev ? 1 : 0,
           d.currKev ? 1 : 0
         );
+      }
+      db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
       }
 
       // Build immutable daily snapshot document grouped by application_id
@@ -1579,13 +1707,13 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
       ].join('\n') + '\n';
       atomicWriteFileSync(manifestPath, checksumManifest);
 
-      // Atomic latest/ promotion for external apps & agents
+      // Atomic latest/ promotion via zero-copy hardlink (falls back to atomic write across filesystems)
       const latestSnapshotPath = path.join(latestDir, 'snapshot.json');
       const latestDiffPath = path.join(latestDir, 'daily-diff.json');
       const latestDiffMdPath = path.join(latestDir, 'DAILY_DIFF_SUMMARY.md');
-      atomicWriteFileSync(latestSnapshotPath, snapJsonText);
-      atomicWriteFileSync(latestDiffPath, diffJsonText);
-      atomicWriteFileSync(latestDiffMdPath, diffMdText);
+      promoteFileToLatest(snapshotJsonPath, latestSnapshotPath, snapJsonText);
+      promoteFileToLatest(dailyDiffJsonPath, latestDiffPath, diffJsonText);
+      promoteFileToLatest(dailyDiffMdPath, latestDiffMdPath, diffMdText);
       for (const app of currentApps) {
         atomicWriteFileSync(
           path.join(latestAppsDir, `${safeSlug(app.applicationId)}.json`),
@@ -1624,20 +1752,12 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
       const latestDate = latestRow?.latest_date || null;
       if (!latestDate) return { snapshotDate: null, taskType, applications: [] };
 
-      let apps = getAppSnapshotWithFindings(latestDate, taskType);
-      if (applicationId) {
-        apps = apps.filter((a) => a.applicationId.toLowerCase() === String(applicationId).toLowerCase());
-      }
-      if (orgUnit) {
-        apps = apps.filter((a) => String(a.orgUnit || '').toLowerCase() === String(orgUnit).toLowerCase());
-      }
+      let apps = getAppSnapshotWithFindings(latestDate, taskType, { applicationId, orgUnit, onlyOpen });
       const minRank = minSeverity ? SEVERITY_RANK[String(minSeverity).toUpperCase()] ?? 0 : 0;
-      if (onlyOpen || minRank > 0) {
+      if (minRank > 0) {
         apps = apps.map((a) => ({
           ...a,
-          findings: a.findings.filter(
-            (f) => (!onlyOpen || !f.cleared) && (SEVERITY_RANK[f.severity] ?? 0) >= minRank
-          )
+          findings: a.findings.filter((f) => (SEVERITY_RANK[f.severity] ?? 0) >= minRank)
         }));
       }
       return { snapshotDate: latestDate, taskType, totalApps: apps.length, applications: apps };

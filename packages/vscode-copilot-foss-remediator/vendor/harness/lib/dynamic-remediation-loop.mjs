@@ -13,6 +13,7 @@ import {
 import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { executeDeterministicCodemod } from './codemod-executor.mjs';
 import { buildNexusMinorCandidateLadder, queryNexusAvailableVersions } from './nexus-registry.mjs';
+import { mapWithConcurrency } from './resilience.mjs';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
 import { getStateDir, normalizeRelPath, TRACKS } from './state-machine.mjs';
 import { recordBuildErrorRecoveryRecipe } from '../core/intelligence/graph-advisor.mjs';
@@ -223,7 +224,7 @@ export function validateStrategyPivotDirective({
   packet,
   sealedBaselineFiles = [],
   minEolMonths = 3,
-  referenceDate = new Date(),
+  referenceDate = new Date().toISOString().slice(0, 10),
   eolCatalog = null
 } = {}) {
   const violations = [];
@@ -346,7 +347,7 @@ export async function runDynamicRemediationLoop({
   remediatorCallback = null,
   maxPasses = 5,
   minEolMonths = 3,
-  referenceDate = new Date(),
+  referenceDate = new Date().toISOString().slice(0, 10),
   eolCatalog = null,
   progress = null
 } = {}) {
@@ -359,17 +360,24 @@ export async function runDynamicRemediationLoop({
   const preservedCleanCves = [];
   const dagMutations = [];
   const verifiedMenu = {};
+  const nexusInfoByKey = new Map();
   const totalBudget = Math.max(2, Math.min(8, Number(maxPasses) || 5));
 
-  // Ensure local code-graph.sqlite is built for symbol-level failure lookups
+  // Lazy local code-graph.sqlite builder: only build if Pass 1 actually fails (0 overhead on clean Pass 1!)
   let codeGraphStats = null;
-  try {
-    if (repoDir && fs.existsSync(repoDir)) {
-      codeGraphStats = buildCodeGraphSqlite(repoDir, { ecosystem });
+  let codeGraphEnsured = false;
+  const ensureCodeGraphBuilt = () => {
+    if (codeGraphEnsured) return codeGraphStats;
+    codeGraphEnsured = true;
+    try {
+      if (repoDir && fs.existsSync(repoDir)) {
+        codeGraphStats = buildCodeGraphSqlite(repoDir, { ecosystem });
+      }
+    } catch {
+      codeGraphStats = null;
     }
-  } catch {
-    codeGraphStats = null;
-  }
+    return codeGraphStats;
+  };
 
   // Ensure SQLite analysis_run envelope exists if ledger is mounted
   let effectiveAnalysisId = analysisId;
@@ -409,10 +417,15 @@ export async function runDynamicRemediationLoop({
         nexusUrls,
         nexusVersionMap
       });
+      if (info) {
+        const lowerKey = String(pkgKey).toLowerCase();
+        nexusInfoByKey.set(lowerKey, info);
+        nexusInfoByKey.set(`${ecosystem || ''}::${lowerKey}`, info);
+      }
       const ladder = buildNexusMinorCandidateLadder({
         packageKey: pkgKey,
         installedVersion,
-        minFixFloor,
+        minSafeVersion: minFixFloor,
         nexusInfo: info,
         minEolMonths,
         referenceDate,
@@ -427,7 +440,7 @@ export async function runDynamicRemediationLoop({
       verifiedMenu[pkgKey] = {
         installedVersion,
         minFixFloor,
-        sameMajorCandidateLadder: ladder?.candidates || [],
+        sameMajorCandidateLadder: ladder?.versions || ladder?.candidates || [],
         majorCandidateLadder: majorLadder,
         availableVersions: allAvail,
         quarantinedVersions: info?.quarantinedVersions || []
@@ -444,10 +457,6 @@ export async function runDynamicRemediationLoop({
     }
     return verifiedMenu[pkgKey];
   };
-
-  for (const c of currentActiveCves) {
-    await enrichNexusMenuForPackage(c.packageKey, c.installedVersion || '0.0.0', c.minFixFloor || c.targetVersion || null);
-  }
 
   // ── Pass 1: Observe Initial Build (0 LLM tokens) ──
   passNumber += 1;
@@ -475,6 +484,12 @@ export async function runDynamicRemediationLoop({
       dagMutations
     };
   }
+
+  // Pass 1 failed: lazily build SQLite code graph + hydrate Nexus candidate menu in parallel!
+  ensureCodeGraphBuilt();
+  await mapWithConcurrency(currentActiveCves, 8, (c) =>
+    enrichNexusMenuForPackage(c.packageKey, c.installedVersion || '0.0.0', c.minFixFloor || c.targetVersion || null)
+  );
 
   let curPacket = buildPassFeedbackPacket({
     repoDir,
@@ -512,12 +527,22 @@ export async function runDynamicRemediationLoop({
       ecosystem,
       adapter,
       initialBuildResult: curBuildRes,
-      prePatchSnapshot: prePatchSnapshot || captureManifestSnapshot(repoDir),
-      patchedQuickWins: currentActiveCves,
+      prePatchSnapshot: prePatchSnapshot || captureManifestSnapshot(repoDir, [], repoMap),
+      appliedCves: currentActiveCves.map((c) => ({
+        ...c,
+        minSameMajorFixFloor: c.minSameMajorFixFloor || c.minFixFloor || c.minFixedVersion || null,
+        patched: c.patched !== false
+      })),
       buildProbe: (opts) => buildProbe({ ...opts, passNumber: passNumber + 1 }),
-      nexusUrl,
-      nexusUrls,
-      nexusVersionMap,
+      nexusResultsByKey: nexusInfoByKey,
+      queryNexusFn: ({ ecosystem: eco, packageKey: pkg }) =>
+        queryNexusAvailableVersions({
+          ecosystem: eco || ecosystem,
+          packageKey: pkg,
+          nexusUrl,
+          nexusUrls,
+          nexusVersionMap
+        }),
       ledger,
       repoMap,
       reasonerCallback: null, // Strictly 0-token deterministic pass first!
@@ -584,11 +609,12 @@ export async function runDynamicRemediationLoop({
       break;
     }
 
-    // Dynamically expand Nexus candidate menu for ANY newly implicated companion/transitive packages observed in Pass k!
-    for (const imp of curPacket.implicatedPackages || []) {
-      if (imp.packageKey && !verifiedMenu[imp.packageKey]) {
-        await enrichNexusMenuForPackage(imp.packageKey, imp.detectedVersion || '0.0.0', null);
-      }
+    // Dynamically expand Nexus candidate menu in parallel for ANY newly implicated companion/transitive packages!
+    const missingImp = (curPacket.implicatedPackages || []).filter((imp) => imp.packageKey && !verifiedMenu[imp.packageKey]);
+    if (missingImp.length > 0) {
+      await mapWithConcurrency(missingImp, 8, (imp) =>
+        enrichNexusMenuForPackage(imp.packageKey, imp.detectedVersion || '0.0.0', null)
+      );
     }
     curPacket.verifiedCandidateMenu = verifiedMenu;
 
@@ -682,11 +708,12 @@ export async function runDynamicRemediationLoop({
     try {
       if (pivot === DYNAMIC_PIVOTS.PIVOT_COMPANION_ALIGNMENT || pivot === DYNAMIC_PIVOTS.PIVOT_TRANSITIVE_EXCLUSION_OR_LADDER) {
         strategyState = 'COMPANION_ALIGN';
-        // Refresh Nexus menu for any companion packages named by Architect
-        for (const ch of directive.changes || []) {
-          if (ch.packageKey && !verifiedMenu[ch.packageKey]) {
-            await enrichNexusMenuForPackage(ch.packageKey, ch.installedVersion || '0.0.0', null);
-          }
+        // Refresh Nexus menu in parallel for any companion packages named by Architect
+        const missingArchChanges = (directive.changes || []).filter((ch) => ch.packageKey && !verifiedMenu[ch.packageKey]);
+        if (missingArchChanges.length > 0) {
+          await mapWithConcurrency(missingArchChanges, 8, (ch) =>
+            enrichNexusMenuForPackage(ch.packageKey, ch.installedVersion || '0.0.0', null)
+          );
         }
         await applyVersionChanges(repoDir, adapter, directive.changes || [], directive.rationale || pivot);
       } else if (pivot === DYNAMIC_PIVOTS.PIVOT_SPLIT_BATCH) {

@@ -5,6 +5,7 @@ import { detectAdapter } from './adapter-loader.mjs';
 import { groupByRepo, parseCiCsvFile } from './csv-intake.mjs';
 import { acquireRepo } from './repo-manager.mjs';
 import { buildRepoMap, getCoverageMap, queryDependencySlice } from './repo-map.mjs';
+import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
 import {
   analyzeMajorUpgradeImpact,
@@ -86,13 +87,15 @@ export const FOSS_TOOL_SCHEMAS = [
   {
     name: 'foss_repo_map',
     description:
-      'Build or query the compact structural source map (.foss-remediator/repo-map.json) with centrality ranking and strict <=1,500 token dependency slicing.',
+      'Build or query the compact structural source map (.foss-remediator/repo-map.json) and per-repo SQLite Code Knowledge Graph (.foss-remediator/code-graph.sqlite) for method/parameter-level call-site context and symbol lookups.',
     inputSchema: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['build', 'slice', 'coverage-map'] },
+        action: { type: 'string', enum: ['build', 'slice', 'coverage-map', 'code-graph-build', 'method-param-context', 'query-symbol'] },
         targetDir: { type: 'string' },
         cveId: { type: 'string' },
+        packageKey: { type: 'string' },
+        query: { type: 'string' },
         importPrefixes: { type: 'array', items: { type: 'string' } },
         targetFiles: { type: 'array', items: { type: 'string' } },
         maxTokens: { type: 'number' }
@@ -277,13 +280,21 @@ export const FOSS_TOOL_SCHEMAS = [
             'repo-bundles',
             'dlq-list',
             'dlq-stats',
-            'workflow-status'
+            'workflow-status',
+            'agent-context',
+            'method-exposure',
+            'analysis-search',
+            'pass-history'
           ]
         },
         dataDir: { type: 'string', description: 'Path to mounted persistent Cyber Ledger data directory (or CYBER_DATA_DIR / FOSS_DATA_DIR)' },
         dbPath: { type: 'string', description: 'Explicit path to SQLite ledger file on mounted external folder (or CYBER_LEDGER_DB_PATH / FOSS_LEDGER_DB_PATH)' },
         ontologyDir: { type: 'string', description: 'Optional override for co-located persisted ontology directory (defaults to <dirname(dbPath)>/ontology)' },
         taskType: { type: 'string', description: 'Cyber task namespace (default: foss-remediation)' },
+        role: { type: 'string', description: 'Agent semantic view role (architect | test-architect | remediator | reviewer)' },
+        libraryMethod: { type: 'string' },
+        analysisId: { type: 'string' },
+        entityType: { type: 'string' },
         applicationId: { type: 'string' },
         repoSlug: { type: 'string' },
         gitRepoUrl: { type: 'string' },
@@ -329,7 +340,11 @@ export const PROPRIETARY_CORE_ONLY_ACTIONS = Object.freeze({
     'search-knowledge',
     'canary-plan',
     'endpoint-exposure',
-    'simulate-upgrade'
+    'simulate-upgrade',
+    'agent-context',
+    'method-exposure',
+    'analysis-search',
+    'pass-history'
   ])
 });
 
@@ -339,11 +354,13 @@ export function isProprietaryCoreAction(toolName, action) {
 }
 
 const ROLE_TOOL_ALLOWLIST = {
+  architect: new Set(['foss_repo_map', 'foss_impact', 'foss_sca', 'foss_query', 'foss_state']),
+  'remediation-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_sca', 'foss_query', 'foss_state']),
   triage: new Set(['foss_sca', 'foss_repo_map', 'foss_state', 'foss_vex', 'foss_impact']),
   remediator: new Set(['foss_state', 'foss_repo_map', 'foss_impact', 'foss_audit']),
-  'test-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_test_gen', 'foss_golden_master', 'foss_state']),
+  'test-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_test_gen', 'foss_golden_master', 'foss_state', 'foss_query']),
   verifier: new Set(['foss_state', 'foss_sca', 'foss_golden_master', 'foss_audit']),
-  reviewer: new Set(['foss_audit', 'foss_repo_map', 'foss_state']),
+  reviewer: new Set(['foss_audit', 'foss_repo_map', 'foss_state', 'foss_query']),
   reader: new Set(['foss_query']),
   'thin-reader': new Set(['foss_query'])
 };
@@ -534,6 +551,35 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     }
     if (input.action === 'coverage-map') {
       return getCoverageMap(repoMap, input.targetFiles || []);
+    }
+    if (input.action === 'code-graph-build') {
+      return buildCodeGraphSqlite(dir, { ecosystem: det.ecosystem, profile: det.profile });
+    }
+    if (input.action === 'method-param-context') {
+      let importPrefixes = input.importPrefixes || [];
+      let symbolPatterns = [];
+      let packageKey = input.packageKey || null;
+      if (input.cveId) {
+        const enriched = normalizeScaInput([{ cveId: input.cveId, packageKey }], { format: 'csv' })[0];
+        if (!importPrefixes.length) importPrefixes = enriched.importPrefixes || [];
+        symbolPatterns = enriched.vulnerableSymbols || [];
+        if (!packageKey) packageKey = enriched.packageKey || null;
+      }
+      return queryMethodParamContext(dir, {
+        packageKey,
+        importPrefixes,
+        symbolPatterns,
+        cveId: input.cveId || null,
+        ecosystem: det.ecosystem,
+        maxTokens: Number(input.maxTokens || 2800)
+      });
+    }
+    if (input.action === 'query-symbol') {
+      return queryCodeGraphBySymbol(dir, {
+        query: input.query || '',
+        limit: Number(input.limit || 10),
+        ecosystem: det.ecosystem
+      });
     }
     throw new Error(`Unsupported action: ${input.action}`);
   }
@@ -1178,6 +1224,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         ecosystem: det.ecosystem,
         plan,
         writeToTestDir: Boolean(input.writeToTestDir),
+        forbidGenericInTestDir: input.allowLegacyScaffold !== true,
         sealedBaselineFiles: state?.sealedBaselineFiles || []
       });
       return { ...scaf, planMdPath: plan.planMdPath };
@@ -1186,7 +1233,12 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       return evaluateTestConfidence({ repoDir: dir, repoMap, plan, threshold: Number(input.threshold || 80) });
     }
     if (input.action === 'audit-quality') {
-      return auditTestSuiteQuality({ repoDir: dir, repoMap, plan });
+      return auditTestSuiteQuality({
+        repoDir: dir,
+        repoMap,
+        plan,
+        strictMethodTraceability: Boolean(input.strictMethodTraceability)
+      });
     }
     throw new Error(`Unsupported action: ${input.action}`);
   }
@@ -1338,6 +1390,35 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       }
       if (input.action === 'workflow-status') {
         return ledger.getWorkflowStatus(input.workflowId || null) || { workflows: ledger.listWorkflows({ taskType }) };
+      }
+      if (input.action === 'agent-context') {
+        return ledger.getAgentSemanticContext({
+          role: input.role || 'architect',
+          applicationId: input.applicationId || null,
+          cveId: input.cveId || null,
+          limit: Number(input.limit || 25)
+        });
+      }
+      if (input.action === 'method-exposure') {
+        return ledger.getOrgLibraryMethodExposure({
+          packageKey: input.packageKey || null,
+          libraryMethod: input.libraryMethod || null,
+          limit: Number(input.limit || 50)
+        });
+      }
+      if (input.action === 'analysis-search') {
+        return ledger.searchAnalysisFts({
+          query: input.query || '',
+          entityType: input.entityType || null,
+          limit: Number(input.limit || 15)
+        });
+      }
+      if (input.action === 'pass-history') {
+        return ledger.getRemediationPassHistory({
+          applicationId: input.applicationId || null,
+          analysisId: input.analysisId || null,
+          limit: Number(input.limit || 30)
+        });
       }
       throw new Error(`Unsupported foss_query action: ${input.action}`);
     } finally {

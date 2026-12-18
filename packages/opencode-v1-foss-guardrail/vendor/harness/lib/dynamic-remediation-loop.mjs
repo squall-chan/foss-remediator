@@ -1,0 +1,967 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { compactToolOutput } from './aci-logger.mjs';
+import {
+  BUILD_FAILURE_ARCHETYPES,
+  captureManifestSnapshot,
+  classifyBuildFailureArchetype,
+  extractImplicatedPackagesFromBuildError,
+  restoreManifestSnapshot,
+  runBestEffortBuildRecovery
+} from './build-failure-recovery.mjs';
+import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
+import { executeDeterministicCodemod } from './codemod-executor.mjs';
+import { buildNexusMinorCandidateLadder, queryNexusAvailableVersions } from './nexus-registry.mjs';
+import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
+import { getStateDir, normalizeRelPath, TRACKS } from './state-machine.mjs';
+import { recordBuildErrorRecoveryRecipe } from '../core/intelligence/graph-advisor.mjs';
+
+export const DYNAMIC_PIVOTS = Object.freeze({
+  PIVOT_COMPANION_ALIGNMENT: 'PIVOT_COMPANION_ALIGNMENT',
+  PIVOT_TRANSITIVE_EXCLUSION_OR_LADDER: 'PIVOT_TRANSITIVE_EXCLUSION_OR_LADDER',
+  PIVOT_SPLIT_BATCH: 'PIVOT_SPLIT_BATCH',
+  PIVOT_ESCALATE_TRACK: 'PIVOT_ESCALATE_TRACK',
+  PIVOT_SYNTHESIZE_MISSING_TESTS: 'PIVOT_SYNTHESIZE_MISSING_TESTS',
+  PIVOT_CODEMOD_OR_ADAPTER: 'PIVOT_CODEMOD_OR_ADAPTER',
+  PIVOT_PORTFOLIO_DAG_MUTATION: 'PIVOT_PORTFOLIO_DAG_MUTATION',
+  TERMINATE_PARTIAL_OR_ESCALATE: 'TERMINATE_PARTIAL_OR_ESCALATE'
+});
+
+const FORBIDDEN_DIRECTIVE_KEYS = [
+  'skipTests',
+  'verifyBuild',
+  'disableGr001',
+  'disableGr002',
+  'disableGr003',
+  'disableGr005',
+  'disableGr007',
+  'disableGr008',
+  'disableGr009',
+  'disableGr010',
+  'bypassStop003',
+  'weakenTests',
+  'modifySealedTests'
+];
+
+function computeErrorSignatureId(archetype, output, error) {
+  const lines = `${error || ''}\n${output || ''}`
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => /ERROR|Exception|NoSuchMethodError|NoClassDefFoundError|cannot find symbol|ERESOLVE|ImportError|AssertionError|FAILED|403|quarantine/i.test(l))
+    .slice(0, 4)
+    .map((l) => l.replace(/\d+ms|\b\d{4}-\d{2}-\d{2}T[\d:.Z]+\b|:\d+:\d+/g, ''));
+  const norm = `${archetype}::${lines.join('|') || String(error || output || 'unknown').slice(0, 160)}`;
+  return `errsig-${crypto.createHash('sha256').update(norm).digest('hex').slice(0, 12)}`;
+}
+
+function extractFailingSymbolsFromLog(combined) {
+  const symbols = new Set();
+  for (const m of combined.matchAll(/cannot find symbol[\s\S]{0,80}?(?:method|class|variable|symbol)\s+([A-Za-z0-9_.$]+)/gi)) {
+    symbols.add(m[1]);
+  }
+  for (const m of combined.matchAll(/(?:NoSuchMethodError|NoClassDefFoundError|ClassNotFoundException|IncompatibleClassChangeError):\s*['"]?([A-Za-z0-9_.$:/]+)/gi)) {
+    symbols.add(m[1].replace(/\//g, '.'));
+  }
+  for (const m of combined.matchAll(/(?:TS2339|TS2345|TS2305)[^\n]*?'([A-Za-z0-9_.$]+)'/g)) {
+    symbols.add(m[1]);
+  }
+  for (const m of combined.matchAll(/(?:cannot import name|AttributeError:.*has no attribute|unexpected keyword argument)\s+['"]([A-Za-z0-9_.]+)['"]/gi)) {
+    symbols.add(m[1]);
+  }
+  // Also extract stack-frame / location symbols (`at com.foo.Bar.baz(`, `in parseScheduleYaml`, `in <func>`)
+  for (const m of combined.matchAll(/\b(?:at\s+[a-zA-Z0-9_.]+\.([A-Za-z_][A-Za-z0-9_]{2,})\s*\(|in\s+([A-Za-z_][A-Za-z0-9_]{3,})\b)/g)) {
+    const sym = m[1] || m[2];
+    if (sym && !['line', 'file', 'method', 'class', 'module', 'package', 'build', 'error'].includes(sym.toLowerCase())) {
+      symbols.add(sym);
+    }
+  }
+  return Array.from(symbols).slice(0, 12);
+}
+
+function extractFailingTestsFromLog(combined) {
+  const tests = new Set();
+  for (const m of combined.matchAll(/FAILED\s+([^\s]+::[A-Za-z0-9_]+)/g)) tests.add(m[1]);
+  for (const m of combined.matchAll(/(?:FAIL|✖)\s+([A-Za-z0-9_./-]+\.(?:test|spec)\.[a-z]+)/g)) tests.add(m[1]);
+  for (const m of combined.matchAll(/([A-Za-z0-9_]+Test(?:\.[a-zA-Z0-9_]+)?)\s*(?:--|<<<|Time elapsed.*FAILURE|FAILURE)/g)) tests.add(m[1]);
+  return Array.from(tests).slice(0, 12);
+}
+
+/**
+ * Computational Sensor: Builds a structured `PassFeedbackPacket` from Pass k's actual build/test result,
+ * links failing compiler/runtime symbols directly to `.foss-remediator/code-graph.sqlite`, computes
+ * delta vs. Pass k-1, and detects thrash loops (ONT-C10).
+ */
+export function buildPassFeedbackPacket({
+  repoDir,
+  appName = 'app',
+  ecosystem = 'unknown',
+  passNumber = 1,
+  buildOutput = '',
+  buildError = '',
+  buildExitCode = 1,
+  activeCves = [],
+  verifiedCandidateMenu = {},
+  goldenDiffVerdict = null,
+  priorPasses = []
+} = {}) {
+  const combined = `${buildError || ''}\n${buildOutput || ''}`;
+  const classified = classifyBuildFailureArchetype({ output: buildOutput, error: buildError, ecosystem });
+  const errorSignatureId = computeErrorSignatureId(classified.archetype, buildOutput, buildError);
+  const failingSymbols = extractFailingSymbolsFromLog(combined);
+  const failingTests = extractFailingTestsFromLog(combined);
+  const implicatedPackages = extractImplicatedPackagesFromBuildError({
+    output: buildOutput,
+    error: buildError,
+    ecosystem,
+    appliedCves: activeCves
+  });
+
+  // Query live SQLite code graph for failing symbols so @foss-remediation-architect gets exact callers in 0 greps!
+  const codeGraphMatches = [];
+  if (repoDir && fs.existsSync(repoDir) && failingSymbols.length > 0) {
+    try {
+      for (const sym of failingSymbols.slice(0, 4)) {
+        const shortSym = sym.split(/[.:]/).pop() || sym;
+        const res = queryCodeGraphBySymbol(repoDir, { query: shortSym, limit: 4, ecosystem });
+        if ((res.exactSymbols?.length || 0) > 0 || (res.ftsMatches?.length || 0) > 0) {
+          codeGraphMatches.push({
+            symbol: sym,
+            exactSymbols: (res.exactSymbols || []).slice(0, 3),
+            ftsMatches: (res.ftsMatches || []).slice(0, 3)
+          });
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  const aci = compactToolOutput({
+    logDir: path.join(getStateDir(repoDir || process.cwd()), 'logs'),
+    phase: `ooda-pass-${passNumber}`,
+    rawStdout: String(buildOutput || ''),
+    rawStderr: String(buildError || ''),
+    exitCode: buildExitCode ?? 1,
+    maxLines: 45
+  });
+
+  const prevPass = priorPasses.length > 0 ? priorPasses[priorPasses.length - 1] : null;
+  const repeatedErrorSignature = Boolean(prevPass && prevPass.errorSignatureId === errorSignatureId);
+  const consecutiveSameSigCount = (() => {
+    let cnt = 1;
+    for (let i = priorPasses.length - 1; i >= 0; i--) {
+      if (priorPasses[i].errorSignatureId === errorSignatureId) cnt += 1;
+      else break;
+    }
+    return cnt;
+  })();
+
+  const deltaSummary = !prevPass
+    ? `Initial Pass #1 failure: ${classified.archetype} (${errorSignatureId})`
+    : repeatedErrorSignature
+      ? `NO PROGRESS: Identical error signature ${errorSignatureId} repeated (${consecutiveSameSigCount}x consecutive).`
+      : `Error shifted from ${prevPass.errorArchetype} (${prevPass.errorSignatureId}) -> ${classified.archetype} (${errorSignatureId}).`;
+
+  const compactPromptDigest = [
+    `[RUNTIME OODA PASS #${passNumber} FEEDBACK | ${appName} (${ecosystem})]`,
+    `Archetype: ${classified.archetype} | Signature: ${errorSignatureId} | ExitCode: ${buildExitCode}`,
+    `Delta vs Prior Pass: ${deltaSummary}`,
+    `Active CVEs: ${(activeCves || []).map((c) => `${c.cveId}:${c.packageKey}@${c.targetVersion || c.installedVersion}`).join(', ') || 'none'}`,
+    ...(failingSymbols.length ? [`Failing Symbols: ${failingSymbols.join(', ')}`] : []),
+    ...(failingTests.length ? [`Failing Tests: ${failingTests.join(', ')}`] : []),
+    ...(goldenDiffVerdict ? [`Golden-Master Diff Triage Verdict: ${goldenDiffVerdict}`] : []),
+    ...(implicatedPackages.length ? [`Implicated Packages: ${implicatedPackages.map((p) => `${p.packageKey}${p.detectedVersion ? `@${p.detectedVersion}` : ''}`).join(', ')}`] : []),
+    ...(codeGraphMatches.length ? [`SQLite Code-Graph Call-Site Hits: ${codeGraphMatches.map((m) => `${m.symbol} -> ${(m.ftsMatches[0]?.rel_path || m.exactSymbols[0]?.rel_path || '?')}`).join('; ')}`] : []),
+    `ACI Error Highlights:\n${(aci.errorHighlights.length ? aci.errorHighlights : aci.summaryLines).slice(0, 12).join('\n')}`,
+    `Allowed Dynamic Pivots: ${Object.values(DYNAMIC_PIVOTS).join(' | ')}`
+  ].join('\n');
+
+  return {
+    schemaVersion: '2.0.0',
+    passNumber,
+    appName,
+    ecosystem,
+    buildExitCode,
+    errorArchetype: classified.archetype,
+    quarantine: classified.quarantine,
+    recoverableByMinorSourcing: classified.recoverableByMinorSourcing,
+    errorSignatureId,
+    failingSymbols,
+    failingTests,
+    implicatedPackages,
+    codeGraphMatches,
+    goldenDiffVerdict,
+    verifiedCandidateMenu,
+    aciHighlights: aci.errorHighlights.slice(0, 15),
+    aciLogPath: aci.logPath,
+    repeatedErrorSignature,
+    consecutiveSameSigCount,
+    thrashDetected: consecutiveSameSigCount >= 3,
+    deltaSummary,
+    priorPassesSummary: priorPasses.slice(-4).map((p) => ({
+      passNumber: p.passNumber,
+      strategyState: p.strategyState,
+      actionTaken: p.actionTaken,
+      errorArchetype: p.errorArchetype,
+      errorSignatureId: p.errorSignatureId,
+      pivotDirective: p.pivotDirective,
+      reverted: p.reverted
+    })),
+    compactPromptDigest
+  };
+}
+
+/**
+ * Deterministic Policy Fence validating every `StrategyPivotDirective` returned by
+ * `@foss-remediation-architect` before execution. Hard-blocks guardrail bypasses,
+ * hallucinated/quarantined versions, silent major jumps without Track D escalation,
+ * imminent EOL (< 3m), and sealed test tampering.
+ */
+export function validateStrategyPivotDirective({
+  directive,
+  packet,
+  sealedBaselineFiles = [],
+  minEolMonths = 3,
+  referenceDate = new Date(),
+  eolCatalog = null
+} = {}) {
+  const violations = [];
+  if (!directive || typeof directive !== 'object') {
+    return { valid: false, violations: ['Directive must be a structured object.'] };
+  }
+  const pivot = String(directive.pivot || directive.directive || '').trim();
+  if (!Object.values(DYNAMIC_PIVOTS).includes(pivot)) {
+    violations.push(`Unknown pivot directive "${pivot}". Must be one of: ${Object.values(DYNAMIC_PIVOTS).join(', ')}.`);
+  }
+
+  for (const fk of FORBIDDEN_DIRECTIVE_KEYS) {
+    if (directive[fk] === true || (fk === 'verifyBuild' && directive[fk] === false)) {
+      violations.push(`HARD SECURITY INVARIANT VIOLATION: Pivot attempted forbidden field "${fk}".`);
+    }
+  }
+
+  // Block touching sealed baseline test files in any surgical edit (GR-002)
+  const sealedSet = new Set((sealedBaselineFiles || []).map(normalizeRelPath));
+  if (Array.isArray(directive.fileEdits)) {
+    if (directive.fileEdits.length > 5) {
+      violations.push(`GR-005 blast-radius violation: fileEdits (${directive.fileEdits.length}) exceeds max 5 files.`);
+    }
+    for (const fe of directive.fileEdits) {
+      const norm = normalizeRelPath(fe.path || '');
+      if (sealedSet.has(norm) || /(?:^|\/)(?:src\/test|tests?|__tests__|spec)\//i.test(norm)) {
+        violations.push(`GR-002 violation: Pivot attempted to edit test/sealed file "${norm}".`);
+      }
+    }
+  }
+
+  // Validate version changes against verified Nexus menu, EOL horizon (GR-009), and major-version boundary (GR-007)
+  const changes = Array.isArray(directive.changes) ? directive.changes : [];
+  for (const ch of changes) {
+    const pkgKey = ch.packageKey;
+    const targetVer = ch.targetVersion;
+    if (!pkgKey || !targetVer) {
+      violations.push('Every version change must include packageKey and targetVersion.');
+      continue;
+    }
+    const menuEntry = packet?.verifiedCandidateMenu?.[pkgKey];
+    if (menuEntry) {
+      const allowed = new Set([
+        ...(menuEntry.sameMajorCandidateLadder || []),
+        ...(menuEntry.majorCandidateLadder || []),
+        ...(menuEntry.availableVersions || [])
+      ]);
+      const quarantined = new Set(menuEntry.quarantinedVersions || []);
+      if (quarantined.has(targetVer)) {
+        violations.push(`NEXUS_QUARANTINE violation: ${pkgKey}@${targetVer} is quarantined in Internal Nexus.`);
+      }
+      if (allowed.size > 0 && !allowed.has(targetVer)) {
+        violations.push(`HALLUCINATED_VERSION violation: ${pkgKey}@${targetVer} is NOT in the verified Nexus candidate menu.`);
+      }
+      if (menuEntry.minFixFloor && compareVersions(targetVer, menuEntry.minFixFloor) < 0) {
+        violations.push(`MIN_FIX_REGRESSION violation: ${pkgKey}@${targetVer} < minFixFloor ${menuEntry.minFixFloor}.`);
+      }
+      if (menuEntry.installedVersion && pivot !== DYNAMIC_PIVOTS.PIVOT_ESCALATE_TRACK) {
+        const instMaj = parseVersion(menuEntry.installedVersion)?.major;
+        const tgtMaj = parseVersion(targetVer)?.major;
+        if (instMaj != null && tgtMaj != null && tgtMaj > instMaj) {
+          violations.push(`GR-007 SILENT_MAJOR_JUMP violation: ${pkgKey} (${menuEntry.installedVersion} -> ${targetVer}) requires PIVOT_ESCALATE_TRACK (C -> D) with baseline tests.`);
+        }
+      }
+    }
+    const eol = evaluateEolHorizon(pkgKey, targetVer, { minEolMonths, referenceDate, eolCatalog });
+    if (eol && eol.compliant === false) {
+      violations.push(`GR-009 IMMINENT_EOL violation: ${pkgKey}@${targetVer} fails >= ${minEolMonths}m EOL horizon.`);
+    }
+  }
+
+  return {
+    valid: violations.length === 0,
+    pivot,
+    violations
+  };
+}
+
+async function applyVersionChanges(repoDir, adapter, changes, note = '') {
+  const applied = [];
+  for (const ch of changes || []) {
+    if (!ch.packageKey || !ch.targetVersion || !adapter) continue;
+    const res = await adapter.remediate(repoDir, {
+      action: ch.action || 'UPGRADE_DEPENDENCY',
+      packageKey: ch.packageKey,
+      targetVersion: ch.targetVersion,
+      note
+    });
+    applied.push({ ...ch, result: res });
+  }
+  return applied;
+}
+
+/**
+ * Runtime Feedback-Aware Dynamic OODA Remediation Loop:
+ * Replaces static compile-once plans with a stateful, SQLite-recorded Observe -> Diagnose -> Re-Plan -> Act -> Verify
+ * loop where deterministic recovery runs first (0 LLM tokens) and `@foss-remediation-architect` dynamically pivots
+ * strategy based on each pass's real compiler/test/Nexus feedback!
+ */
+export async function runDynamicRemediationLoop({
+  repoDir,
+  applicationId = null,
+  appName = 'app',
+  ecosystem = 'unknown',
+  analysisId = null,
+  snapshotDate = new Date().toISOString().slice(0, 10),
+  adapter = null,
+  activeCves = [],
+  initialBuildResult = null,
+  prePatchSnapshot = null,
+  buildProbe = null,
+  nexusUrl = null,
+  nexusUrls = null,
+  nexusVersionMap = null,
+  sealedBaselineFiles = [],
+  ledger = null,
+  repoMap = null,
+  architectCallback = null,
+  testSynthesizerCallback = null,
+  remediatorCallback = null,
+  maxPasses = 5,
+  minEolMonths = 3,
+  referenceDate = new Date(),
+  eolCatalog = null,
+  progress = null
+} = {}) {
+  const effectiveAppId = applicationId || appName;
+  const passRecords = [];
+  let passNumber = 0;
+  let lastPassId = null;
+  let currentActiveCves = [...(activeCves || [])];
+  const escalatedTrackDCves = [];
+  const preservedCleanCves = [];
+  const dagMutations = [];
+  const verifiedMenu = {};
+  const totalBudget = Math.max(2, Math.min(8, Number(maxPasses) || 5));
+
+  // Ensure local code-graph.sqlite is built for symbol-level failure lookups
+  let codeGraphStats = null;
+  try {
+    if (repoDir && fs.existsSync(repoDir)) {
+      codeGraphStats = buildCodeGraphSqlite(repoDir, { ecosystem });
+    }
+  } catch {
+    codeGraphStats = null;
+  }
+
+  // Ensure SQLite analysis_run envelope exists if ledger is mounted
+  let effectiveAnalysisId = analysisId;
+  if (ledger && typeof ledger.recordAnalysisRun === 'function' && !effectiveAnalysisId) {
+    const runRec = ledger.recordAnalysisRun({
+      snapshotDate,
+      applicationId: effectiveAppId,
+      ecosystem,
+      codeGraphSha256: codeGraphStats?.graphSha256 || null,
+      status: 'RUNNING'
+    });
+    effectiveAnalysisId = runRec.analysisId;
+  }
+
+  const persistPass = (rec) => {
+    passRecords.push(rec);
+    if (ledger && effectiveAnalysisId && typeof ledger.recordRemediationPass === 'function') {
+      const saved = ledger.recordRemediationPass({
+        analysisId: effectiveAnalysisId,
+        applicationId: effectiveAppId,
+        snapshotDate,
+        parentPassId: lastPassId,
+        ...rec
+      });
+      lastPassId = saved.passId;
+    }
+  };
+
+  // Seed initial verified Nexus candidate menu for all active CVEs
+  const enrichNexusMenuForPackage = async (pkgKey, installedVersion = '0.0.0', minFixFloor = null) => {
+    if (!pkgKey || verifiedMenu[pkgKey]) return verifiedMenu[pkgKey] || null;
+    try {
+      const info = await queryNexusAvailableVersions({
+        ecosystem,
+        packageKey: pkgKey,
+        nexusUrl,
+        nexusUrls,
+        nexusVersionMap
+      });
+      const ladder = buildNexusMinorCandidateLadder({
+        packageKey: pkgKey,
+        installedVersion,
+        minFixFloor,
+        nexusInfo: info,
+        minEolMonths,
+        referenceDate,
+        eolCatalog
+      });
+      const allAvail = info?.availableVersions || [];
+      const instMaj = parseVersion(installedVersion)?.major;
+      const majorLadder = allAvail.filter((v) => {
+        const p = parseVersion(v);
+        return p && instMaj != null && p.major > instMaj && !(info?.quarantinedVersions || []).includes(v);
+      });
+      verifiedMenu[pkgKey] = {
+        installedVersion,
+        minFixFloor,
+        sameMajorCandidateLadder: ladder?.candidates || [],
+        majorCandidateLadder: majorLadder,
+        availableVersions: allAvail,
+        quarantinedVersions: info?.quarantinedVersions || []
+      };
+    } catch {
+      verifiedMenu[pkgKey] = {
+        installedVersion,
+        minFixFloor,
+        sameMajorCandidateLadder: [],
+        majorCandidateLadder: [],
+        availableVersions: [],
+        quarantinedVersions: []
+      };
+    }
+    return verifiedMenu[pkgKey];
+  };
+
+  for (const c of currentActiveCves) {
+    await enrichNexusMenuForPackage(c.packageKey, c.installedVersion || '0.0.0', c.minFixFloor || c.targetVersion || null);
+  }
+
+  // ── Pass 1: Observe Initial Build (0 LLM tokens) ──
+  passNumber += 1;
+  let curBuildRes = initialBuildResult || (typeof buildProbe === 'function' ? await buildProbe({ passNumber: 1, action: 'INITIAL_BUILD' }) : { passed: true });
+  if (curBuildRes?.passed) {
+    persistPass({
+      passNumber,
+      activeCves: currentActiveCves.map((c) => c.cveId),
+      strategyState: 'QUICK_WIN_BATCH',
+      actionTaken: 'INITIAL_BUILD_VERIFY',
+      actorRole: 'DETERMINISTIC_CORE',
+      buildExitCode: curBuildRes.exitCode ?? 0,
+      buildStatus: 'BUILD_PASSED',
+      deltaSummary: 'Pass #1 passed cleanly at 0 LLM tokens.'
+    });
+    return {
+      recovered: true,
+      buildStatus: 'BUILD_PASSED',
+      finalStrategyState: 'QUICK_WIN_BATCH',
+      passesExecuted: passNumber,
+      analysisId: effectiveAnalysisId,
+      passRecords,
+      escalatedTrackDCves,
+      preservedCleanCves,
+      dagMutations
+    };
+  }
+
+  let curPacket = buildPassFeedbackPacket({
+    repoDir,
+    appName,
+    ecosystem,
+    passNumber,
+    buildOutput: curBuildRes?.output || '',
+    buildError: curBuildRes?.error || '',
+    buildExitCode: curBuildRes?.exitCode ?? 1,
+    activeCves: currentActiveCves,
+    verifiedCandidateMenu: verifiedMenu,
+    priorPasses: passRecords
+  });
+
+  persistPass({
+    passNumber,
+    activeCves: currentActiveCves.map((c) => c.cveId),
+    strategyState: 'QUICK_WIN_BATCH',
+    actionTaken: 'INITIAL_BUILD_VERIFY',
+    actorRole: 'DETERMINISTIC_CORE',
+    buildExitCode: curPacket.buildExitCode,
+    buildStatus: curPacket.quarantine?.quarantined ? 'BUILD_BLOCKED_QUARANTINE' : 'BUILD_FAILED',
+    errorArchetype: curPacket.errorArchetype,
+    errorSignatureId: curPacket.errorSignatureId,
+    failingSymbols: curPacket.failingSymbols,
+    failingTests: curPacket.failingTests,
+    deltaSummary: curPacket.deltaSummary
+  });
+
+  // ── Pass 2 (0-Token Deterministic Fast-Path Recovery: FTS5 + Minor Ladder + Bisect) ──
+  if (adapter && typeof buildProbe === 'function' && curPacket.recoverableByMinorSourcing) {
+    const detRec = await runBestEffortBuildRecovery({
+      repoDir,
+      appName,
+      ecosystem,
+      adapter,
+      initialBuildResult: curBuildRes,
+      prePatchSnapshot: prePatchSnapshot || captureManifestSnapshot(repoDir),
+      patchedQuickWins: currentActiveCves,
+      buildProbe: (opts) => buildProbe({ ...opts, passNumber: passNumber + 1 }),
+      nexusUrl,
+      nexusUrls,
+      nexusVersionMap,
+      ledger,
+      repoMap,
+      reasonerCallback: null, // Strictly 0-token deterministic pass first!
+      minEolMonths,
+      referenceDate,
+      eolCatalog,
+      progress
+    });
+
+    if (detRec.recovered) {
+      passNumber += 1;
+      persistPass({
+        passNumber,
+        activeCves: currentActiveCves.map((c) => c.cveId),
+        strategyState: 'DETERMINISTIC_RECOVERY',
+        actionTaken: detRec.recoveredBy || 'DETERMINISTIC_FAST_PATH',
+        actorRole: 'DETERMINISTIC_CORE',
+        buildExitCode: 0,
+        buildStatus: detRec.buildStatus || 'BUILD_PASSED_AFTER_AUTO_RECOVERY',
+        deltaSummary: detRec.buildDetail
+      });
+      return {
+        recovered: true,
+        buildStatus: detRec.buildStatus || 'BUILD_PASSED_AFTER_AUTO_RECOVERY',
+        recoveredBy: detRec.recoveredBy,
+        finalStrategyState: 'DETERMINISTIC_RECOVERY',
+        passesExecuted: passNumber,
+        analysisId: effectiveAnalysisId,
+        passRecords,
+        escalatedTrackDCves,
+        preservedCleanCves,
+        dagMutations
+      };
+    }
+
+    if (detRec.partialQuickWinsPreserved && detRec.cleanCveIds?.length) {
+      preservedCleanCves.push(...detRec.cleanCveIds);
+    }
+  }
+
+  // ── Dynamic OODA Re-Planning Passes (Agent as Reasoning Engine: @foss-remediation-architect) ──
+  let bestPartialSnapshot = null;
+  let strategyState = 'DYNAMIC_REPLANNING';
+
+  while (passNumber < totalBudget && typeof architectCallback === 'function') {
+    // Hard Anti-Thrash Circuit Breaker (ONT-C10): halt immediately if identical error signature repeated >= 3x!
+    if (curPacket.thrashDetected) {
+      passNumber += 1;
+      persistPass({
+        passNumber,
+        activeCves: currentActiveCves.map((c) => c.cveId),
+        strategyState: 'ANTI_THRASH_HALTED',
+        actionTaken: 'CIRCUIT_BREAKER_TRIGGERED',
+        actorRole: 'DETERMINISTIC_CORE',
+        buildExitCode: curPacket.buildExitCode,
+        buildStatus: bestPartialSnapshot ? 'BUILD_PASSED_PARTIAL_QUICK_WINS' : 'BUILD_FAILED_THRASH_HALTED',
+        errorArchetype: curPacket.errorArchetype,
+        errorSignatureId: curPacket.errorSignatureId,
+        pivotDirective: DYNAMIC_PIVOTS.TERMINATE_PARTIAL_OR_ESCALATE,
+        pivotRationale: `ONT-C10 Anti-Thrash Circuit Breaker: error signature ${curPacket.errorSignatureId} repeated ${curPacket.consecutiveSameSigCount}x consecutively.`,
+        deltaSummary: 'Halted OODA loop to prevent token waste and restored best verified checkpoint.'
+      });
+      if (bestPartialSnapshot) restoreManifestSnapshot(repoDir, bestPartialSnapshot);
+      break;
+    }
+
+    // Dynamically expand Nexus candidate menu for ANY newly implicated companion/transitive packages observed in Pass k!
+    for (const imp of curPacket.implicatedPackages || []) {
+      if (imp.packageKey && !verifiedMenu[imp.packageKey]) {
+        await enrichNexusMenuForPackage(imp.packageKey, imp.detectedVersion || '0.0.0', null);
+      }
+    }
+    curPacket.verifiedCandidateMenu = verifiedMenu;
+
+    let directive = null;
+    try {
+      directive = await architectCallback(curPacket, {
+        passNumber: passNumber + 1,
+        maxPasses: totalBudget,
+        passRecords,
+        escalatedTrackDCves,
+        preservedCleanCves
+      });
+    } catch (err) {
+      passNumber += 1;
+      persistPass({
+        passNumber,
+        activeCves: currentActiveCves.map((c) => c.cveId),
+        strategyState,
+        actionTaken: 'ARCHITECT_CALLBACK_ERROR',
+        actorRole: 'REMEDIATION_ARCHITECT',
+        buildStatus: 'BUILD_FAILED',
+        errorArchetype: curPacket.errorArchetype,
+        errorSignatureId: curPacket.errorSignatureId,
+        deltaSummary: `Architect reasoning error: ${err.message}`
+      });
+      break;
+    }
+    if (!directive) break;
+
+    // Validate through Deterministic Policy Fence before touching anything!
+    const fence = validateStrategyPivotDirective({
+      directive,
+      packet: curPacket,
+      sealedBaselineFiles,
+      minEolMonths,
+      referenceDate,
+      eolCatalog
+    });
+    if (!fence.valid) {
+      passNumber += 1;
+      persistPass({
+        passNumber,
+        activeCves: currentActiveCves.map((c) => c.cveId),
+        strategyState,
+        actionTaken: 'POLICY_FENCE_REJECTED',
+        actorRole: 'REMEDIATION_ARCHITECT',
+        buildExitCode: curPacket.buildExitCode,
+        buildStatus: 'BUILD_FAILED',
+        errorArchetype: curPacket.errorArchetype,
+        errorSignatureId: curPacket.errorSignatureId,
+        pivotDirective: directive.pivot || directive.directive || 'INVALID',
+        pivotRationale: directive.rationale || '',
+        policyFencePassed: false,
+        policyViolations: fence.violations,
+        reverted: true,
+        deltaSummary: `Policy Fence blocked unsafe pivot: ${fence.violations.join('; ')}`
+      });
+      curPacket = {
+        ...curPacket,
+        passNumber,
+        lastPolicyViolations: fence.violations,
+        priorPassesSummary: passRecords.slice(-4)
+      };
+      continue;
+    }
+
+    const pivot = fence.pivot;
+    if (pivot === DYNAMIC_PIVOTS.TERMINATE_PARTIAL_OR_ESCALATE) {
+      passNumber += 1;
+      if (bestPartialSnapshot) restoreManifestSnapshot(repoDir, bestPartialSnapshot);
+      persistPass({
+        passNumber,
+        activeCves: currentActiveCves.map((c) => c.cveId),
+        strategyState: 'ESCALATED',
+        actionTaken: 'TERMINATE_AND_PRESERVE',
+        actorRole: 'REMEDIATION_ARCHITECT',
+        buildExitCode: bestPartialSnapshot ? 0 : curPacket.buildExitCode,
+        buildStatus: bestPartialSnapshot ? 'BUILD_PASSED_PARTIAL_QUICK_WINS' : 'BUILD_FAILED_ESCALATED',
+        errorArchetype: curPacket.errorArchetype,
+        errorSignatureId: curPacket.errorSignatureId,
+        pivotDirective: pivot,
+        pivotRationale: directive.rationale || 'Architect determined human/environment intervention is required.',
+        deltaSummary: directive.rationale || 'Escalated cleanly.'
+      });
+      break;
+    }
+
+    const beforePassSnap = captureManifestSnapshot(repoDir, (directive.fileEdits || []).map((f) => f.path));
+    passNumber += 1;
+
+    try {
+      if (pivot === DYNAMIC_PIVOTS.PIVOT_COMPANION_ALIGNMENT || pivot === DYNAMIC_PIVOTS.PIVOT_TRANSITIVE_EXCLUSION_OR_LADDER) {
+        strategyState = 'COMPANION_ALIGN';
+        // Refresh Nexus menu for any companion packages named by Architect
+        for (const ch of directive.changes || []) {
+          if (ch.packageKey && !verifiedMenu[ch.packageKey]) {
+            await enrichNexusMenuForPackage(ch.packageKey, ch.installedVersion || '0.0.0', null);
+          }
+        }
+        await applyVersionChanges(repoDir, adapter, directive.changes || [], directive.rationale || pivot);
+      } else if (pivot === DYNAMIC_PIVOTS.PIVOT_SPLIT_BATCH) {
+        strategyState = 'PARTIAL_SPLIT';
+        const keepIds = new Set(directive.keepCveIds || []);
+        const isolateIds = new Set(directive.isolateCveIds || []);
+        if (prePatchSnapshot) restoreManifestSnapshot(repoDir, prePatchSnapshot);
+        const kept = currentActiveCves.filter((c) => (keepIds.size > 0 ? keepIds.has(c.cveId) : !isolateIds.has(c.cveId)));
+        const isolated = currentActiveCves.filter((c) => !kept.includes(c));
+        await applyVersionChanges(
+          repoDir,
+          adapter,
+          kept.map((c) => ({ cveId: c.cveId, packageKey: c.packageKey, targetVersion: c.targetVersion })),
+          'PIVOT_SPLIT_BATCH: apply clean Quick Wins'
+        );
+        const splitProbe = typeof buildProbe === 'function' ? await buildProbe({ passNumber, action: pivot }) : { passed: true };
+        if (splitProbe?.passed) {
+          bestPartialSnapshot = captureManifestSnapshot(repoDir);
+          for (const k of kept) {
+            if (!preservedCleanCves.includes(k.cveId)) preservedCleanCves.push(k.cveId);
+          }
+          for (const iso of isolated) {
+            escalatedTrackDCves.push({ cveId: iso.cveId, packageKey: iso.packageKey, reason: directive.rationale || 'Isolated by PIVOT_SPLIT_BATCH' });
+          }
+          persistPass({
+            passNumber,
+            activeCves: kept.map((c) => c.cveId),
+            strategyState,
+            actionTaken: 'SPLIT_CLEAN_QUICK_WINS',
+            actorRole: 'REMEDIATION_ARCHITECT',
+            buildExitCode: 0,
+            buildStatus: 'BUILD_PASSED_PARTIAL_QUICK_WINS',
+            pivotDirective: pivot,
+            pivotRationale: directive.rationale || `Preserved ${kept.length} clean Quick Win(s); isolated ${isolated.map((i) => i.cveId).join(', ')}.`,
+            deltaSummary: `Split succeeded: ${kept.map((k) => k.cveId).join(', ')} build green!`
+          });
+          return {
+            recovered: false,
+            partialQuickWinsPreserved: true,
+            buildStatus: 'BUILD_PASSED_PARTIAL_QUICK_WINS',
+            finalStrategyState: strategyState,
+            passesExecuted: passNumber,
+            analysisId: effectiveAnalysisId,
+            passRecords,
+            preservedCleanCves,
+            escalatedTrackDCves,
+            dagMutations
+          };
+        }
+        curBuildRes = splitProbe;
+      } else if (pivot === DYNAMIC_PIVOTS.PIVOT_ESCALATE_TRACK || pivot === DYNAMIC_PIVOTS.PIVOT_SYNTHESIZE_MISSING_TESTS) {
+        strategyState = 'TRACK_D_ESCALATED';
+        const targetCveId = directive.cveId || currentActiveCves[0]?.cveId;
+        const targetCve = currentActiveCves.find((c) => c.cveId === targetCveId) || currentActiveCves[0];
+        let synthResult = null;
+        if (targetCve && typeof testSynthesizerCallback === 'function') {
+          const mpCtx = queryMethodParamContext(repoDir, {
+            packageKey: targetCve.packageKey,
+            cveId: targetCve.cveId,
+            ecosystem
+          });
+          synthResult = await testSynthesizerCallback({
+            cve: targetCve,
+            newTrack: TRACKS.MAJOR_UPGRADE_DEEP_DIVE,
+            methodParamContext: mpCtx,
+            passFeedback: curPacket,
+            rationale: directive.rationale || ''
+          });
+        }
+        escalatedTrackDCves.push({
+          cveId: targetCveId,
+          packageKey: targetCve?.packageKey || null,
+          reclassifiedFrom: 'MINOR_OR_PATCH_UPGRADE',
+          reclassifiedTo: TRACKS.MAJOR_UPGRADE_DEEP_DIVE,
+          rationale: directive.rationale || 'Binary/API break observed at runtime — dynamically promoted to Track D with method/parameter test synthesis.',
+          testsSynthesized: Boolean(synthResult?.synthesized || synthResult?.passed)
+        });
+        if (Array.isArray(directive.changes) && directive.changes.length > 0) {
+          await applyVersionChanges(repoDir, adapter, directive.changes, directive.rationale || pivot);
+        }
+      } else if (pivot === DYNAMIC_PIVOTS.PIVOT_CODEMOD_OR_ADAPTER) {
+        strategyState = 'CODEMOD_OR_ADAPTER';
+        if (directive.codemodPackage && directive.fromVersion && directive.toVersion) {
+          await executeDeterministicCodemod({
+            repoDir,
+            ecosystem,
+            packageKey: directive.codemodPackage,
+            installedVersion: directive.fromVersion,
+            targetVersion: directive.toVersion
+          });
+        }
+        if (Array.isArray(directive.fileEdits)) {
+          for (const fe of directive.fileEdits) {
+            const abs = path.join(repoDir, normalizeRelPath(fe.path));
+            if (!fs.existsSync(abs)) continue;
+            const prev = fs.readFileSync(abs, 'utf8');
+            if (fe.target && typeof fe.replacement === 'string' && prev.includes(fe.target)) {
+              fs.writeFileSync(abs, prev.replace(fe.target, fe.replacement), 'utf8');
+            }
+          }
+        }
+        if (typeof remediatorCallback === 'function') {
+          await remediatorCallback({ directive, packet: curPacket, repoDir });
+        }
+        // Incrementally refresh SQLite code graph after code edit!
+        try {
+          buildCodeGraphSqlite(repoDir, { ecosystem });
+        } catch {
+          // non-fatal
+        }
+      } else if (pivot === DYNAMIC_PIVOTS.PIVOT_PORTFOLIO_DAG_MUTATION) {
+        strategyState = 'PORTFOLIO_DAG_MUTATED';
+        const mut = {
+          atPass: passNumber,
+          upstreamAppName: appName,
+          newOutcomeStatus: directive.newOutcomeStatus || 'PIVOTED_TO_TRACK_D',
+          downstreamStrategy: directive.downstreamStrategy || 'TACTICAL_COHESIVE_FAMILY_OVERRIDE',
+          rationale: directive.rationale || 'Upstream runtime failure mutated downstream portfolio DAG strategy.'
+        };
+        dagMutations.push(mut);
+        persistPass({
+          passNumber,
+          activeCves: currentActiveCves.map((c) => c.cveId),
+          strategyState,
+          actionTaken: 'EMIT_PORTFOLIO_DAG_MUTATION',
+          actorRole: 'REMEDIATION_ARCHITECT',
+          buildExitCode: curPacket.buildExitCode,
+          buildStatus: 'DAG_MUTATION_EMITTED',
+          errorArchetype: curPacket.errorArchetype,
+          errorSignatureId: curPacket.errorSignatureId,
+          pivotDirective: pivot,
+          pivotRationale: mut.rationale,
+          deltaSummary: `Live DAG mutation queued: ${mut.downstreamStrategy}`
+        });
+        continue;
+      }
+
+      // Observe Pass k+1 build result
+      const probeRes =
+        typeof buildProbe === 'function'
+          ? await buildProbe({ passNumber, action: pivot, directive })
+          : { passed: false, error: 'No buildProbe supplied' };
+
+      if (probeRes?.passed) {
+        persistPass({
+          passNumber,
+          activeCves: currentActiveCves.map((c) => c.cveId),
+          strategyState,
+          actionTaken: pivot,
+          actorRole: 'REMEDIATION_ARCHITECT',
+          buildExitCode: 0,
+          buildStatus: 'BUILD_PASSED_AFTER_DYNAMIC_PIVOT',
+          errorArchetype: curPacket.errorArchetype,
+          errorSignatureId: curPacket.errorSignatureId,
+          pivotDirective: pivot,
+          pivotRationale: directive.rationale || '',
+          deltaSummary: `Dynamic pivot ${pivot} recovered the build cleanly on Pass #${passNumber}!`
+        });
+
+        // Promote verified recovery into SQLite FTS5 flywheel!
+        if (ledger && curPacket.errorSignatureId && (directive.changes || []).length > 0) {
+          try {
+            recordBuildErrorRecoveryRecipe(ledger, {
+              errorSignature: curPacket.errorSignatureId,
+              ecosystem,
+              packageKey: directive.changes[0].packageKey,
+              recipe: { action: pivot, changes: directive.changes, rationale: directive.rationale || '' },
+              summary: `Dynamic OODA pivot ${pivot} solved ${curPacket.errorArchetype}`
+            });
+          } catch {
+            // non-fatal
+          }
+        }
+
+        if (ledger && effectiveAnalysisId && typeof ledger.recordAnalysisRun === 'function') {
+          ledger.recordAnalysisRun({
+            analysisId: effectiveAnalysisId,
+            snapshotDate,
+            applicationId: effectiveAppId,
+            ecosystem,
+            codeGraphSha256: codeGraphStats?.graphSha256 || null,
+            status: 'COMPLETED',
+            completedAt: new Date().toISOString()
+          });
+        }
+
+        return {
+          recovered: true,
+          buildStatus: 'BUILD_PASSED_AFTER_DYNAMIC_PIVOT',
+          recoveredBy: `DYNAMIC_OODA_${pivot}`,
+          finalStrategyState: strategyState,
+          passesExecuted: passNumber,
+          analysisId: effectiveAnalysisId,
+          passRecords,
+          preservedCleanCves,
+          escalatedTrackDCves,
+          dagMutations
+        };
+      }
+
+      // Failed pass -> roll back unsafe partial edits, rebuild PassFeedbackPacket from NEW pass error!
+      restoreManifestSnapshot(repoDir, beforePassSnap);
+      curBuildRes = probeRes;
+      curPacket = buildPassFeedbackPacket({
+        repoDir,
+        appName,
+        ecosystem,
+        passNumber,
+        buildOutput: probeRes?.output || '',
+        buildError: probeRes?.error || '',
+        buildExitCode: probeRes?.exitCode ?? 1,
+        activeCves: currentActiveCves,
+        verifiedCandidateMenu: verifiedMenu,
+        priorPasses: passRecords
+      });
+      persistPass({
+        passNumber,
+        activeCves: currentActiveCves.map((c) => c.cveId),
+        strategyState,
+        actionTaken: pivot,
+        actorRole: 'REMEDIATION_ARCHITECT',
+        buildExitCode: curPacket.buildExitCode,
+        buildStatus: 'BUILD_FAILED',
+        errorArchetype: curPacket.errorArchetype,
+        errorSignatureId: curPacket.errorSignatureId,
+        failingSymbols: curPacket.failingSymbols,
+        failingTests: curPacket.failingTests,
+        pivotDirective: pivot,
+        pivotRationale: directive.rationale || '',
+        reverted: true,
+        deltaSummary: curPacket.deltaSummary
+      });
+    } catch (err) {
+      restoreManifestSnapshot(repoDir, beforePassSnap);
+      persistPass({
+        passNumber,
+        activeCves: currentActiveCves.map((c) => c.cveId),
+        strategyState,
+        actionTaken: pivot,
+        actorRole: 'REMEDIATION_ARCHITECT',
+        buildStatus: 'BUILD_FAILED',
+        errorArchetype: curPacket.errorArchetype,
+        errorSignatureId: curPacket.errorSignatureId,
+        pivotDirective: pivot,
+        reverted: true,
+        deltaSummary: `Pivot execution threw: ${err.message}`
+      });
+    }
+  }
+
+  if (bestPartialSnapshot) {
+    restoreManifestSnapshot(repoDir, bestPartialSnapshot);
+  }
+  if (ledger && effectiveAnalysisId && typeof ledger.recordAnalysisRun === 'function') {
+    ledger.recordAnalysisRun({
+      analysisId: effectiveAnalysisId,
+      snapshotDate,
+      applicationId: effectiveAppId,
+      ecosystem,
+      codeGraphSha256: codeGraphStats?.graphSha256 || null,
+      status: bestPartialSnapshot || preservedCleanCves.length > 0 ? 'PARTIAL' : 'FAILED',
+      completedAt: new Date().toISOString()
+    });
+  }
+
+  return {
+    recovered: false,
+    partialQuickWinsPreserved: Boolean(bestPartialSnapshot || preservedCleanCves.length > 0),
+    buildStatus: bestPartialSnapshot || preservedCleanCves.length > 0 ? 'BUILD_PASSED_PARTIAL_QUICK_WINS' : 'BUILD_FAILED',
+    finalStrategyState: strategyState,
+    passesExecuted: passNumber,
+    analysisId: effectiveAnalysisId,
+    passRecords,
+    preservedCleanCves,
+    escalatedTrackDCves,
+    dagMutations
+  };
+}

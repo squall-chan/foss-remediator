@@ -5,6 +5,7 @@ import { detectAdapter } from './lib/adapter-loader.mjs';
 import { parseCiCsvFile, groupByRepo } from './lib/csv-intake.mjs';
 import { acquireRepo } from './lib/repo-manager.mjs';
 import { buildRepoMap, queryDependencySlice } from './lib/repo-map.mjs';
+import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './lib/code-graph-sqlite.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './lib/sca-normalizer.mjs';
 import {
   analyzeMajorUpgradeImpact,
@@ -127,7 +128,8 @@ Usage:
   node harness/cli.mjs dlq <list|inspect|stats|redrive|resolve|dismiss> [--db-path <sqlite-file>] [--id <dlqId|appId>] [--pattern <PATTERN>] [--catalog <org-repos.csv>]
   node harness/cli.mjs workflow <list|status> [--db-path <sqlite-file>] [--id <workflowId>]
   node harness/cli.mjs wakeup <emit|pending|ack|push|watch> [--wake-dir <dir>] [--opencode-url <url>] [--session-id <id>]
-  node harness/cli.mjs query <app-breakdown|latest-by-app|daily-diff|trend|search-cve|repo-bundles|dlq-list|dlq-stats|workflow-status|bom-leverage|blast-graph|toxic-combos|regulatory-posture|canary-plan|endpoint-exposure|simulate-upgrade> [--db-path <sqlite-file>] [--app-id <id>] [--org-unit <unit>] [--ecosystem <eco>] [--min-severity <HIGH|CRITICAL>] [--only-open] [--format <json|markdown>]
+  node harness/cli.mjs code-graph --target <repoDir> [--pkg <pkgKey>] [--cve <CVE-ID>] [--symbol <query>]
+  node harness/cli.mjs query <app-breakdown|latest-by-app|daily-diff|trend|search-cve|repo-bundles|dlq-list|dlq-stats|workflow-status|agent-context|method-exposure|analysis-search|pass-history|bom-leverage|blast-graph|toxic-combos|regulatory-posture|canary-plan|endpoint-exposure|simulate-upgrade> [--db-path <sqlite-file>] [--app-id <id>] [--role <architect|test-architect|remediator|reviewer>] [--org-unit <unit>] [--ecosystem <eco>] [--min-severity <HIGH|CRITICAL>] [--only-open] [--format <json|markdown>]
   node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--verify-build] [--concurrency 4] [--no-aggregate]
   node harness/cli.mjs portfolio-aggregate --out-dir <dir> [--repos <dir1,dir2,...>] [--run-id <id>]
   node harness/cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <build-error-log-or-text> [--seal <file1,file2>]
@@ -1173,10 +1175,84 @@ Usage:
         printJson(ledger.getWorkflowStatus(opts.id || opts['workflow-id'] || null) || { workflows: ledger.listWorkflows({ taskType }) });
         return;
       }
+      if (action === 'agent-context') {
+        printJson(
+          ledger.getAgentSemanticContext({
+            role: opts.role || 'architect',
+            applicationId: opts['app-id'] || opts.app || null,
+            cveId: opts.cve || null,
+            limit: Number(opts.limit || 25)
+          })
+        );
+        return;
+      }
+      if (action === 'method-exposure') {
+        printJson(
+          ledger.getOrgLibraryMethodExposure({
+            packageKey: opts.pkg || opts.package || null,
+            libraryMethod: opts.method || opts['library-method'] || null,
+            limit: Number(opts.limit || 50)
+          })
+        );
+        return;
+      }
+      if (action === 'analysis-search') {
+        printJson(
+          ledger.searchAnalysisFts({
+            query: opts.q || opts.query || positional[1] || '',
+            entityType: opts['entity-type'] || null,
+            limit: Number(opts.limit || 15)
+          })
+        );
+        return;
+      }
+      if (action === 'pass-history') {
+        printJson(
+          ledger.getRemediationPassHistory({
+            applicationId: opts['app-id'] || opts.app || null,
+            analysisId: opts['analysis-id'] || null,
+            limit: Number(opts.limit || 30)
+          })
+        );
+        return;
+      }
       throw new Error(`Unknown query action: ${action}`);
     } finally {
       ledger.close();
     }
+  }
+
+  if (cmd === 'code-graph') {
+    const targetDir = path.resolve(opts.target || '.');
+    const det = await detectAdapter(targetDir);
+    if (opts.symbol || opts.q) {
+      printJson(queryCodeGraphBySymbol(targetDir, { query: opts.symbol || opts.q, ecosystem: det.ecosystem, limit: Number(opts.limit || 12) }));
+      return;
+    }
+    if (opts.pkg || opts.cve) {
+      let importPrefixes = opts['import-prefix'] ? String(opts['import-prefix']).split(',') : [];
+      let symbolPatterns = [];
+      let packageKey = opts.pkg || null;
+      if (opts.cve) {
+        const enriched = normalizeScaInput([{ cveId: opts.cve, packageKey }], { format: 'csv' })[0];
+        if (!importPrefixes.length) importPrefixes = enriched.importPrefixes || [];
+        symbolPatterns = enriched.vulnerableSymbols || [];
+        if (!packageKey) packageKey = enriched.packageKey || null;
+      }
+      printJson(
+        queryMethodParamContext(targetDir, {
+          packageKey,
+          importPrefixes,
+          symbolPatterns,
+          cveId: opts.cve || null,
+          ecosystem: det.ecosystem,
+          maxTokens: Number(opts['max-tokens'] || 2800)
+        })
+      );
+      return;
+    }
+    printJson(buildCodeGraphSqlite(targetDir, { ecosystem: det.ecosystem, profile: det.profile }));
+    return;
   }
 
   if (cmd === 'ontology') {

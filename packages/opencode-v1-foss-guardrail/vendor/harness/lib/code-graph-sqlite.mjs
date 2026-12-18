@@ -1,0 +1,1724 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { getEcosystemProfile } from './adapter-loader.mjs';
+import { stripCommentsByStyle } from './generic-adapter.mjs';
+import { expandToEnclosingBlock, estimateTokens } from './repo-map.mjs';
+import { getStateDir, normalizeRelPath } from './state-machine.mjs';
+
+const IGNORE_DIRS = new Set([
+  '.git',
+  '.opencode',
+  'node_modules',
+  'target',
+  'build',
+  'dist',
+  'bin',
+  'obj',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.foss-remediator',
+  '.superpowers',
+  'remediation-reference'
+]);
+
+const CODE_EXTS = new Set([
+  '.java', '.kt', '.scala', '.groovy',
+  '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx',
+  '.py', '.cs', '.fs', '.go', '.rs', '.rb', '.php', '.swift', '.ex', '.exs'
+]);
+const CONFIG_EXTS = new Set(['.xml', '.yml', '.yaml', '.properties', '.json', '.toml', '.csproj', '.gradle', '.kts', '.mod']);
+
+const CONTROL_KEYWORDS = new Set([
+  'if', 'else', 'for', 'while', 'switch', 'case', 'catch', 'try', 'finally', 'return', 'throw',
+  'new', 'typeof', 'instanceof', 'await', 'yield', 'super', 'this', 'assert', 'print', 'len',
+  'str', 'int', 'float', 'bool', 'list', 'dict', 'set', 'tuple', 'range', 'enumerate', 'isinstance',
+  'synchronized', 'sizeof', 'delete', 'void', 'def', 'class', 'function', 'async', 'with', 'elif'
+]);
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(String(text || '')).digest('hex');
+}
+
+function stripCommentsPreservingLines(source, ext) {
+  if (['.py', '.rb', '.ex', '.exs'].includes(ext)) return stripCommentsByStyle(source, 'hash');
+  if (['.xml', '.csproj'].includes(ext)) return stripCommentsByStyle(source, 'xml');
+  return stripCommentsByStyle(source, 'c-style');
+}
+
+function walkRepoFiles(rootDir, currentDir = rootDir, acc = [], extraIgnore = new Set(), extraExts = new Set()) {
+  if (!fs.existsSync(currentDir)) return acc;
+  for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+    if (IGNORE_DIRS.has(entry.name) || extraIgnore.has(entry.name)) continue;
+    const full = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      walkRepoFiles(rootDir, full, acc, extraIgnore, extraExts);
+    } else if (entry.isFile()) {
+      const ext = path.extname(entry.name).toLowerCase();
+      if (CODE_EXTS.has(ext) || CONFIG_EXTS.has(ext) || extraExts.has(ext)) {
+        acc.push({ full, rel: normalizeRelPath(path.relative(rootDir, full)), ext });
+      }
+    }
+  }
+  return acc;
+}
+
+function classifyFileRole(relPath, content, profile = null) {
+  const lower = relPath.toLowerCase();
+  if (profile?.testPatterns?.some((p) => new RegExp(p, 'i').test(relPath))) return 'test';
+  if (
+    /(^|\/)(test|tests|__tests__|spec|specs)\//i.test(lower) ||
+    /(_test|_spec|test|spec)\.(java|kt|ts|tsx|js|jsx|mjs|py|cs|go|rs|rb|php)$/i.test(lower) ||
+    /(^|\/)test_[^/]+\.py$/i.test(lower)
+  ) {
+    return 'test';
+  }
+  if (/^(pom\.xml|build\.gradle(\.kts)?|package\.json|requirements.*\.txt|pyproject\.toml|go\.mod|cargo\.toml|gemfile|composer\.json|.*\.csproj)$/i.test(path.basename(lower))) {
+    return 'manifest';
+  }
+  if (
+    /(controller|resource|route|routes|handler|endpoint|pages\/|app\.(jsx|tsx|py|rb)$)/i.test(lower) ||
+    /@RestController|@Controller|@app\.(get|post|put|delete|patch|route)|\[ApiController\]|<Route\s+path=|http\.HandleFunc|Route::(get|post)/i.test(content)
+  ) {
+    return 'controller';
+  }
+  if (/(dto|request|response|model|entity|domain|schema)/i.test(lower) || /@Entity|class\s+\w+(?:Dto|Request|Response|Model)\b|interface\s+\w+(?:Dto|Request|Response)\b|BaseModel/.test(content)) {
+    return 'model';
+  }
+  if (/(repository|repo|dao|store)/i.test(lower) || /@Repository|JpaRepository/.test(content)) return 'repository';
+  if (/(service|client|manager|helper|util|parser|adapter|components\/|hooks\/)/i.test(lower) || /@Service|@Component/.test(content)) {
+    return 'service';
+  }
+  if (CONFIG_EXTS.has(path.extname(lower))) return 'config';
+  return 'other';
+}
+
+/**
+ * Splits a comma-separated argument or parameter string while respecting nested (), {}, [], <>, and string literals.
+ */
+export function splitBalancedArgs(rawArgsStr) {
+  const s = String(rawArgsStr || '').trim();
+  if (!s) return [];
+  const out = [];
+  let cur = '';
+  let depthParen = 0;
+  let depthBrace = 0;
+  let depthBracket = 0;
+  let depthAngle = 0;
+  let quote = null;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const prev = i > 0 ? s[i - 1] : '';
+    if (quote) {
+      cur += ch;
+      if (ch === quote && prev !== '\\') quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(') depthParen++;
+    else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+    else if (ch === '{') depthBrace++;
+    else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+    else if (ch === '[') depthBracket++;
+    else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+    else if (ch === '<') depthAngle++;
+    else if (ch === '>' && prev !== '=') depthAngle = Math.max(0, depthAngle - 1);
+
+    if (ch === ',' && depthParen === 0 && depthBrace === 0 && depthBracket === 0 && depthAngle === 0) {
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+/**
+ * Extracts a balanced parenthesized substring starting at the '(' at index `openIdx`.
+ */
+function extractBalancedParens(text, openIdx, maxChars = 600) {
+  if (text[openIdx] !== '(') return null;
+  let depth = 0;
+  let quote = null;
+  const limit = Math.min(text.length, openIdx + maxChars);
+  for (let i = openIdx; i < limit; i++) {
+    const ch = text[i];
+    const prev = i > 0 ? text[i - 1] : '';
+    if (quote) {
+      if (ch === quote && prev !== '\\') quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        return {
+          inner: text.slice(openIdx + 1, i),
+          full: text.slice(openIdx, i + 1),
+          closeIdx: i
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function classifyArgumentExpr(expr, enclosingParamNames = new Set()) {
+  const trimmed = String(expr || '').trim();
+  const base = { expr: trimmed.slice(0, 180) };
+
+  // Python keyword arg: key=value
+  const kwMatch = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]+)$/);
+  if (kwMatch && !trimmed.startsWith('==') && !kwMatch[2].startsWith('=')) {
+    return {
+      ...base,
+      keywordName: kwMatch[1],
+      inferredKind: 'keyword_arg',
+      valuePreview: kwMatch[2].trim().slice(0, 100)
+    };
+  }
+  // JS/TS options object literal: { timeout: 5000, headers: ... }
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const keys = [];
+    for (const km of trimmed.matchAll(/(?:^|[{,\s])['"]?([A-Za-z_][A-Za-z0-9_-]*)['"]?\s*:/g)) {
+      if (!keys.includes(km[1])) keys.push(km[1]);
+    }
+    return { ...base, inferredKind: 'options_obj', optionKeys: keys };
+  }
+  if (/^(['"`])[\s\S]*\1$/.test(trimmed)) {
+    return { ...base, inferredKind: 'literal_string', literalVal: trimmed.slice(1, -1).slice(0, 120) };
+  }
+  if (/^-?\d+(?:\.\d+)?[lLdDfF]?$/.test(trimmed)) {
+    return { ...base, inferredKind: 'literal_number', literalVal: trimmed };
+  }
+  if (/^(?:true|false|True|False|null|None|undefined)$/.test(trimmed)) {
+    return { ...base, inferredKind: 'literal_bool_or_null', literalVal: trimmed };
+  }
+  if (/^new\s+[A-Za-z0-9_.$<>,\s]+\s*\(/.test(trimmed)) {
+    return { ...base, inferredKind: 'constructor_call' };
+  }
+  if (/[A-Za-z_][A-Za-z0-9_]*\s*\(/.test(trimmed)) {
+    const rootIdent = trimmed.match(/^([A-Za-z_][A-Za-z0-9_]*)/)?.[1];
+    return {
+      ...base,
+      inferredKind: rootIdent && enclosingParamNames.has(rootIdent) ? 'param_derived_call' : 'call_expr',
+      fromParam: rootIdent && enclosingParamNames.has(rootIdent) ? rootIdent : null
+    };
+  }
+  const rootIdent = trimmed.match(/^(?:this\.|self\.)?([A-Za-z_][A-Za-z0-9_]*)/)?.[1];
+  if (rootIdent && enclosingParamNames.has(rootIdent)) {
+    return { ...base, inferredKind: 'param', fromParam: rootIdent };
+  }
+  if (/^(?:this\.|self\.)/.test(trimmed)) {
+    return { ...base, inferredKind: 'field' };
+  }
+  return { ...base, inferredKind: 'identifier_or_expr' };
+}
+
+function parseParamsList(rawParams, ext) {
+  const parts = splitBalancedArgs(rawParams);
+  const parsed = [];
+  let pos = 0;
+  for (const part of parts) {
+    const clean = part.trim();
+    if (!clean || clean === 'self' || clean === 'cls') continue;
+    const annotations = [];
+    let rest = clean;
+    for (const am of clean.matchAll(/@[A-Za-z0-9_.]+(?:\([^)]*\))?/g)) {
+      annotations.push(am[0]);
+      rest = rest.replace(am[0], ' ');
+    }
+    rest = rest.replace(/\bfinal\b/g, ' ').replace(/\s+/g, ' ').trim();
+
+    let paramName = rest;
+    let declaredType = null;
+    let defaultValue = null;
+
+    const eqIdx = rest.indexOf('=');
+    if (eqIdx > 0) {
+      defaultValue = rest.slice(eqIdx + 1).trim();
+      rest = rest.slice(0, eqIdx).trim();
+    }
+
+    if (ext === '.py' || ext === '.ts' || ext === '.tsx' || ext === '.kt' || ext === '.rs') {
+      const colIdx = rest.indexOf(':');
+      if (colIdx > 0) {
+        paramName = rest.slice(0, colIdx).replace(/^\*+/, '').replace(/\?$/, '').trim();
+        declaredType = rest.slice(colIdx + 1).trim();
+      } else {
+        paramName = rest.replace(/^\*+/, '').replace(/^\.\.\./, '').trim();
+      }
+    } else if (ext === '.java' || ext === '.cs') {
+      const m = rest.match(/^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+      if (m) {
+        declaredType = m[1].trim();
+        paramName = m[2].trim();
+      }
+    } else if (ext === '.go') {
+      const m = rest.match(/^([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$/);
+      if (m) {
+        paramName = m[1].trim();
+        declaredType = m[2].trim();
+      }
+    } else {
+      paramName = rest.replace(/^\.\.\./, '').trim();
+    }
+
+    parsed.push({
+      position: pos++,
+      paramName: paramName.slice(0, 80),
+      declaredType: declaredType ? declaredType.slice(0, 120) : null,
+      defaultValue: defaultValue ? defaultValue.slice(0, 80) : null,
+      annotations
+    });
+  }
+  return parsed;
+}
+
+function extractDetailedImports(content, ext) {
+  const imports = [];
+  const lines = content.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineNo = i + 1;
+
+    if (ext === '.java' || ext === '.kt') {
+      const m = line.match(/^\s*import\s+(?:static\s+)?([A-Za-z0-9_.*]+)\s*;?/);
+      if (m) {
+        const raw = m[1];
+        const isWildcard = raw.endsWith('.*');
+        const parts = raw.replace(/\.\*$/, '').split('.');
+        const sym = isWildcard ? null : parts[parts.length - 1];
+        const pkgHint = isWildcard ? parts.join('.') : parts.slice(0, Math.max(1, parts.length - 1)).join('.');
+        imports.push({ rawImport: raw, packageHint: pkgHint, importedSymbol: sym, localAlias: sym, isWildcard, line: lineNo });
+      }
+    } else if (['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx'].includes(ext)) {
+      // import { a, b as c } from 'pkg' | import Foo from 'pkg' | import * as ns from 'pkg'
+      const esm = line.match(/^\s*import\s+([\s\S]+?)\s+from\s+['"]([^'"]+)['"]/);
+      if (esm) {
+        const spec = esm[1].trim();
+        const mod = esm[2].trim();
+        const star = spec.match(/\*\s+as\s+([A-Za-z0-9_$]+)/);
+        if (star) {
+          imports.push({ rawImport: mod, packageHint: mod, importedSymbol: '*', localAlias: star[1], isWildcard: true, line: lineNo });
+        }
+        const named = spec.match(/\{([^}]+)\}/);
+        if (named) {
+          for (const item of named[1].split(',')) {
+            const p = item.trim();
+            if (!p) continue;
+            const asM = p.match(/^([A-Za-z0-9_$]+)\s+as\s+([A-Za-z0-9_$]+)$/);
+            const sym = asM ? asM[1] : p;
+            const alias = asM ? asM[2] : p;
+            imports.push({ rawImport: mod, packageHint: mod, importedSymbol: sym, localAlias: alias, isWildcard: false, line: lineNo });
+          }
+        }
+        const defPart = spec.replace(/\{[^}]+\}/, '').replace(/\*\s+as\s+[A-Za-z0-9_$]+/, '').replace(/,/g, '').trim();
+        if (defPart && /^[A-Za-z0-9_$]+$/.test(defPart)) {
+          imports.push({ rawImport: mod, packageHint: mod, importedSymbol: 'default', localAlias: defPart, isWildcard: false, line: lineNo });
+        }
+      }
+      // const x = require('pkg') | const { a: b } = require('pkg')
+      const req = line.match(/(?:const|let|var)\s+(\{[^}]+\}|[A-Za-z0-9_$]+)\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/);
+      if (req) {
+        const lhs = req[1].trim();
+        const mod = req[2].trim();
+        if (lhs.startsWith('{')) {
+          for (const item of lhs.slice(1, -1).split(',')) {
+            const p = item.trim();
+            if (!p) continue;
+            const colM = p.match(/^([A-Za-z0-9_$]+)\s*:\s*([A-Za-z0-9_$]+)$/);
+            imports.push({ rawImport: mod, packageHint: mod, importedSymbol: colM ? colM[1] : p, localAlias: colM ? colM[2] : p, isWildcard: false, line: lineNo });
+          }
+        } else {
+          imports.push({ rawImport: mod, packageHint: mod, importedSymbol: 'default', localAlias: lhs, isWildcard: false, line: lineNo });
+        }
+      }
+    } else if (ext === '.py') {
+      const fromM = line.match(/^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+(.+)$/);
+      if (fromM) {
+        const mod = fromM[1].trim();
+        const listStr = fromM[2].replace(/[()]/g, '').trim();
+        for (const item of listStr.split(',')) {
+          const p = item.trim();
+          if (!p) continue;
+          const asM = p.match(/^([A-Za-z0-9_*]+)\s+as\s+([A-Za-z0-9_]+)$/);
+          const sym = asM ? asM[1] : p;
+          const alias = asM ? asM[2] : p;
+          imports.push({ rawImport: mod, packageHint: mod, importedSymbol: sym, localAlias: alias, isWildcard: sym === '*', line: lineNo });
+        }
+      } else {
+        const impM = line.match(/^\s*import\s+(.+)$/);
+        if (impM) {
+          for (const item of impM[1].split(',')) {
+            const p = item.trim();
+            if (!p) continue;
+            const asM = p.match(/^([A-Za-z0-9_.]+)\s+as\s+([A-Za-z0-9_]+)$/);
+            const mod = asM ? asM[1] : p;
+            const alias = asM ? asM[2] : mod.split('.').pop();
+            imports.push({ rawImport: mod, packageHint: mod, importedSymbol: mod, localAlias: alias, isWildcard: false, line: lineNo });
+          }
+        }
+      }
+    } else if (ext === '.cs') {
+      const m = line.match(/^\s*using\s+(?:([A-Za-z0-9_]+)\s*=\s*)?([A-Za-z0-9_.]+)\s*;/);
+      if (m) {
+        imports.push({ rawImport: m[2], packageHint: m[2], importedSymbol: m[2].split('.').pop(), localAlias: m[1] || m[2].split('.').pop(), isWildcard: !m[1], line: lineNo });
+      }
+    } else if (ext === '.go') {
+      const m = line.match(/^\s*(?:([A-Za-z0-9_]+)\s+)?["']([^"']+)["']/);
+      if (m && (m[2].includes('/') || m[2].includes('.'))) {
+        const mod = m[2];
+        const alias = m[1] || mod.split('/').pop();
+        imports.push({ rawImport: mod, packageHint: mod, importedSymbol: alias, localAlias: alias, isWildcard: false, line: lineNo });
+      }
+    } else if (ext === '.rb') {
+      const m = line.match(/^\s*require(?:_relative)?\s+['"]([^'"]+)['"]/);
+      if (m) {
+        const mod = m[1];
+        imports.push({ rawImport: mod, packageHint: mod, importedSymbol: mod, localAlias: mod.split('/').pop(), isWildcard: false, line: lineNo });
+      }
+    } else if (ext === '.php') {
+      const m = line.match(/^\s*use\s+([A-Za-z0-9_\\]+)(?:\s+as\s+([A-Za-z0-9_]+))?\s*;/);
+      if (m) {
+        const raw = m[1];
+        const sym = raw.split('\\').pop();
+        imports.push({ rawImport: raw, packageHint: raw.replace(/\\/g, '/'), importedSymbol: sym, localAlias: m[2] || sym, isWildcard: false, line: lineNo });
+      }
+    } else if (ext === '.rs') {
+      const m = line.match(/^\s*use\s+([A-Za-z0-9_:]+)(?:::\{([^}]+)\})?;/);
+      if (m) {
+        const base = m[1];
+        if (m[2]) {
+          for (const s of m[2].split(',')) {
+            const name = s.trim();
+            if (name) imports.push({ rawImport: `${base}::${name}`, packageHint: base.split('::')[0], importedSymbol: name, localAlias: name, isWildcard: false, line: lineNo });
+          }
+        } else {
+          const sym = base.split('::').pop();
+          imports.push({ rawImport: base, packageHint: base.split('::')[0], importedSymbol: sym, localAlias: sym, isWildcard: false, line: lineNo });
+        }
+      }
+    }
+  }
+  return imports;
+}
+
+function extractSymbolsAndFields(rawContent, strippedLines, relPath, ext, role) {
+  const lines = rawContent.split(/\r?\n/);
+  const symbols = [];
+  const diCollaborators = [];
+  const dtoFields = [];
+
+  const pkgMatch =
+    ext === '.java' || ext === '.kt'
+      ? rawContent.match(/^\s*package\s+([A-Za-z0-9_.]+)\s*;?/m)?.[1] || ''
+      : ext === '.cs'
+        ? rawContent.match(/^\s*namespace\s+([A-Za-z0-9_.]+)/m)?.[1] || ''
+        : relPath.replace(/\.[^.]+$/, '').replace(/\//g, '.');
+
+  const classPrefixMatch =
+    ext === '.java' || ext === '.kt'
+      ? rawContent.match(/@RequestMapping\s*\(\s*(?:value\s*=\s*)?["']([^"']+)["']/)
+      : null;
+  const classRoutePrefix = classPrefixMatch ? classPrefixMatch[1].replace(/\/$/, '') : '';
+
+  let activeClassName = path.basename(relPath, ext);
+  let activeClassFqcn = pkgMatch ? `${pkgMatch}.${activeClassName}` : activeClassName;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    const line = strippedLines[i] || '';
+    const lineNo = i + 1;
+
+    // Collect contiguous annotations/decorators immediately above this line
+    const collectAnnotations = () => {
+      const anns = [];
+      for (let j = i - 1; j >= Math.max(0, i - 6); j--) {
+        const prev = lines[j].trim();
+        if (!prev) continue;
+        if (prev.startsWith('@') || /^\[Http(Get|Post|Put|Delete|Patch)|^\[Route|^\[ApiController/.test(prev)) {
+          anns.unshift(prev);
+        } else {
+          break;
+        }
+      }
+      return anns;
+    };
+
+    if (ext === '.java' || ext === '.kt' || ext === '.cs') {
+      const cls = line.match(/\b(?:public\s+|protected\s+|private\s+|internal\s+)?(?:abstract\s+|final\s+|sealed\s+|data\s+)?(class|interface|record|enum)\s+([A-Za-z0-9_]+)/);
+      if (cls) {
+        const kind = cls[1] === 'record' || role === 'model' ? 'dto' : cls[1];
+        activeClassName = cls[2];
+        activeClassFqcn = pkgMatch ? `${pkgMatch}.${activeClassName}` : activeClassName;
+        const anns = collectAnnotations();
+        const block = expandToEnclosingBlock(lines, lineNo, ext, { maxBlockLines: 60 });
+        symbols.push({
+          kind,
+          name: activeClassName,
+          fqcn: activeClassFqcn,
+          signature: rawLine.trim().slice(0, 180),
+          returnType: null,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          annotations: anns,
+          params: [],
+          bodyExcerpt: lines.slice(block.startLine - 1, Math.min(lines.length, block.startLine + 35)).join('\n')
+        });
+
+        // Java record fields in header: record FeeDto(String currency, BigDecimal amount)
+        if (cls[1] === 'record') {
+          const openIdx = rawLine.indexOf('(');
+          if (openIdx >= 0) {
+            const bal = extractBalancedParens(rawLine, openIdx);
+            if (bal) {
+              for (const p of parseParamsList(bal.inner, ext)) {
+                dtoFields.push({ className: activeClassName, fieldType: p.declaredType, fieldName: p.paramName, annotations: p.annotations });
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      // DI / DTO Fields (e.g. private final RateRepository rateRepository; or @Autowired private Foo foo;)
+      const fieldM = line.match(/^\s*(?:private|protected|public)\s+(?:final\s+)?([A-Za-z0-9_<>,.?\[\]]+)\s+([a-zA-Z_][A-Za-z0-9_]*)\s*(?:=|;)/);
+      if (fieldM && !line.includes('(')) {
+        const anns = collectAnnotations();
+        const fType = fieldM[1];
+        const fName = fieldM[2];
+        if (role === 'model' || /Dto|Request|Response|Entity|Model|Rule/.test(activeClassName)) {
+          dtoFields.push({ className: activeClassName, fieldType: fType, fieldName: fName, annotations: anns });
+        }
+        if (
+          anns.some((a) => /@Autowired|@Inject|@Resource/.test(a)) ||
+          /(Repository|Client|Gateway|Service|Dao|Template|Producer|Publisher|Store|Cache|Broker)$/i.test(fType)
+        ) {
+          diCollaborators.push({ className: activeClassName, fieldType: fType, fieldName: fName, annotations: anns, line: lineNo });
+        }
+      }
+
+      // Constructor (captures constructor-injected DI collaborators too!)
+      const ctorRe = new RegExp(`\\b(?:public|protected|private)\\s+${activeClassName}\\s*\\(`);
+      if (ctorRe.test(line)) {
+        const joined = lines.slice(i, Math.min(lines.length, i + 4)).join(' ');
+        const openIdx = joined.indexOf('(');
+        const bal = openIdx >= 0 ? extractBalancedParens(joined, openIdx) : null;
+        const params = bal ? parseParamsList(bal.inner, ext) : [];
+        for (const p of params) {
+          if (p.declaredType && /(Repository|Client|Gateway|Service|Dao|Template|Producer|Publisher|Store|Cache|Broker)$/i.test(p.declaredType)) {
+            diCollaborators.push({ className: activeClassName, fieldType: p.declaredType, fieldName: p.paramName, annotations: p.annotations, line: lineNo });
+          }
+        }
+        const block = expandToEnclosingBlock(lines, lineNo, ext, { maxBlockLines: 40 });
+        symbols.push({
+          kind: 'constructor',
+          name: '<init>',
+          fqcn: `${activeClassFqcn}.<init>`,
+          signature: `${activeClassName}(${bal ? bal.inner.trim().slice(0, 140) : ''})`,
+          returnType: activeClassName,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          annotations: collectAnnotations(),
+          params,
+          bodyExcerpt: lines.slice(block.startLine - 1, block.endLine).map((l, idx) => `L${block.startLine + idx}: ${l}`).join('\n')
+        });
+        continue;
+      }
+
+      // Method declaration
+      const methM = line.match(/\b(?:public|protected|private)\s+(?:static\s+)?(?:synchronized\s+)?(?:final\s+)?([A-Za-z0-9_<>,.?\[\]\s]+?)\s+([a-zA-Z_][A-Za-z0-9_]*)\s*\(/);
+      if (methM && !CONTROL_KEYWORDS.has(methM[2]) && methM[2] !== activeClassName) {
+        const returnType = methM[1].trim();
+        const methName = methM[2];
+        const joined = lines.slice(i, Math.min(lines.length, i + 5)).join(' ');
+        const sigStart = joined.indexOf(`${methName}(`);
+        const openIdx = sigStart >= 0 ? joined.indexOf('(', sigStart) : joined.indexOf('(');
+        const bal = openIdx >= 0 ? extractBalancedParens(joined, openIdx) : null;
+        const params = bal ? parseParamsList(bal.inner, ext) : [];
+        const anns = collectAnnotations();
+        const block = expandToEnclosingBlock(lines, lineNo, ext, { maxBlockLines: 48 });
+
+        let endpoint = null;
+        for (const a of anns) {
+          const epM = a.match(/@(Get|Post|Put|Delete|Patch|Request)Mapping\s*(?:\(([^)]*)\))?/);
+          if (epM) {
+            const verb = epM[1] === 'Request' ? 'ANY' : epM[1].toUpperCase();
+            const sub = epM[2]?.match(/["']([^"']+)["']/)?.[1] || '';
+            endpoint = `${verb} ${classRoutePrefix}${sub.startsWith('/') || !sub ? sub : '/' + sub}`;
+          }
+          const csEp = a.match(/\[Http(Get|Post|Put|Delete|Patch)\s*(?:\(\s*"([^"]*)"\s*\))?\]/);
+          if (csEp) {
+            endpoint = `${csEp[1].toUpperCase()} ${csEp[2] || '/'}`;
+          }
+        }
+
+        const kind = role === 'test' || anns.some((a) => /@Test|@ParameterizedTest|\[Fact\]|\[Theory\]/.test(a))
+          ? 'test_case'
+          : endpoint
+            ? 'endpoint'
+            : 'method';
+
+        symbols.push({
+          kind,
+          name: methName,
+          fqcn: `${activeClassFqcn}.${methName}`,
+          signature: `${returnType} ${methName}(${bal ? bal.inner.trim().slice(0, 140) : ''})`,
+          returnType,
+          endpoint,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          annotations: anns,
+          params,
+          bodyExcerpt: lines.slice(block.startLine - 1, block.endLine).map((l, idx) => `L${block.startLine + idx}: ${l}`).join('\n')
+        });
+      }
+    } else if (['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx'].includes(ext)) {
+      const cls = line.match(/\b(?:export\s+(?:default\s+)?)?(class|interface)\s+([A-Za-z0-9_]+)/);
+      if (cls) {
+        activeClassName = cls[2];
+        activeClassFqcn = `${pkgMatch}.${activeClassName}`;
+        const block = expandToEnclosingBlock(lines, lineNo, ext, { maxBlockLines: 48 });
+        symbols.push({
+          kind: cls[1] === 'interface' || role === 'model' ? 'dto' : 'class',
+          name: activeClassName,
+          fqcn: activeClassFqcn,
+          signature: rawLine.trim().slice(0, 180),
+          returnType: null,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          annotations: [],
+          params: [],
+          bodyExcerpt: lines.slice(block.startLine - 1, block.endLine).map((l, idx) => `L${block.startLine + idx}: ${l}`).join('\n')
+        });
+        continue;
+      }
+
+      // Express / Fastify route handler: app.post('/api/foo', (req, res) => { ... })
+      const routeM = line.match(/\b(?:app|router)\.(get|post|put|delete|patch)\s*\(\s*['"]([^'"]+)['"]/i);
+      if (routeM) {
+        const ep = `${routeM[1].toUpperCase()} ${routeM[2]}`;
+        const block = expandToEnclosingBlock(lines, lineNo, ext, { maxBlockLines: 44 });
+        symbols.push({
+          kind: 'endpoint',
+          name: `${routeM[1].toLowerCase()}_${routeM[2].replace(/[^a-zA-Z0-9]+/g, '_')}`,
+          fqcn: `${pkgMatch}.${ep}`,
+          signature: rawLine.trim().slice(0, 180),
+          returnType: null,
+          endpoint: ep,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          annotations: [ep],
+          params: [{ position: 0, paramName: 'req', declaredType: 'Request', defaultValue: null, annotations: [] }],
+          bodyExcerpt: lines.slice(block.startLine - 1, block.endLine).map((l, idx) => `L${block.startLine + idx}: ${l}`).join('\n')
+        });
+      }
+
+      // Function / arrow function / test()
+      const fnM =
+        line.match(/\b(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(/) ||
+        line.match(/\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*(?::[^=]+)?=>/);
+      if (fnM && !CONTROL_KEYWORDS.has(fnM[1])) {
+        const fnName = fnM[1];
+        const openIdx = rawLine.indexOf('(');
+        const bal = openIdx >= 0 ? extractBalancedParens(rawLine, openIdx) : null;
+        const params = bal ? parseParamsList(bal.inner, ext) : [];
+        const block = expandToEnclosingBlock(lines, lineNo, ext, { maxBlockLines: 44 });
+        symbols.push({
+          kind: role === 'test' ? 'test_case' : 'function',
+          name: fnName,
+          fqcn: `${pkgMatch}.${fnName}`,
+          signature: `${fnName}(${bal ? bal.inner.trim().slice(0, 140) : ''})`,
+          returnType: null,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          annotations: [],
+          params,
+          bodyExcerpt: lines.slice(block.startLine - 1, block.endLine).map((l, idx) => `L${block.startLine + idx}: ${l}`).join('\n')
+        });
+      }
+
+      // Vitest / Jest / node:test cases
+      const testM = role === 'test' && line.match(/\b(?:it|test)\s*\(\s*['"`]([^'"`]+)['"`]/);
+      if (testM) {
+        const block = expandToEnclosingBlock(lines, lineNo, ext, { maxBlockLines: 36 });
+        symbols.push({
+          kind: 'test_case',
+          name: testM[1].slice(0, 80),
+          fqcn: `${pkgMatch}::${testM[1].slice(0, 60)}`,
+          signature: rawLine.trim().slice(0, 160),
+          returnType: null,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          annotations: [],
+          params: [],
+          bodyExcerpt: lines.slice(block.startLine - 1, block.endLine).map((l, idx) => `L${block.startLine + idx}: ${l}`).join('\n')
+        });
+      }
+    } else if (ext === '.py') {
+      const cls = line.match(/^\s*class\s+([A-Za-z0-9_]+)(?:\(([^)]*)\))?\s*:/);
+      if (cls) {
+        activeClassName = cls[1];
+        activeClassFqcn = `${pkgMatch}.${activeClassName}`;
+        const block = expandToEnclosingBlock(lines, lineNo, ext, { maxBlockLines: 48 });
+        symbols.push({
+          kind: /BaseModel|Schema|Dto|Request|Response/.test(cls[2] || cls[1]) ? 'dto' : 'class',
+          name: activeClassName,
+          fqcn: activeClassFqcn,
+          signature: rawLine.trim().slice(0, 180),
+          returnType: null,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          annotations: collectAnnotations(),
+          params: [],
+          bodyExcerpt: lines.slice(block.startLine - 1, block.endLine).map((l, idx) => `L${block.startLine + idx}: ${l}`).join('\n')
+        });
+        continue;
+      }
+
+      const defM = line.match(/^\s*(?:async\s+)?def\s+([A-Za-z0-9_]+)\s*\(/);
+      if (defM) {
+        const fnName = defM[1];
+        const joined = lines.slice(i, Math.min(lines.length, i + 4)).join(' ');
+        const openIdx = joined.indexOf('(');
+        const bal = openIdx >= 0 ? extractBalancedParens(joined, openIdx) : null;
+        const params = bal ? parseParamsList(bal.inner, ext) : [];
+        const retM = joined.match(/\)\s*->\s*([^:]+):/);
+        const anns = collectAnnotations();
+        let endpoint = null;
+        for (const a of anns) {
+          const epM = a.match(/@(?:app|bp|blueprint|router)\.(get|post|put|delete|patch|route)\s*\(\s*['"]([^'"]+)['"]([^)]*)\)/i);
+          if (epM) {
+            const verb = epM[1].toLowerCase() === 'route'
+              ? (epM[3]?.match(/methods\s*=\s*\[\s*['"]([A-Z]+)['"]/i)?.[1]?.toUpperCase() || 'GET')
+              : epM[1].toUpperCase();
+            endpoint = `${verb} ${epM[2]}`;
+          }
+        }
+        const block = expandToEnclosingBlock(lines, lineNo, ext, { maxBlockLines: 44 });
+        const kind = role === 'test' || fnName.startsWith('test_') ? 'test_case' : endpoint ? 'endpoint' : 'function';
+        symbols.push({
+          kind,
+          name: fnName,
+          fqcn: `${pkgMatch}.${fnName}`,
+          signature: `def ${fnName}(${bal ? bal.inner.trim().slice(0, 140) : ''})${retM ? ` -> ${retM[1].trim()}` : ''}`,
+          returnType: retM ? retM[1].trim() : null,
+          endpoint,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          annotations: anns,
+          params,
+          bodyExcerpt: lines.slice(block.startLine - 1, block.endLine).map((l, idx) => `L${block.startLine + idx}: ${l}`).join('\n')
+        });
+      }
+    } else if (ext === '.go' || ext === '.rs' || ext === '.rb' || ext === '.php') {
+      const m =
+        line.match(/^\s*func\s+(?:\([^)]+\)\s+)?([A-Za-z0-9_]+)\s*\(/) ||
+        line.match(/^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z0-9_]+)\s*\(/) ||
+        line.match(/^\s*def\s+([A-Za-z0-9_?!]+)(?:\s*\()?/) ||
+        line.match(/\bfunction\s+([A-Za-z0-9_]+)\s*\(/);
+      if (m && !CONTROL_KEYWORDS.has(m[1])) {
+        const openIdx = rawLine.indexOf('(');
+        const bal = openIdx >= 0 ? extractBalancedParens(rawLine, openIdx) : null;
+        const params = bal ? parseParamsList(bal.inner, ext) : [];
+        const block = expandToEnclosingBlock(lines, lineNo, ext, { maxBlockLines: 40 });
+        symbols.push({
+          kind: role === 'test' ? 'test_case' : 'function',
+          name: m[1],
+          fqcn: `${pkgMatch}.${m[1]}`,
+          signature: rawLine.trim().slice(0, 160),
+          returnType: null,
+          startLine: block.startLine,
+          endLine: block.endLine,
+          annotations: [],
+          params,
+          bodyExcerpt: lines.slice(block.startLine - 1, block.endLine).map((l, idx) => `L${block.startLine + idx}: ${l}`).join('\n')
+        });
+      }
+    }
+  }
+
+  return { pkgMatch, symbols, diCollaborators, dtoFields };
+}
+
+/**
+ * Extracts exact third-party library method & constructor invocations with:
+ * - resolved library class & package hint (handling aliases & local variable type bindings!)
+ * - individual parsed argument expressions + parameter origin tracing
+ * - option/flag keys + stable fingerprint hash
+ * - return-value binding, surrounding caught exceptions, branch guards, and risk flags
+ */
+function extractLibraryCallSites({ rawContent, strippedLines, imports, symbols, ext }) {
+  const rawLines = rawContent.split(/\r?\n/);
+  const callSites = [];
+
+  // Map local alias -> import record
+  const aliasToImport = new Map();
+  for (const imp of imports) {
+    if (imp.localAlias) aliasToImport.set(imp.localAlias, imp);
+    if (imp.importedSymbol && imp.importedSymbol !== '*' && imp.importedSymbol !== 'default') {
+      if (!aliasToImport.has(imp.importedSymbol)) aliasToImport.set(imp.importedSymbol, imp);
+    }
+  }
+  if (aliasToImport.size === 0 && !imports.some((i) => i.isWildcard)) {
+    return callSites;
+  }
+
+  // Track variable -> imported type bindings inside the file (e.g. `Yaml yaml = new Yaml();`, `client = HttpClient()`, `const s = axios.create(...)`)
+  const varToImport = new Map();
+  for (const line of strippedLines) {
+    // Java / C# typed declaration: Yaml yaml = ... or private HttpClient client;
+    const javaDecl = line.match(/\b([A-Z][A-Za-z0-9_]*)(?:<[^>]+>)?\s+([a-zA-Z_][A-Za-z0-9_]*)\s*(?:=|;|,|\))/);
+    if (javaDecl && aliasToImport.has(javaDecl[1])) {
+      varToImport.set(javaDecl[2], { imp: aliasToImport.get(javaDecl[1]), typeName: javaDecl[1] });
+    }
+    // JS/TS / Python assignment from constructor/factory: const client = new Foo(...) | s = requests.Session()
+    const assignM = line.match(/(?:const|let|var)?\s*([a-zA-Z_][A-Za-z0-9_]*)\s*=\s*(?:new\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\s*\(/);
+    if (assignM && aliasToImport.has(assignM[2])) {
+      varToImport.set(assignM[1], {
+        imp: aliasToImport.get(assignM[2]),
+        typeName: assignM[3] ? `${assignM[2]}.${assignM[3]}` : assignM[2]
+      });
+    }
+  }
+
+  // Find enclosing symbol for any 1-based line
+  const methodSymbols = symbols.filter((s) => ['method', 'function', 'endpoint', 'constructor', 'test_case'].includes(s.kind));
+  const findEnclosing = (lineNo) => {
+    let best = null;
+    for (const s of methodSymbols) {
+      if (lineNo >= s.startLine && lineNo <= s.endLine) {
+        if (!best || (s.endLine - s.startLine) < (best.endLine - best.startLine)) best = s;
+      }
+    }
+    return best;
+  };
+
+  // Helper to scan surrounding method block for caught exceptions & branch guards
+  const extractSurroundingContext = (enclosing, callLine) => {
+    const start = enclosing ? enclosing.startLine : Math.max(1, callLine - 8);
+    const end = enclosing ? enclosing.endLine : Math.min(rawLines.length, callLine + 12);
+    const blockLines = strippedLines.slice(start - 1, end);
+    const caught = new Set();
+    const branches = [];
+
+    for (const bl of blockLines) {
+      // Java / C# / JS catch (ExType e)
+      for (const cm of bl.matchAll(/\bcatch\s*\(\s*([A-Za-z0-9_.|\s]+?)(?:\s+[a-zA-Z_][A-Za-z0-9_]*)?\s*\)/g)) {
+        for (const t of cm[1].split('|')) {
+          const clean = t.trim();
+          if (clean && clean !== 'e' && clean !== 'err') caught.add(clean);
+        }
+      }
+      // Python except (ValueError, KeyError) as e:
+      for (const pm of bl.matchAll(/\bexcept\s+\(?([A-Za-z0-9_.,\s]+)\)?\s*(?:as\s+\w+)?\s*:/g)) {
+        for (const t of pm[1].split(',')) {
+          const clean = t.trim();
+          if (clean) caught.add(clean);
+        }
+      }
+      // Surrounding if / guard conditions near the call
+      const ifM = bl.match(/^\s*(?:if|elif)\s*(?:\(([^)]+)\)|([^:]+):)/);
+      if (ifM) {
+        const cond = (ifM[1] || ifM[2] || '').trim();
+        if (cond && cond.length <= 120 && branches.length < 6) {
+          branches.push(cond);
+        }
+      }
+    }
+    return { caughtExceptions: Array.from(caught), branchGuards: branches };
+  };
+
+  const seenCallKey = new Set();
+
+  for (let i = 0; i < strippedLines.length; i++) {
+    const codeLine = strippedLines[i];
+    if (!codeLine.trim() || /^\s*(?:import|from|package|using)\b/.test(codeLine)) continue;
+    const lineNo = i + 1;
+    const enclosing = findEnclosing(lineNo);
+    const enclosingParamNames = new Set((enclosing?.params || []).map((p) => p.paramName));
+    const joinedWindow = strippedLines.slice(i, Math.min(strippedLines.length, i + 4)).join(' ');
+
+    const recordSite = ({ imp, receiverExpr, receiverType, libraryClass, libraryMethod, bal, matchText }) => {
+      const dedupKey = `${lineNo}:${libraryClass}:${libraryMethod}:${receiverExpr || ''}`;
+      if (seenCallKey.has(dedupKey)) return;
+      seenCallKey.add(dedupKey);
+
+      const rawArgList = bal ? splitBalancedArgs(bal.inner) : [];
+      const args = rawArgList.map((a, idx) => ({ pos: idx, ...classifyArgumentExpr(a, enclosingParamNames) }));
+
+      const optionKeys = [];
+      for (const a of args) {
+        if (a.keywordName) optionKeys.push(a.keywordName);
+        if (Array.isArray(a.optionKeys)) optionKeys.push(...a.optionKeys);
+      }
+      const sortedOptKeys = Array.from(new Set(optionKeys)).sort();
+      const optionKeysHash = sortedOptKeys.length > 0 ? sha256(sortedOptKeys.join(',')).slice(0, 12) : 'default';
+
+      // Return binding detection
+      const rawLineTrim = rawLines[i].trim();
+      let returnBinding = null;
+      if (/^\s*return\b/.test(rawLineTrim)) {
+        returnBinding = 'returned_directly';
+      } else {
+        const bindM = rawLineTrim.match(/^([^=]+?)\s*=\s*/);
+        if (bindM) returnBinding = bindM[1].trim().slice(0, 100);
+      }
+
+      const { caughtExceptions, branchGuards } = extractSurroundingContext(enclosing, lineNo);
+
+      // Risk flags computed deterministically from call-site anatomy
+      const riskFlags = [];
+      if (libraryMethod === '<init>' && args.length === 0 && /yaml|objectmapper|documentbuilder|saxparser/i.test(`${libraryClass}`)) {
+        riskFlags.push('UNSAFE_DEFAULT_CONSTRUCTOR');
+      }
+      if (args.some((a) => a.inferredKind === 'param' || a.inferredKind === 'param_derived_call')) {
+        riskFlags.push('RECEIVES_METHOD_PARAMETER');
+      }
+      if (enclosing?.endpoint) {
+        riskFlags.push('DIRECT_ENDPOINT_HANDLER');
+      }
+      if (/\b(?:eval|exec|load|loads|readValue|parse|executeMethod|request|get|post|render|render_template_string|interpolate|replace)\b/i.test(libraryMethod)) {
+        riskFlags.push('HIGH_SIGNAL_SINK_METHOD');
+      }
+      if (sortedOptKeys.some((k) => /verify|ssl|tls|redirect|timeout|mangle|sanitize|allow|constructor|loader/i.test(k))) {
+        riskFlags.push('SECURITY_RELEVANT_OPTIONS');
+      }
+
+      callSites.push({
+        enclosingFqcn: enclosing?.fqcn || null,
+        enclosingSignature: enclosing?.signature || null,
+        enclosingStartLine: enclosing?.startLine || lineNo,
+        enclosingEndLine: enclosing?.endLine || lineNo,
+        packageHint: imp.packageHint || imp.rawImport,
+        receiverExpr: receiverExpr || null,
+        receiverType: receiverType || null,
+        libraryClass: libraryClass || imp.rawImport,
+        libraryMethod,
+        argArity: args.length,
+        args,
+        optionKeys: sortedOptKeys,
+        optionKeysHash,
+        returnBinding,
+        caughtExceptions,
+        branchGuards,
+        riskFlags,
+        line: lineNo,
+        endLine: lineNo,
+        exactCallText: (matchText || rawLineTrim).slice(0, 260)
+      });
+    };
+
+    // Pattern 1: Constructor invocation `new ClassName(args)`
+    for (const m of codeLine.matchAll(/\bnew\s+([A-Z][A-Za-z0-9_]*)(?:<[^>]*>)?\s*\(/g)) {
+      const clsName = m[1];
+      const imp = aliasToImport.get(clsName);
+      if (!imp) continue;
+      const openIdx = joinedWindow.indexOf('(', m.index);
+      const bal = openIdx >= 0 ? extractBalancedParens(joinedWindow, openIdx) : null;
+      recordSite({
+        imp,
+        receiverExpr: `new ${clsName}`,
+        receiverType: clsName,
+        libraryClass: imp.rawImport.endsWith(`.${clsName}`) ? imp.rawImport : `${imp.packageHint}.${clsName}`,
+        libraryMethod: '<init>',
+        bal,
+        matchText: `new ${clsName}${bal ? bal.full : '()'}`
+      });
+    }
+
+    // Pattern 2: Receiver method invocation `receiver.method(args)` (including imported namespace or typed local variable)
+    for (const m of codeLine.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+      const recv = m[1];
+      const meth = m[2];
+      if (CONTROL_KEYWORDS.has(meth)) continue;
+      const imp = aliasToImport.get(recv) || varToImport.get(recv)?.imp || null;
+      if (!imp) continue;
+      const recType = varToImport.get(recv)?.typeName || imp.importedSymbol || recv;
+      const libCls =
+        imp.importedSymbol && imp.importedSymbol !== '*' && imp.importedSymbol !== 'default'
+          ? imp.rawImport.includes(imp.importedSymbol)
+            ? imp.rawImport
+            : `${imp.packageHint}.${imp.importedSymbol}`
+          : imp.rawImport;
+      const openIdx = joinedWindow.indexOf('(', m.index + recv.length + 1);
+      const bal = openIdx >= 0 ? extractBalancedParens(joinedWindow, openIdx) : null;
+      recordSite({
+        imp,
+        receiverExpr: recv,
+        receiverType: recType,
+        libraryClass: libCls,
+        libraryMethod: meth,
+        bal,
+        matchText: `${recv}.${meth}${bal ? bal.full : '()'}`
+      });
+    }
+
+    // Pattern 3: Direct imported function/class call `importedFn(args)` (Python / JS / TS)
+    if (ext === '.py' || ['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx'].includes(ext)) {
+      for (const m of codeLine.matchAll(/(?:^|[^.\w])([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
+        const fnAlias = m[1];
+        if (CONTROL_KEYWORDS.has(fnAlias)) continue;
+        const imp = aliasToImport.get(fnAlias);
+        if (!imp) continue;
+        const callPos = codeLine.indexOf(`${fnAlias}(`, m.index);
+        const openIdx = callPos >= 0 ? joinedWindow.indexOf('(', callPos) : -1;
+        const bal = openIdx >= 0 ? extractBalancedParens(joinedWindow, openIdx) : null;
+        const isCtor = /^[A-Z]/.test(imp.importedSymbol || fnAlias);
+        recordSite({
+          imp,
+          receiverExpr: fnAlias,
+          receiverType: imp.importedSymbol || fnAlias,
+          libraryClass: imp.packageHint || imp.rawImport,
+          libraryMethod: isCtor ? `${imp.importedSymbol || fnAlias}.<init>` : imp.importedSymbol || fnAlias,
+          bal,
+          matchText: `${fnAlias}${bal ? bal.full : '()'}`
+        });
+      }
+    }
+  }
+
+  return callSites;
+}
+
+export function getCodeGraphDbPath(repoDir) {
+  return path.join(getStateDir(path.resolve(repoDir)), 'code-graph.sqlite');
+}
+
+export function initCodeGraphSchema(db) {
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA foreign_keys = ON;
+    PRAGMA temp_store = MEMORY;
+    PRAGMA cache_size = -32000;
+
+    CREATE TABLE IF NOT EXISTS code_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS code_files (
+      file_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+      rel_path      TEXT NOT NULL UNIQUE,
+      ext           TEXT NOT NULL,
+      role          TEXT NOT NULL,
+      sha256        TEXT NOT NULL,
+      line_count    INTEGER NOT NULL,
+      module_or_pkg TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS code_symbols (
+      symbol_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_id          INTEGER NOT NULL REFERENCES code_files(file_id) ON DELETE CASCADE,
+      parent_symbol_id INTEGER REFERENCES code_symbols(symbol_id) ON DELETE CASCADE,
+      kind             TEXT NOT NULL,
+      name             TEXT NOT NULL,
+      fqcn             TEXT NOT NULL,
+      signature        TEXT,
+      return_type      TEXT,
+      endpoint         TEXT,
+      start_line       INTEGER NOT NULL,
+      end_line         INTEGER NOT NULL,
+      annotations_json TEXT DEFAULT '[]',
+      body_excerpt     TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS symbol_params (
+      param_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol_id        INTEGER NOT NULL REFERENCES code_symbols(symbol_id) ON DELETE CASCADE,
+      position         INTEGER NOT NULL,
+      param_name       TEXT NOT NULL,
+      declared_type    TEXT,
+      default_value    TEXT,
+      annotations_json TEXT DEFAULT '[]'
+    );
+
+    CREATE TABLE IF NOT EXISTS file_imports (
+      import_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_id         INTEGER NOT NULL REFERENCES code_files(file_id) ON DELETE CASCADE,
+      raw_import      TEXT NOT NULL,
+      package_hint    TEXT,
+      imported_symbol TEXT,
+      local_alias     TEXT,
+      is_wildcard     INTEGER DEFAULT 0,
+      line            INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS di_collaborators (
+      collab_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_id          INTEGER NOT NULL REFERENCES code_files(file_id) ON DELETE CASCADE,
+      owner_class      TEXT NOT NULL,
+      field_type       TEXT NOT NULL,
+      field_name       TEXT NOT NULL,
+      annotations_json TEXT DEFAULT '[]',
+      line             INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS dto_fields (
+      dto_field_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_id          INTEGER NOT NULL REFERENCES code_files(file_id) ON DELETE CASCADE,
+      dto_class        TEXT NOT NULL,
+      field_type       TEXT,
+      field_name       TEXT NOT NULL,
+      annotations_json TEXT DEFAULT '[]'
+    );
+
+    CREATE TABLE IF NOT EXISTS library_call_sites (
+      call_id                INTEGER PRIMARY KEY AUTOINCREMENT,
+      file_id                INTEGER NOT NULL REFERENCES code_files(file_id) ON DELETE CASCADE,
+      enclosing_symbol_id    INTEGER REFERENCES code_symbols(symbol_id) ON DELETE SET NULL,
+      package_hint           TEXT NOT NULL,
+      receiver_expr          TEXT,
+      receiver_type          TEXT,
+      library_class          TEXT,
+      library_method         TEXT NOT NULL,
+      arg_arity              INTEGER NOT NULL DEFAULT 0,
+      args_json              TEXT NOT NULL DEFAULT '[]',
+      option_keys_json       TEXT NOT NULL DEFAULT '[]',
+      option_keys_hash       TEXT DEFAULT 'default',
+      return_binding         TEXT,
+      caught_exceptions_json TEXT NOT NULL DEFAULT '[]',
+      branch_guards_json     TEXT NOT NULL DEFAULT '[]',
+      risk_flags_json        TEXT NOT NULL DEFAULT '[]',
+      line                   INTEGER NOT NULL,
+      end_line               INTEGER NOT NULL,
+      exact_call_text        TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS code_edges (
+      edge_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+      src_symbol_id INTEGER NOT NULL REFERENCES code_symbols(symbol_id) ON DELETE CASCADE,
+      dst_symbol_id INTEGER NOT NULL REFERENCES code_symbols(symbol_id) ON DELETE CASCADE,
+      edge_type     TEXT NOT NULL,
+      line          INTEGER,
+      metadata_json TEXT DEFAULT '{}'
+    );
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS code_graph_fts USING fts5(
+      entity_type, rel_path, fqcn, library_method, content_text
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_cg_files_role ON code_files(role, rel_path);
+    CREATE INDEX IF NOT EXISTS idx_cg_sym_file ON code_symbols(file_id, kind);
+    CREATE INDEX IF NOT EXISTS idx_cg_sym_name ON code_symbols(name, kind);
+    CREATE INDEX IF NOT EXISTS idx_cg_sym_fqcn ON code_symbols(fqcn);
+    CREATE INDEX IF NOT EXISTS idx_cg_imp_pkg ON file_imports(package_hint, file_id);
+    CREATE INDEX IF NOT EXISTS idx_cg_lcs_pkg ON library_call_sites(package_hint, library_method);
+    CREATE INDEX IF NOT EXISTS idx_cg_lcs_enc ON library_call_sites(enclosing_symbol_id);
+    CREATE INDEX IF NOT EXISTS idx_cg_edges_src ON code_edges(src_symbol_id, edge_type);
+    CREATE INDEX IF NOT EXISTS idx_cg_edges_dst ON code_edges(dst_symbol_id, edge_type);
+    CREATE INDEX IF NOT EXISTS idx_cg_dto_cls ON dto_fields(dto_class);
+    CREATE INDEX IF NOT EXISTS idx_cg_di_file ON di_collaborators(file_id);
+  `);
+}
+
+/**
+ * Builds or incrementally updates the per-repository SQLite Code Knowledge Graph
+ * (`.foss-remediator/code-graph.sqlite`) with zero external runtime dependencies.
+ * Supports an optional `parserHook` (e.g., Tree-sitter / native AST extractor) when available.
+ */
+export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile = null, parserHook = null } = {}) {
+  const absRoot = path.resolve(repoDir);
+  const activeProfile = profile || getEcosystemProfile(ecosystem, absRoot);
+  const dbPath = getCodeGraphDbPath(absRoot);
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    initCodeGraphSchema(db);
+
+    const extraIgnore = new Set(activeProfile?.ignoreDirs || []);
+    const extraExts = new Set((activeProfile?.extensions || []).map((e) => e.toLowerCase()));
+    if (fs.existsSync(path.join(absRoot, '.opencode', 'plugins', 'foss-guardrail.ts')) && !fs.existsSync(path.join(absRoot, 'harness', 'run-java-demo.mjs'))) {
+      extraIgnore.add('harness');
+      extraIgnore.add('adapters');
+    }
+
+    const walked = walkRepoFiles(absRoot, absRoot, [], extraIgnore, extraExts);
+    const walkedRelSet = new Set(walked.map((w) => w.rel));
+
+    const existingRows = db.prepare('SELECT file_id, rel_path, sha256 FROM code_files').all();
+    const existingByRel = new Map(existingRows.map((r) => [r.rel_path, r]));
+
+    let filesAddedOrUpdated = 0;
+    let filesDeleted = 0;
+    const changedFileIds = [];
+
+    db.exec('BEGIN');
+    try {
+      // Remove deleted files cleanly (CASCADE removes their symbols, params, imports, call sites & edges)
+      const delFileStmt = db.prepare('DELETE FROM code_files WHERE file_id = ?');
+      for (const row of existingRows) {
+        if (!walkedRelSet.has(row.rel_path)) {
+          delFileStmt.run(row.file_id);
+          filesDeleted += 1;
+        }
+      }
+
+      const insertFile = db.prepare(
+        'INSERT INTO code_files (rel_path, ext, role, sha256, line_count, module_or_pkg) VALUES (?, ?, ?, ?, ?, ?)'
+      );
+      const insertSymbol = db.prepare(
+        `INSERT INTO code_symbols
+         (file_id, parent_symbol_id, kind, name, fqcn, signature, return_type, endpoint, start_line, end_line, annotations_json, body_excerpt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const insertParam = db.prepare(
+        'INSERT INTO symbol_params (symbol_id, position, param_name, declared_type, default_value, annotations_json) VALUES (?, ?, ?, ?, ?, ?)'
+      );
+      const insertImport = db.prepare(
+        'INSERT INTO file_imports (file_id, raw_import, package_hint, imported_symbol, local_alias, is_wildcard, line) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      );
+      const insertDi = db.prepare(
+        'INSERT INTO di_collaborators (file_id, owner_class, field_type, field_name, annotations_json, line) VALUES (?, ?, ?, ?, ?, ?)'
+      );
+      const insertDto = db.prepare(
+        'INSERT INTO dto_fields (file_id, dto_class, field_type, field_name, annotations_json) VALUES (?, ?, ?, ?, ?)'
+      );
+      const insertCallSite = db.prepare(
+        `INSERT INTO library_call_sites
+         (file_id, enclosing_symbol_id, package_hint, receiver_expr, receiver_type, library_class, library_method,
+          arg_arity, args_json, option_keys_json, option_keys_hash, return_binding, caught_exceptions_json,
+          branch_guards_json, risk_flags_json, line, end_line, exact_call_text)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+
+      for (const item of walked) {
+        const raw = fs.readFileSync(item.full, 'utf8');
+        const hash = sha256(raw);
+        const prev = existingByRel.get(item.rel);
+        if (prev && prev.sha256 === hash) continue;
+
+        filesAddedOrUpdated += 1;
+        if (prev) {
+          delFileStmt.run(prev.file_id);
+        }
+
+        const role = classifyFileRole(item.rel, raw, activeProfile);
+        const strippedLines = stripCommentsPreservingLines(raw, item.ext).split(/\r?\n/);
+        const lineCount = raw.split(/\r?\n/).length;
+
+        const hookRes = typeof parserHook === 'function' ? parserHook({ relPath: item.rel, ext: item.ext, raw, role }) : null;
+        const imports = hookRes?.imports || extractDetailedImports(raw, item.ext);
+        const extracted = hookRes?.symbols
+          ? {
+              pkgMatch: hookRes.pkgMatch || '',
+              symbols: hookRes.symbols,
+              diCollaborators: hookRes.diCollaborators || [],
+              dtoFields: hookRes.dtoFields || []
+            }
+          : extractSymbolsAndFields(raw, strippedLines, item.rel, item.ext, role);
+
+        const callSites =
+          hookRes?.callSites ||
+          (role !== 'test' && role !== 'manifest'
+            ? extractLibraryCallSites({ rawContent: raw, strippedLines, imports, symbols: extracted.symbols, ext: item.ext })
+            : []);
+
+        const fileInfo = insertFile.run(item.rel, item.ext, role, hash, lineCount, extracted.pkgMatch || null);
+        const fileId = Number(fileInfo.lastInsertRowid);
+        changedFileIds.push(fileId);
+
+        const symIdByFqcn = new Map();
+        for (const s of extracted.symbols) {
+          const symInfo = insertSymbol.run(
+            fileId,
+            null,
+            s.kind,
+            s.name,
+            s.fqcn,
+            s.signature || null,
+            s.returnType || null,
+            s.endpoint || null,
+            s.startLine,
+            s.endLine,
+            JSON.stringify(s.annotations || []),
+            s.bodyExcerpt || null
+          );
+          const symId = Number(symInfo.lastInsertRowid);
+          symIdByFqcn.set(s.fqcn, symId);
+          for (const p of s.params || []) {
+            insertParam.run(symId, p.position, p.paramName, p.declaredType || null, p.defaultValue || null, JSON.stringify(p.annotations || []));
+          }
+        }
+
+        for (const imp of imports) {
+          insertImport.run(fileId, imp.rawImport, imp.packageHint || null, imp.importedSymbol || null, imp.localAlias || null, imp.isWildcard ? 1 : 0, imp.line);
+        }
+
+        for (const di of extracted.diCollaborators || []) {
+          insertDi.run(fileId, di.className, di.fieldType, di.fieldName, JSON.stringify(di.annotations || []), di.line);
+        }
+
+        for (const df of extracted.dtoFields || []) {
+          insertDto.run(fileId, df.className, df.fieldType || null, df.fieldName, JSON.stringify(df.annotations || []));
+        }
+
+        for (const cs of callSites) {
+          const encId = cs.enclosingFqcn ? symIdByFqcn.get(cs.enclosingFqcn) || null : null;
+          insertCallSite.run(
+            fileId,
+            encId,
+            cs.packageHint,
+            cs.receiverExpr,
+            cs.receiverType,
+            cs.libraryClass,
+            cs.libraryMethod,
+            cs.argArity,
+            JSON.stringify(cs.args || []),
+            JSON.stringify(cs.optionKeys || []),
+            cs.optionKeysHash || 'default',
+            cs.returnBinding,
+            JSON.stringify(cs.caughtExceptions || []),
+            JSON.stringify(cs.branchGuards || []),
+            JSON.stringify(cs.riskFlags || []),
+            cs.line,
+            cs.endLine,
+            cs.exactCallText
+          );
+        }
+      }
+
+      // Rebuild inter-symbol edges & FTS index whenever any file changed (fast O(S) in-memory Map lookup!)
+      if (filesAddedOrUpdated > 0 || filesDeleted > 0) {
+        db.exec('DELETE FROM code_edges; DELETE FROM code_graph_fts;');
+        const allSyms = db
+          .prepare(
+            `SELECT s.symbol_id, s.file_id, s.kind, s.name, s.fqcn, s.signature, s.endpoint, s.body_excerpt, f.rel_path, f.role
+             FROM code_symbols s JOIN code_files f ON f.file_id = s.file_id`
+          )
+          .all();
+
+        const targetSymsByName = new Map();
+        const dtoSymsByName = new Map();
+        for (const s of allSyms) {
+          if (s.name && s.name.length >= 3 && !CONTROL_KEYWORDS.has(s.name)) {
+            if (['method', 'function', 'endpoint', 'class', 'interface'].includes(s.kind)) {
+              if (!targetSymsByName.has(s.name)) targetSymsByName.set(s.name, []);
+              targetSymsByName.get(s.name).push(s);
+            }
+            if (s.kind === 'dto' || s.role === 'model') {
+              dtoSymsByName.set(s.name, s);
+            }
+          }
+        }
+
+        const insertEdge = db.prepare(
+          'INSERT INTO code_edges (src_symbol_id, dst_symbol_id, edge_type, line, metadata_json) VALUES (?, ?, ?, ?, ?)'
+        );
+        const insertFts = db.prepare(
+          'INSERT INTO code_graph_fts (entity_type, rel_path, fqcn, library_method, content_text) VALUES (?, ?, ?, ?, ?)'
+        );
+
+        const edgeSeen = new Set();
+        const addEdge = (srcId, dstId, type, meta = {}) => {
+          if (srcId === dstId) return;
+          const k = `${srcId}:${dstId}:${type}`;
+          if (edgeSeen.has(k)) return;
+          edgeSeen.add(k);
+          insertEdge.run(srcId, dstId, type, null, JSON.stringify(meta));
+        };
+
+        for (const src of allSyms) {
+          const body = String(src.body_excerpt || '');
+          const sig = String(src.signature || '');
+          insertFts.run(src.kind, src.rel_path, src.fqcn, '', `${sig}\n${body.slice(0, 500)}`);
+
+          // CALLS / TESTED_BY edges based on invoked identifiers inside enclosing body
+          const invokedNames = new Set();
+          for (const cm of body.matchAll(/\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\(/g)) {
+            if (!CONTROL_KEYWORDS.has(cm[1])) invokedNames.add(cm[1]);
+          }
+          // For test cases, also link class/endpoint mentions in test body
+          if (src.role === 'test' || src.kind === 'test_case') {
+            for (const tm of body.matchAll(/\b([A-Z][A-Za-z0-9_]{2,})\b/g)) {
+              invokedNames.add(tm[1]);
+            }
+          }
+          for (const name of invokedNames) {
+            const targets = targetSymsByName.get(name);
+            if (!targets) continue;
+            for (const dst of targets) {
+              if (dst.symbol_id === src.symbol_id) continue;
+              if (src.role === 'test' || src.kind === 'test_case') {
+                if (dst.role !== 'test') addEdge(dst.symbol_id, src.symbol_id, 'TESTED_BY', { testFile: src.rel_path });
+              } else if (dst.role !== 'test') {
+                addEdge(src.symbol_id, dst.symbol_id, 'CALLS', { via: name });
+              }
+            }
+          }
+
+          // USES_DTO edges from signature/parameter types
+          for (const tok of `${sig} ${body.slice(0, 400)}`.match(/\b[A-Z][A-Za-z0-9_]{2,}\b/g) || []) {
+            const dto = dtoSymsByName.get(tok);
+            if (dto && dto.symbol_id !== src.symbol_id) {
+              addEdge(src.symbol_id, dto.symbol_id, 'USES_DTO', { dtoName: dto.name });
+            }
+          }
+        }
+
+        // Index library_call_sites in FTS5 as well
+        const allCalls = db
+          .prepare(
+            `SELECT lcs.library_class, lcs.library_method, lcs.exact_call_text, lcs.args_json, f.rel_path, COALESCE(s.fqcn, f.rel_path) AS fqcn
+             FROM library_call_sites lcs
+             JOIN code_files f ON f.file_id = lcs.file_id
+             LEFT JOIN code_symbols s ON s.symbol_id = lcs.enclosing_symbol_id`
+          )
+          .all();
+        for (const c of allCalls) {
+          insertFts.run('library_call_site', c.rel_path, c.fqcn, `${c.library_class}.${c.library_method}`, `${c.exact_call_text} ${c.args_json}`);
+        }
+      }
+
+      const graphHash = sha256(
+        db
+          .prepare('SELECT rel_path, sha256 FROM code_files ORDER BY rel_path')
+          .all()
+          .map((r) => `${r.rel_path}:${r.sha256}`)
+          .join('\n')
+      );
+      db.prepare('INSERT OR REPLACE INTO code_meta (key, value) VALUES (?, ?)').run('graph_sha256', graphHash);
+      db.prepare('INSERT OR REPLACE INTO code_meta (key, value) VALUES (?, ?)').run('ecosystem', ecosystem);
+      db.prepare('INSERT OR REPLACE INTO code_meta (key, value) VALUES (?, ?)').run('updated_at', new Date().toISOString());
+
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const stats = {
+      dbPath,
+      ecosystem,
+      graphSha256: db.prepare("SELECT value FROM code_meta WHERE key = 'graph_sha256'").get()?.value || null,
+      filesTotal: db.prepare('SELECT COUNT(*) AS c FROM code_files').get().c,
+      symbolsTotal: db.prepare('SELECT COUNT(*) AS c FROM code_symbols').get().c,
+      libraryCallSitesTotal: db.prepare('SELECT COUNT(*) AS c FROM library_call_sites').get().c,
+      edgesTotal: db.prepare('SELECT COUNT(*) AS c FROM code_edges').get().c,
+      filesAddedOrUpdated,
+      filesDeleted
+    };
+    return stats;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Recursive SQLite CTE query extracting complete, repo-specific, method-and-parameter-level
+ * call-site anatomy for a target library / CVE:
+ *   Endpoint -> Controller.method(params) -> Service.method(params) -> LibraryClass.libraryMethod(args/options)
+ * plus exact DTO schemas, DI collaborators safe to mock, forbidden-to-mock prefixes,
+ * surrounding caught exceptions & branch guards, and existing covering tests.
+ */
+export function queryMethodParamContext(
+  repoDir,
+  {
+    packageKey = null,
+    importPrefixes = [],
+    symbolPatterns = [],
+    cveId = null,
+    ecosystem = 'unknown',
+    maxCallSites = 12,
+    maxTokens = 3000,
+    ensureBuilt = true
+  } = {}
+) {
+  const absRoot = path.resolve(repoDir);
+  const dbPath = getCodeGraphDbPath(absRoot);
+  if (ensureBuilt || !fs.existsSync(dbPath)) {
+    buildCodeGraphSqlite(absRoot, { ecosystem });
+  }
+
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const pkgTokens = new Set();
+    for (const p of importPrefixes || []) {
+      const clean = String(p || '').trim().toLowerCase();
+      if (clean) pkgTokens.add(clean);
+    }
+    if (packageKey) {
+      const pk = String(packageKey).trim().toLowerCase();
+      pkgTokens.add(pk);
+      const artifact = pk.includes(':') ? pk.split(':')[1] : pk.replace(/^@[^/]+\//, '');
+      if (artifact) {
+        pkgTokens.add(artifact);
+        pkgTokens.add(artifact.replace(/-/g, '_'));
+        pkgTokens.add(artifact.replace(/[-_]/g, ''));
+      }
+    }
+    const tokenList = Array.from(pkgTokens);
+    const symRegexes = (symbolPatterns || []).map((p) => {
+      try {
+        return new RegExp(p, 'i');
+      } catch {
+        return null;
+      }
+    }).filter(Boolean);
+
+    const allSites = db
+      .prepare(
+        `SELECT lcs.*, f.rel_path, f.role, f.ext,
+                s.symbol_id AS enc_id, s.fqcn AS enc_fqcn, s.name AS enc_name, s.signature AS enc_sig,
+                s.return_type AS enc_ret, s.endpoint AS enc_endpoint, s.start_line AS enc_start,
+                s.end_line AS enc_end, s.body_excerpt AS enc_body
+         FROM library_call_sites lcs
+         JOIN code_files f ON f.file_id = lcs.file_id
+         LEFT JOIN code_symbols s ON s.symbol_id = lcs.enclosing_symbol_id
+         ORDER BY f.rel_path, lcs.line`
+      )
+      .all();
+
+    const matchedSites = allSites.filter((row) => {
+      const hay = `${row.package_hint || ''} ${row.library_class || ''} ${row.receiver_type || ''}`.toLowerCase();
+      const pkgHit =
+        tokenList.length === 0 ||
+        tokenList.some((tok) => hay.includes(tok) || hay.replace(/[-_]/g, '').includes(tok));
+      if (pkgHit) return true;
+      if (symRegexes.length > 0) {
+        return symRegexes.some((re) => re.test(`${row.library_class}.${row.library_method} ${row.exact_call_text}`));
+      }
+      return false;
+    });
+
+    const paramsStmt = db.prepare(
+      'SELECT position, param_name, declared_type, default_value, annotations_json FROM symbol_params WHERE symbol_id = ? ORDER BY position'
+    );
+    const diStmt = db.prepare(
+      'SELECT owner_class, field_type, field_name, annotations_json, line FROM di_collaborators WHERE file_id = ?'
+    );
+    const dtoByEdgeStmt = db.prepare(
+      `SELECT DISTINCT s.name AS dto_name, s.fqcn, f.rel_path
+       FROM code_edges e
+       JOIN code_symbols s ON s.symbol_id = e.dst_symbol_id
+       JOIN code_files f ON f.file_id = s.file_id
+       WHERE e.src_symbol_id = ? AND e.edge_type = 'USES_DTO'`
+    );
+    const dtoFieldsStmt = db.prepare('SELECT field_type, field_name, annotations_json FROM dto_fields WHERE dto_class = ?');
+    const testsStmt = db.prepare(
+      `SELECT DISTINCT s.fqcn, s.name, f.rel_path
+       FROM code_edges e
+       JOIN code_symbols s ON s.symbol_id = e.dst_symbol_id
+       JOIN code_files f ON f.file_id = s.file_id
+       WHERE e.src_symbol_id = ? AND e.edge_type = 'TESTED_BY'`
+    );
+    // Recursive CTE to trace inbound caller chains up to depth 4 (Endpoint -> Controller -> Service -> Target Method)
+    const reverseChainStmt = db.prepare(`
+      WITH RECURSIVE chain(sym_id, depth, path_fqcn, endpoint, rel_path, sig) AS (
+        SELECT s.symbol_id, 0, s.fqcn, s.endpoint, f.rel_path, s.signature
+        FROM code_symbols s JOIN code_files f ON f.file_id = s.file_id
+        WHERE s.symbol_id = ?
+        UNION ALL
+        SELECT p.symbol_id, c.depth + 1, p.fqcn || ' -> ' || c.path_fqcn,
+               COALESCE(p.endpoint, c.endpoint), pf.rel_path, p.signature
+        FROM code_edges e
+        JOIN chain c ON e.dst_symbol_id = c.sym_id
+        JOIN code_symbols p ON p.symbol_id = e.src_symbol_id
+        JOIN code_files pf ON pf.file_id = p.file_id
+        WHERE e.edge_type = 'CALLS' AND c.depth < 4
+          AND instr(c.path_fqcn, p.fqcn) = 0
+      )
+      SELECT depth, path_fqcn, endpoint, rel_path, sig
+      FROM chain
+      ORDER BY (endpoint IS NOT NULL) DESC, depth DESC
+      LIMIT 6
+    `);
+
+    const callSiteGraph = [];
+    const distinctLibraryMethods = new Set();
+    const allEntryEndpoints = new Set();
+    const allDiCollaborators = new Map();
+    const allDtoSchemas = new Map();
+    const allCoveringTests = new Set();
+
+    let tokenBudgetUsed = 0;
+
+    for (const row of matchedSites.slice(0, maxCallSites)) {
+      const encParams = row.enc_id
+        ? paramsStmt.all(row.enc_id).map((p) => ({
+            position: p.position,
+            name: p.param_name,
+            type: p.declared_type,
+            defaultValue: p.default_value,
+            annotations: JSON.parse(p.annotations_json || '[]')
+          }))
+        : [];
+
+      const chains = row.enc_id ? reverseChainStmt.all(row.enc_id) : [];
+      const entryChains = chains.map((c) => (c.endpoint ? `${c.endpoint} :: ${c.path_fqcn}` : c.path_fqcn));
+      for (const c of chains) {
+        if (c.endpoint) allEntryEndpoints.add(`${c.endpoint} (${c.rel_path})`);
+      }
+      if (row.enc_endpoint) allEntryEndpoints.add(`${row.enc_endpoint} (${row.rel_path})`);
+
+      const diList = diStmt.all(row.file_id).map((d) => ({
+        ownerClass: d.owner_class,
+        fieldType: d.field_type,
+        fieldName: d.field_name,
+        annotations: JSON.parse(d.annotations_json || '[]')
+      }));
+      for (const d of diList) allDiCollaborators.set(`${d.fieldType}:${d.fieldName}`, d);
+
+      const dtoSchemas = [];
+      if (row.enc_id) {
+        for (const d of dtoByEdgeStmt.all(row.enc_id)) {
+          const fields = dtoFieldsStmt.all(d.dto_name).map((f) => ({
+            type: f.field_type,
+            name: f.field_name,
+            annotations: JSON.parse(f.annotations_json || '[]')
+          }));
+          const schemaObj = { name: d.dto_name, fqcn: d.fqcn, file: d.rel_path, fields };
+          dtoSchemas.push(schemaObj);
+          allDtoSchemas.set(d.dto_name, schemaObj);
+        }
+      }
+
+      const coveringTests = row.enc_id
+        ? testsStmt.all(row.enc_id).map((t) => ({ file: t.rel_path, testName: t.name, fqcn: t.fqcn }))
+        : [];
+      for (const t of coveringTests) allCoveringTests.add(t.file);
+
+      const args = JSON.parse(row.args_json || '[]');
+      const optionKeys = JSON.parse(row.option_keys_json || '[]');
+      const caughtExceptions = JSON.parse(row.caught_exceptions_json || '[]');
+      const branchGuards = JSON.parse(row.branch_guards_json || '[]');
+      const riskFlags = JSON.parse(row.risk_flags_json || '[]');
+
+      distinctLibraryMethods.add(`${row.library_class}.${row.library_method}`);
+
+      let bodyExcerpt = row.enc_body || row.exact_call_text;
+      const bodyTokens = estimateTokens(bodyExcerpt);
+      if (tokenBudgetUsed + bodyTokens > maxTokens) {
+        bodyExcerpt = String(bodyExcerpt).slice(0, Math.max(200, (maxTokens - tokenBudgetUsed) * 4));
+      }
+      tokenBudgetUsed += estimateTokens(bodyExcerpt) + 60;
+
+      callSiteGraph.push({
+        siteKey: `${row.rel_path}:${row.line}:${row.library_method}`,
+        file: row.rel_path,
+        role: row.role,
+        line: row.line,
+        endLine: row.end_line,
+        entryChains,
+        callChainDepth: chains.length > 0 ? chains[0].depth : 0,
+        enclosingMethod: {
+          fqcn: row.enc_fqcn || row.rel_path,
+          name: row.enc_name || path.basename(row.rel_path, row.ext),
+          signature: row.enc_sig || null,
+          returnType: row.enc_ret || null,
+          endpoint: row.enc_endpoint || null,
+          params: encParams,
+          startLine: row.enc_start || row.line,
+          endLine: row.enc_end || row.end_line,
+          body: bodyExcerpt
+        },
+        invocation: {
+          packageHint: row.package_hint,
+          libraryClass: row.library_class,
+          libraryMethod: row.library_method,
+          receiverExpr: row.receiver_expr,
+          receiverType: row.receiver_type,
+          argArity: row.arg_arity,
+          args,
+          optionKeys,
+          optionKeysHash: row.option_keys_hash || 'default',
+          returnBinding: row.return_binding,
+          caughtExceptions,
+          branchGuards,
+          riskFlags,
+          exactCallText: row.exact_call_text
+        },
+        dtoSchemas,
+        diCollaboratorsToMock: diList,
+        existingCoveringTests: coveringTests
+      });
+    }
+
+    return {
+      schemaVersion: '2.0.0',
+      dbPath,
+      graphSha256: db.prepare("SELECT value FROM code_meta WHERE key = 'graph_sha256'").get()?.value || null,
+      cveId: cveId || null,
+      packageKey: packageKey || null,
+      totalMatchedCallSites: matchedSites.length,
+      distinctLibraryMethods: Array.from(distinctLibraryMethods),
+      entryEndpoints: Array.from(allEntryEndpoints),
+      diCollaboratorsToMock: Array.from(allDiCollaborators.values()),
+      dtoSchemas: Array.from(allDtoSchemas.values()),
+      existingCoveringTests: Array.from(allCoveringTests),
+      estimatedTokens: tokenBudgetUsed,
+      callSiteGraph
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Full-text & symbol lookup in `.foss-remediator/code-graph.sqlite` for fast dynamic build-failure
+ * localization (mapping compiler/runtime symbol errors directly to exact repo call sites & callers).
+ */
+export function queryCodeGraphBySymbol(repoDir, { query, limit = 10, ecosystem = 'unknown' } = {}) {
+  const absRoot = path.resolve(repoDir);
+  const dbPath = getCodeGraphDbPath(absRoot);
+  if (!fs.existsSync(dbPath)) {
+    buildCodeGraphSqlite(absRoot, { ecosystem });
+  }
+  const clean = String(query || '')
+    .replace(/[^A-Za-z0-9_.\s]/g, ' ')
+    .trim();
+  if (!clean) return { query: '', matches: [] };
+
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const tokens = clean
+      .split(/\s+/)
+      .filter((t) => t.length >= 2)
+      .slice(0, 6);
+    const ftsQuery = tokens.map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ');
+    let ftsMatches = [];
+    if (ftsQuery) {
+      try {
+        ftsMatches = db
+          .prepare(
+            `SELECT entity_type, rel_path, fqcn, library_method, substr(content_text, 1, 240) AS excerpt
+             FROM code_graph_fts
+             WHERE code_graph_fts MATCH ?
+             LIMIT ?`
+          )
+          .all(ftsQuery, Math.max(1, Math.min(30, Number(limit) || 10)));
+      } catch {
+        ftsMatches = [];
+      }
+    }
+    const exactSyms = db
+      .prepare(
+        `SELECT s.kind, s.name, s.fqcn, s.signature, s.start_line, s.end_line, f.rel_path
+         FROM code_symbols s JOIN code_files f ON f.file_id = s.file_id
+         WHERE LOWER(s.name) LIKE ? OR LOWER(s.fqcn) LIKE ?
+         LIMIT ?`
+      )
+      .all(`%${clean.toLowerCase()}%`, `%${clean.toLowerCase()}%`, Math.max(1, Math.min(20, Number(limit) || 10)));
+
+    return { query: clean, exactSymbols: exactSyms, ftsMatches };
+  } finally {
+    db.close();
+  }
+}

@@ -1,5 +1,5 @@
 ---
-description: Independent read-only verifier running all 5 deterministic oracles and generating HKMA compliance evidence bundles.
+description: Deprecated compatibility shim — deterministic verification oracles are executed at 0 LLM tokens by the Core Harness (`foss_audit` / `foss_golden_master`), while semantic review belongs to `@foss-review-summarizer`.
 mode: subagent
 temperature: 0.0
 permission:
@@ -15,10 +15,7 @@ permission:
     "* -DskipTests*": deny
 ---
 
-# FOSS Independent Verifier & Compliance Auditor
+# FOSS Verifier Compatibility Shim (Prefer Deterministic Oracles + `@foss-review-summarizer`)
 
-You independently verify remediation outcomes without write access to source code or tests.
-1. Follow `.opencode/skills/verification-and-audit-gate/SKILL.md`.
-2. Execute all 5 deterministic oracles (build/tests, `foss-golden-master diff`, exploit PoC proof, post-fix SCA/transitive check, `foss-audit blast-radius`).
-3. If any oracle fails, return ONLY a compact ACI failure digest (`<= 80` lines) to `@foss-orchestrator` — never claim verification passed.
-4. When all 5 oracles pass, transition state to `VERIFIED` -> `EVIDENCE_READY`, emit the HKMA compliance bundle via `foss-audit` (`bundle-evidence`), and present the HITL sign-off checklist.
+All 5 deterministic verification oracles (real native build/tests `STOP-003`, `foss_golden_master diff`, exploit/removal verification, post-fix SCA rescan, and `foss_audit blast-radius` / `GR-005` / `GR-010v2` / `ONT-C01`..`ONT-C10`) are executed directly by the Core Harness at `0` LLM tokens.
+Use `@foss-review-summarizer` (backed by `v_agent_reviewer_audit_context`) for selective independent adversarial review on Track D/E, pivoted/recovered builds, or `blastScore > 4`.

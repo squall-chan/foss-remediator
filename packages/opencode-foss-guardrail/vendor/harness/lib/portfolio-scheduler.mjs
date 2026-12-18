@@ -751,6 +751,79 @@ export function synthesizeUpstreamOutcome(appResult, planNode) {
 }
 
 /**
+ * Live Portfolio DAG Mutator (v5.0 Runtime Feedback-Aware Scheduling):
+ * When an upstream Parent BOM or shared library diverges at runtime from its t=0 plan
+ * (e.g., build failure, dynamic OODA Track C -> Track D escalation, partial Quick Wins, or explicit
+ * `PIVOT_PORTFOLIO_DAG_MUTATION`), mutates downstream consumer strategies dynamically instead of
+ * executing a stale compile-once static DAG.
+ */
+export function mutateDownstreamDagForUpstreamPivot({
+  upstreamOutcome,
+  coreResult = null,
+  upstreamPivoted = false,
+  downstreamRepoUrls = []
+} = {}) {
+  if (!upstreamOutcome || !upstreamPivoted) {
+    return { outcome: upstreamOutcome, mutationRecord: null };
+  }
+  const explicitMut = Array.isArray(coreResult?.dagMutations) && coreResult.dagMutations.length > 0
+    ? coreResult.dagMutations[coreResult.dagMutations.length - 1]
+    : null;
+  const escalatedCount = Array.isArray(coreResult?.escalatedTrackDCves) ? coreResult.escalatedTrackDCves.length : 0;
+
+  let mutatedStatus = explicitMut?.newOutcomeStatus || upstreamOutcome.status;
+  let downstreamStrategy = explicitMut?.downstreamStrategy || 'TACTICAL_COHESIVE_FAMILY_OVERRIDE';
+  let plannedReleaseVersion = upstreamOutcome.plannedReleaseVersion;
+
+  if (coreResult?.buildStatus === 'BUILD_FAILED' || coreResult?.buildStatus === 'BUILD_BLOCKED_QUARANTINE') {
+    const alreadySynthesizedParentRelease =
+      upstreamOutcome.status === 'UPGRADED' &&
+      Boolean(upstreamOutcome.plannedReleaseVersion) &&
+      (upstreamOutcome.clearedCveIds?.length || 0) > 0;
+    const alreadyBlockedTrack =
+      upstreamOutcome.status === 'BLOCKED_MAJOR' || upstreamOutcome.status === 'BLOCKED_NO_FIX';
+    if (!explicitMut && (alreadySynthesizedParentRelease || alreadyBlockedTrack)) {
+      return { outcome: upstreamOutcome, mutationRecord: null };
+    }
+    mutatedStatus = 'BLOCKED_UPSTREAM_BUILD_FAILED';
+    downstreamStrategy = 'TACTICAL_COHESIVE_FAMILY_OVERRIDE';
+    plannedReleaseVersion = null;
+  } else if (escalatedCount > 0 && mutatedStatus === 'UPGRADED') {
+    mutatedStatus = 'PIVOTED_TO_TRACK_D';
+    downstreamStrategy = 'TACTICAL_COHESIVE_FAMILY_OVERRIDE';
+    plannedReleaseVersion = null;
+  } else if (coreResult?.buildStatus === 'BUILD_PASSED_PARTIAL_QUICK_WINS') {
+    mutatedStatus = 'PARTIAL_UPSTREAM_QUICK_WINS';
+    downstreamStrategy = 'ADOPT_PARTIAL_OR_TACTICAL_OVERRIDE';
+  }
+
+  const mutatedOutcome = {
+    ...upstreamOutcome,
+    status: mutatedStatus,
+    plannedReleaseVersion,
+    upstreamRuntimePivoted: true,
+    downstreamStrategy,
+    upstreamPivotRationale:
+      explicitMut?.rationale ||
+      `Upstream ${upstreamOutcome.upstreamAppName} runtime pass resulted in ${coreResult?.buildStatus || mutatedStatus} — mutated ${downstreamRepoUrls.length} downstream consumer(s) to ${downstreamStrategy}.`
+  };
+
+  const mutationRecord = {
+    at: new Date().toISOString(),
+    artifactKey: upstreamOutcome.artifactKey,
+    upstreamAppName: upstreamOutcome.upstreamAppName,
+    previousStatus: upstreamOutcome.status,
+    mutatedStatus,
+    downstreamStrategy,
+    affectedDownstreamCount: downstreamRepoUrls.length,
+    affectedDownstreamUrls: downstreamRepoUrls,
+    rationale: mutatedOutcome.upstreamPivotRationale
+  };
+
+  return { outcome: mutatedOutcome, mutationRecord };
+}
+
+/**
  * Executes a wave of tasks using dynamic AIMD concurrency control — newly freed slots check
  * `controller.currentLimit` dynamically so mid-wave throttling takes effect immediately!
  */
@@ -1015,6 +1088,7 @@ export async function executeDagWithAdaptiveConcurrency({
   const activeByEcosystem = new Map();
   const activeStartByUrl = new Map();
   const unblockedUpstreams = new Set();
+  const runtimeDagMutations = [];
   let finalizedCount = 0;
   let activeWave0Count = 0;
   let barrierStallsAvoided = 0;
@@ -1068,6 +1142,7 @@ export async function executeDagWithAdaptiveConcurrency({
             deadLetters,
             retryStrategySummary: effectiveStrategist.getSummary(),
             watchdogSummary,
+            dagMutations: runtimeDagMutations,
             cleanupPoolStats: cleanupPool.getStats()
           });
         });
@@ -1144,11 +1219,27 @@ export async function executeDagWithAdaptiveConcurrency({
 
       if (entry.planNode.downstreamCount > 0) {
         const synthesized = synthesizeUpstreamOutcome(coreResult, entry.planNode);
+        const upstreamPivoted =
+          Boolean(coreResult?.dagMutations?.length) ||
+          Boolean(coreResult?.escalatedTrackDCves?.length) ||
+          coreResult?.buildStatus === 'BUILD_FAILED' ||
+          coreResult?.buildStatus === 'BUILD_BLOCKED_QUARANTINE' ||
+          coreResult?.buildStatus === 'BUILD_PASSED_PARTIAL_QUICK_WINS';
+
         for (const out of synthesized) {
-          upstreamOutcomes[out.artifactKey.toLowerCase()] = out;
+          const mutated = mutateDownstreamDagForUpstreamPivot({
+            upstreamOutcome: out,
+            coreResult,
+            upstreamPivoted,
+            downstreamRepoUrls: downstreamAdj.get(upUrl) || []
+          });
+          upstreamOutcomes[out.artifactKey.toLowerCase()] = mutated.outcome;
+          if (mutated.mutationRecord) {
+            runtimeDagMutations.push(mutated.mutationRecord);
+          }
           if (ws) {
             ws.propagatedArtifacts.push(
-              `${out.artifactKey}:${out.status}${out.plannedReleaseVersion ? `->${out.plannedReleaseVersion}` : ''}`
+              `${out.artifactKey}:${mutated.outcome.status}${mutated.outcome.plannedReleaseVersion ? `->${mutated.outcome.plannedReleaseVersion}` : ''}`
             );
           }
         }

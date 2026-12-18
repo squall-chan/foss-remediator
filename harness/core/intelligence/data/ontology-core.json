@@ -1,5 +1,5 @@
 {
-  "ontologyVersion": "1.0.0",
+  "ontologyVersion": "2.0.0",
   "scopeDomains": ["FOSS", "CYBER", "SDLC"],
   "excludedDomains": [
     "HR",
@@ -334,6 +334,114 @@
       "allowedActions": ["CREATE_DRAFT_PR"],
       "forbiddenActions": ["AUTO_MERGE_PR", "SELF_APPROVE_PR"],
       "requiredGuardrails": ["GR-005", "GR-006"]
+    },
+    {
+      "classId": "CodeSymbol",
+      "parentClass": "Asset",
+      "domain": "CODE_GRAPH",
+      "description": "Code-level structural symbol (API endpoint, service method, or DTO) indexed in SQLite code graph.",
+      "allowedActions": ["SLICE_CONTEXT", "TRACE_CALL_CHAIN"],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "ApiEndpoint",
+      "parentClass": "CodeSymbol",
+      "domain": "CODE_GRAPH",
+      "description": "Externally reachable HTTP/RPC/UI endpoint exposing a call chain to a dependency.",
+      "allowedActions": ["GENERATE_BOUNDARY_TEST"],
+      "forbiddenActions": [],
+      "requiredGuardrails": ["GR-001", "GR-002"]
+    },
+    {
+      "classId": "ServiceMethod",
+      "parentClass": "CodeSymbol",
+      "domain": "CODE_GRAPH",
+      "description": "Application method or function invoking a library API with concrete parameter types.",
+      "allowedActions": ["GENERATE_METHOD_PARAM_TEST", "ANALYZE_BLAST_RADIUS"],
+      "forbiddenActions": [],
+      "requiredGuardrails": ["GR-005"]
+    },
+    {
+      "classId": "DataTransferObject",
+      "parentClass": "CodeSymbol",
+      "domain": "CODE_GRAPH",
+      "description": "Repository DTO, request/response model, or domain entity supplying exact parameter fields for tests.",
+      "allowedActions": ["EXTRACT_PARAM_SCHEMA"],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "LibraryCallSite",
+      "parentClass": "Asset",
+      "domain": "CODE_GRAPH",
+      "description": "Concrete invocation of a third-party library class/method with exact arguments, option keys, return binding, and exception handlers.",
+      "allowedActions": ["CHARACTERIZE_BEHAVIOR", "RUN_MUTATION_CHECK", "APPLY_CODEMOD"],
+      "forbiddenActions": ["MOCK_TARGET_LIBRARY"],
+      "requiredGuardrails": ["GR-010"]
+    },
+    {
+      "classId": "AnalysisDossier",
+      "parentClass": "Evidence",
+      "domain": "EVIDENCE",
+      "description": "Structured per-CVE analysis record persisted in SQLite with full provenance and semantic indexing.",
+      "allowedActions": [],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "ReachabilityDossier",
+      "parentClass": "AnalysisDossier",
+      "domain": "EVIDENCE",
+      "description": "5-layer fail-closed + Layer 3.5 evidence-cited semantic reachability dossier.",
+      "allowedActions": [],
+      "forbiddenActions": ["AUTO_CLOSE_WITHOUT_APPSEC"],
+      "requiredGuardrails": ["GR-007"]
+    },
+    {
+      "classId": "ImpactBlueprint",
+      "parentClass": "AnalysisDossier",
+      "domain": "EVIDENCE",
+      "description": "Blast radius, FMEA, Track D breaking API delta, or Track E Nexus-golden replacement blueprint.",
+      "allowedActions": [],
+      "forbiddenActions": ["RECOMMEND_UNVERIFIED_NEXUS_LIBRARY"],
+      "requiredGuardrails": ["GR-007", "GR-008", "GR-009"]
+    },
+    {
+      "classId": "TestContractEvidence",
+      "parentClass": "Evidence",
+      "domain": "EVIDENCE",
+      "description": "Principles-guided, repo-specific, method/parameter-grounded test contract verified by GR-010v2 and call-site mutation checks.",
+      "allowedActions": ["SEAL_BASELINE"],
+      "forbiddenActions": ["EMIT_GENERIC_SCAFFOLD", "MOCK_TARGET_LIBRARY", "TAUTOLOGICAL_ASSERTION"],
+      "requiredGuardrails": ["GR-001", "GR-002", "GR-010"]
+    },
+    {
+      "classId": "TestingPrinciple",
+      "parentClass": "Countermeasure",
+      "domain": "ACTION",
+      "description": "One of the 12 industry testing design principles (P1..P12) guiding repo-specific test synthesis.",
+      "allowedActions": [],
+      "forbiddenActions": [],
+      "requiredGuardrails": []
+    },
+    {
+      "classId": "RemediationPass",
+      "parentClass": "CodeChange",
+      "domain": "SDLC",
+      "description": "One pass of the runtime feedback-aware dynamic OODA remediation workflow.",
+      "allowedActions": ["OBSERVE_BUILD", "EVALUATE_PIVOT"],
+      "forbiddenActions": ["SKIP_BUILD_VERIFICATION"],
+      "requiredGuardrails": ["GR-002", "GR-003", "STOP-003"]
+    },
+    {
+      "classId": "StrategyPivot",
+      "parentClass": "CodeChange",
+      "domain": "SDLC",
+      "description": "Policy-fenced dynamic strategy adjustment issued from Pass k feedback (companion alignment, C->D escalation, batch split, or DAG mutation).",
+      "allowedActions": ["REPLAN_EXECUTION"],
+      "forbiddenActions": ["BYPASS_POLICY_FENCE", "SILENT_MAJOR_JUMP"],
+      "requiredGuardrails": ["GR-005", "GR-007", "GR-009"]
     }
   ],
   "relations": [
@@ -355,7 +463,16 @@
     { "relType": "PROVES_COMPLIANCE_FOR", "srcClass": "Evidence", "dstClass": "RegulatoryControl", "transitive": false, "description": "Evidence satisfies an HKMA / global regulatory clause." },
     { "relType": "TRACKED_BY", "srcClass": "Finding", "dstClass": "WorkItem", "transitive": false, "description": "Thin pointer linking a finding to a Jira/ServiceNow ticket." },
     { "relType": "ADDRESSED_BY", "srcClass": "Finding", "dstClass": "CodeChange", "transitive": false, "description": "Thin pointer linking a finding to a GitHub Pull Request." },
-    { "relType": "GOVERNED_BY", "srcClass": "Asset", "dstClass": "PolicyDoc", "transitive": false, "description": "Links an asset or region to a whitelisted SDLC Confluence policy seed." }
+    { "relType": "GOVERNED_BY", "srcClass": "Asset", "dstClass": "PolicyDoc", "transitive": false, "description": "Links an asset or region to a whitelisted SDLC Confluence policy seed." },
+    { "relType": "EXPOSES_SYMBOL", "srcClass": "Application", "dstClass": "CodeSymbol", "transitive": false, "description": "Application exposes a code symbol (endpoint, service method, or DTO)." },
+    { "relType": "INVOKES_API", "srcClass": "CodeSymbol", "dstClass": "LibraryCallSite", "transitive": false, "description": "Code symbol invokes a concrete third-party library method with specific parameters." },
+    { "relType": "CALLS_COMPONENT", "srcClass": "LibraryCallSite", "dstClass": "Component", "transitive": false, "description": "Library call site resolves to a tracked FOSS software component." },
+    { "relType": "EXERCISES_SITE", "srcClass": "TestContractEvidence", "dstClass": "LibraryCallSite", "transitive": false, "description": "Repo-specific test contract directly exercises a concrete library call site." },
+    { "relType": "SATISFIES_PRINCIPLE", "srcClass": "TestContractEvidence", "dstClass": "TestingPrinciple", "transitive": false, "description": "Test contract satisfies one of the 12 industry testing design principles (P1..P12)." },
+    { "relType": "KILLS_MUTANT_AT", "srcClass": "TestContractEvidence", "dstClass": "LibraryCallSite", "transitive": false, "description": "Test contract proved sensitivity by killing at least one synthetic call-site mutant." },
+    { "relType": "OBSERVED_IN_PASS", "srcClass": "Finding", "dstClass": "RemediationPass", "transitive": false, "description": "Finding was evaluated or mutated during a dynamic OODA remediation pass." },
+    { "relType": "TRIGGERED_PIVOT", "srcClass": "RemediationPass", "dstClass": "StrategyPivot", "transitive": false, "description": "Runtime pass feedback triggered a policy-fenced strategy pivot." },
+    { "relType": "PROMOTED_RECIPE", "srcClass": "RemediationPass", "dstClass": "VerifiedPlaybook", "transitive": false, "description": "Green remediation pass promoted a reusable recovery recipe into SQLite FTS5." }
   ],
   "cweToWeaknessClass": {
     "CWE-502": { "weaknessClass": "DeserializationWeakness", "d3fend": "D3-DN (Deserialization Hardening / SafeConstructor)" },
@@ -409,6 +526,34 @@
       "controlRef": "HKMA-TM-C-1-CRAF-WAIVER / SG-MAS-TRM-13",
       "description": "Expired ExceptionWaiver nodes MUST NOT cover open findings (auto-flagged WAIVER_EXPIRED).",
       "violationSql": "SELECT e.src_id AS app_id, n.node_id AS entity_id, 'ExceptionWaiver expired on ' || json_extract(n.props_json, '$.expiryDate') AS reason FROM graph_edges_current e JOIN graph_nodes n ON n.node_id = e.dst_id WHERE e.rel_type = 'WAIVED_BY' AND json_extract(n.props_json, '$.expiryDate') IS NOT NULL AND json_extract(n.props_json, '$.expiryDate') < :snapshotDate"
+    },
+    {
+      "constraintId": "ONT-C07",
+      "severity": "ERROR",
+      "controlRef": "GR-010v2 / NIST-SSDF-RV.1 / TESTING-P3",
+      "description": "Synthesized test contracts MUST pass GR-010v2 (zero generic boilerplate, zero tautologies, zero target-library mocks) and reference a concrete call site when call sites exist.",
+      "violationSql": "SELECT tc.application_id AS app_id, tc.contract_id AS entity_id, 'Test contract failed GR-010v2 or lacks concrete call-site grounding (' || tc.cve_id || ')' AS reason FROM analysis_test_contracts tc WHERE tc.synthesized_test_file IS NOT NULL AND (tc.gr010_v2_passed = 0 OR (tc.site_id IS NULL AND EXISTS (SELECT 1 FROM analysis_call_sites cs WHERE cs.analysis_id = tc.analysis_id AND cs.cve_id = tc.cve_id)))"
+    },
+    {
+      "constraintId": "ONT-C08",
+      "severity": "ERROR",
+      "controlRef": "TESTING-P12 / META-ACH-MUTATION-GATE",
+      "description": "Executed call-site mutation sensitivity checks MUST kill >= 1 mutant before sealing.",
+      "violationSql": "SELECT tc.application_id AS app_id, tc.contract_id AS entity_id, 'Call-site mutation check failed: 0/' || tc.mutants_injected || ' mutants killed (' || tc.cve_id || ')' AS reason FROM analysis_test_contracts tc WHERE tc.mutant_check_status = 'FAILED' OR (tc.mutants_injected > 0 AND tc.mutants_killed = 0 AND tc.mutant_check_status NOT IN ('SKIPPED','SANDBOX_EXEMPT'))"
+    },
+    {
+      "constraintId": "ONT-C09",
+      "severity": "ERROR",
+      "controlRef": "GR-008 / INTERNAL-NEXUS-GOLDEN-SOURCE",
+      "description": "Every Track E ImpactBlueprint recommending a replacement library MUST be verified live in Internal Nexus (never stale Confluence hints alone).",
+      "violationSql": "SELECT ib.application_id AS app_id, ib.blueprint_id AS entity_id, 'Track E replacement ' || ib.golden_replacement_pkg || ' not verified in Internal Nexus (' || ib.cve_id || ')' AS reason FROM analysis_impact_blueprints ib WHERE ib.track = 'NO_FIX_REMEDIATION_PLAN' AND ib.golden_replacement_pkg IS NOT NULL AND TRIM(ib.golden_replacement_pkg) != '' AND ib.nexus_verified = 0"
+    },
+    {
+      "constraintId": "ONT-C10",
+      "severity": "WARNING",
+      "controlRef": "OODA-ANTI-THRASH / RUNTIME-FEEDBACK-DISCIPLINE",
+      "description": "Repeating the same build error_signature_id across >= 2 consecutive remediation passes without a strategy pivot indicates a thrash loop.",
+      "violationSql": "SELECT p2.application_id AS app_id, p2.pass_id AS entity_id, 'THRASH_LOOP_DETECTED: repeated error_signature ' || p2.error_signature_id || ' on pass ' || p2.pass_number || ' without distinct pivot' AS reason FROM analysis_remediation_passes p1 JOIN analysis_remediation_passes p2 ON p1.analysis_id = p2.analysis_id AND p2.pass_number = p1.pass_number + 1 WHERE p1.error_signature_id IS NOT NULL AND p1.error_signature_id = p2.error_signature_id AND (p2.pivot_directive IS NULL OR p2.pivot_directive = p1.pivot_directive)"
     }
   ]
 }

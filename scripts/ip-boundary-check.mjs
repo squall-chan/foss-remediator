@@ -8,7 +8,7 @@ import path from 'node:path';
  * algorithms, data filenames, or internal CLI/MCP subcommands.
  */
 export const PROPRIETARY_CORE_LEAK_PATTERNS = [
-  { id: 'PROP-MODULE', re: /\b(?:cyber-ontology|graph-advisor|ontology-bootstrap|core\/intelligence)\b/i },
+  { id: 'PROP-MODULE', re: /\b(?:cyber-ontology|analysis-store|graph-advisor|ontology-bootstrap|core\/intelligence)\b/i },
   { id: 'PROP-DATA', re: /\b(?:ontology-core\.json|ontology-certified\.json|ontology-bootstrap-draft\.json|regulatory-packs\.json)\b/i },
   {
     id: 'PROP-ONTOLOGY-CMD',
@@ -16,21 +16,22 @@ export const PROPRIETARY_CORE_LEAK_PATTERNS = [
   },
   {
     id: 'PROP-GRAPH-CMD',
-    re: /\b(?:bom-leverage|blast-graph|toxic-combos|canary-plan|endpoint-exposure|simulate-upgrade|regulatory-posture|search-knowledge)\b/i
+    re: /\b(?:bom-leverage|blast-graph|toxic-combos|canary-plan|endpoint-exposure|simulate-upgrade|regulatory-posture|search-knowledge|agent-context|method-exposure|analysis-search|pass-history)\b/i
   },
   {
     id: 'PROP-SCHEMA-TABLE',
-    re: /\b(?:graph_nodes|graph_edges_current|graph_edge_history|ontology_class_closure|entity_aliases|knowledge_fts)\b/i
+    re: /\b(?:graph_nodes|graph_edges_current|graph_edge_history|ontology_class_closure|entity_aliases|knowledge_fts|analysis_call_sites|analysis_remediation_passes|v_agent_architect_context|v_org_library_method_exposure)\b/i
   },
   {
     id: 'PROP-CONCEPT',
-    re: /\b(?:delta-edge|shacl-lite|ONT-C0[1-9]|HighRiskRuntimeWeakness|ApprovedReplacementLibrary|VerifiedPlaybook|D3FEND)\b/i
+    re: /\b(?:delta-edge|shacl-lite|ONT-C(?:0[1-9]|10)|HighRiskRuntimeWeakness|ApprovedReplacementLibrary|VerifiedPlaybook|D3FEND)\b/i
   }
 ];
 
 export const REQUIRED_CORE_INTELLIGENCE_FILES = [
   'harness/core/intelligence/index.mjs',
   'harness/core/intelligence/cyber-ontology.mjs',
+  'harness/core/intelligence/analysis-store.mjs',
   'harness/core/intelligence/graph-advisor.mjs',
   'harness/core/intelligence/ontology-bootstrap.mjs',
   'harness/core/intelligence/data/ontology-core.json',

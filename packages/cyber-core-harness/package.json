@@ -8,6 +8,7 @@
   "proprietaryCoreModules": [
     "harness/core/intelligence/index.mjs",
     "harness/core/intelligence/cyber-ontology.mjs",
+    "harness/core/intelligence/analysis-store.mjs",
     "harness/core/intelligence/graph-advisor.mjs",
     "harness/core/intelligence/ontology-bootstrap.mjs",
     "harness/core/intelligence/data/ontology-core.json",

@@ -16,6 +16,7 @@ export const PROPRIETARY_CORE_INTELLIGENCE = Object.freeze({
   shareableInExternalSkills: false,
   components: [
     'cyber-ontology',
+    'analysis-store',
     'graph-advisor',
     'ontology-bootstrap',
     'data/ontology-core.json',
@@ -24,5 +25,6 @@ export const PROPRIETARY_CORE_INTELLIGENCE = Object.freeze({
 });
 
 export * from './cyber-ontology.mjs';
+export * from './analysis-store.mjs';
 export * from './graph-advisor.mjs';
 export * from './ontology-bootstrap.mjs';

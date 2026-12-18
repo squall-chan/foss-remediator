@@ -27,6 +27,10 @@ import {
   validateOntologyConstraints
 } from '../core/intelligence/cyber-ontology.mjs';
 import {
+  createStructuredAnalysisStore,
+  initStructuredAnalysisSchema
+} from '../core/intelligence/analysis-store.mjs';
+import {
   queryEndpointExposure,
   selectCanaryCohortPlan,
   simulateUpgradeImpact
@@ -721,6 +725,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
   if (!readonly) {
     initSchema(db);
     initOntologyAndGraphSchema(db);
+    initStructuredAnalysisSchema(db);
     initDurableWorkflowSchema(db);
     ontologyHydration = hydrateOntologyFromMountedDir(db, finalOntologyDir, { readonly: false });
   } else {
@@ -731,6 +736,7 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
     }
   }
   const durable = createDurableWorkflowStore(db);
+  const analysis = createStructuredAnalysisStore(db);
 
   const getAppSnapshotWithFindings = (snapshotDate, taskType) => {
     const appRows = db
@@ -2041,6 +2047,55 @@ export function openCyberLedger(dataDir = null, { readonly = false, dbPath = nul
 
     getWorkflowStatus(workflowId = null) {
       return durable.getWorkflowStatus(workflowId);
+    },
+
+    // v5.0 Structured Analysis Persistence, Ontology v2.0 Sync & Pre-Aggregated Agent Semantic Views
+    recordAnalysisRun(opts = {}) {
+      return analysis.recordAnalysisRun(opts);
+    },
+
+    recordAnalysisCallSites(opts = {}) {
+      return analysis.recordAnalysisCallSites(opts);
+    },
+
+    recordReachabilityDossier(opts = {}) {
+      return analysis.recordReachabilityDossier(opts);
+    },
+
+    recordImpactBlueprint(opts = {}) {
+      return analysis.recordImpactBlueprint(opts);
+    },
+
+    recordTestContract(opts = {}) {
+      return analysis.recordTestContract(opts);
+    },
+
+    recordRemediationPass(opts = {}) {
+      return analysis.recordRemediationPass(opts);
+    },
+
+    upsertAnalysisMetadata(opts = {}) {
+      return analysis.upsertAnalysisMetadata(opts);
+    },
+
+    refreshAgentContextSnapshot(opts = {}) {
+      return analysis.refreshAgentContextSnapshot(opts);
+    },
+
+    getAgentSemanticContext(opts = {}) {
+      return analysis.getAgentSemanticContext(opts);
+    },
+
+    getOrgLibraryMethodExposure(opts = {}) {
+      return analysis.getOrgLibraryMethodExposure(opts);
+    },
+
+    searchAnalysisFts(opts = {}) {
+      return analysis.searchAnalysisFts(opts);
+    },
+
+    getRemediationPassHistory(opts = {}) {
+      return analysis.getRemediationPassHistory(opts);
     }
   };
 }

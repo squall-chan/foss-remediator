@@ -15,6 +15,8 @@ import {
 import { snapshotWorkspaceFiles } from './blast-radius.mjs';
 import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { executeDeterministicCodemod } from './codemod-executor.mjs';
+import { runFastLocalSyntaxPrecheck } from './flaky-test-quarantine.mjs';
+import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import { buildNexusMinorCandidateLadder, queryNexusAvailableVersions } from './nexus-registry.mjs';
 import { mapWithConcurrency } from './resilience.mjs';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
@@ -114,7 +116,8 @@ export function buildPassFeedbackPacket({
   activeCves = [],
   verifiedCandidateMenu = {},
   goldenDiffVerdict = null,
-  priorPasses = []
+  priorPasses = [],
+  negativeRepairMemory = []
 } = {}) {
   const combined = `${buildError || ''}\n${buildOutput || ''}`;
   const classified = classifyBuildFailureArchetype({ output: buildOutput, error: buildError, ecosystem });
@@ -174,18 +177,35 @@ export function buildPassFeedbackPacket({
       ? `NO PROGRESS: Identical error signature ${errorSignatureId} repeated (${consecutiveSameSigCount}x consecutive).`
       : `Error shifted from ${prevPass.errorArchetype} (${prevPass.errorSignatureId}) -> ${classified.archetype} (${errorSignatureId}).`;
 
+  const negativeEntries = Array.isArray(negativeRepairMemory) ? negativeRepairMemory.slice(0, 8) : [];
+  const negativeMemoryLines = negativeEntries.map(
+    (n) =>
+      `  - DO NOT RETRY ${n.attemptedAction || 'PIVOT'}${n.packageKey ? ` (${n.packageKey}${n.attemptedVersion ? `@${n.attemptedVersion}` : ''})` : ''} [${n.outcomeType || 'FAILED'}]: ${String(n.rejectionReason || '').slice(0, 120)}`
+  );
+
+  // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT):
+  // Zone 1: Immutable Architect Role / Allowed Pivots / Guardrails / JSON Schema
+  // Zone 2: Shared Ecosystem / Archetype / Active CVEs / Implicated Packages
+  // Zone 3: Volatile App / Pass # / Signature / Negative Memory / Delta / Symbols / ACI Logs
   const compactPromptDigest = [
-    `[RUNTIME OODA PASS #${passNumber} FEEDBACK | ${appName} (${ecosystem})]`,
-    `Archetype: ${classified.archetype} | Signature: ${errorSignatureId} | ExitCode: ${buildExitCode}`,
-    `Delta vs Prior Pass: ${deltaSummary}`,
+    `[RUNTIME OODA DYNAMIC PIVOT — STATIC PREFIX]`,
+    `Role: @foss-remediation-architect read-only dynamic remediation strategist.`,
+    `Allowed Dynamic Pivots: ${Object.values(DYNAMIC_PIVOTS).join(' | ')}`,
+    `Guardrails: GR-001..GR-010v2, STOP-003 (mandatory real build). Pick ONLY verified non-quarantined Nexus versions; never weaken sealed tests or repeat rejected attempts.`,
+    `Output Contract: Return strict JSON \`StrategyPivotDirective\` (and optional \`rankedHypotheses: [H1, H2, H3]\` ranked by confidence).`,
+    `--- SHARED CVE & ARCHETYPE CONTEXT ---`,
+    `Ecosystem: ${ecosystem || 'unknown'} | Archetype: ${classified.archetype}`,
     `Active CVEs: ${(activeCves || []).map((c) => `${c.cveId}:${c.packageKey}@${c.targetVersion || c.installedVersion}`).join(', ') || 'none'}`,
+    ...(implicatedPackages.length ? [`Implicated Packages: ${implicatedPackages.map((p) => `${p.packageKey}${p.detectedVersion ? `@${p.detectedVersion}` : ''}`).join(', ')}`] : []),
+    `--- VOLATILE PASS FEEDBACK ---`,
+    `App: ${appName} | Pass #${passNumber} | Signature: ${errorSignatureId} | ExitCode: ${buildExitCode}`,
+    `Delta vs Prior Pass: ${deltaSummary}`,
+    ...(negativeMemoryLines.length ? ['Negative Repair Memory (DO NOT RETRY):', ...negativeMemoryLines] : []),
     ...(failingSymbols.length ? [`Failing Symbols: ${failingSymbols.join(', ')}`] : []),
     ...(failingTests.length ? [`Failing Tests: ${failingTests.join(', ')}`] : []),
     ...(goldenDiffVerdict ? [`Golden-Master Diff Triage Verdict: ${goldenDiffVerdict}`] : []),
-    ...(implicatedPackages.length ? [`Implicated Packages: ${implicatedPackages.map((p) => `${p.packageKey}${p.detectedVersion ? `@${p.detectedVersion}` : ''}`).join(', ')}`] : []),
     ...(codeGraphMatches.length ? [`SQLite Code-Graph Call-Site Hits: ${codeGraphMatches.map((m) => `${m.symbol} -> ${(m.ftsMatches[0]?.rel_path || m.exactSymbols[0]?.rel_path || '?')}`).join('; ')}`] : []),
-    `ACI Error Highlights:\n${(aci.errorHighlights.length ? aci.errorHighlights : aci.summaryLines).slice(0, 12).join('\n')}`,
-    `Allowed Dynamic Pivots: ${Object.values(DYNAMIC_PIVOTS).join(' | ')}`
+    `ACI Error Highlights:\n${(aci.errorHighlights.length ? aci.errorHighlights : aci.summaryLines).slice(0, 12).join('\n')}`
   ].join('\n');
 
   return {
@@ -219,6 +239,7 @@ export function buildPassFeedbackPacket({
       pivotDirective: p.pivotDirective,
       reverted: p.reverted
     })),
+    negativeRepairMemory: negativeEntries,
     compactPromptDigest
   };
 }
@@ -384,6 +405,8 @@ export async function runDynamicRemediationLoop({
   testSynthesizerCallback = null,
   remediatorCallback = null,
   maxPasses = 5,
+  maxFullBuildRounds = null,
+  enableFastSyntaxPrecheck = true,
   minEolMonths = 3,
   referenceDate = new Date().toISOString().slice(0, 10),
   eolCatalog = null,
@@ -400,6 +423,8 @@ export async function runDynamicRemediationLoop({
   const verifiedMenu = {};
   const nexusInfoByKey = new Map();
   const totalBudget = Math.max(2, Math.min(8, Number(maxPasses) || 5));
+  const fullBuildCap = maxFullBuildRounds != null ? Math.max(1, Number(maxFullBuildRounds)) : null;
+  let fullBuildRoundsUsed = 0;
 
   // Lazy local code-graph.sqlite builder: only build if Pass 1 actually fails (0 overhead on clean Pass 1!)
   let codeGraphStats = null;
@@ -622,8 +647,64 @@ export async function runDynamicRemediationLoop({
   }
 
   // ── Dynamic OODA Re-Planning Passes (Agent as Reasoning Engine: @foss-remediation-architect) ──
+  // Supports 1-Call rankedHypotheses: [H1, H2, H3], Escalate-on-Failure tier routing, and SQLite negative_repair_memory!
   let bestPartialSnapshot = null;
   let strategyState = 'DYNAMIC_REPLANNING';
+  let llmCallsUsed = 0;
+  let failedOodaAttempts = 0;
+  let lastFenceRejected = false;
+  const queuedRankedDirectives = [];
+  const inSessionNegativeMemory = [];
+
+  const loadNegativeMemory = (sigId) => {
+    const persisted =
+      ledger && typeof ledger.listNegativeRepairMemory === 'function'
+        ? ledger.listNegativeRepairMemory({ errorSignatureId: sigId, ecosystem, limit: 8 })
+        : [];
+    return [...inSessionNegativeMemory, ...persisted].slice(0, 10);
+  };
+
+  const recordNegativeAttempt = (dir, reason, outcomeType = 'BUILD_FAILED') => {
+    const primary = Array.isArray(dir?.changes) && dir.changes[0] ? dir.changes[0] : {};
+    const entry = {
+      snapshotDate,
+      applicationId: effectiveAppId,
+      ecosystem,
+      errorSignatureId: curPacket.errorSignatureId || 'unknown',
+      packageKey: primary.packageKey || dir?.packageKey || null,
+      attemptedVersion: primary.targetVersion || dir?.targetVersion || null,
+      attemptedAction: dir?.pivot || dir?.directive || dir?.action || 'UNKNOWN',
+      rejectionReason: String(reason || '').slice(0, 300),
+      outcomeType
+    };
+    inSessionNegativeMemory.unshift(entry);
+    if (ledger && typeof ledger.recordNegativeRepairAttempt === 'function') {
+      try {
+        ledger.recordNegativeRepairAttempt(entry);
+      } catch {
+        // non-fatal
+      }
+    }
+  };
+
+  const initialNegMem = loadNegativeMemory(curPacket.errorSignatureId);
+  if (initialNegMem.length > 0) {
+    curPacket = buildPassFeedbackPacket({
+      repoDir,
+      appName,
+      ecosystem,
+      passNumber,
+      buildOutput: curBuildRes?.output || '',
+      buildError: curBuildRes?.error || '',
+      buildExitCode: curBuildRes?.exitCode ?? 1,
+      activeCves: currentActiveCves,
+      verifiedCandidateMenu: verifiedMenu,
+      priorPasses: passRecords,
+      negativeRepairMemory: initialNegMem
+    });
+  }
+
+  let activeModelRouting = null;
 
   while (passNumber < totalBudget && typeof architectCallback === 'function') {
     // Hard Anti-Thrash Circuit Breaker (ONT-C10): halt immediately if identical error signature repeated >= 3x!
@@ -657,28 +738,79 @@ export async function runDynamicRemediationLoop({
     curPacket.verifiedCandidateMenu = verifiedMenu;
 
     let directive = null;
-    try {
-      directive = await architectCallback(curPacket, {
-        passNumber: passNumber + 1,
-        maxPasses: totalBudget,
-        passRecords,
-        escalatedTrackDCves,
-        preservedCleanCves
+    if (queuedRankedDirectives.length > 0) {
+      // Zero extra LLM tokens: test next ranked hypothesis returned in the prior 1-call batch!
+      directive = queuedRankedDirectives.shift();
+    } else {
+      activeModelRouting = selectModelForTask({
+        component: 'ooda_pivot',
+        passNumber: llmCallsUsed + 1,
+        priorAttemptsFailed: failedOodaAttempts,
+        priorPolicyFenceRejected: lastFenceRejected
       });
-    } catch (err) {
-      passNumber += 1;
-      persistPass({
-        passNumber,
-        activeCves: currentActiveCves.map((c) => c.cveId),
-        strategyState,
-        actionTaken: 'ARCHITECT_CALLBACK_ERROR',
-        actorRole: 'REMEDIATION_ARCHITECT',
-        buildStatus: 'BUILD_FAILED',
-        errorArchetype: curPacket.errorArchetype,
-        errorSignatureId: curPacket.errorSignatureId,
-        deltaSummary: `Architect reasoning error: ${err.message}`
-      });
-      break;
+      const callStartMs = Date.now();
+      let rawDirective = null;
+      try {
+        llmCallsUsed += 1;
+        rawDirective = await architectCallback(curPacket, {
+          passNumber: passNumber + 1,
+          maxPasses: totalBudget,
+          passRecords,
+          escalatedTrackDCves,
+          preservedCleanCves,
+          modelRouting: activeModelRouting
+        });
+      } catch (err) {
+        passNumber += 1;
+        persistPass({
+          passNumber,
+          activeCves: currentActiveCves.map((c) => c.cveId),
+          strategyState,
+          actionTaken: 'ARCHITECT_CALLBACK_ERROR',
+          actorRole: 'REMEDIATION_ARCHITECT',
+          buildStatus: 'BUILD_FAILED',
+          errorArchetype: curPacket.errorArchetype,
+          errorSignatureId: curPacket.errorSignatureId,
+          deltaSummary: `Architect reasoning error: ${err.message}`
+        });
+        break;
+      }
+      const callLatencyMs = Date.now() - callStartMs;
+      if (ledger && typeof ledger.recordLlmInvocation === 'function' && rawDirective) {
+        try {
+          ledger.recordLlmInvocation({
+            snapshotDate,
+            applicationId: effectiveAppId,
+            cveId: currentActiveCves[0]?.cveId || null,
+            component: 'ooda_pivot',
+            modelTier: activeModelRouting.tier,
+            modelName: activeModelRouting.model,
+            passNumber: llmCallsUsed,
+            escalated: activeModelRouting.escalated,
+            escalationReason: activeModelRouting.escalationReason,
+            promptTokens: rawDirective?.usage?.promptTokens ?? estimateTokensFromText(curPacket.compactPromptDigest),
+            cachedTokens: rawDirective?.usage?.cachedTokens ?? 0,
+            completionTokens: rawDirective?.usage?.completionTokens ?? estimateTokensFromText(JSON.stringify(rawDirective)),
+            latencyMs: callLatencyMs,
+            succeeded: true,
+            outcomeCode: rawDirective?.pivot || rawDirective?.directive || (Array.isArray(rawDirective?.rankedHypotheses) ? 'RANKED_BATCH' : 'DIRECTIVE')
+          });
+        } catch {
+          // non-fatal
+        }
+      }
+      if (!rawDirective) break;
+      const batch = Array.isArray(rawDirective)
+        ? rawDirective.filter(Boolean).slice(0, 3)
+        : Array.isArray(rawDirective?.rankedHypotheses) && rawDirective.rankedHypotheses.length > 0
+          ? rawDirective.rankedHypotheses.filter(Boolean).slice(0, 3)
+          : Array.isArray(rawDirective?.rankedDirectives) && rawDirective.rankedDirectives.length > 0
+            ? rawDirective.rankedDirectives.filter(Boolean).slice(0, 3)
+            : [rawDirective];
+      directive = batch[0] || null;
+      if (batch.length > 1) {
+        queuedRankedDirectives.push(...batch.slice(1));
+      }
     }
     if (!directive) break;
 
@@ -693,6 +825,9 @@ export async function runDynamicRemediationLoop({
     });
     if (!fence.valid) {
       passNumber += 1;
+      failedOodaAttempts += 1;
+      lastFenceRejected = true;
+      recordNegativeAttempt(directive, fence.violations.join('; '), 'POLICY_FENCE_REJECTED');
       persistPass({
         passNumber,
         activeCves: currentActiveCves.map((c) => c.cveId),
@@ -718,11 +853,13 @@ export async function runDynamicRemediationLoop({
         ...curPacket,
         passNumber,
         lastPolicyViolations: fence.violations,
+        negativeRepairMemory: loadNegativeMemory(curPacket.errorSignatureId),
         priorPassesSummary: passRecords.slice(-4),
         compactPromptDigest: `${curPacket.compactPromptDigest || ''}\n${violationBlock}`.trim()
       };
       continue;
     }
+    lastFenceRejected = false;
 
     const pivot = fence.pivot;
     if (pivot === DYNAMIC_PIVOTS.TERMINATE_PARTIAL_OR_ESCALATE) {
@@ -902,11 +1039,51 @@ export async function runDynamicRemediationLoop({
         continue;
       }
 
+      // Left-shifted `< 5s` fast syntax pre-check BEFORE expensive full build (Stripe Minions pattern!)
+      let probeRes = null;
+      const editedPaths = Array.isArray(directive.fileEdits)
+        ? directive.fileEdits.map((f) => normalizeRelPath(f?.path || '')).filter(Boolean)
+        : [];
+      if (enableFastSyntaxPrecheck && editedPaths.length > 0 && repoDir && fs.existsSync(repoDir)) {
+        const syntaxPre = runFastLocalSyntaxPrecheck({ repoDir, changedFiles: editedPaths });
+        if (!syntaxPre.passed) {
+          probeRes = {
+            passed: false,
+            exitCode: 2,
+            fastSyntaxPrecheckFailed: true,
+            error: `Fast local syntax pre-check failed (${syntaxPre.durationMs}ms): ${syntaxPre.errors.map((e) => `${e.file}: ${e.message}`).join('; ')}`
+          };
+        }
+      }
+
+      // Stripe Minions 2-Round CI Cap: stop before burning diminishing-returns build rounds
+      if (!probeRes && fullBuildCap != null && fullBuildRoundsUsed >= fullBuildCap) {
+        restoreManifestSnapshot(repoDir, beforePassSnap);
+        persistPass({
+          passNumber,
+          activeCves: currentActiveCves.map((c) => c.cveId),
+          strategyState: 'CI_ROUND_CAP_REACHED',
+          actionTaken: 'STRIPE_MINIONS_CI_CAP',
+          actorRole: 'DETERMINISTIC_CORE',
+          buildExitCode: curPacket.buildExitCode,
+          buildStatus: bestPartialSnapshot ? 'BUILD_PASSED_PARTIAL_QUICK_WINS' : 'BUILD_FAILED_CI_CAP',
+          errorArchetype: curPacket.errorArchetype,
+          errorSignatureId: curPacket.errorSignatureId,
+          pivotDirective: DYNAMIC_PIVOTS.TERMINATE_PARTIAL_OR_ESCALATE,
+          pivotRationale: `Reached strict ${fullBuildCap}-round full-build CI cap; escalating cleanly to human review.`,
+          deltaSummary: `Halted after ${fullBuildRoundsUsed}/${fullBuildCap} full build rounds.`
+        });
+        break;
+      }
+
       // Observe Pass k+1 build result
-      const probeRes =
-        typeof buildProbe === 'function'
-          ? await buildProbe({ passNumber, action: pivot, directive })
-          : { passed: false, error: 'No buildProbe supplied' };
+      if (!probeRes) {
+        fullBuildRoundsUsed += 1;
+        probeRes =
+          typeof buildProbe === 'function'
+            ? await buildProbe({ passNumber, action: pivot, directive })
+            : { passed: false, error: 'No buildProbe supplied' };
+      }
 
       if (probeRes?.passed) {
         persistPass({
@@ -963,6 +1140,8 @@ export async function runDynamicRemediationLoop({
           recoveredBy: `DYNAMIC_OODA_${pivot}`,
           finalStrategyState: strategyState,
           passesExecuted: passNumber,
+          llmCallsUsed,
+          modelRouting: activeModelRouting,
           analysisId: effectiveAnalysisId,
           passRecords,
           preservedCleanCves,
@@ -986,6 +1165,8 @@ export async function runDynamicRemediationLoop({
         }
       }
       curBuildRes = probeRes;
+      failedOodaAttempts += 1;
+      recordNegativeAttempt(directive, String(probeRes?.error || probeRes?.output || 'Build failed').slice(0, 300), 'BUILD_FAILED');
       curPacket = buildPassFeedbackPacket({
         repoDir,
         appName,
@@ -996,7 +1177,8 @@ export async function runDynamicRemediationLoop({
         buildExitCode: probeRes?.exitCode ?? 1,
         activeCves: currentActiveCves,
         verifiedCandidateMenu: verifiedMenu,
-        priorPasses: passRecords
+        priorPasses: passRecords,
+        negativeRepairMemory: loadNegativeMemory(curPacket.errorSignatureId)
       });
       persistPass({
         passNumber,
@@ -1054,6 +1236,7 @@ export async function runDynamicRemediationLoop({
     buildStatus: bestPartialSnapshot || preservedCleanCves.length > 0 ? 'BUILD_PASSED_PARTIAL_QUICK_WINS' : 'BUILD_FAILED',
     finalStrategyState: strategyState,
     passesExecuted: passNumber,
+    llmCallsUsed,
     analysisId: effectiveAnalysisId,
     passRecords,
     preservedCleanCves,

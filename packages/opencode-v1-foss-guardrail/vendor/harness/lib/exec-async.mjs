@@ -1,5 +1,34 @@
 import { execFile, spawn } from 'node:child_process';
 
+// Wave v6.0-A P0 Supply-Chain Security (Shai-Hulud / Axios postinstall defense):
+// Strip all control-plane, VCS, cloud, and LLM secrets from untrusted child repo builds
+// (mvn, npm, pip, pytest, dotnet, go, cargo) unless explicitly allowlisted for an internal tool!
+const SENSITIVE_SUBPROCESS_ENV_RE =
+  /^(?:SONATYPE_IQ_|CONFLUENCE_|GITHUB_|GH_TOKEN|GITLAB_|BITBUCKET_|OPENAI_|ANTHROPIC_|GEMINI_|GOOGLE_API_KEY|AWS_SECRET|AWS_SESSION|AZURE_CLIENT_SECRET|GCP_|FOSS_NOTIFY_|OPENCODE_API|NPM_TOKEN|PYPI_TOKEN|NUGET_API_KEY|CARGO_REGISTRY_TOKEN)|(?:_SECRET|_PASSWORD|_PASSWD|_API_KEY|_PRIVATE_KEY|_ACCESS_TOKEN|_AUTH_TOKEN|_PAT)$/i;
+
+export function buildSanitizedSubprocessEnv(
+  sourceEnv = process.env,
+  { allowEnvKeys = [], extraEnv = null } = {}
+) {
+  const allowSet = new Set((allowEnvKeys || []).map((k) => String(k).toUpperCase()));
+  const clean = {};
+  for (const [k, v] of Object.entries(sourceEnv || {})) {
+    if (v === undefined) continue;
+    if (allowSet.has(k.toUpperCase())) {
+      clean[k] = v;
+      continue;
+    }
+    if (SENSITIVE_SUBPROCESS_ENV_RE.test(k)) continue;
+    clean[k] = v;
+  }
+  if (extraEnv && typeof extraEnv === 'object') {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v !== undefined) clean[k] = v;
+    }
+  }
+  return clean;
+}
+
 /**
  * Terminates a subprocess AND its entire descendant process tree so timed-out
  * Maven/Gradle/npm/pytest wrappers (`cmd.exe /c`, `/bin/sh -c`) never leak orphaned JVMs.
@@ -64,6 +93,8 @@ export function spawnAsync(
   {
     cwd = process.cwd(),
     env = process.env,
+    sanitizeEnv = true,
+    allowEnvKeys = [],
     timeoutMs = 0,
     maxBuffer = 15 * 1024 * 1024,
     windowsHide = true,
@@ -72,6 +103,7 @@ export function spawnAsync(
     onChunk = null
   } = {}
 ) {
+  const effectiveEnv = sanitizeEnv ? buildSanitizedSubprocessEnv(env, { allowEnvKeys }) : env;
   return new Promise((resolve) => {
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -149,7 +181,7 @@ export function spawnAsync(
     try {
       child = spawn(command, args, {
         cwd,
-        env,
+        env: effectiveEnv,
         windowsHide,
         detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe']
@@ -206,10 +238,22 @@ export function spawnAsync(
  * cleanly terminate descendant subprocess trees on Linux/Hyper-V VMs and Windows alike.
  */
 export async function execFileAsync(command, args = [], options = {}) {
-  const { signal = null, timeout = 0, timeoutMs = 0, cwd = process.cwd(), env = process.env, maxBuffer = 15 * 1024 * 1024, windowsHide = true } = options || {};
+  const {
+    signal = null,
+    timeout = 0,
+    timeoutMs = 0,
+    cwd = process.cwd(),
+    env = process.env,
+    sanitizeEnv = true,
+    allowEnvKeys = [],
+    maxBuffer = 15 * 1024 * 1024,
+    windowsHide = true
+  } = options || {};
   const res = await spawnAsync(command, args, {
     cwd,
     env,
+    sanitizeEnv,
+    allowEnvKeys,
     timeoutMs: Number(timeoutMs || timeout || 0),
     maxBuffer,
     windowsHide,

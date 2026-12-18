@@ -2,6 +2,12 @@
 description: Independent read-only adversarial reviewer that audits HUMAN_REVIEW_REPORT.md against actual git diff and generated test files, then synthesizes a 1-page EXECUTIVE_REVIEW_BRIEF.md for fast human comprehension.
 mode: subagent
 temperature: 0.1
+model_tier: tier1-fast
+tools:
+  - foss_audit
+  - foss_repo_map
+  - foss_state
+  - foss_agent_context
 permission:
   edit: deny
   write: deny

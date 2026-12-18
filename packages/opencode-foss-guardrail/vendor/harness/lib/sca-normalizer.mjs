@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readTtlDiskCache, writeTtlDiskCache } from './perf-cache.mjs';
 import { TRACKS } from './state-machine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -54,23 +55,69 @@ export function loadCatalogData(overlayDir = null) {
   return { cveCatalog, eolLifecycle, vulnerableSymbols };
 }
 
+const PRERELEASE_QUALIFIER_RE = /(?:^|[.-])(snapshot|alpha|a|beta|b|m|milestone|rc|cr|pre|preview)\.?(\d*)$/i;
+const FINAL_QUALIFIER_RE = /(?:^|[.-])(final|release|ga|sp\d*)$/i;
+
 export function parseVersion(v) {
-  const clean = String(v || '0').trim().replace(/^v/i, '').split(/[-+]/)[0];
-  const parts = clean.split('.').map((p) => {
-    const n = Number.parseInt(p, 10);
-    return Number.isNaN(n) ? 0 : n;
-  });
+  const raw = String(v || '0').trim().replace(/^v/i, '').split('+')[0];
+  let core = raw;
+  let prerelease = null;
+
+  // Handle PEP 440 compact pre-releases (e.g. `2.0rc1`, `3.1.0a2`, `1.4b1`) and SemVer/Maven (`2.0.0-RC1`, `3.2.0.M1`, `1.0.0-SNAPSHOT`)
+  const pepMatch = raw.match(/^(\d+(?:\.\d+)*)(a|b|rc|alpha|beta|dev)(\d*)$/i);
+  if (pepMatch) {
+    core = pepMatch[1];
+    prerelease = `${pepMatch[2].toLowerCase()}.${pepMatch[3] || '0'}`;
+  } else {
+    const dashIdx = raw.indexOf('-');
+    if (dashIdx > 0) {
+      core = raw.slice(0, dashIdx);
+      const tail = raw.slice(dashIdx + 1);
+      if (tail && !FINAL_QUALIFIER_RE.test(tail)) {
+        prerelease = tail.toLowerCase();
+      }
+    } else if (PRERELEASE_QUALIFIER_RE.test(raw)) {
+      const m = raw.match(/^(.*?)\.(snapshot|alpha|beta|m\d+|milestone\d*|rc\d*|cr\d*|pre\d*|preview\d*)$/i);
+      if (m) {
+        core = m[1];
+        prerelease = m[2].toLowerCase();
+      }
+    }
+  }
+
+  const parts = core
+    .split('.')
+    .filter((seg) => /^\d+/.test(seg))
+    .map((p) => {
+      const n = Number.parseInt(p, 10);
+      return Number.isNaN(n) ? 0 : n;
+    });
   return {
     major: parts[0] ?? 0,
     minor: parts[1] ?? 0,
     patch: parts[2] ?? 0,
-    parts
+    parts,
+    prerelease
   };
 }
 
+function prereleaseWeight(pre) {
+  if (!pre) return [100, 0, ''];
+  const s = String(pre).toLowerCase();
+  const num = Number.parseInt((s.match(/(\d+)/) || [])[1] || '0', 10);
+  if (/snapshot|dev/.test(s)) return [1, num, s];
+  if (/^(?:a|alpha)/.test(s)) return [2, num, s];
+  if (/^(?:b|beta)/.test(s)) return [3, num, s];
+  if (/^(?:m|milestone)/.test(s)) return [4, num, s];
+  if (/^(?:rc|cr|pre|preview)/.test(s)) return [5, num, s];
+  return [6, num, s];
+}
+
 export function compareVersions(a, b) {
-  const pa = parseVersion(a).parts;
-  const pb = parseVersion(b).parts;
+  const vaObj = parseVersion(a);
+  const vbObj = parseVersion(b);
+  const pa = vaObj.parts;
+  const pb = vbObj.parts;
   const len = Math.max(pa.length, pb.length, 3);
   for (let i = 0; i < len; i++) {
     const va = pa[i] ?? 0;
@@ -78,7 +125,91 @@ export function compareVersions(a, b) {
     if (va < vb) return -1;
     if (va > vb) return 1;
   }
+  // SemVer 2.0: any pre-release (`2.0.0-RC1`, `3.2.0.M1`, `2.0rc1`) ranks strictly LOWER than the final release (`2.0.0`)
+  if (vaObj.prerelease !== vbObj.prerelease) {
+    if (!vaObj.prerelease) return 1;
+    if (!vbObj.prerelease) return -1;
+    const [wa, na, sa] = prereleaseWeight(vaObj.prerelease);
+    const [wb, nb, sb] = prereleaseWeight(vbObj.prerelease);
+    if (wa !== wb) return wa < wb ? -1 : 1;
+    if (na !== nb) return na < nb ? -1 : 1;
+    return sa.localeCompare(sb);
+  }
   return 0;
+}
+
+const ENDOFLIFE_PRODUCT_MAP = {
+  'org.springframework.boot:spring-boot-starter-parent': 'spring-boot',
+  'org.springframework.boot:spring-boot-dependencies': 'spring-boot',
+  'org.springframework.boot:spring-boot': 'spring-boot',
+  'org.springframework:spring-core': 'spring-framework',
+  'org.springframework:spring-web': 'spring-framework',
+  'org.springframework:spring-webmvc': 'spring-framework',
+  'org.apache.tomcat.embed:tomcat-embed-core': 'tomcat',
+  'django': 'django',
+  'flask': 'flask',
+  'rails': 'rails',
+  'laravel/framework': 'laravel',
+  'symfony/http-kernel': 'symfony',
+  'react': 'react',
+  'angular': 'angular',
+  'vue': 'vue',
+  'next': 'nextjs',
+  'quarkus': 'quarkus',
+  'io.quarkus:quarkus-bom': 'quarkus'
+};
+
+/**
+ * Optional TTL-disk-cached lookup against `endoflife.date` API (7-day TTL) to dynamically extend
+ * `GR-009` EOL horizons beyond the 20-package offline `eol-lifecycle.json` catalog.
+ * 100% fault-tolerant offline (returns null when `allowNetwork` is false or network is unreachable).
+ */
+export async function fetchEolLifecycleAsync(
+  packageKey,
+  {
+    cacheDir = process.env.FOSS_ADVISORY_CACHE_DIR || null,
+    allowNetwork = false,
+    fetchImpl = globalThis.fetch,
+    timeoutMs = 4000,
+    ttlMs = 7 * 24 * 60 * 60 * 1000
+  } = {}
+) {
+  const norm = String(packageKey || '').trim().toLowerCase();
+  const product = ENDOFLIFE_PRODUCT_MAP[norm] || null;
+  if (!product) return null;
+
+  const cached = cacheDir ? readTtlDiskCache(cacheDir, 'endoflife', product, { ttlMs }) : null;
+  if (cached?.lines) return cached;
+  if (!allowNetwork || typeof fetchImpl !== 'function') return null;
+
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const resp = await fetchImpl(`https://endoflife.date/api/${encodeURIComponent(product)}.json`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: ctrl.signal
+      });
+      if (!resp.ok) return null;
+      const cycles = JSON.parse(await resp.text());
+      if (!Array.isArray(cycles)) return null;
+      const lines = {};
+      for (const c of cycles) {
+        const cycle = String(c?.cycle || '').trim();
+        const eol = typeof c?.eol === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(c.eol) ? c.eol : null;
+        if (!cycle || !eol) continue;
+        lines[cycle] = { eolDate: eol, status: c.lts ? 'lts' : 'supported', source: 'endoflife.date' };
+      }
+      const entry = { product, lines, fetchedAt: new Date().toISOString() };
+      if (cacheDir) writeTtlDiskCache(cacheDir, 'endoflife', product, entry, { ttlMs });
+      return entry;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
 }
 
 export function lookupEolInfo(packageKey, version, eolCatalog) {

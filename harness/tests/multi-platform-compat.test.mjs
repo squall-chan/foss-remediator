@@ -39,11 +39,12 @@ test('zero-dependency stdio MCP server serves initialize, tools/list (8 tools), 
   const lines = res.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
   assert.equal(lines.length, 3);
   assert.equal(lines[0].result.serverInfo.name, 'foss-remediator-mcp');
-  assert.equal(lines[1].result.tools.length, 9);
+  assert.equal(lines[1].result.tools.length, 10);
   const toolNames = lines[1].result.tools.map((t) => t.name);
   assert.ok(toolNames.includes('foss_test_gen'));
   assert.ok(toolNames.includes('foss_audit'));
   assert.ok(toolNames.includes('foss_query'));
+  assert.ok(toolNames.includes('foss_agent_context'));
 
   const mapResult = JSON.parse(lines[2].result.content[0].text);
   assert.equal(mapResult.ecosystem, 'python-pip');
@@ -113,7 +114,7 @@ test('install-global supports OpenCode v1.19.x (--target opencode-v1) and VS Cod
   const sampleWs = path.join(tmp, 'sample-ws');
   fs.mkdirSync(sampleWs, { recursive: true });
 
-  // 1. OpenCode v1.19.x install
+  // 1. OpenCode v1.19.x install — default registers ONLY native plugin (no 18-tool MCP double registration!)
   const v1Out = JSON.parse(
     execFileSync(
       process.execPath,
@@ -126,7 +127,16 @@ test('install-global supports OpenCode v1.19.x (--target opencode-v1) and VS Cod
   assert.ok(fs.existsSync(v1Out.globalEntryPath));
   const v1Cfg = JSON.parse(fs.readFileSync(v1Out.opencodeJsonPath, 'utf8'));
   assert.ok(Array.isArray(v1Cfg.plugin) && v1Cfg.plugin[0].startsWith('file://'));
-  assert.equal(v1Cfg.mcp['foss-remediator'].type, 'local');
+  assert.equal(v1Cfg.mcp?.['foss-remediator'], undefined, 'Default v1 install must NOT double-register MCP tools');
+
+  // Opt-in `--use-mcp` registers local MCP server cleanly when explicitly requested
+  execFileSync(
+    process.execPath,
+    [path.join(ROOT, 'scripts', 'install-global.mjs'), '--target', 'opencode-v1', '--config-home', cfgV1, '--use-mcp'],
+    { encoding: 'utf8' }
+  );
+  const v1CfgMcp = JSON.parse(fs.readFileSync(v1Out.opencodeJsonPath, 'utf8'));
+  assert.equal(v1CfgMcp.mcp['foss-remediator'].type, 'local');
 
   // 2. VS Code GitHub Copilot global + optional workspace install
   const copOut = JSON.parse(

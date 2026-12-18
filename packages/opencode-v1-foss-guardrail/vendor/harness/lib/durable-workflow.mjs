@@ -744,3 +744,72 @@ export function createDurableWorkflowStore(db, { workerId = `${os.hostname()}:${
     }
   };
 }
+
+/**
+ * Wave 4 (C->I #7): Clusters pending Dead-Letter Queue (DLQ) entries by
+ * (failurePattern, normalizedReasonKey, stepName) and builds ONE compact 3-Zone
+ * Static-Prefix-First Architect Triage Packet per unique failure cluster!
+ */
+export function buildDlqClusterTriagePackets(dlqItems = [], { maxClusters = 10 } = {}) {
+  const items = Array.isArray(dlqItems) ? dlqItems : [];
+  const buckets = new Map();
+  for (const item of items) {
+    const pattern = String(item?.failurePattern || 'UNKNOWN').toUpperCase();
+    const step = String(item?.stepName || 'RUN').toUpperCase();
+    const normReason = String(item?.reason || '')
+      .replace(/\b[0-9a-f]{7,40}\b/gi, '<hex>')
+      .replace(/\b(attempt|retry|worker|port|pid|line|col)\s*[:=#]?\s*\d+\b/gi, '$1 <n>')
+      .replace(/\b\d{4,}\b/g, '<n>')
+      .replace(/[A-Za-z]:\\[^\s]+|\/(?:tmp|var|mnt|Users|home)[^\s]+/g, '<path>')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    const clusterKey = `${pattern}|${step}|${normReason.toLowerCase()}`;
+    if (!buckets.has(clusterKey)) {
+      buckets.set(clusterKey, {
+        clusterId: `dlq-cl-${crypto.createHash('sha256').update(clusterKey).digest('hex').slice(0, 10)}`,
+        failurePattern: pattern,
+        stepName: step,
+        normalizedReason: normReason,
+        items: []
+      });
+    }
+    buckets.get(clusterKey).items.push(item);
+  }
+
+  const sorted = Array.from(buckets.values())
+    .sort((a, b) => b.items.length - a.items.length || a.failurePattern.localeCompare(b.failurePattern))
+    .slice(0, Math.max(1, Number(maxClusters) || 10));
+
+  return sorted.map((cl) => {
+    const rep = cl.items[0] || {};
+    const affectedApps = Array.from(new Set(cl.items.map((x) => x.applicationId || x.appName).filter(Boolean)));
+    const sampleDlqIds = cl.items.slice(0, 6).map((x) => x.dlqId).filter(Boolean);
+    const compactPromptDigest = [
+      `[DLQ CLUSTER TRIAGE PACKET — STATIC PREFIX]`,
+      `Role: @foss-remediation-architect diagnosing a shared dead-letter failure cluster across one or more apps.`,
+      `Goal: Identify the single root cause, prescribe a safe systemic fix or control-plane directive (never bypass GR-001..GR-010v2 or STOP-003), and decide whether to selective-redrive or escalate.`,
+      `Output Contract: Return strict JSON { "rootCause": "...", "recommendedAction": "REDRIVE_AFTER_CONFIG_FIX|CODEMOD_OR_COMPANION_ALIGN|HUMAN_INFRA_ESCALATION|DISMISS_NON_ACTIONABLE", "systemicFix": "...", "redriveSafe": true|false }.`,
+      `--- SHARED FAILURE CLUSTER ---`,
+      `ClusterId: ${cl.clusterId} | Pattern: ${cl.failurePattern} | Step: ${cl.stepName} | AffectedApps: ${affectedApps.length}`,
+      `Normalized Error Signature: ${cl.normalizedReason || 'none'}`,
+      `--- VOLATILE SAMPLE ITEMS ---`,
+      `Apps: ${affectedApps.slice(0, 10).join(', ')}${affectedApps.length > 10 ? ` (+${affectedApps.length - 10} more)` : ''}`,
+      `Sample DLQ IDs: ${sampleDlqIds.join(', ')}`,
+      `Sample Raw Reason: ${String(rep.reason || '').slice(0, 320)}`,
+      ...(rep.suggestedAction ? [`Deterministic Suggested Action: ${String(rep.suggestedAction).slice(0, 220)}`] : [])
+    ].join('\n');
+
+    return {
+      clusterId: cl.clusterId,
+      failurePattern: cl.failurePattern,
+      stepName: cl.stepName,
+      clusterSize: cl.items.length,
+      affectedApps,
+      sampleDlqIds,
+      sampleReason: String(rep.reason || '').slice(0, 320),
+      suggestedAction: rep.suggestedAction || null,
+      compactPromptDigest
+    };
+  });
+}

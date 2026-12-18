@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
@@ -2613,5 +2614,92 @@ export async function runAgenticTestSynthesis({
     lastFeedback: priorFeedback,
     synthesisContextPath: plan?.synthesisContextPath || null,
     trace
+  };
+}
+
+/**
+ * Meta JiTTest ("Just-in-Time Catching Tests") Post-Patch Synthesis Packet (v6.0-C).
+ *
+ * Triggered AFTER a high-blast Track D / Track E remediation patch passes baseline tests.
+ * Uses a 3-Zone Static-Prefix-First layout (KV-cache friendly, routed strictly to Tier 2)
+ * combining the actual post-patch `gitDiff`, 0-token `abiDiff` breaking deltas, and
+ * `codeGraphContext` call sites to generate targeted catching tests that hunt subtle
+ * behavioral regressions missed by pre-patch unit tests.
+ */
+export function buildJitCatchingTestPacket({
+  repoDir = null,
+  cveId,
+  packageKey,
+  fromVersion = null,
+  toVersion = null,
+  ecosystem = 'unknown',
+  gitDiff = '',
+  abiDiff = null,
+  codeGraphContext = null,
+  blastScore = 0,
+  track = 'MAJOR_UPGRADE_DEEP_DIVE'
+} = {}) {
+  const breakingDeltas = Array.isArray(abiDiff?.impactedCallSites)
+    ? abiDiff.impactedCallSites
+    : Array.isArray(abiDiff?.breakingChanges)
+      ? abiDiff.breakingChanges
+      : [];
+  const callSites = Array.isArray(codeGraphContext?.callSiteGraph)
+    ? codeGraphContext.callSiteGraph
+    : [];
+  const shouldTrigger =
+    Number(blastScore || 0) >= 40 ||
+    breakingDeltas.length > 0 ||
+    String(track || '').toUpperCase() === 'MAJOR_UPGRADE_DEEP_DIVE' ||
+    String(track || '').toUpperCase() === 'NO_FIX_REMEDIATION_PLAN';
+
+  const staticPrefix = [
+    '[META JITTEST CATCHING TEST PACKET — STATIC PREFIX]',
+    'Role: Adversarial Just-in-Time Catching Test Generator (Tier-2 Inferential).',
+    'Objective: Synthesize 2-5 concise, deterministic catching tests targeting ONLY the post-patch diff and ABI/behavioral delta to catch silent regressions (nullability, serialization format, exception type, default timeout/SSL, coercion drift) that passed pre-existing baseline tests.',
+    'Hard Rules:',
+    '  1. ZERO network calls — mock/stub all external dependencies at the architectural seam.',
+    '  2. Each catching test MUST assert a concrete behavioral invariant tied to an observed diff hunk or ABI delta.',
+    '  3. Include structured rationale headers (CVE, Diff-Target, ABI-Delta, Regression-Hypothesis).',
+    '  4. Never weaken or modify sealed baseline tests (GR-002 / GR-010v2).'
+  ].join('\n');
+
+  const sharedContext = [
+    '--- SHARED REMEDIATION CONTEXT ---',
+    `CVE: ${cveId || 'UNKNOWN'} | Ecosystem: ${ecosystem} | Package: ${packageKey || 'unknown'} (${fromVersion || '?'} -> ${toVersion || '?'})`,
+    `Track: ${track} | Structural Blast Score: ${blastScore} | Triggered: ${shouldTrigger ? 'YES' : 'OPTIONAL'}`
+  ].join('\n');
+
+  const volatileTail = [
+    '--- VOLATILE POST-PATCH DIFF & ABI DELTA ---',
+    `ABI Breaking / Impacted Deltas (${breakingDeltas.length}):`,
+    ...(breakingDeltas.length > 0
+      ? breakingDeltas.slice(0, 12).map((d) => `  - ${d.kind || d.changeKind || 'DELTA'}: ${d.symbol || d.signature || d.libraryMethod || JSON.stringify(d).slice(0, 140)}`)
+      : ['  - None reported by static ABI differ; focus on semantic/runtime behavior changes in the diff.']),
+    `Code-Graph Call Sites (${callSites.length}):`,
+    ...(callSites.slice(0, 8).map(
+      (cs) => `  - ${cs.file}:${cs.line} -> ${cs.libraryClass || ''}.${cs.libraryMethod || ''}(${(cs.args || []).map((a) => a.raw || a.inferredKind).join(', ')})`
+    )),
+    `Post-Patch Git Diff (Bounded <= 3500 chars):\n${String(gitDiff || '(no diff provided)').slice(0, 3500)}`
+  ].join('\n');
+
+  const compactPromptDigest = [staticPrefix, sharedContext, volatileTail].join('\n');
+
+  return {
+    schemaVersion: '1.0',
+    mode: 'META_JITTEST_CATCHING_TEST',
+    modelTier: 'TIER_2_SYNTHESIS',
+    shouldTrigger,
+    repoDir: repoDir ? path.resolve(repoDir) : null,
+    cveId: cveId || null,
+    packageKey: packageKey || null,
+    fromVersion,
+    toVersion,
+    ecosystem,
+    blastScore: Number(blastScore || 0),
+    abiDeltaCount: breakingDeltas.length,
+    callSiteCount: callSites.length,
+    staticPrefixHash: crypto.createHash('sha256').update(staticPrefix).digest('hex').slice(0, 16),
+    compactPromptDigest
   };
 }

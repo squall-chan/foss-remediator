@@ -307,8 +307,21 @@ function extractDetailedImports(content, ext) {
         imports.push({ rawImport: raw, packageHint: pkgHint, importedSymbol: sym, localAlias: sym, isWildcard, line: lineNo });
       }
     } else if (['.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx'].includes(ext)) {
+      // Join multi-line ES imports: `import {\n  a,\n  b as c\n} from 'pkg'`
+      let esmLine = line;
+      if (/^\s*import\b/.test(line) && !/\bfrom\s+['"]/.test(line) && line.includes('{')) {
+        let j = i + 1;
+        while (j < lines.length && j - i <= 20) {
+          esmLine += ' ' + lines[j].trim();
+          if (/\bfrom\s+['"][^'"]+['"]/.test(lines[j])) {
+            i = j;
+            break;
+          }
+          j += 1;
+        }
+      }
       // import { a, b as c } from 'pkg' | import Foo from 'pkg' | import * as ns from 'pkg'
-      const esm = line.match(/^\s*import\s+([\s\S]+?)\s+from\s+['"]([^'"]+)['"]/);
+      const esm = esmLine.match(/^\s*import\s+([\s\S]+?)\s+from\s+['"]([^'"]+)['"]/);
       if (esm) {
         const spec = esm[1].trim();
         const mod = esm[2].trim();
@@ -349,7 +362,20 @@ function extractDetailedImports(content, ext) {
         }
       }
     } else if (ext === '.py') {
-      const fromM = line.match(/^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+(.+)$/);
+      // Join multi-line Python imports: `from pkg import (\n  a,\n  b as c\n)`
+      let pyLine = line;
+      if (/^\s*from\s+[A-Za-z0-9_.]+\s+import\s*\(/.test(line) && !line.includes(')')) {
+        let j = i + 1;
+        while (j < lines.length && j - i <= 20) {
+          pyLine += ' ' + lines[j].trim();
+          if (lines[j].includes(')')) {
+            i = j;
+            break;
+          }
+          j += 1;
+        }
+      }
+      const fromM = pyLine.match(/^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+(.+)$/);
       if (fromM) {
         const mod = fromM[1].trim();
         const listStr = fromM[2].replace(/[()]/g, '').trim();
@@ -1823,6 +1849,22 @@ export function queryMethodParamContext(
       }
     }).filter(Boolean);
 
+    // Push package/prefix filtering directly into SQLite WHERE clause when no regex fallback is required
+    // (eliminates loading every library_call_sites row into JS memory on large monorepos!)
+    let sqlWhere = '';
+    const sqlParams = [];
+    if (tokenList.length > 0 && symRegexes.length === 0) {
+      const likeClauses = [];
+      for (const tok of tokenList) {
+        const pat = `%${tok}%`;
+        likeClauses.push(
+          `(LOWER(COALESCE(lcs.package_hint, '')) LIKE ? OR LOWER(COALESCE(lcs.library_class, '')) LIKE ? OR LOWER(COALESCE(lcs.receiver_type, '')) LIKE ? OR REPLACE(REPLACE(LOWER(COALESCE(lcs.package_hint, '')), '-', ''), '_', '') LIKE ?)`
+        );
+        sqlParams.push(pat, pat, pat, pat);
+      }
+      sqlWhere = `WHERE ${likeClauses.join(' OR ')}`;
+    }
+
     const allSites = db
       .prepare(
         `SELECT lcs.*, f.rel_path, f.role, f.ext,
@@ -1832,9 +1874,10 @@ export function queryMethodParamContext(
          FROM library_call_sites lcs
          JOIN code_files f ON f.file_id = lcs.file_id
          LEFT JOIN code_symbols s ON s.symbol_id = lcs.enclosing_symbol_id
+         ${sqlWhere}
          ORDER BY f.rel_path, lcs.line`
       )
-      .all();
+      .all(...sqlParams);
 
     const matchedSites = allSites.filter((row) => {
       const hay = `${row.package_hint || ''} ${row.library_class || ''} ${row.receiver_type || ''}`.toLowerCase();
@@ -2109,6 +2152,321 @@ export function queryCodeGraphBySymbol(repoDir, { query, limit = 10, ecosystem =
       .all(`%${clean.toLowerCase()}%`, `%${clean.toLowerCase()}%`, Math.max(1, Math.min(20, Number(limit) || 10)));
 
     return { query: clean, exactSymbols: exactSyms, ftsMatches };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Parses a canonical Sourcegraph SCIP symbol string:
+ *   `<scheme> <manager> <package> <version> <descriptors...>`
+ * Examples:
+ *   `scip-java maven com.fasterxml.jackson.core/jackson-databind 2.13.4 com/fasterxml/jackson/databind/ObjectMapper#readValue().`
+ *   `scip-typescript npm axios 1.6.0 src/index.d.ts/Axios#get().`
+ */
+export function parseScipSymbolDescriptor(scipSymbol) {
+  const raw = String(scipSymbol || '').trim();
+  if (!raw || raw.startsWith('local ')) {
+    return {
+      raw,
+      isLocal: true,
+      isExternal: false,
+      scheme: 'local',
+      manager: null,
+      packageKey: null,
+      version: null,
+      libraryClass: null,
+      libraryMethod: raw || 'local',
+      fqcn: raw || 'local'
+    };
+  }
+  const parts = raw.split(/\s+/);
+  if (parts.length < 5) {
+    const cleanName = raw.replace(/[#.()]+$/g, '');
+    const segs = cleanName.split(/[./#]/).filter(Boolean);
+    return {
+      raw,
+      isLocal: false,
+      isExternal: false,
+      scheme: parts[0] || 'scip',
+      manager: parts[1] || null,
+      packageKey: parts[2] || null,
+      version: parts[3] || null,
+      libraryClass: segs.slice(0, -1).join('.') || cleanName,
+      libraryMethod: segs[segs.length - 1] || cleanName,
+      fqcn: cleanName
+    };
+  }
+  const [scheme, manager, pkgRaw, version, ...descParts] = parts;
+  const descriptor = descParts.join(' ');
+  const packageKey = manager === 'maven' ? pkgRaw.replace('/', ':') : pkgRaw;
+  const isExternal = Boolean(pkgRaw && pkgRaw !== '.' && version && version !== '.');
+  // Parse Java/TS/Python/Go descriptors like `com/pkg/Class#method().` or `pkg/func().`
+  const hashIdx = descriptor.lastIndexOf('#');
+  let libraryClass = '';
+  let libraryMethod = '';
+  if (hashIdx >= 0) {
+    libraryClass = descriptor.slice(0, hashIdx).replace(/\//g, '.').replace(/^\.+|\.+$/g, '');
+    libraryMethod = descriptor.slice(hashIdx + 1).replace(/\([^)]*\)\.?$/, '').replace(/[.#:`]+$/g, '') || '<ref>';
+  } else {
+    const cleanDesc = descriptor.replace(/\([^)]*\)\.?$/, '').replace(/[.#:`]+$/g, '');
+    const segs = cleanDesc.split('/').filter(Boolean);
+    libraryMethod = segs[segs.length - 1] || cleanDesc || '<ref>';
+    libraryClass = segs.slice(0, -1).join('.') || packageKey;
+  }
+  const fqcn = libraryClass && libraryMethod && libraryMethod !== '<ref>' ? `${libraryClass}.${libraryMethod}` : libraryClass || libraryMethod;
+  return {
+    raw,
+    isLocal: false,
+    isExternal,
+    scheme,
+    manager,
+    packageKey,
+    version: version === '.' ? null : version,
+    libraryClass,
+    libraryMethod,
+    fqcn
+  };
+}
+
+/**
+ * Compiler-Exact SCIP (SCIP Code Intelligence Protocol) Graph Importer (v6.0-C).
+ * Hydrates `.foss-remediator/code-graph.sqlite` (`code_files`, `code_symbols`, `code_edges`,
+ * `library_call_sites`, and `code_graph_fts`) directly from SCIP JSON produced by
+ * `scip-java`, `scip-typescript`, `scip-python`, `scip-go`, or `scip-dotnet`.
+ */
+export function importScipJsonToCodeGraph(repoDir, scipInput, { ecosystem = 'unknown' } = {}) {
+  const absRoot = path.resolve(repoDir);
+  let scipData = scipInput;
+  if (typeof scipInput === 'string') {
+    const trimmed = scipInput.trim();
+    if (trimmed.startsWith('{')) {
+      scipData = JSON.parse(trimmed);
+    } else if (fs.existsSync(path.resolve(scipInput))) {
+      scipData = JSON.parse(fs.readFileSync(path.resolve(scipInput), 'utf8'));
+    } else {
+      throw new Error(`SCIP input is neither valid JSON nor an existing file path: ${scipInput}`);
+    }
+  }
+  if (!scipData || !Array.isArray(scipData.documents)) {
+    throw new Error('Invalid SCIP JSON payload: expected an object with a `documents` array.');
+  }
+
+  const dbPath = getCodeGraphDbPath(absRoot);
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY;');
+    initCodeGraphSchema(db);
+
+    const scipTool =
+      scipData.metadata?.tool_info?.name ||
+      scipData.metadata?.toolInfo?.name ||
+      'scip-indexer';
+
+    const selectFileStmt = db.prepare('SELECT file_id FROM code_files WHERE rel_path = ?');
+    const insertFileStmt = db.prepare(
+      `INSERT INTO code_files (rel_path, ext, role, sha256, mtime_ms, file_size, line_count, module_or_pkg)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insertSymStmt = db.prepare(
+      `INSERT INTO code_symbols (file_id, parent_symbol_id, kind, name, fqcn, signature, return_type, endpoint, start_line, end_line, annotations_json, body_excerpt)
+       VALUES (?, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`
+    );
+    const insertLcsStmt = db.prepare(
+      `INSERT INTO library_call_sites (
+         file_id, enclosing_symbol_id, package_hint, receiver_expr, receiver_type,
+         library_class, library_method, arg_arity, args_json, option_keys_json,
+         option_keys_hash, return_binding, return_usage_json, caught_exceptions_json,
+         branch_guards_json, risk_flags_json, line, end_line, exact_call_text
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, '[]', '[]', 'scip', NULL, '{}', '[]', '[]', ?, ?, ?, ?)`
+    );
+    const insertEdgeStmt = db.prepare(
+      `INSERT INTO code_edges (src_symbol_id, dst_symbol_id, edge_type, line, metadata_json)
+       VALUES (?, ?, ?, ?, ?)`
+    );
+    const insertFtsStmt = db.prepare(
+      `INSERT INTO code_graph_fts (entity_type, rel_path, fqcn, library_method, content_text)
+       VALUES (?, ?, ?, ?, ?)`
+    );
+
+    let importedFiles = 0;
+    let importedSymbols = 0;
+    let importedCallSites = 0;
+    let importedEdges = 0;
+
+    // Pass 1: Files & Definitions (so cross-file references can resolve target symbol_ids!)
+    const defSymbolMap = new Map(); // scipSymbolString -> { symbolId, fileId, fqcn }
+    const docRecords = [];
+
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      for (const doc of scipData.documents) {
+        const rawRel = doc.relative_path || doc.relativePath || '';
+        if (!rawRel) continue;
+        const rel = normalizeRelPath(rawRel);
+        const absFile = path.resolve(absRoot, rel);
+        let fileLines = [];
+        let content = '';
+        let mtimeMs = Date.now();
+        let fileSize = 0;
+        if (fs.existsSync(absFile)) {
+          content = fs.readFileSync(absFile, 'utf8');
+          fileLines = content.split(/\r?\n/);
+          const st = fs.statSync(absFile);
+          mtimeMs = st.mtimeMs;
+          fileSize = st.size;
+        }
+        const ext = path.extname(rel).toLowerCase() || `.${String(doc.language || 'txt').toLowerCase()}`;
+        const role = classifyFileRole(rel, content, null);
+        let fileRow = selectFileStmt.get(rel);
+        let fileId;
+        if (fileRow) {
+          fileId = fileRow.file_id;
+        } else {
+          const info = insertFileStmt.run(
+            rel,
+            ext,
+            role,
+            sha256(content || rel),
+            mtimeMs,
+            fileSize,
+            fileLines.length || 1,
+            doc.language || ecosystem
+          );
+          fileId = Number(info.lastInsertRowid);
+          importedFiles++;
+        }
+
+        // Index symbol metadata map inside this doc (signature_documentation, display_name)
+        const symMetaByName = new Map();
+        for (const s of doc.symbols || []) {
+          if (s?.symbol) symMetaByName.set(s.symbol, s);
+        }
+
+        const localDefs = [];
+        for (const occ of doc.occurrences || []) {
+          const roles = Number(occ.symbol_roles ?? occ.symbolRoles ?? 0);
+          const isDef = (roles & 1) === 1; // SCIP SymbolRole.Definition = 0x1
+          if (!isDef || !occ.symbol) continue;
+          const parsed = parseScipSymbolDescriptor(occ.symbol);
+          const range = Array.isArray(occ.range) ? occ.range : [0, 0, 0];
+          const startLine = Number(range[0] || 0) + 1;
+          const endLine = range.length >= 4 ? Number(range[2] || range[0]) + 1 : startLine;
+          const meta = symMetaByName.get(occ.symbol);
+          const sigText =
+            meta?.signature_documentation?.text ||
+            meta?.signatureDocumentation?.text ||
+            meta?.display_name ||
+            parsed.fqcn;
+          const kind = occ.symbol.endsWith('().') ? 'method' : occ.symbol.endsWith('#') ? 'class' : 'symbol';
+          const info = insertSymStmt.run(
+            fileId,
+            kind,
+            parsed.libraryMethod || parsed.fqcn,
+            parsed.fqcn,
+            String(sigText).slice(0, 240),
+            startLine,
+            Math.max(startLine, endLine),
+            JSON.stringify(['SCIP_COMPILER_EXACT']),
+            fileLines[startLine - 1] ? fileLines[startLine - 1].trim().slice(0, 240) : String(sigText).slice(0, 240)
+          );
+          const symbolId = Number(info.lastInsertRowid);
+          importedSymbols++;
+          const defEntry = { symbolId, fileId, fqcn: parsed.fqcn, startLine, endLine: Math.max(startLine, endLine) };
+          defSymbolMap.set(occ.symbol, defEntry);
+          localDefs.push(defEntry);
+          insertFtsStmt.run('scip_symbol', rel, parsed.fqcn, parsed.libraryMethod || '', String(sigText).slice(0, 240));
+        }
+
+        docRecords.push({ doc, rel, fileId, fileLines, localDefs });
+      }
+
+      // Pass 2: References -> `library_call_sites` (external deps) & `code_edges` (intra-repo)
+      for (const { doc, rel, fileId, fileLines, localDefs } of docRecords) {
+        // Sort local definitions by startLine ascending for enclosing-symbol lookup
+        localDefs.sort((a, b) => a.startLine - b.startLine);
+        const findEnclosingDef = (lineNo) => {
+          let best = null;
+          for (const d of localDefs) {
+            if (d.startLine <= lineNo) best = d;
+            else break;
+          }
+          return best;
+        };
+
+        for (const occ of doc.occurrences || []) {
+          const roles = Number(occ.symbol_roles ?? occ.symbolRoles ?? 0);
+          const isDef = (roles & 1) === 1;
+          if (isDef || !occ.symbol) continue;
+          const range = Array.isArray(occ.range) ? occ.range : [0, 0, 0];
+          const lineNo = Number(range[0] || 0) + 1;
+          const endLine = range.length >= 4 ? Number(range[2] || range[0]) + 1 : lineNo;
+          const enclosing = findEnclosingDef(lineNo);
+
+          // Intra-repo symbol edge
+          const targetDef = defSymbolMap.get(occ.symbol);
+          if (targetDef && enclosing && enclosing.symbolId !== targetDef.symbolId) {
+            insertEdgeStmt.run(
+              enclosing.symbolId,
+              targetDef.symbolId,
+              'SCIP_REFERENCES',
+              lineNo,
+              JSON.stringify({ source: 'scip', tool: scipTool })
+            );
+            importedEdges++;
+            continue;
+          }
+
+          // External dependency symbol reference -> compiler-exact `library_call_sites`!
+          const parsed = parseScipSymbolDescriptor(occ.symbol);
+          if (parsed.isExternal && parsed.packageKey) {
+            const lineText = fileLines[lineNo - 1] ? fileLines[lineNo - 1].trim() : `${parsed.libraryClass}.${parsed.libraryMethod}()`;
+            insertLcsStmt.run(
+              fileId,
+              enclosing?.symbolId ?? null,
+              parsed.packageKey,
+              parsed.libraryClass || null,
+              parsed.libraryClass || null,
+              parsed.libraryClass || parsed.packageKey,
+              parsed.libraryMethod || '<ref>',
+              JSON.stringify(['SCIP_COMPILER_EXACT']),
+              lineNo,
+              Math.max(lineNo, endLine),
+              lineText.slice(0, 260)
+            );
+            importedCallSites++;
+            insertFtsStmt.run(
+              'scip_call_site',
+              rel,
+              enclosing?.fqcn || parsed.fqcn,
+              parsed.libraryMethod || '',
+              `${parsed.packageKey} ${parsed.libraryClass}.${parsed.libraryMethod} ${lineText}`.slice(0, 300)
+            );
+          }
+        }
+      }
+
+      db.prepare(`INSERT OR REPLACE INTO code_meta (key, value) VALUES ('scip_imported_at', ?)`).run(new Date().toISOString());
+      db.prepare(`INSERT OR REPLACE INTO code_meta (key, value) VALUES ('scip_tool', ?)`).run(scipTool);
+      db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    return {
+      dbPath,
+      scipTool,
+      importedFiles,
+      importedSymbols,
+      importedCallSites,
+      importedEdges
+    };
   } finally {
     db.close();
   }

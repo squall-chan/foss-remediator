@@ -243,15 +243,20 @@ export function buildGoldenDiffTriagePacket({
     }
   }
 
+  // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT)
   const compactPromptDigest = [
-    `[GOLDEN-MASTER SEMANTIC DIFF TRIAGE | ${cveId || 'UNKNOWN'} | ${packageKey || 'pkg'} ${installedVersion || '?'} -> ${targetVersion || '?'}]`,
+    `[GOLDEN-MASTER SEMANTIC DIFF TRIAGE — STATIC PREFIX]`,
+    `Role: Behavioral-parity diff auditor.`,
+    `Allowed Classes: ${Object.values(GOLDEN_DIFF_CLASSES).join(' | ')}.`,
+    `Hard Policy: Classify EVERY diff path below strictly into allowed classes. Numeric/precision, HTTP status, and schema removals are ALWAYS hard-blocked; benign/hardening diffs still require human sign-off checkbox.`,
+    `--- SHARED CVE & UPGRADE CONTEXT ---`,
+    `CVE: ${cveId || 'UNKNOWN'} | Transition: ${packageKey || 'pkg'} ${installedVersion || '?'} -> ${targetVersion || '?'}`,
+    `--- VOLATILE RUN DIFF CONTEXT ---`,
     `Total Diffs: ${diffs.length} | Deterministic Hard-Blocks: ${hardBlockedDiffs.length} | Ambiguous Text Diffs: ${ambiguousStringDiffs.length}`,
     ...ambiguousStringDiffs.map(
       (d) =>
         `  - ${d.path}${d.scenario ? ` (scenario=${d.scenario})` : ''}: expected=${JSON.stringify(d.expected).slice(0, 120)} | actual=${JSON.stringify(d.actual).slice(0, 120)}`
-    ),
-    `Classify EVERY diff path above strictly as: ${Object.values(GOLDEN_DIFF_CLASSES).join(' | ')}.`,
-    `Hard Policy: Numeric/precision, HTTP status, and schema removals are ALWAYS hard-blocked; benign/hardening diffs still require human sign-off checkbox.`
+    )
   ].join('\n');
 
   const packet = {

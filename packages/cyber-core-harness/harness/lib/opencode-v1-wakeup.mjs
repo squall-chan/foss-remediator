@@ -54,9 +54,40 @@ export function loadWakeCursor(wakeDir) {
   }
 }
 
+function compactWakeQueueNdjson(wakeDir, cursor) {
+  const { queuePath } = getWakeFiles(wakeDir);
+  if (!fs.existsSync(queuePath)) return;
+  try {
+    const ackedIds = new Set(cursor.ackedEventIds || []);
+    const ackedDedup = new Set(cursor.ackedDedupKeys || []);
+    const nowMs = Date.now();
+    const lines = fs.readFileSync(queuePath, 'utf8').split(/\r?\n/).filter(Boolean);
+    const kept = [];
+    for (const line of lines) {
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!ev?.eventId) continue;
+      if (ackedIds.has(ev.eventId) || (ev.dedupKey && ackedDedup.has(ev.dedupKey))) continue;
+      if (ev.expiresAt && Date.parse(ev.expiresAt) <= nowMs) continue;
+      kept.push(JSON.stringify(ev));
+    }
+    atomicWriteFileSync(queuePath, kept.length > 0 ? kept.join('\n') + '\n' : '');
+  } catch {
+    // non-fatal best-effort compaction
+  }
+}
+
 export function saveWakeCursor(wakeDir, cursor) {
   const { dir, cursorPath } = getWakeFiles(wakeDir);
   fs.mkdirSync(dir, { recursive: true });
+  // Compact NDJSON queue BEFORE trimming cursor history (>500) so evicted acked IDs NEVER replay!
+  if ((cursor.ackedEventIds || []).length > 500 || (cursor.ackedDedupKeys || []).length > 500) {
+    compactWakeQueueNdjson(dir, cursor);
+  }
   const trimmed = {
     ackedEventIds: (cursor.ackedEventIds || []).slice(-500),
     ackedDedupKeys: (cursor.ackedDedupKeys || []).slice(-500),
@@ -67,7 +98,55 @@ export function saveWakeCursor(wakeDir, cursor) {
   return trimmed;
 }
 
-export function readPendingWakeQueue(wakeDir, { targetSessionId = null, nowMs = Date.now() } = {}) {
+export function readPendingWakeQueue(wakeDir, { targetSessionId = null, nowMs = Date.now(), ledger = null, limit = 200 } = {}) {
+  // Prefer SQLite `wake_events` as the authoritative O(1)-indexed queue when ledger is available
+  if (ledger?.durable && typeof ledger.durable.listPendingWakeEvents === 'function') {
+    try {
+      const rows = ledger.durable.listPendingWakeEvents({ targetSessionId, limit });
+      const seen = new Set();
+      const pending = [];
+      for (const r of rows) {
+        if (!r?.eventId) continue;
+        if (r.expiresAt && Date.parse(r.expiresAt) <= nowMs) continue;
+        if (seen.has(r.eventId) || (r.dedupKey && seen.has(r.dedupKey))) continue;
+        seen.add(r.eventId);
+        if (r.dedupKey) seen.add(r.dedupKey);
+        const p = r.payload && typeof r.payload === 'object' ? r.payload : {};
+        pending.push({
+          eventId: r.eventId,
+          dedupKey: r.dedupKey,
+          eventType: r.eventType,
+          priority: r.priority,
+          targetSessionId: r.targetSessionId,
+          workflowId: r.workflowId,
+          applicationId: r.applicationId,
+          appName: p.appName || r.applicationId || null,
+          failurePattern: p.failurePattern || null,
+          errorSignatureId: p.errorSignatureId || null,
+          ecosystem: p.ecosystem || null,
+          parentBom: p.parentBom || null,
+          summary: r.summary,
+          suggestedAction: p.suggestedAction || null,
+          actionPrompt: r.actionPrompt || null,
+          evidencePaths: Array.isArray(p.evidencePaths) ? p.evidencePaths : [],
+          compactPromptDigest: p.compactPromptDigest || null,
+          escalationPacketPath: p.escalationPacketPath || null,
+          createdAt: r.createdAt,
+          expiresAt: r.expiresAt
+        });
+      }
+      pending.sort(
+        (a, b) =>
+          (PRIORITY_RANK[String(a.priority || 'NORMAL').toUpperCase()] ?? 2) -
+            (PRIORITY_RANK[String(b.priority || 'NORMAL').toUpperCase()] ?? 2) ||
+          String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+      );
+      return pending;
+    } catch {
+      // fall back to NDJSON queue below
+    }
+  }
+
   const { queuePath } = getWakeFiles(wakeDir);
   if (!fs.existsSync(queuePath)) return [];
   const cursor = loadWakeCursor(wakeDir);
@@ -132,29 +211,121 @@ export function ackWakeQueueEvents(wakeDir, events = [], { ledger = null, ackedB
 }
 
 /**
- * Formats 1..N prioritized wake-up events into a compact, zero-noise, immediately actionable
- * prompt for an OpenCode v1.19.x agent session.
+ * Computes a deterministic storm-control cluster key for failure wake-up events so sibling apps
+ * hitting the same root cause (shared 403 quarantine, Parent BOM conflict, build signature) collapse
+ * into 1 actionable Architect wake instead of 60-120 redundant LLM turns.
  */
-export function formatCoalescedWakePrompt(events = []) {
+export function buildWakeClusterKey(ev = {}) {
+  const isFailureLike =
+    Boolean(ev.failurePattern) ||
+    Boolean(ev.errorSignatureId) ||
+    /DLQ|FAILURE|RECOVERY|QUARANTINE/i.test(String(ev.eventType || ''));
+  if (!isFailureLike) {
+    return `EVENT:${ev.eventType || 'WAKE'}:${ev.dedupKey || ev.eventId || ''}`;
+  }
+  const pattern = String(ev.failurePattern || ev.eventType || 'FAILURE').toUpperCase();
+  const sig = String(ev.errorSignatureId || ev.escalationPacket?.signatureId || 'generic');
+  const eco = String(ev.ecosystem || ev.escalationPacket?.ecosystem || 'any');
+  const bom = String(ev.parentBom || 'none');
+  return `${pattern}|${sig}|${eco}|${bom}`;
+}
+
+export function clusterWakeEvents(events = []) {
+  const list = Array.isArray(events) ? events : [events];
+  const clusters = new Map();
+  for (const ev of list) {
+    if (!ev) continue;
+    const key = buildWakeClusterKey(ev);
+    let bucket = clusters.get(key);
+    if (!bucket) {
+      bucket = {
+        clusterKey: key,
+        priority: String(ev.priority || 'NORMAL').toUpperCase(),
+        eventType: ev.eventType || 'WAKE',
+        failurePattern: ev.failurePattern || null,
+        errorSignatureId: ev.errorSignatureId || ev.escalationPacket?.signatureId || null,
+        ecosystem: ev.ecosystem || ev.escalationPacket?.ecosystem || null,
+        parentBom: ev.parentBom || null,
+        events: [],
+        affectedApps: [],
+        representative: ev
+      };
+      clusters.set(key, bucket);
+    }
+    bucket.events.push(ev);
+    const appLabel = ev.applicationId || ev.appName || null;
+    if (appLabel && !bucket.affectedApps.includes(appLabel)) bucket.affectedApps.push(appLabel);
+    if ((PRIORITY_RANK[String(ev.priority || 'NORMAL').toUpperCase()] ?? 2) < (PRIORITY_RANK[bucket.priority] ?? 2)) {
+      bucket.priority = String(ev.priority || 'NORMAL').toUpperCase();
+    }
+    // Prefer a representative event that carries a Turn-1 escalation packet digest
+    if (!bucket.representative?.compactPromptDigest && !bucket.representative?.escalationPacket?.compactPromptDigest) {
+      if (ev.compactPromptDigest || ev.escalationPacket?.compactPromptDigest) {
+        bucket.representative = ev;
+      }
+    }
+  }
+  return Array.from(clusters.values()).sort(
+    (a, b) =>
+      (PRIORITY_RANK[a.priority] ?? 2) - (PRIORITY_RANK[b.priority] ?? 2) ||
+      b.events.length - a.events.length
+  );
+}
+
+/**
+ * Formats 1..N prioritized wake-up events into a compact, zero-noise, immediately actionable
+ * prompt for an OpenCode v1.19.x agent session. Automatically clusters sibling failures by
+ * (failurePattern, errorSignatureId, ecosystem, parentBom) and caps inline digests to top-5
+ * clusters + a compact summary table to prevent token storms on large portfolios.
+ */
+export function formatCoalescedWakePrompt(events = [], { maxDetailedClusters = 5 } = {}) {
   const list = Array.isArray(events) ? events : [events];
   if (list.length === 0) return '';
-  const topPriority = list[0]?.priority || 'NORMAL';
-  const header = `[FOSS-REMEDIATOR AUTOMATIC WAKE-UP | priority=${topPriority} | events=${list.length}]`;
+  const clusters = clusterWakeEvents(list);
+  const hasCollapsedClusters = clusters.some((c) => c.events.length > 1) || clusters.length > maxDetailedClusters;
+  const topPriority = clusters[0]?.priority || list[0]?.priority || 'NORMAL';
+  // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT):
+  // Immutable operating prefix on Lines 1-3 so repeated wake-ups hit KV cache; volatile counts/events below!
+  const batchMeta = hasCollapsedClusters
+    ? `Batch Summary: priority=${topPriority} | events=${list.length} | clusters=${clusters.length}`
+    : `Batch Summary: priority=${topPriority} | events=${list.length}`;
   const lines = [
-    header,
-    'Background orchestration emitted actionable work ready for immediate pick-up (no polling needed):',
+    '[FOSS-REMEDIATOR AUTOMATIC WAKE-UP — STATIC PREFIX]',
+    'Background orchestration emitted actionable work ready for immediate pick-up (no polling needed).',
+    'Protocol: Pick up the highest-priority cluster immediately, resolve shared root causes once to unblock sibling apps via FTS5/playbook replay, and do NOT poll in a loop — future milestones or DLQ items will wake this session automatically.',
+    '--- VOLATILE WAKE BATCH ---',
+    batchMeta,
     ''
   ];
-  for (let i = 0; i < list.length; i++) {
-    const ev = list[i];
-    const tag = `[${ev.priority || 'NORMAL'} · ${ev.eventType || 'WAKE'}]`;
-    const target = ev.applicationId || ev.appName ? ` (${ev.applicationId || ev.appName})` : '';
-    const pattern = ev.failurePattern ? ` [pattern=${ev.failurePattern}]` : '';
-    lines.push(`${i + 1}. ${tag}${target}${pattern}: ${ev.summary}`);
+
+  const detailed = clusters.slice(0, Math.max(1, Number(maxDetailedClusters) || 5));
+  const overflow = clusters.slice(detailed.length);
+
+  for (let i = 0; i < detailed.length; i++) {
+    const cl = detailed[i];
+    const ev = cl.representative;
+    const tag = `[${cl.priority} · ${cl.eventType}]`;
+    const isMulti = cl.events.length > 1;
+    const target = isMulti
+      ? ` (${cl.affectedApps.length || cl.events.length} apps: ${cl.affectedApps.slice(0, 5).join(', ')}${cl.affectedApps.length > 5 ? `, +${cl.affectedApps.length - 5} more` : ''})`
+      : ev.applicationId || ev.appName
+        ? ` (${ev.applicationId || ev.appName})`
+        : '';
+    const pattern = cl.failurePattern ? ` [pattern=${cl.failurePattern}]` : '';
+    const sigTag = cl.errorSignatureId ? ` [sig=${cl.errorSignatureId}]` : '';
+    const ecoTag = cl.ecosystem ? ` [eco=${cl.ecosystem}]` : '';
+    const bomTag = cl.parentBom ? ` [parentBom=${cl.parentBom}]` : '';
+    lines.push(`${i + 1}. ${tag}${target}${pattern}${sigTag}${ecoTag}${bomTag}: ${ev.summary}`);
+    if (isMulti) {
+      lines.push(`   - Cluster Deduplication: ${cl.events.length} sibling failure event(s) share this exact signature — resolve once to unblock all ${cl.affectedApps.length || cl.events.length} app(s) via FTS5/playbook replay.`);
+    }
     if (ev.suggestedAction) lines.push(`   - Suggested Action: ${ev.suggestedAction}`);
     if (ev.actionPrompt) lines.push(`   - Direct Instruction: ${ev.actionPrompt}`);
-    if (Array.isArray(ev.evidencePaths) && ev.evidencePaths.length > 0) {
-      lines.push(`   - Evidence / Reports: ${ev.evidencePaths.slice(0, 4).join(', ')}`);
+    const mergedEvidence = Array.from(
+      new Set(cl.events.flatMap((item) => (Array.isArray(item.evidencePaths) ? item.evidencePaths : [])))
+    );
+    if (mergedEvidence.length > 0) {
+      lines.push(`   - Evidence / Reports: ${mergedEvidence.slice(0, 4).join(', ')}`);
     }
     const digest = ev.compactPromptDigest || ev.escalationPacket?.compactPromptDigest || null;
     if (digest) {
@@ -164,10 +335,21 @@ export function formatCoalescedWakePrompt(events = []) {
       }
     }
   }
-  lines.push(
-    '',
-    'Pick up the highest-priority item immediately. Do NOT poll in a loop — future milestones or DLQ items will wake this session automatically.'
-  );
+
+  if (overflow.length > 0) {
+    lines.push('', `Additional Clustered Items (${overflow.length} cluster(s) summarized to prevent prompt bloat):`);
+    lines.push('| Priority | Pattern / Type | Signature | Ecosystem | Apps | Sample |');
+    lines.push('| :--- | :--- | :--- | :--- | :---: | :--- |');
+    for (const cl of overflow.slice(0, 20)) {
+      lines.push(
+        `| ${cl.priority} | ${cl.failurePattern || cl.eventType} | ${cl.errorSignatureId || '-'} | ${cl.ecosystem || '-'} | ${cl.affectedApps.length || cl.events.length} | ${cl.affectedApps.slice(0, 2).join(', ') || '-'} |`
+      );
+    }
+    if (overflow.length > 20) {
+      lines.push(`... +${overflow.length - 20} more cluster(s) persisted in SQLite wake_events / DLQ.`);
+    }
+  }
+
   return lines.join('\n');
 }
 
@@ -263,10 +445,46 @@ export async function pushWakeUpViaOpenCodeHttp({
   return { delivered: false, sessionId: resolvedSessionId, reason: lastError || 'http-delivery-failed' };
 }
 
+// Process-wide coalescing buckets for out-of-process HTTP wake pushes (`httpCoalesceMs > 0`)
+// so 60-120 simultaneous portfolio failures collapse into 1 clustered HTTP `prompt_async` call.
+const HTTP_COALESCE_BUCKETS = new Map();
+
+export async function flushCoalescedHttpWakes({ wakeDir = null } = {}) {
+  const normDir = wakeDir ? path.resolve(wakeDir) : null;
+  const targets = [];
+  for (const [key, bucket] of HTTP_COALESCE_BUCKETS.entries()) {
+    if (normDir && bucket.dir !== normDir) continue;
+    targets.push([key, bucket]);
+  }
+  const results = [];
+  for (const [key, bucket] of targets) {
+    if (bucket.timer) {
+      clearTimeout(bucket.timer);
+      bucket.timer = null;
+    }
+    HTTP_COALESCE_BUCKETS.delete(key);
+    if (bucket.events.length === 0) continue;
+    const prompt = formatCoalescedWakePrompt(bucket.events);
+    const httpPush = await pushWakeUpViaOpenCodeHttp({
+      serverUrl: bucket.serverUrl,
+      sessionId: bucket.sessionId,
+      prompt,
+      fetchImpl: bucket.fetchImpl,
+      env: bucket.env
+    });
+    if (httpPush.delivered) {
+      ackWakeQueueEvents(bucket.dir, bucket.events, { ledger: bucket.ledger, ackedBy: httpPush.transport });
+    }
+    for (const resolve of bucket.resolvers) resolve(httpPush);
+    results.push({ ...httpPush, eventCount: bucket.events.length });
+  }
+  return results;
+}
+
 /**
  * Publishes an idempotent Wake-Up Event into the durable Wake Bus (`wake-queue.ndjson` + atomic
  * `wake-doorbell.json` for instant OS `fs.watch` notification + optional SQLite `wake_events` outbox
- * + optional immediate Tier-2 OpenCode HTTP `prompt_async` push).
+ * + optional Tier-2 OpenCode HTTP `prompt_async` push with optional `httpCoalesceMs` storm batching).
  */
 export async function emitWakeUpEvent({
   wakeDir = null,
@@ -279,6 +497,9 @@ export async function emitWakeUpEvent({
   applicationId = null,
   appName = null,
   failurePattern = null,
+  errorSignatureId = null,
+  ecosystem = null,
+  parentBom = null,
   summary,
   suggestedAction = null,
   actionPrompt = null,
@@ -287,6 +508,7 @@ export async function emitWakeUpEvent({
   compactPromptDigest = null,
   dedupKey = null,
   ttlMs = 24 * 60 * 60 * 1000,
+  httpCoalesceMs = 0,
   opencodeServerUrl = process.env.OPENCODE_SERVER_URL || null,
   fetchImpl = globalThis.fetch,
   env = process.env
@@ -299,6 +521,8 @@ export async function emitWakeUpEvent({
   const dKey = dedupKey || `${eventType}:${workflowId || ''}:${applicationId || ''}:${sha12(summary || '')}`;
   const eventId = `wake-${Date.now()}-${sha12(`${dKey}:${Math.random()}`)}`;
   const resolvedDigest = compactPromptDigest || escalationPacket?.compactPromptDigest || null;
+  const resolvedSig = errorSignatureId || escalationPacket?.signatureId || null;
+  const resolvedEco = ecosystem || escalationPacket?.ecosystem || null;
   const resolvedEvidence = [
     ...(Array.isArray(evidencePaths) ? evidencePaths : []),
     ...(escalationPacket?.packetPath ? [escalationPacket.packetPath] : [])
@@ -313,6 +537,9 @@ export async function emitWakeUpEvent({
     applicationId: applicationId || null,
     appName: appName || null,
     failurePattern: failurePattern || null,
+    errorSignatureId: resolvedSig,
+    ecosystem: resolvedEco,
+    parentBom: parentBom || null,
     summary: String(summary || 'Actionable FOSS remediation event ready'),
     suggestedAction: suggestedAction || null,
     actionPrompt: actionPrompt || null,
@@ -325,7 +552,7 @@ export async function emitWakeUpEvent({
 
   // Deduplicate against already-pending or already-acked events with the same dedupKey
   const cursor = loadWakeCursor(dir);
-  const existingPending = readPendingWakeQueue(dir);
+  const existingPending = readPendingWakeQueue(dir, { ledger });
   if (
     cursor.ackedDedupKeys.includes(dKey) ||
     existingPending.some((e) => e.dedupKey === dKey)
@@ -360,7 +587,17 @@ export async function emitWakeUpEvent({
         applicationId: event.applicationId,
         summary: event.summary,
         actionPrompt: event.actionPrompt,
-        payload: { suggestedAction: event.suggestedAction, evidencePaths: event.evidencePaths, failurePattern: event.failurePattern },
+        payload: {
+          appName: event.appName,
+          suggestedAction: event.suggestedAction,
+          evidencePaths: event.evidencePaths,
+          failurePattern: event.failurePattern,
+          errorSignatureId: event.errorSignatureId,
+          ecosystem: event.ecosystem,
+          parentBom: event.parentBom,
+          compactPromptDigest: event.compactPromptDigest,
+          escalationPacketPath: event.escalationPacketPath
+        },
         ttlMs
       });
     } catch {
@@ -368,19 +605,48 @@ export async function emitWakeUpEvent({
     }
   }
 
-  // Optional Tier-2 immediate out-of-process HTTP push when OPENCODE_SERVER_URL is configured
+  // Optional Tier-2 out-of-process HTTP push when OPENCODE_SERVER_URL is configured
   let httpPush = null;
   if (opencodeServerUrl) {
-    const prompt = formatCoalescedWakePrompt([event]);
-    httpPush = await pushWakeUpViaOpenCodeHttp({
-      serverUrl: opencodeServerUrl,
-      sessionId: targetSessionId,
-      prompt,
-      fetchImpl,
-      env
-    });
-    if (httpPush.delivered) {
-      ackWakeQueueEvents(dir, [event], { ledger, ackedBy: httpPush.transport });
+    const coalesceWindow = Math.max(0, Number(httpCoalesceMs) || 0);
+    if (coalesceWindow > 0) {
+      const bucketKey = `${dir}|${opencodeServerUrl}|${targetSessionId || '*'}`;
+      let bucket = HTTP_COALESCE_BUCKETS.get(bucketKey);
+      if (!bucket) {
+        bucket = {
+          dir,
+          serverUrl: opencodeServerUrl,
+          sessionId: targetSessionId,
+          fetchImpl,
+          env,
+          ledger,
+          events: [],
+          resolvers: [],
+          timer: null
+        };
+        HTTP_COALESCE_BUCKETS.set(bucketKey, bucket);
+      }
+      bucket.events.push(event);
+      httpPush = await new Promise((resolve) => {
+        bucket.resolvers.push(resolve);
+        if (bucket.timer) clearTimeout(bucket.timer);
+        bucket.timer = setTimeout(() => {
+          void flushCoalescedHttpWakes({ wakeDir: dir });
+        }, coalesceWindow);
+        if (typeof bucket.timer.unref === 'function') bucket.timer.unref();
+      });
+    } else {
+      const prompt = formatCoalescedWakePrompt([event]);
+      httpPush = await pushWakeUpViaOpenCodeHttp({
+        serverUrl: opencodeServerUrl,
+        sessionId: targetSessionId,
+        prompt,
+        fetchImpl,
+        env
+      });
+      if (httpPush.delivered) {
+        ackWakeQueueEvents(dir, [event], { ledger, ackedBy: httpPush.transport });
+      }
     }
   }
 

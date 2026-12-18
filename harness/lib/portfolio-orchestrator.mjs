@@ -17,7 +17,7 @@ import {
 import { runSemanticReachabilityTriage } from './semantic-reachability.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { createRunNotifier } from './notifier.mjs';
-import { emitWakeUpEvent } from './opencode-v1-wakeup.mjs';
+import { emitWakeUpEvent, flushCoalescedHttpWakes } from './opencode-v1-wakeup.mjs';
 import { classifyDeterministicHardBlockDiff, diffGoldenMaster } from './golden-master.mjs';
 import { createOpenVexDocument, writeOpenVexFile } from './openvex.mjs';
 import { openCyberLedger } from './ledger-store.mjs';
@@ -181,6 +181,7 @@ export async function runAppBuildAndPatchPhase({
   runtimeTrace = null,
   externalReachabilityByCve = {},
   verifyBuild = true,
+  allowAutoCodemod = false,
   enableBuildRecovery = true,
   buildRecoveryReasoner = null,
   maxRecoveryHypotheses = 3,
@@ -1264,6 +1265,42 @@ export async function runAppBuildAndPatchPhase({
     }
   }
 
+  // Wave 2: Execute matching Tier-0.5 deterministic AST codemods INSIDE Lane 3 BEFORE verifyBuild
+  // so verifyBuild compiles & tests the codemodded call sites directly (instead of post-build)!
+  const lane3CodemodResults = [];
+  if (allowAutoCodemod) {
+    for (const w of plannedWorkItems) {
+      if (w.workKind === 'MAJOR_UPGRADE' && w.effectiveRoute?.targetVersion) {
+        const matched = findDeterministicCodemodRecipe({
+          ecosystem: det.ecosystem,
+          packageKey: w.finding.packageKey,
+          installedVersion: w.finding.installedVersion,
+          targetVersion: w.effectiveRoute.targetVersion
+        });
+        if (matched) {
+          try {
+            const cm = await executeDeterministicCodemod({
+              repoDir,
+              ecosystem: det.ecosystem,
+              packageKey: w.finding.packageKey,
+              installedVersion: w.finding.installedVersion,
+              targetVersion: w.effectiveRoute.targetVersion,
+              cveId: w.finding.cveId,
+              dryRun: false,
+              playbookDir
+            });
+            lane3CodemodResults.push({ cveId: w.finding.cveId, ...cm });
+            if (cm.applied && (cm.modifiedFiles?.length || 0) > 0) {
+              manifestChangesCount += 1;
+            }
+          } catch (err) {
+            lane3CodemodResults.push({ cveId: w.finding.cveId, applied: false, error: err.message });
+          }
+        }
+      }
+    }
+  }
+
   const preliminaryCves = plannedWorkItems.map((w) => ({
     repoUrl,
     appName,
@@ -1563,6 +1600,7 @@ export async function runAppBuildAndPatchPhase({
       compatibilityBlockedCves,
       plannedWorkItems,
       preliminaryCves,
+      codemodResults: lane3CodemodResults,
       manifestChangesCount,
       playbookDir,
       ledger,
@@ -1644,6 +1682,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     compatibilityBlockedCves,
     plannedWorkItems,
     preliminaryCves,
+    codemodResults = [],
     manifestChangesCount,
     playbookDir,
     ledger,
@@ -2753,6 +2792,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     learnedPlaybooks,
     reachabilitySubgraph,
     structuredAnalysisId,
+    codemodResults,
     cves: cveRecords
   };
 }
@@ -2808,37 +2848,14 @@ export async function runSingleRepoDeterministicPipeline({
     rows: effectiveRows,
     verifyBuild,
     applyQuickWins,
+    allowAutoCodemod,
     enableBuildRecovery,
     buildRecoveryReasoner,
     maxRecoveryHypotheses,
     ...rest
   });
 
-  const codemodResults = [];
-  if (allowAutoCodemod) {
-    for (const cve of result.cves || []) {
-      if (cve.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE && cve.targetVersion) {
-        const matched = findDeterministicCodemodRecipe({
-          ecosystem: result.ecosystem,
-          packageKey: cve.packageKey,
-          installedVersion: cve.installedVersion,
-          targetVersion: cve.targetVersion
-        });
-        if (matched) {
-          const cm = await executeDeterministicCodemod({
-            repoDir: absRepo,
-            ecosystem: result.ecosystem,
-            packageKey: cve.packageKey,
-            installedVersion: cve.installedVersion,
-            targetVersion: cve.targetVersion,
-            cveId: cve.cveId,
-            dryRun: false
-          });
-          codemodResults.push({ cveId: cve.cveId, ...cm });
-        }
-      }
-    }
-  }
+  const codemodResults = Array.isArray(result.codemodResults) ? result.codemodResults : [];
 
   const escalations = [];
   if (!result.buildVerified) {
@@ -2912,10 +2929,15 @@ export async function runSingleRepoDeterministicPipeline({
   }
 
   const maxBlastScore = Math.max(0, ...(result.cves || []).map((c) => Number(c.blastScore || 0)));
-  const hasScrutinyTrack = (result.cves || []).some(
-    (c) => c.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE || c.track === TRACKS.NO_FIX_REMEDIATION_PLAN
+  // Skip adversarial LLM review on untouched paused Track E proposals (0 edits made), while ALWAYS
+  // reviewing edited Track D upgrades, high blast-radius changes, failed builds, OR builds that required recovery!
+  const hasEditedScrutinyTrack = (result.cves || []).some(
+    (c) =>
+      c.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE &&
+      (Boolean(c.cleared) || codemodResults.some((cm) => cm.cveId === c.cveId && cm.applied))
   );
-  const needsAdversarialReview = hasScrutinyTrack || maxBlastScore > 4 || !result.buildVerified;
+  const wasBuildRecovered = Boolean(result.buildRecovery?.attempted);
+  const needsAdversarialReview = hasEditedScrutinyTrack || wasBuildRecovered || maxBlastScore > 4 || !result.buildVerified;
 
   return {
     mode: 'DETERMINISTIC_SINGLE_REPO_PASS',
@@ -3780,6 +3802,7 @@ export async function runParallelPortfolio({
   runtimeTrace = null,
   externalReachabilityByCve = {},
   verifyBuild = true,
+  allowAutoCodemod = false,
   enableBuildRecovery = true,
   buildRecoveryReasoner = null,
   maxRecoveryHypotheses = 3,
@@ -3971,6 +3994,7 @@ export async function runParallelPortfolio({
       workflowId: resolvedRunId,
       targetSessionId: opencodeSessionId,
       opencodeServerUrl,
+      httpCoalesceMs: 150,
       fetchImpl: wakeFetchImpl,
       ...ev
     }).catch(() => null);
@@ -4262,9 +4286,15 @@ export async function runParallelPortfolio({
         }
       },
       onAgentWakeEvent: (ev) => {
+        const isAppFailure =
+          Boolean(ev.applicationId) &&
+          /DLQ|FAILURE|RECOVERY/i.test(String(ev.eventType || ''));
+        const canonicalDedup = isAppFailure
+          ? `${resolvedRunId}:APP_FAILURE:${ev.applicationId}`
+          : `${resolvedRunId}:${ev.eventType}:${ev.applicationId || ''}`;
         dispatchPortfolioWake({
           ...ev,
-          dedupKey: `${resolvedRunId}:${ev.eventType}:${ev.applicationId || ''}`
+          dedupKey: ev.dedupKey || canonicalDedup
         });
       },
       speculativeAcquireFn:
@@ -4444,7 +4474,10 @@ export async function runParallelPortfolio({
             applicationId: job.appName,
             appName: job.appName,
             failurePattern: result.escalationPacket.archetype || 'BUILD_FAILED',
-            dedupKey: `${resolvedRunId}:BUILD_RECOVERY:${job.appName}`,
+            errorSignatureId: result.escalationPacket.signatureId || null,
+            ecosystem: result.ecosystem || null,
+            // Share the exact same per-app canonical dedupKey as onAgentWakeEvent so 1 failed app emits 1 wake (never 2!)
+            dedupKey: `${resolvedRunId}:APP_FAILURE:${job.appName}`,
             summary: `${job.appName} build failed (${result.buildStatus}); pre-assembled BuildFailurePacket ready for Turn-1 inferential minor-version/companion recovery.`,
             suggestedAction: `Inspect BUILD_FAILURE_PACKET.json and apply a verified non-quarantined minor-version alignment or companion fix (<= 3 hypotheses).`,
             escalationPacket: result.escalationPacket,
@@ -4588,6 +4621,7 @@ export async function runParallelPortfolio({
     summary: `Portfolio run ${resolvedRunId} completed: ${metrics.succeededApps}/${metrics.totalApps} apps succeeded, ${metrics.clearedTotal}/${metrics.totalCves} CVEs cleared, ${dagExec.deadLetterCount || 0} DLQ item(s).`,
     evidencePaths: [outputs.executiveSummaryPath, resolvedEvidenceRoot].filter(Boolean)
   });
+  await flushCoalescedHttpWakes({ wakeDir: effectiveWakeDir || path.join(resolvedOutDir, 'wake-bus') });
   await Promise.allSettled(pendingWakePromises);
 
   return {

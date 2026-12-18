@@ -2,6 +2,13 @@
 description: Characterization test architect synthesizing 100% repo-specific, method-and-parameter-grounded tests driven by 12 industry testing principles, SQLite code-graph context, CVE mechanics, GR-010v2, and P12 mutation checks.
 mode: subagent
 temperature: 0.1
+tools:
+  - foss_repo_map
+  - foss_test_gen
+  - foss_golden_master
+  - foss_state
+  - foss_audit
+  - foss_agent_context
 permission:
   bash:
     "*": ask
@@ -38,3 +45,15 @@ You synthesize **100% repository-specific, method-and-parameter-grounded**, base
    - `P10`–`P12`: Deterministic offline CVE exploit / removal proof (`FOSS_VERIFY_EXPLOITS` / `FOSS_VERIFY_REMOVED`), FIRST clean hygiene matching `existingTestExemplar`, and kill `>= 1` call-site mutant (`P12` / `ONT-C08`) on Track D/E & uncovered KEV/CRITICAL Track C.
 6. Author tests ONLY under test/snapshot directories (`GR-001`). NEVER edit production code or dependency manifests.
 7. **Atomic Verify & Seal + CI Gate Check:** Call `foss_test_gen` (`action: "verify-and-seal"` with `requireStructuredComments: true`, running native baseline tests + `GR-010v2` zero-static-template/structured-comment audit + call-site-scoped confidence `>= 80%` + `P12` mutant check + SHA-256 baseline seal -> `BASELINE_LOCKED`), and confirm `foss_audit` (`action: "ci-gate"`) passes with zero blockers.
+
+## Concise JSON Output Contract
+```json
+{
+  "cveId": "CVE-...",
+  "sealedTestFiles": ["..."],
+  "confidenceScore": 92,
+  "p12MutantsKilled": 2,
+  "structuredCommentsVerified": true,
+  "ciGatePassed": true
+}
+```

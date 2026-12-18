@@ -228,12 +228,14 @@ export async function lookupKevAndEpss(
 
   const liveEnabled = Boolean(allowNetwork || env.FOSS_ENABLE_LIVE_ADVISORY === 'true');
   if (liveEnabled && typeof fetchImpl === 'function') {
-    // 2. Live FIRST EPSS API (check batch-prefetched / single-flight cache first!)
+    // 2. Live FIRST EPSS API (check batch-prefetched / single-flight cache first, honoring batch-miss sentinels!)
     const epssCacheKey = `__epss__::${upper}`;
     const cachedEpss = cache?.get(epssCacheKey) || readTtlDiskCache(cacheDir, 'epss', upper, { ttlMs: ADVISORY_TTL_MS });
-    if (cachedEpss && cachedEpss.epss != null) {
-      epss = Number(cachedEpss.epss);
-      epssPercentile = cachedEpss.percentile != null ? Number(cachedEpss.percentile) : null;
+    if (cachedEpss && (cachedEpss.epss != null || cachedEpss.source === 'first.org-epss-batch-miss' || cachedEpss.notFound)) {
+      if (cachedEpss.epss != null) {
+        epss = Number(cachedEpss.epss);
+        epssPercentile = cachedEpss.percentile != null ? Number(cachedEpss.percentile) : null;
+      }
       epssSource = cachedEpss.source || 'first.org-epss';
     } else {
       try {
@@ -638,7 +640,12 @@ export async function lookupReliableCveFixesBatch(
         cache
       });
       resultsByKey.set(entry.key, res);
-      resultsByKey.set(entry.cveId, res);
+      if (entry.packageKey) {
+        resultsByKey.set(`${entry.cveId}::${String(entry.packageKey).toLowerCase()}`, res);
+      }
+      if (!resultsByKey.has(entry.cveId)) {
+        resultsByKey.set(entry.cveId, res);
+      }
     }
   }
 

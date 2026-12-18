@@ -426,8 +426,141 @@ export function parseJvmClassLoadLog(logText) {
   return Array.from(classes);
 }
 
+/**
+ * Layer 5a-ext (v6.0-C): Zero-dependency Java Flight Recorder (JFR JSON) & eBPF / Cilium Tetragon
+ * runtime telemetry parsers. Extracts actually loaded classes, shared libs/JARs, and executed methods
+ * from production/staging profiles without running heavy instrumentation agents.
+ */
+export function parseJfrAndEbpfRuntimeTrace(traceInput) {
+  const loadedClasses = new Set();
+  const loadedModules = new Set();
+  const executedSymbols = new Set();
+  let jfrEvents = 0;
+  let ebpfEvents = 0;
+
+  const inspectObject = (obj) => {
+    if (!obj || typeof obj !== 'object') return;
+
+    // 1. Java Flight Recorder (`jfr print --json`) container
+    const events = Array.isArray(obj.recording?.events)
+      ? obj.recording.events
+      : Array.isArray(obj.events)
+        ? obj.events
+        : [obj];
+
+    for (const ev of events) {
+      if (!ev || typeof ev !== 'object') continue;
+      const evType = String(ev.type || ev.eventType || '');
+      const vals = ev.values || ev;
+
+      // JFR events: jdk.ClassLoad, jdk.ClassDefine, jdk.ExecutionSample, jdk.MethodSample, jdk.NativeLibrary
+      if (/^jdk\./i.test(evType) || vals?.loadedClass || vals?.stackTrace?.frames) {
+        jfrEvents++;
+        const clsName = vals?.loadedClass?.name || vals?.definedClass?.name || vals?.class?.name;
+        if (clsName) {
+          loadedClasses.add(String(clsName).replace(/\//g, '.'));
+        }
+        if (evType === 'jdk.NativeLibrary' && vals?.name) {
+          loadedModules.add(String(vals.name));
+        }
+        const frames = Array.isArray(vals?.stackTrace?.frames) ? vals.stackTrace.frames : [];
+        for (const fr of frames) {
+          const typeName = fr?.method?.type?.name || fr?.className || '';
+          const methodName = fr?.method?.name || fr?.methodName || '';
+          if (typeName) loadedClasses.add(String(typeName).replace(/\//g, '.'));
+          if (typeName && methodName) {
+            executedSymbols.add(`${String(typeName).replace(/\//g, '.')}.${methodName}`);
+          } else if (methodName) {
+            executedSymbols.add(String(methodName));
+          }
+        }
+        continue;
+      }
+
+      // eBPF / Cilium Tetragon events: process_kprobe, process_uprobe, process_loader, process_exec
+      const tetragon = ev.process_kprobe || ev.process_uprobe || ev.process_loader || ev.process_exec || null;
+      if (tetragon || Array.isArray(ev.loaded_libs) || Array.isArray(ev.uprobe_symbols)) {
+        ebpfEvents++;
+        if (tetragon?.function_name) executedSymbols.add(String(tetragon.function_name));
+        if (tetragon?.symbol) executedSymbols.add(String(tetragon.symbol));
+        if (tetragon?.path) loadedModules.add(String(tetragon.path));
+        if (tetragon?.binary) loadedModules.add(String(tetragon.binary));
+        if (tetragon?.process?.binary) loadedModules.add(String(tetragon.process.binary));
+        for (const arg of Array.isArray(tetragon?.args) ? tetragon.args : []) {
+          const p = arg?.file_arg?.path || arg?.string_arg || null;
+          if (p && /\.(jar|so|py|js|mjs|cjs|dll|dylib|class)$/i.test(String(p))) {
+            loadedModules.add(String(p));
+          }
+        }
+        for (const lib of Array.isArray(ev.loaded_libs) ? ev.loaded_libs : []) {
+          loadedModules.add(String(lib));
+        }
+        for (const sym of Array.isArray(ev.uprobe_symbols) ? ev.uprobe_symbols : []) {
+          executedSymbols.add(String(sym));
+        }
+      }
+    }
+  };
+
+  if (typeof traceInput === 'string') {
+    const trimmed = traceInput.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) parsed.forEach(inspectObject);
+        else inspectObject(parsed);
+      } catch {
+        // Try NDJSON (common for Cilium Tetragon `tetra getevents -o json`)
+        for (const line of trimmed.split(/\r?\n/)) {
+          const l = line.trim();
+          if (!l.startsWith('{')) continue;
+          try {
+            inspectObject(JSON.parse(l));
+          } catch {
+            // ignore non-JSON line
+          }
+        }
+      }
+    }
+  } else if (Array.isArray(traceInput)) {
+    traceInput.forEach(inspectObject);
+  } else if (traceInput && typeof traceInput === 'object') {
+    inspectObject(traceInput);
+  }
+
+  const recognized = jfrEvents > 0 || ebpfEvents > 0;
+  const source =
+    jfrEvents > 0 && ebpfEvents > 0
+      ? 'jfr+ebpf-tetragon'
+      : jfrEvents > 0
+        ? 'jfr-json'
+        : ebpfEvents > 0
+          ? 'ebpf-tetragon'
+          : null;
+
+  return {
+    recognized,
+    source,
+    eventCount: jfrEvents + ebpfEvents,
+    loadedClasses: Array.from(loadedClasses),
+    loadedModules: Array.from(loadedModules),
+    executedSymbols: Array.from(executedSymbols)
+  };
+}
+
 export function parseRuntimeTraceInput(traceInput) {
   if (!traceInput) return null;
+  // First attempt structured JFR JSON / eBPF Tetragon parsing
+  const jfrEbpf = parseJfrAndEbpfRuntimeTrace(traceInput);
+  if (jfrEbpf.recognized) {
+    return {
+      source: jfrEbpf.source,
+      loadedClasses: jfrEbpf.loadedClasses,
+      loadedModules: jfrEbpf.loadedModules,
+      executedSymbols: jfrEbpf.executedSymbols,
+      eventCount: jfrEbpf.eventCount
+    };
+  }
   if (typeof traceInput === 'string') {
     const trimmed = traceInput.trim();
     if (trimmed.startsWith('{')) {

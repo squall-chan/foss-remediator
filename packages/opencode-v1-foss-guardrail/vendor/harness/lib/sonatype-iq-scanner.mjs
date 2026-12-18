@@ -958,11 +958,13 @@ export function createIqDiscoveryCoordinator({
           const plan = buildLanguageIqScanPlan({ repoDir, ecosystem, applicationId, iqServerUrl, stage, resultFile, env });
           fs.mkdirSync(path.dirname(plan.resultFile), { recursive: true });
 
+          const iqAllowEnvKeys = ['SONATYPE_IQ_URL', 'SONATYPE_IQ_USER', 'SONATYPE_IQ_PASSWORD', 'SONATYPE_IQ_TOKEN'];
           const runStep = async (step) => {
             if (step.isWinCmd) {
               return spawnAsyncWithRetry('cmd.exe', ['/d', '/c', step.command, ...step.args], {
                 cwd: repoDir,
                 env,
+                allowEnvKeys: iqAllowEnvKeys,
                 timeoutMs,
                 signal,
                 maxRetries: 2,
@@ -972,6 +974,7 @@ export function createIqDiscoveryCoordinator({
             return spawnAsyncWithRetry(step.command, step.args, {
               cwd: repoDir,
               env,
+              allowEnvKeys: iqAllowEnvKeys,
               timeoutMs,
               signal,
               maxRetries: 2,

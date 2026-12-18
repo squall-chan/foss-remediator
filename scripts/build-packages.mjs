@@ -69,9 +69,31 @@ const PLUGIN_V2_DIR = path.join(ROOT, 'packages', 'opencode-foss-guardrail');
 const PLUGIN_V1_DIR = path.join(ROOT, 'packages', 'opencode-v1-foss-guardrail');
 const COPILOT_DIR = path.join(ROOT, 'packages', 'vscode-copilot-foss-remediator');
 
+const COPY_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+function copyFileSafe(s, d) {
+  try {
+    if (fs.existsSync(d)) {
+      const sBuf = fs.readFileSync(s);
+      const dBuf = fs.readFileSync(d);
+      if (sBuf.equals(dBuf)) return;
+    }
+  } catch {
+    // fall through to copy
+  }
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.copyFileSync(s, d);
+      return;
+    } catch (err) {
+      if (attempt === 4) throw err;
+      Atomics.wait(COPY_SLEEP_BUF, 0, 0, 50 * (attempt + 1));
+    }
+  }
+}
+
 function copyCleanDir(src, dst, { exclude = new Set() } = {}) {
-  // Sync in-place (overwrite existing files + prune only removed entries) so concurrent test readers on Windows
-  // never hit ENOENT or EPERM from whole-directory rmSync!
+  // Sync in-place (overwrite only changed files + prune removed entries) so concurrent test readers on Windows
+  // never hit ENOENT, EPERM, or transient UNKNOWN copyfile races!
   fs.mkdirSync(dst, { recursive: true });
   const srcEntries = fs.readdirSync(src, { withFileTypes: true });
   const keepNames = new Set();
@@ -83,7 +105,7 @@ function copyCleanDir(src, dst, { exclude = new Set() } = {}) {
     if (entry.isDirectory()) {
       copyCleanDir(s, d, { exclude });
     } else if (entry.isFile()) {
-      fs.copyFileSync(s, d);
+      copyFileSafe(s, d);
     }
   }
   for (const existing of fs.readdirSync(dst, { withFileTypes: true })) {
@@ -109,6 +131,9 @@ if (fs.existsSync(EXTRA_SKILLS_DIR)) {
 fs.mkdirSync(CORE_HARNESS_DIR, { recursive: true });
 copyCleanDir(path.join(ROOT, 'harness'), path.join(CORE_HARNESS_DIR, 'harness'), { exclude: HARNESS_EXCLUDES });
 copyCleanDir(path.join(ROOT, 'adapters'), path.join(CORE_HARNESS_DIR, 'adapters'), { exclude: ADAPTER_EXCLUDES });
+if (fs.existsSync(path.join(ROOT, 'evals'))) {
+  copyCleanDir(path.join(ROOT, 'evals'), path.join(CORE_HARNESS_DIR, 'evals'), { exclude: ADAPTER_EXCLUDES });
+}
 assertCoreIntelligencePresent(CORE_HARNESS_DIR);
 fs.writeFileSync(
   path.join(CORE_HARNESS_DIR, 'package.json'),
@@ -188,8 +213,69 @@ copyCleanDir(path.join(ROOT, '.opencode', 'commands'), path.join(PLUGIN_V1_DIR, 
 copyCleanDir(path.join(ROOT, '.opencode', 'agents'), path.join(PLUGIN_V1_DIR, 'agents'));
 
 // 5. VS Code GitHub Copilot Package (packages/vscode-copilot-foss-remediator/)
+// Strictly marked private:true because it vendors proprietary harness/core/intelligence/
 copyCleanDir(path.join(ROOT, 'harness'), path.join(COPILOT_DIR, 'vendor', 'harness'), { exclude: HARNESS_EXCLUDES });
 copyCleanDir(path.join(ROOT, 'adapters'), path.join(COPILOT_DIR, 'vendor', 'adapters'), { exclude: ADAPTER_EXCLUDES });
+fs.writeFileSync(
+  path.join(COPILOT_DIR, 'package.json'),
+  JSON.stringify(
+    {
+      name: '@hkbank/vscode-copilot-foss-remediator',
+      version: '4.1.0',
+      private: true,
+      license: 'UNLICENSED',
+      type: 'module',
+      description:
+        'Private VS Code GitHub Copilot integration (MCP Server + Pre/Post Hooks + Agents + Prompts) bundling the proprietary Cyber Core Harness.'
+    },
+    null,
+    2
+  ) + '\n',
+  'utf8'
+);
+
+// Auto-sync canonical OpenCode specialist agents into Copilot .github/agents/*.agent.md so
+// VS Code Copilot never lags behind OpenCode's 5-agent roster!
+function syncCopilotSpecialistAgents() {
+  const copilotAgentsDir = path.join(COPILOT_DIR, '.github', 'agents');
+  fs.mkdirSync(copilotAgentsDir, { recursive: true });
+  const specialistNames = [
+    'foss-remediation-architect',
+    'foss-test-architect',
+    'foss-remediator'
+  ];
+  const synced = [];
+  for (const agentName of specialistNames) {
+    const srcPath = path.join(ROOT, '.opencode', 'agents', `${agentName}.md`);
+    if (!fs.existsSync(srcPath)) continue;
+    const raw = fs.readFileSync(srcPath, 'utf8');
+    const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+    let description = `FOSS Remediator specialist agent (${agentName}).`;
+    let body = raw;
+    if (fmMatch) {
+      const descLine = fmMatch[1].match(/^description:\s*(.+)$/m);
+      if (descLine) description = descLine[1].trim().replace(/^["']|["']$/g, '');
+      body = fmMatch[2].trim();
+    }
+    const safeDesc = description.replace(/"/g, '\\"');
+    const copilotMd = [
+      '---',
+      `name: ${agentName}`,
+      `description: "${safeDesc}"`,
+      '---',
+      '',
+      `<!-- Auto-generated from .opencode/agents/${agentName}.md by scripts/build-packages.mjs -->`,
+      '',
+      body,
+      ''
+    ].join('\n');
+    const dstPath = path.join(copilotAgentsDir, `${agentName}.agent.md`);
+    fs.writeFileSync(dstPath, copilotMd, 'utf8');
+    synced.push(`${agentName}.agent.md`);
+  }
+  return synced;
+}
+const syncedCopilotAgents = syncCopilotSpecialistAgents();
 
 console.log(
   JSON.stringify(
@@ -200,7 +286,8 @@ console.log(
       skillPackage: SKILL_DIR,
       pluginV2Package: PLUGIN_V2_DIR,
       pluginV1Package: PLUGIN_V1_DIR,
-      vscodeCopilotPackage: COPILOT_DIR
+      vscodeCopilotPackage: COPILOT_DIR,
+      syncedCopilotAgents
     },
     null,
     2

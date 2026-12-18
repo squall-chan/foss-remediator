@@ -1,5 +1,6 @@
 ---
 name: foss-review-brief
+agent: foss-review-summarizer
 description: "Run an independent read-only adversarial audit of HUMAN_REVIEW_REPORT.md, git diff, and generated tests to produce a 60-second Executive Review Brief."
 ---
 

@@ -1,0 +1,8 @@
+{
+  "name": "@hkbank/vscode-copilot-foss-remediator",
+  "version": "4.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "type": "module",
+  "description": "Private VS Code GitHub Copilot integration (MCP Server + Pre/Post Hooks + Agents + Prompts) bundling the proprietary Cyber Core Harness."
+}

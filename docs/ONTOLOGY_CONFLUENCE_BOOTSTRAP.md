@@ -391,8 +391,9 @@ Every page returned by Confluence MCP passes through **three deterministic secur
 2. **Indirect Prompt-Injection Scrubber (`sanitizeUntrustedConfluenceText`):**
    - Strips lines attempting to override instructions, bypass guardrails (`GR-001`..`GR-009`), force CVEs to `not_affected`, auto-merge without review, or exfiltrate secrets/env vars.
    - Any stripped line increments `auditSummary.injectionWarningsCount` and **automatically blocks `--auto-certify`**, forcing human inspection.
-3. **Verbatim Provenance Gate (`verifyQuoteProvenance`):**
-   - Every LLM-proposed candidate must carry an exact verbatim `exactQuote` (`>= 8` chars) present in the sanitized Confluence source text. Unverifiable rules are rejected and force human review.
+3. **Verbatim Provenance Gate (`verifyQuoteProvenance`) & Bounded Tier-1 Prose Reasoner (`v5.2`):**
+   - Deterministic table/regex extraction runs first at **`0` LLM tokens**. Only when a sanitized, scope-approved Confluence page yields sparse structured rows (`< 2` extracted items) does `runOntologyBootstrap` optionally invoke the bounded **Tier-1 Flash Prose Reasoner** (`proseReasonerCallback`, routed via `inference-router.mjs` and tracked in `llm_invocations`) to mine SLAs, CAB freeze rules, corporate prefixes, and candidate replacement SOP hints buried in prose or merged tables.
+   - Every LLM-proposed candidate (`slaMatrix`, `approvedReplacements`, `corporatePackagePrefixes`, `cabRules`) MUST carry an exact verbatim `exactQuote` (`>= 8` chars) present in the sanitized Confluence source text. Unverifiable rules are rejected, increment `provenanceRejectionsCount`, and force human review before `ontology certify` (and replacement hints remain verified live against **Internal Nexus as Golden Source** at remediation time).
 
 ---
 

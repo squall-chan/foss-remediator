@@ -1,10 +1,10 @@
 ---
-description: Ingest a CI SAST/SCA CSV spreadsheet (github_url, cve_id) and orchestrate polyglot minimal-impact remediation across repositories.
+description: Execute a 0-token parallel multi-repo portfolio remediation run from a CI SAST/SCA CSV spreadsheet, escalating ONLY genuine Track D/E or build-failure items.
 agent: foss-orchestrator
 ---
 
-Run Phase 0 CI CSV portfolio intake on `$ARGUMENTS`:
-1. Call `foss-sca` with `action: "batch-csv"` on the provided CSV path (and optional `--repo-map`).
-2. For each grouped repository workspace, run Phases 1 through 5 sequentially per CVE using `@foss-triage`, `@foss-test-architect`, `@foss-remediator`, and `@foss-verifier`.
-3. Enforce SemVer minor-first, >= 3-month EOL horizon (`GR-009`), Track D deep-dive coverage/impact + supplemented tests (`GR-007`), and Track E 5-option proposals pausing at `PROPOSAL_READY` (`GR-008`).
-4. Emit the round-trip `portfolio-report.csv` and `PORTFOLIO_SUMMARY.md` for InfoSec/AppSec review.
+Run Computation-First portfolio remediation on `$ARGUMENTS` (NEVER loop CVEs serially across LLM turns):
+1. Call `foss_sca` with `action: "portfolio-run"` on the provided CSV path (passing `--repo-map`, `concurrency: "auto"`, and `verifyBuild: true` — resolves all Track A/B/C Quick Wins deterministically at **0 LLM tokens** while respecting Parent BOM Adaptive DAG Waves and Canary-First Cohort Gating).
+2. Inspect the returned `outputs.executiveSummaryPath` (`EXECUTIVE_PORTFOLIO_SUMMARY.md`) and any `escalations` / DLQ items.
+3. Dispatch inferential subagents (`@foss-test-architect`, `@foss-remediation-architect`, `@foss-remediator`) **ONLY** for apps that genuinely require Track D major-upgrade tests/migrations, Track E proposals, or unrecovered build failures.
+4. Present the executive summary path, cleared vs. remaining counts, and any human HITL approvals required (`GR-007`/`GR-008`).

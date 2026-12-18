@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { compareVersions, parseVersion } from './sca-normalizer.mjs';
 
@@ -584,9 +585,105 @@ export function evaluateParentCompatibilityBoundary({
   };
 }
 
+const _localPomManagedCache = new Map();
+
+function resolveNestedProps(val, props, depth = 0) {
+  if (!val || depth > 5) return val;
+  const out = String(val).replace(/\$\{([^}]+)\}/g, (_, k) => (props[k] != null ? props[k] : `\${${k}}`));
+  if (out !== val && out.includes('${')) return resolveNestedProps(out, props, depth + 1);
+  return out;
+}
+
+/**
+ * Recursively resolves `<dependencyManagement>` managed versions directly from a locally installed
+ * Parent POM / BOM inside `~/.m2/repository` (handling inherited `<parent>` POMs, `<properties>`,
+ * and `<scope>import</scope>` BOMs at 0 LLM tokens — replacing the 5-version hardcoded matrix!).
+ */
+export function resolveManagedVersionsFromLocalPom(
+  packageKey,
+  version,
+  { m2RepoDir = process.env.MAVEN_REPO_LOCAL || path.join(os.homedir(), '.m2', 'repository'), maxDepth = 4 } = {}
+) {
+  if (!packageKey || !version || !String(packageKey).includes(':')) return null;
+  const cacheKey = `${m2RepoDir}::${packageKey}@${version}`;
+  if (_localPomManagedCache.has(cacheKey)) return _localPomManagedCache.get(cacheKey);
+
+  const visited = new Set();
+  const walkPom = (pkgKey, ver, depth) => {
+    if (depth > maxDepth || !pkgKey || !ver || !pkgKey.includes(':')) return { props: {}, managed: {} };
+    const id = `${pkgKey}@${ver}`;
+    if (visited.has(id)) return { props: {}, managed: {} };
+    visited.add(id);
+
+    const [g, a] = pkgKey.split(':');
+    const pomPath = path.join(m2RepoDir, ...g.split('.'), a, ver, `${a}-${ver}.pom`);
+    if (!fs.existsSync(pomPath)) return { props: {}, managed: {} };
+
+    let raw;
+    try {
+      raw = fs.readFileSync(pomPath, 'utf8');
+    } catch {
+      return { props: {}, managed: {} };
+    }
+    const clean = stripXmlComments(raw);
+    const localProps = parsePropertiesBlock(clean);
+    localProps['project.version'] = ver;
+    localProps['project.groupId'] = g;
+
+    let mergedProps = {};
+    let mergedManaged = {};
+
+    // 1. Inherit from <parent> POM first
+    const parentMatch = clean.match(/<parent>([\s\S]*?)<\/parent>/);
+    if (parentMatch) {
+      const pg = parentMatch[1].match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
+      const pa = parentMatch[1].match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
+      const pv = parentMatch[1].match(/<version>([^<]+)<\/version>/)?.[1]?.trim();
+      if (pg && pa && pv && !pv.includes('${')) {
+        const parentRes = walkPom(`${pg}:${pa}`, pv, depth + 1);
+        mergedProps = { ...parentRes.props };
+        mergedManaged = { ...parentRes.managed };
+      }
+    }
+
+    // Local properties override parent properties
+    mergedProps = { ...mergedProps, ...localProps };
+
+    // 2. Parse <dependencyManagement> entries (both direct pins & <scope>import</scope> BOMs)
+    const dmMatch = clean.match(/<dependencyManagement>([\s\S]*?)<\/dependencyManagement>/);
+    if (dmMatch) {
+      const depRe = /<dependency>([\s\S]*?)<\/dependency>/g;
+      for (const m of dmMatch[1].matchAll(depRe)) {
+        const block = m[1];
+        const dg = resolveNestedProps(block.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim() || '', mergedProps);
+        const da = resolveNestedProps(block.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim() || '', mergedProps);
+        const dv = resolveNestedProps(block.match(/<version>([^<]+)<\/version>/)?.[1]?.trim() || '', mergedProps);
+        const scope = (block.match(/<scope>([^<]+)<\/scope>/)?.[1] || '').trim().toLowerCase();
+        const type = (block.match(/<type>([^<]+)<\/type>/)?.[1] || '').trim().toLowerCase();
+        if (!dg || !da || !dv || dv.includes('${')) continue;
+        if (scope === 'import' && type === 'pom') {
+          const impRes = walkPom(`${dg}:${da}`, dv, depth + 1);
+          for (const [ik, iv] of Object.entries(impRes.managed)) {
+            if (!mergedManaged[ik]) mergedManaged[ik] = iv;
+          }
+        } else {
+          mergedManaged[`${dg}:${da}`] = dv;
+        }
+      }
+    }
+
+    return { props: mergedProps, managed: mergedManaged };
+  };
+
+  const result = walkPom(packageKey, version, 0);
+  const finalMap = Object.keys(result.managed).length > 0 ? result.managed : null;
+  _localPomManagedCache.set(cacheKey, finalMap);
+  return finalMap;
+}
+
 /**
  * Checks whether upgrading a Parent POM / Imported BOM has already resolved (subsumed) a child CVE.
- * Uses refreshed live Maven inventory first, falling back gracefully to the offline BOM matrix.
+ * Uses refreshed live Maven inventory first, then local ~/.m2 POM resolution, falling back gracefully to the offline BOM matrix.
  */
 export function evaluateChildSubsumption({
   upgradedBoms = [],
@@ -594,7 +691,8 @@ export function evaluateChildSubsumption({
   minFixedVersion,
   refreshedInventory = null,
   bomMatrix = null,
-  overlayDir = null
+  overlayDir = null,
+  m2RepoDir = undefined
 }) {
   if (!upgradedBoms.length || !childPackageKey || !minFixedVersion) {
     return { subsumed: false, byParent: null, resolvedVersion: null, source: null };
@@ -613,6 +711,27 @@ export function evaluateChildSubsumption({
         byParent: upgradedBoms[0],
         resolvedVersion: comp.version,
         source: 'maven-dependency-tree'
+      };
+    }
+  }
+
+  // 1.5. Live Local ~/.m2 POM recursive resolution (covers ANY Spring Boot / corporate Parent BOM at 0 tokens!)
+  for (const bom of upgradedBoms) {
+    const localManaged = resolveManagedVersionsFromLocalPom(bom.packageKey, bom.targetVersion, m2RepoDir ? { m2RepoDir } : {});
+    if (!localManaged) continue;
+    let managedVer = Object.entries(localManaged).find(([k]) => k.toLowerCase() === pkgLower)?.[1] || null;
+    if (!managedVer) {
+      const fam = resolveCohesiveBomFamily(childPackageKey);
+      if (fam) {
+        managedVer = Object.entries(localManaged).find(([k]) => resolveCohesiveBomFamily(k)?.id === fam.id)?.[1] || null;
+      }
+    }
+    if (managedVer && compareVersions(managedVer, minFixedVersion) >= 0) {
+      return {
+        subsumed: true,
+        byParent: bom,
+        resolvedVersion: managedVer,
+        source: 'local-m2-pom'
       };
     }
   }
@@ -681,13 +800,18 @@ export function findStaleOverridesAfterParentUpgrade({
   bomGraph,
   upgradedBom,
   bomMatrix = null,
-  overlayDir = null
+  overlayDir = null,
+  m2RepoDir = undefined
 }) {
   if (!bomGraph || !upgradedBom?.packageKey || !upgradedBom?.targetVersion) return [];
+  const localManaged = resolveManagedVersionsFromLocalPom(
+    upgradedBom.packageKey,
+    upgradedBom.targetVersion,
+    m2RepoDir ? { m2RepoDir } : {}
+  );
   const matrix = bomMatrix || loadBomManagedMatrix(overlayDir);
   const versionsMap = matrix[upgradedBom.packageKey];
-  if (!versionsMap) return [];
-  const managedMap = versionsMap[upgradedBom.targetVersion];
+  const managedMap = localManaged || versionsMap?.[upgradedBom.targetVersion] || null;
   if (!managedMap) return [];
 
   const stale = [];

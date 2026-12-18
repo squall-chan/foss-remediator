@@ -277,7 +277,7 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
     ```
   - Inside the restricted sandbox (**0 network calls**):
     ```bash
-    node ~/.agents/skills/foss-remediator/scripts/cli.mjs portfolio-run \
+    node packages/cyber-core-harness/cli.mjs portfolio-run \
       --csv path/to/enterprise-inventory.csv \
       --intel-dir .foss-intel \
       --offline
@@ -306,7 +306,7 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
 - **The Problem:** Raising the internal security baseline causes Nexus Firewall / JFrog Xray to return `403 Forbidden (Quarantined)` on an already-deployed library, blocking Phase 2 baseline builds before edits can begin.
 - **How the Harness Handles It Safely:**
   ```bash
-  node ~/.agents/skills/foss-remediator/scripts/cli.mjs record-quarantine \
+  node packages/cyber-core-harness/cli.mjs record-quarantine \
     --target <repoDir> --cve <CVE-ID> --log <build-error-log> --seal <existing-test-files>
   ```
   - **Quick Wins (Track B unused / Track C minor):** Seals existing tests (`GR-002` stays active!), records `BASELINE_QUARANTINED` in `audit-log.jsonl`, unblocks via the minimal non-breaking bump/removal, runs full post-unblock verification, and discloses `[Nexus Quarantined Baseline]` in reports.
@@ -331,20 +331,58 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
 ### Scenario G — 5-Layer Fail-Closed Reachability & Runtime Telemetry (`--runtime-trace`)
 - To eliminate false `UNREACHABLE` verdicts, reachability always scans non-code configs/templates (Spring XML/YAML/SPI, Jinja2 HTML), propagates across files via `repo-map.json`, checks dynamic loaders/deserialization/framework auto-config, optionally invokes `jdeps`/`govulncheck` (`--native-reachability`), and ingests empirical runtime traces (`--runtime-trace jvm-classload.log`).
 - Any KEV or deserialization CVE on an imported library fails closed unless runtime telemetry proves 0 loads; pass `--prefer-minor-over-vex` to favor safe Track C minor upgrades over static OpenVEX attestations.
-- Before closing a session, run `cli.mjs check-completion --target <repoDir>` (deterministic Stop-Hook) to verify all CVEs have reached a valid terminal phase and all Markdown reports pass strict GFM lint.
+- Before closing a session, run `cli.mjs check-completion --target <repoDir>` (deterministic Stop-Hook) to verify all CVEs have reached a valid terminal phase, real native builds passed (`STOP-003`), and all Markdown reports pass strict GFM lint.
+
+### Scenario H — v5.2 Distillation Flywheel, Live Watchdog Inbox, DLQ Cluster Triage & Grounded Governance Briefs
+- **1-Call Composite Verification & Sealing:** After LLM test synthesis, seal tests atomically with `foss_test_gen(action: "verify-and-seal")` (native baseline + `GR-010v2` structured comments + confidence `>= 80%` + `P12` mutant check + SHA-256 seal), and verify remediated code in 1 call via `foss_audit(action: "verify-all")` + `cli.mjs ci-gate`.
+- **Distill Verified Track D Migrations for Repos #2..#500 (`0` LLM Tokens):**
+  ```bash
+  node packages/cyber-core-harness/cli.mjs distill-codemod --payload repo1-diff.json --db-path /mnt/cyber-data/foss-ledger.sqlite
+  ```
+  Replays the candidate declarative JSON rule (0 `eval()`) against Repo #1's clean pre-patch files to prove exact equivalence before saving into `verified_codemods`; subsequent repos execute it automatically at `0` tokens.
+- **Cluster Pending DLQ Failures & Push Live Tier-2 Watchdog Control Patches:**
+  ```bash
+  node packages/cyber-core-harness/cli.mjs dlq triage-clusters --db-path /mnt/cyber-data/foss-ledger.sqlite
+  node packages/cyber-core-harness/cli.mjs watchdog-inbox enqueue --run-id <runId> --payload patch.json --db-path /mnt/cyber-data/foss-ledger.sqlite
+  ```
+- **Draft Zero-Arithmetic Banking Briefs & Triage PR Review Comments:**
+  ```bash
+  node packages/cyber-core-harness/cli.mjs draft-brief --type SERVICENOW_CHG --evidence repo-evidence-package.json
+  node packages/cyber-core-harness/cli.mjs pr-triage --payload pr-comments.json --db-path /mnt/cyber-data/foss-ledger.sqlite
+  ```
+
+### Scenario I — v6.0 Supply-Chain Defense, CISA SSVC, 0-Token ABI Diff, Cryptographic Attestations & Model-Swap Evals
+- **Built-in P0 Supply-Chain Defenses (On by Default):** Untrusted target repo builds automatically run under a sanitized subprocess environment (VCS/LLM/cloud/IQ secrets stripped), npm lockfile syncs suppress lifecycle scripts (`--ignore-scripts`), and Nexus candidate selection enforces a **72-hour release-age cooldown** (automatically bypassed for active **CISA KEV** CVEs).
+- **Prioritize with CISA SSVC & Prove Zero ABI Breakage at `0` Tokens:**
+  ```bash
+  node packages/cyber-core-harness/cli.mjs ssvc --kev --epss 0.92 --cvss 9.8 --tier 1 --public
+  node packages/cyber-core-harness/cli.mjs abi-diff --old old-api.txt --new new-api.txt --call-sites call-sites.json
+  ```
+- **Emit Auditor-Grade CycloneDX 1.6 CDXA + Signed in-toto DSSE Attestations & Export OpenRewrite YAML:**
+  ```bash
+  node packages/cyber-core-harness/cli.mjs attest --app hk-payments-core --commit abc1234 --build-verified --cdx-out cdx-1.6.json --out remediation.intoto.jsonl --ephemeral-ed25519
+  node packages/cyber-core-harness/cli.mjs export-openrewrite --rule distilled-rule.json --out rewrite.yml
+  ```
+- **Gate Model/Prompt Upgrades Before Production Rollout (`eval`):**
+  ```bash
+  node packages/cyber-core-harness/cli.mjs eval --db-path /mnt/cyber-data/foss-ledger.sqlite
+  ```
+  Exits `0` only when all 4 promotion gates (`pass@1 >= 85%`, Policy Fence violations `<= 5%`, `P12` mutant kill `>= 90%`, avg cost `<= $0.15/CVE`) pass.
 
 ---
 
-## 5. Enforced Guardrail Reference (`GR-001`–`GR-009`)
+## 5. Enforced Guardrail Reference (`GR-001`–`GR-010v2`, `STOP-003`)
 
-| Rule | Scope | Deterministic Enforcement (`@hkbank/opencode-foss-guardrail` & Copilot Hook) |
+| Rule | Scope | Deterministic Enforcement (`@hkbank/opencode-foss-guardrail`, Copilot Hook & `cli.mjs ci-gate`) |
 | :--- | :--- | :--- |
-| `GR-001` | Session | Blocks manifest/source edits before `BASELINE_LOCKED` (except audited Quick-Win quarantine recovery after sealing existing tests) |
+| `GR-001` | Session | Blocks manifest/source edits before `BASELINE_LOCKED` (and blocks direct LLM tampering with `.foss-remediator/state.json` & `audit-log.jsonl`) |
 | `GR-002` | Session | Test-Integrity Lock — blocks modifying or deleting sealed baseline test files (even during quarantine recovery) |
-| `GR-003` | Global | Blocks `-DskipTests`, `-Dmaven.test.skip`, `--no-verify`, `git push --force`, deleting `.foss-remediator` |
-| `GR-004` | Global | Blocks reading/leaking secrets, keystores, and prod configs (`.env`, `*.jks`, `*.p12`, `*.key`, `application-prod*`) |
-| `GR-005` | Session | Enforces minimal-impact diff budget (`maxNonTestFiles <= 5`, `maxNetLines <= 150`) |
+| `GR-003` | Global | Blocks `-DskipTests`, `-Dmaven.test.skip`, `-DskipITs`, `--no-verify`, `git commit -n`, `git push --force`, `gradle -x test`, deleting `.foss-remediator` |
+| `GR-004` | Global | Blocks reading/leaking secrets, keystores, and prod configs (`.env`, `*.jks`, `*.p12`, `*.key`, `application-prod*`); requires raw secret redaction before any `secret-hygiene` triage |
+| `GR-005` | Session | Enforces minimal-impact diff budget (`maxNonTestFiles <= 5`, `maxNetLines <= 150`, including newly created untracked non-test files) |
 | `GR-006` | Session | Appends every tool call, guardrail block, and quarantine event to `.foss-remediator/audit-log.jsonl` |
 | `GR-007` | Session | Blocks Track D major-upgrade edits until `impactAssessed` is recorded |
 | `GR-008` | Session | Blocks Track E no-fix code edits until `humanApprovedPlan: true` is explicitly recorded |
-| `GR-009` | Session | Blocks manifest upgrades targeting release lines with `< 3` months (`90` days) remaining OSS EOL |
+| `GR-009` | Session | Blocks manifest upgrades targeting release lines with `< 3` months (`90` days) remaining OSS EOL across manifests, OODA pivots, and recovery actions |
+| `GR-010v2` | Session / CI | Blocks static/boilerplate test templates (`STATIC_TEMPLATE_FORBIDDEN`) and enforces LLM-synthesized, call-site-traceable tests with 6-tag structured developer rationale comments (`CVE`, `Call-Site`, `Return-Contract`, `Failure-Mode`, `Principles`, `Rationale`), confidence `>= 80%`, `P12` call-site mutant kill, and 8-check `cli.mjs ci-gate` parity |
+| `STOP-003` | Session / Stop Hook | **BLOCK:** Prohibits completing or marking `prReady` on static-only or failed-build runs after manifest/source edits; requires real native build + test execution evidence |

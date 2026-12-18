@@ -96,7 +96,10 @@ function upsertVsCodeMcpJson(mcpJsonPath, mcpServerScriptPath) {
   cfg.servers['foss-remediator'] = {
     type: 'stdio',
     command: 'node',
-    args: [mcpServerScriptPath]
+    args: [mcpServerScriptPath],
+    env: {
+      FOSS_WORKSPACE_DIR: '${workspaceFolder}'
+    }
   };
   fs.writeFileSync(mcpJsonPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
 }
@@ -243,14 +246,19 @@ if (!opts['skill-only'] && target === 'opencode-v1') {
   if (!pluginArr.includes(pluginUri)) pluginArr.push(pluginUri);
   cfg.plugin = pluginArr;
 
-  // Also register zero-dependency stdio MCP server so all 8 foss_* tools work even without @opencode-ai/plugin/tool
-  const mcpServerPath = path.join(extDir, 'vendor', 'harness', 'mcp-server.mjs');
-  cfg.mcp = cfg.mcp || {};
-  cfg.mcp['foss-remediator'] = {
-    type: 'local',
-    command: ['node', mcpServerPath],
-    enabled: true
-  };
+  // Register ONLY native v1 plugin tools by default (eliminates 18-tool double registration / ~2,327 tok/turn savings!).
+  // Pass `--use-mcp` to also register the stdio MCP server transport if your environment runs without plugin tools.
+  if (opts['use-mcp']) {
+    const mcpServerPath = path.join(extDir, 'vendor', 'harness', 'mcp-server.mjs');
+    cfg.mcp = cfg.mcp || {};
+    cfg.mcp['foss-remediator'] = {
+      type: 'local',
+      command: ['node', mcpServerPath],
+      enabled: true
+    };
+  } else if (cfg.mcp?.['foss-remediator']) {
+    delete cfg.mcp['foss-remediator'];
+  }
 
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
   result.pluginInstalled = true;

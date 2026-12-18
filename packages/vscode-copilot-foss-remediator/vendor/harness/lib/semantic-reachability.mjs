@@ -160,15 +160,21 @@ export function buildReachabilityTriagePacket({
     }
   }
 
+  // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT)
   const compactPromptDigest = [
-    `[LAYER 3.5 SEMANTIC REACHABILITY TRIAGE | ${finding?.cveId} | ${finding?.packageKey}@${finding?.installedVersion}]`,
-    `Computational Reachability Status: ${reachability?.status || 'POTENTIALLY_REACHABLE'}`,
-    `Vulnerable Symbols: ${(finding?.vulnerableSymbols || []).join(', ') || 'check CVE advisory'}`,
-    `Reaching Endpoints: ${(slice.reachingEndpoints || []).slice(0, 4).map((e) => `${e.endpoint} (${e.file})`).join('; ') || 'none detected'}`,
-    `Files in Scope: ${codeSlices.map((c) => c.file).join(', ') || 'none'}`,
-    ...(ontologySafety?.weaknessClass ? [`Ontology Weakness: ${ontologySafety.weaknessClass}`] : []),
+    `[LAYER 3.5 SEMANTIC REACHABILITY TRIAGE — STATIC PREFIX]`,
+    `Role: AppSec semantic reachability verifier.`,
     `Task: Trace whether untrusted/external input reaches the vulnerable symbol or whether safe sibling APIs / inline mitigations neutralize it.`,
-    `Hard Rules: Every claim MUST cite verbatim \`exactQuote\` from files above; NEVER auto-close as OpenVEX (AppSec sign-off mandatory).`
+    `Allowed Verdicts: ${Object.values(SEMANTIC_VERDICTS).join(' | ')}`,
+    `Hard Rules: Every claim MUST cite verbatim \`exactQuote\` from files below; NEVER auto-close as OpenVEX (AppSec sign-off mandatory).`,
+    `--- SHARED CVE & LIBRARY CONTEXT ---`,
+    `CVE: ${finding?.cveId || 'UNKNOWN'} | Package: ${finding?.packageKey || 'unknown'}@${finding?.installedVersion || '?'}`,
+    `Vulnerable Symbols: ${(finding?.vulnerableSymbols || []).join(', ') || 'check CVE advisory'}`,
+    ...(ontologySafety?.weaknessClass ? [`Ontology Weakness: ${ontologySafety.weaknessClass}`] : []),
+    `--- VOLATILE REPO CALL-SITE CONTEXT ---`,
+    `Computational Reachability Status: ${reachability?.status || 'POTENTIALLY_REACHABLE'}`,
+    `Reaching Endpoints: ${(slice.reachingEndpoints || []).slice(0, 4).map((e) => `${e.endpoint} (${e.file})`).join('; ') || 'none detected'}`,
+    `Files in Scope: ${codeSlices.map((c) => c.file).join(', ') || 'none'}`
   ].join('\n');
 
   const packet = {

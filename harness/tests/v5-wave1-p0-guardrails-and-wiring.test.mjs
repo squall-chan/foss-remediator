@@ -317,13 +317,13 @@ test('w1-2 (P0-3, P0-4, P0-12, P0-13): OODA eol.safe/UPDATE_VERSION/FTS5 flywhee
           }
         },
         activeCves: [
-          { cveId: 'CVE-2022-42003', packageKey: 'com.fasterxml.jackson.core:jackson-databind', installedVersion: '2.13.0', targetVersion: '2.15.4' }
+          { cveId: 'CVE-2024-99001', packageKey: 'org.springframework.cloud:spring-cloud-openfeign-core', installedVersion: '4.1.0', targetVersion: '4.1.4' }
         ],
         nexusVersionMap: {
-          'com.fasterxml.jackson.core:jackson-databind': { availableVersions: ['2.15.4'] },
-          'com.fasterxml.jackson.core:jackson-core': { availableVersions: ['2.15.4'] }
+          'org.springframework.cloud:spring-cloud-openfeign-core': { availableVersions: ['4.1.4'] },
+          'io.github.openfeign:feign-core': { availableVersions: ['13.3.1'] }
         },
-        initialBuildResult: { passed: false, exitCode: 1, error: 'NoSuchMethodError: com.fasterxml.jackson.core:jackson-core:2.13.0 skew' },
+        initialBuildResult: { passed: false, exitCode: 1, error: 'NoSuchMethodError: io.github.openfeign:feign-core:13.1.0 skew' },
         buildProbe: async () => ({ passed: seenActions.includes('UPDATE_VERSION'), exitCode: seenActions.includes('UPDATE_VERSION') ? 0 : 1, error: 'skew' }),
         architectCallback: async (pkt) => {
           turn += 1;
@@ -331,8 +331,8 @@ test('w1-2 (P0-3, P0-4, P0-12, P0-13): OODA eol.safe/UPDATE_VERSION/FTS5 flywhee
           digestSawViolations = /Prior Policy Fence Rejection/.test(pkt.compactPromptDigest || '');
           return {
             pivot: DYNAMIC_PIVOTS.PIVOT_COMPANION_ALIGNMENT,
-            changes: [{ packageKey: 'com.fasterxml.jackson.core:jackson-core', targetVersion: '2.15.4' }],
-            rationale: 'Align companion jackson-core'
+            changes: [{ packageKey: 'io.github.openfeign:feign-core', targetVersion: '13.3.1' }],
+            rationale: 'Align cross-group companion feign-core'
           };
         }
       });

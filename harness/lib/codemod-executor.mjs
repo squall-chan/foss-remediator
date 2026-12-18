@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { applyDeclarativeRulesToSource } from './codemod-distiller.mjs';
 import { buildPlaybookKey, saveMigrationPlaybook, suggestZeroTokenCodemod } from './perf-cache.mjs';
 import { normalizeRelPath } from './state-machine.mjs';
 
@@ -168,7 +169,26 @@ const BUILTIN_CODEMOD_RECIPES = [
   }
 ];
 
-export function findDeterministicCodemodRecipe({ ecosystem, packageKey, installedVersion, targetVersion } = {}) {
+export function findDeterministicCodemodRecipe({ ecosystem, packageKey, installedVersion, targetVersion, ledger = null } = {}) {
+  // 1. Check SQLite Distillation Flywheel (`verified_codemods`) FIRST — 0-token reuse for Repos #2..#500!
+  if (ledger && typeof ledger.findVerifiedCodemod === 'function') {
+    const fromMajor = Number.parseInt(String(installedVersion || '0').split('.')[0], 10) || 0;
+    const toMajor = Number.parseInt(String(targetVersion || '0').split('.')[0], 10) || 0;
+    const distilled = ledger.findVerifiedCodemod({ ecosystem, packageKey, fromMajor, toMajor });
+    if (distilled && Array.isArray(distilled.operations) && distilled.operations.length > 0) {
+      return {
+        id: distilled.ruleId,
+        tool: `Distilled Declarative Codemod (${distilled.ruleId}, 0-token flywheel)`,
+        distilledFromLedger: true,
+        ecosystems: [distilled.ecosystem],
+        extensions: distilled.extensions || [],
+        transform(source) {
+          return applyDeclarativeRulesToSource(source, distilled.operations);
+        }
+      };
+    }
+  }
+  // 2. Built-in zero-dependency structural AST recipes
   for (const recipe of BUILTIN_CODEMOD_RECIPES) {
     if (recipe.matches({ ecosystem, packageKey, installedVersion, targetVersion })) {
       return recipe;
@@ -193,11 +213,12 @@ export async function executeDeterministicCodemod({
   cveId = null,
   buildProbe = null,
   playbookDir = null,
+  ledger = null,
   dryRun = false,
   maxFiles = 5,
   maxLines = 150
 } = {}) {
-  const recipe = findDeterministicCodemodRecipe({ ecosystem, packageKey, installedVersion, targetVersion });
+  const recipe = findDeterministicCodemodRecipe({ ecosystem, packageKey, installedVersion, targetVersion, ledger });
   const suggestion = suggestZeroTokenCodemod({ ecosystem, packageKey, installedVersion, targetVersion });
 
   if (!recipe) {
@@ -344,9 +365,18 @@ export async function executeDeterministicCodemod({
     });
   }
 
+  if (recipe.distilledFromLedger && ledger && typeof ledger.incrementCodemodHitCount === 'function' && buildPassed !== false) {
+    try {
+      ledger.incrementCodemodHitCount(recipe.id);
+    } catch {
+      // non-fatal
+    }
+  }
+
   return {
     matched: true,
     applied: true,
+    distilledFromLedger: Boolean(recipe.distilledFromLedger),
     rolledBack: false,
     buildPassed,
     buildDetail,

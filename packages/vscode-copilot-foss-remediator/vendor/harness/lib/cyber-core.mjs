@@ -5,11 +5,12 @@ import path from 'node:path';
 import { detectAdapter } from './adapter-loader.mjs';
 import { parseOrgRepoCatalogFile } from './csv-intake.mjs';
 import { execFileAsync } from './exec-async.mjs';
+import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import { openCyberLedger, resolveLedgerPaths } from './ledger-store.mjs';
 import { seedSchedulerFromGraph } from '../core/intelligence/graph-advisor.mjs';
 import { SharedQuarantineRegistry } from './nexus-quarantine.mjs';
 import { createRunNotifier } from './notifier.mjs';
-import { emitWakeUpEvent } from './opencode-v1-wakeup.mjs';
+import { emitWakeUpEvent, flushCoalescedHttpWakes } from './opencode-v1-wakeup.mjs';
 import {
   defaultAppWorker,
   finalizeAppPostRemediationPhase,
@@ -500,6 +501,145 @@ registerCyberTask('secret-hygiene', {
   }
 });
 
+/**
+ * GR-004 Deterministic Secret Redaction Sensor (Wave 4 C->I #10a):
+ * Strips any raw credential/key/token value from a code line before it can ever be sent
+ * to an inferential classifier — preserving only surrounding context and token length.
+ */
+export function maskSecretSnippet(line = '', rawSecret = null) {
+  let out = String(line || '');
+  if (rawSecret && String(rawSecret).length >= 4) {
+    out = out.split(String(rawSecret)).join(`***REDACTED<len=${String(rawSecret).length}>***`);
+  }
+  out = out
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '***REDACTED_AWS_KEY***')
+    .replace(/\bghp_[A-Za-z0-9]{20,}\b/g, '***REDACTED_GH_TOKEN***')
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '***REDACTED_PRIVATE_KEY***')
+    .replace(/((?:password|passwd|secret|api[_-]?key|token|bearer)\s*[:=]\s*["']?)([^\s"'`,;]{6,})(["']?)/gi, (_, p1, val, p3) => {
+      return `${p1}***REDACTED<len=${val.length}>***${p3}`;
+    });
+  return out.slice(0, 260);
+}
+
+/**
+ * Redacted `secret-hygiene` False-Positive Triage (Wave 4 C->I #10a):
+ *   - High-confidence live keys (PEM private keys / AWS AKIA in non-test code) -> CONFIRMED_SECRET (0 tokens)
+ *   - Obvious placeholder/mock fixtures -> LIKELY_FALSE_POSITIVE (0 tokens)
+ *   - Ambiguous findings -> masked strictly via `maskSecretSnippet` (GR-004 verified: 0 raw secrets
+ *     in prompt!) before optional Tier-1 Flash `triageCallback`.
+ */
+export async function triageAmbiguousSecretsRedacted({
+  findings = [],
+  ledger = null,
+  triageCallback = null
+} = {}) {
+  const results = [];
+  const ambiguous = [];
+
+  for (let i = 0; i < (findings || []).length; i++) {
+    const f = findings[i];
+    const id = f.id || f.resourceKey || `sec-${i + 1}`;
+    const rawLine = String(f.lineText || '');
+    const rawSecret = f.rawSecret || null;
+    const file = String(f.file || f.packageKey || '');
+    const isTestOrDocs = /(?:^|\/)(?:tests?|__tests__|fixtures?|mocks?|docs?)\//i.test(file) || /\.(?:test|spec)\.[^.]+$/i.test(file);
+
+    if (/BEGIN [A-Z ]*PRIVATE KEY/i.test(rawLine) && !isTestOrDocs) {
+      results.push({ id, file, verdict: 'CONFIRMED_SECRET', deterministic: true, rationale: 'Live PEM private key block in non-test file.' });
+      continue;
+    }
+    if (/(?:example|placeholder|changeme|dummy|your[_-]?api[_-]?key|mock[_-]?token|xxx{3,}|000000)/i.test(rawLine)) {
+      results.push({ id, file, verdict: 'LIKELY_FALSE_POSITIVE', deterministic: true, rationale: 'Deterministic placeholder/fixture pattern.' });
+      continue;
+    }
+
+    const maskedLine = maskSecretSnippet(rawLine, rawSecret);
+    // Hard GR-004 safety assertion: rawSecret MUST NEVER survive into the redacted payload!
+    if (rawSecret && String(rawSecret).length >= 6 && maskedLine.includes(String(rawSecret))) {
+      results.push({ id, file, verdict: 'CONFIRMED_SECRET', deterministic: true, rationale: 'GR-004 fail-closed: could not guarantee secret redaction; escalated without LLM.' });
+      continue;
+    }
+    ambiguous.push({
+      id,
+      file,
+      ruleId: f.ruleId || f.findingId || 'SECRET_GENERIC',
+      isTestOrDocs,
+      maskedLine
+    });
+  }
+
+  let llmUsed = false;
+  let modelRouting = null;
+  let compactPromptDigest = null;
+
+  if (ambiguous.length > 0) {
+    modelRouting = selectModelForTask({ component: 'secret_fp_triage' });
+    compactPromptDigest = [
+      `[REDACTED SECRET-HYGIENE FP TRIAGE — STATIC PREFIX]`,
+      `Role: Tier-1 AppSec analyst classifying ambiguous redacted secret-scanner hits (GR-004 compliant: all raw values are masked).`,
+      `Allowed Verdicts: CONFIRMED_SECRET | LIKELY_FALSE_POSITIVE | NEEDS_HUMAN_REVIEW`,
+      `Rule: When in doubt, fail closed to NEEDS_HUMAN_REVIEW or CONFIRMED_SECRET.`,
+      `Output Contract: Return strict JSON { "verdicts": [{ "id": "...", "verdict": "...", "rationale": "..." }] }.`,
+      `--- VOLATILE REDACTED CANDIDATES (${ambiguous.length}) ---`,
+      ...ambiguous.map((a) => `  - [${a.id}] file=${a.file} (testOrDocs=${a.isTestOrDocs}, rule=${a.ruleId}): ${a.maskedLine}`)
+    ].join('\n');
+
+    if (typeof triageCallback === 'function') {
+      llmUsed = true;
+      const t0 = Date.now();
+      const raw = await triageCallback({ candidates: ambiguous, compactPromptDigest }, { modelRouting });
+      const latencyMs = Date.now() - t0;
+      const allowed = new Set(['CONFIRMED_SECRET', 'LIKELY_FALSE_POSITIVE', 'NEEDS_HUMAN_REVIEW']);
+      const byId = new Map((raw?.verdicts || []).map((v) => [String(v.id), v]));
+
+      for (const a of ambiguous) {
+        const v = byId.get(String(a.id));
+        const verdict = v && allowed.has(String(v.verdict || '').toUpperCase())
+          ? String(v.verdict).toUpperCase()
+          : 'NEEDS_HUMAN_REVIEW';
+        results.push({
+          id: a.id,
+          file: a.file,
+          verdict,
+          deterministic: false,
+          rationale: String(v?.rationale || 'Classified from redacted context').slice(0, 240)
+        });
+      }
+
+      if (ledger && typeof ledger.recordLlmInvocation === 'function') {
+        try {
+          ledger.recordLlmInvocation({
+            component: 'secret_fp_triage',
+            modelTier: modelRouting.tier,
+            modelName: modelRouting.model,
+            promptTokens: raw?.usage?.promptTokens ?? estimateTokensFromText(compactPromptDigest),
+            cachedTokens: raw?.usage?.cachedTokens ?? 0,
+            completionTokens: raw?.usage?.completionTokens ?? estimateTokensFromText(JSON.stringify(raw || {})),
+            latencyMs,
+            succeeded: true,
+            outcomeCode: `TRIAGED_${ambiguous.length}`
+          });
+        } catch {
+          // non-fatal
+        }
+      }
+    } else {
+      for (const a of ambiguous) {
+        results.push({ id: a.id, file: a.file, verdict: 'NEEDS_HUMAN_REVIEW', deterministic: false, needsClassifier: true });
+      }
+    }
+  }
+
+  return {
+    gr004Redacted: true,
+    llmUsed,
+    modelRouting,
+    ambiguousCount: ambiguous.length,
+    results,
+    compactPromptDigest
+  };
+}
+
 function parseShardSpec(shardSpec) {
   if (!shardSpec) return null;
   const m = String(shardSpec).trim().match(/^(\d+)\s*\/\s*(\d+)$/);
@@ -703,6 +843,7 @@ export async function runDailyCyberOrgScan({
       workflowId: resolvedWorkflowId,
       targetSessionId: opencodeSessionId,
       opencodeServerUrl,
+      httpCoalesceMs: 150,
       fetchImpl: wakeFetchImpl,
       ...ev
     }).catch(() => null);
@@ -893,9 +1034,16 @@ export async function runDailyCyberOrgScan({
         });
       },
       onAgentWakeEvent: (ev) => {
+        const isAppFailure =
+          Boolean(ev.applicationId) &&
+          /DLQ|FAILURE|RECOVERY/i.test(String(ev.eventType || ''));
         dispatchWake({
           ...ev,
-          dedupKey: `${resolvedWorkflowId}:${ev.eventType}:${ev.applicationId || ev.failurePattern || ''}`,
+          dedupKey:
+            ev.dedupKey ||
+            (isAppFailure
+              ? `${resolvedWorkflowId}:APP_FAILURE:${ev.applicationId}`
+              : `${resolvedWorkflowId}:${ev.eventType}:${ev.applicationId || ev.failurePattern || ''}`),
           actionPrompt:
             ev.actionPrompt ||
             (ev.applicationId
@@ -1164,6 +1312,7 @@ export async function runDailyCyberOrgScan({
           : `Run \`cli.mjs query app-breakdown --db-path ${resolvedDbPath} --format markdown\` to review results.`,
       evidencePaths: [fullPaths.dailyDiffMdPath, fullPaths.evidenceBundlesDir].filter(Boolean)
     });
+    await flushCoalescedHttpWakes({ wakeDir: effectiveWakeDir });
     await Promise.allSettled(pendingWakePromises);
 
     return {

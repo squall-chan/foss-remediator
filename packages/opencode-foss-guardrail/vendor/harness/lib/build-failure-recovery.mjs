@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
 import { queryCodeGraphBySymbol } from './code-graph-sqlite.mjs';
+import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import { detectNexusQuarantine } from './nexus-quarantine.mjs';
+import { resolveCohesiveBomFamily } from './maven-bom-resolver.mjs';
 import { buildNexusMinorCandidateLadder } from './nexus-registry.mjs';
 import { atomicWriteFileSync } from './perf-cache.mjs';
 import { queryDependencySlice } from './repo-map.mjs';
@@ -333,6 +335,7 @@ export function buildFailureReasoningPacket({
   referenceDate = null,
   eolCatalog = null,
   attemptHistory = [],
+  negativeRepairMemory = [],
   maxTokens = 2500
 } = {}) {
   const classification = classifyBuildFailureArchetype({ output: buildOutput, error: buildError, ecosystem });
@@ -376,7 +379,22 @@ export function buildFailureReasoningPacket({
       cve?.nexusInfo ||
       null;
 
-    const installedVersion = cve?.installedVersion || imp.detectedVersion || null;
+    let installedVersion = cve?.installedVersion || imp.detectedVersion || null;
+    if (!installedVersion) {
+      // For cohesive companion libraries (e.g. jackson-core when CVE was on jackson-databind),
+      // infer the major line from the matching sibling CVE so buildNexusMinorCandidateLadder doesn't default to major=0!
+      const impFam = resolveCohesiveBomFamily(imp.packageKey);
+      const sibling = (appliedCves || []).find((c) => {
+        if (!c?.packageKey) return false;
+        if (impFam && resolveCohesiveBomFamily(c.packageKey)?.id === impFam.id) return true;
+        return COMPANION_FAMILY_HINTS.some(
+          (h) =>
+            h.match.test(c.packageKey) &&
+            h.companions.some((comp) => comp.toLowerCase() === keyLower)
+        );
+      });
+      installedVersion = sibling?.installedVersion || sibling?.targetVersion || null;
+    }
     const minSafeVersion = cve?.minSameMajorFixFloor || cve?.minFixedVersion || null;
 
     if (nexusInfo && Array.isArray(nexusInfo.availableVersions) && nexusInfo.availableVersions.length > 0) {
@@ -494,21 +512,52 @@ export function buildFailureReasoningPacket({
         `  - ${pkg} (installed=${info.installedVersion || '?'}, patched=${info.currentPatchedVersion || '-'}, floor=${info.minSafeFixFloor || '-'}): verified non-quarantined minors = [${info.sameMajorCandidateLadder.slice(0, 5).join(', ') || 'none'}]`
     );
 
+  const negativeEntries = Array.isArray(negativeRepairMemory) ? negativeRepairMemory.slice(0, 8) : [];
+  const testedPackageVersions = Array.from(
+    new Set([
+      ...negativeEntries
+        .filter((n) => n?.packageKey && n?.attemptedVersion)
+        .map((n) => `${n.packageKey}@${n.attemptedVersion}`),
+      ...(attemptHistory || []).flatMap((a) => {
+        const ch = Array.isArray(a?.hypothesis?.changes)
+          ? a.hypothesis.changes
+          : a?.hypothesis?.packageKey && a?.hypothesis?.targetVersion
+            ? [{ packageKey: a.hypothesis.packageKey, targetVersion: a.hypothesis.targetVersion }]
+            : [];
+        return ch.filter((c) => c?.packageKey && c?.targetVersion).map((c) => `${c.packageKey}@${c.targetVersion}`);
+      })
+    ])
+  );
+  const negativeMemoryLines = negativeEntries.map(
+    (n) =>
+      `  - DO NOT RETRY ${n.attemptedAction || 'ACTION'}${n.packageKey ? ` (${n.packageKey}${n.attemptedVersion ? `@${n.attemptedVersion}` : ''})` : ''} [${n.outcomeType || 'FAILED'}]: ${String(n.rejectionReason || '').slice(0, 120)}`
+  );
+
+  // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT):
+  // Zone 1: Immutable Role / Actions / Guardrails / JSON Output Contract (byte-identical across repos)
+  // Zone 2: Shared Ecosystem / Archetype / Verified Nexus Candidate Menu / FTS5 Hint
+  // Zone 3: Volatile Per-App / Signature / Negative Repair Memory / Error Highlights (at bottom)
   const compactPromptDigest = [
-    `[BUILD-FAILURE RECOVERY PACKET | archetype=${classification.archetype} | sig=${signature.signatureId}]`,
-    `App: ${appName || path.basename(repoDir)} (${ecosystem || 'unknown'})`,
-    `Top Error Highlights:`,
-    ...(aci.errorHighlights.length > 0 ? aci.errorHighlights.slice(0, 10) : aci.summaryLines.slice(0, 10)).map(
-      (l) => `  ${l.slice(0, 180)}`
-    ),
+    `[BUILD-FAILURE RECOVERY PACKET — STATIC PREFIX]`,
+    `Role: Read-only strategic build-failure recovery planner.`,
+    `Allowed Typed Actions: ${Object.values(RECOVERY_ACTIONS).join(' | ')}`,
+    `Guardrails: GR-002 (no weakened tests), GR-003 (no -DskipTests), GR-007 (no unapproved major jumps), GR-009 (>=3m EOL), GR-005 (<=5 non-test files).`,
+    `Output Contract: Return strict JSON with \`rankedHypotheses\` (1..3 ranked actions, picking ONLY verified non-quarantined Nexus versions, never repeating failed attempts).`,
+    `--- SHARED ARCHETYPE & VERIFIED CANDIDATE MENU ---`,
+    `Archetype: ${classification.archetype} | Ecosystem: ${ecosystem || 'unknown'} | MinEolMonths: ${minEolMonths}`,
     ...(menuSummaryLines.length > 0
       ? ['Verified Non-Quarantined Minor-Version Menu (Closed — Pick ONLY From Below):', ...menuSummaryLines]
       : ['Verified Minor-Version Menu: none queried (query Nexus before proposing any version)']),
     ...(fts5Hint?.best?.content ? [`Historical Verified FTS5 Hint: ${String(fts5Hint.best.content).slice(0, 220)}`] : []),
-    `Allowed Typed Actions: ${Object.values(RECOVERY_ACTIONS).join(' | ')}`,
-    `Guardrails: GR-002 (no weakened tests), GR-003 (no -DskipTests), GR-007 (no unapproved major jumps), GR-009 (>=${minEolMonths}m EOL), GR-005 (<=5 non-test files)`
+    `--- VOLATILE APP FAILURE CONTEXT ---`,
+    `App: ${appName || path.basename(repoDir)} | Signature: ${signature.signatureId}`,
+    ...(negativeMemoryLines.length > 0 ? ['Negative Repair Memory (DO NOT RETRY):', ...negativeMemoryLines] : []),
+    `Top Error Highlights:`,
+    ...(aci.errorHighlights.length > 0 ? aci.errorHighlights.slice(0, 10) : aci.summaryLines.slice(0, 10)).map(
+      (l) => `  ${l.slice(0, 180)}`
+    )
   ]
-    .slice(0, 40)
+    .slice(0, 52)
     .join('\n');
 
   const packet = {
@@ -541,6 +590,8 @@ export function buildFailureReasoningPacket({
     fts5RepairHint: fts5Hint?.best || null,
     playbook: playbook || null,
     attemptHistory: (attemptHistory || []).slice(-3),
+    negativeRepairMemory: negativeEntries,
+    testedPackageVersions,
     allowedRecoveryActions: Object.values(RECOVERY_ACTIONS),
     policyGuardrails: ['GR-002', 'GR-003', 'GR-004', 'GR-005', 'GR-007', 'GR-009', 'GR-010'],
     compactPromptDigest
@@ -857,7 +908,7 @@ export async function runBestEffortBuildRecovery({
   });
 
   const failedSnapshot = captureManifestSnapshot(repoDir, [], repoMap);
-  const patchedQuickWins = (appliedCves || []).filter((c) => c.patched && c.targetVersion);
+  const patchedQuickWins = (appliedCves || []).filter((c) => (c.patched || c.remediationApplied) && c.targetVersion);
   const patchUnits = consolidatePatchUnitsByPackageKey(patchedQuickWins);
   const logImplicatedPkgSet = new Set(
     (currentPacket.implicatedPackages || [])
@@ -1025,6 +1076,127 @@ export async function runBestEffortBuildRecovery({
     }
   }
 
+  // ── Stage 0B.5 (0 LLM Tokens): Deterministic Cohesive Companion-Family Alignment on Version Skew / Peer Conflicts ──
+  if (
+    adapter &&
+    (currentPacket.archetype === BUILD_FAILURE_ARCHETYPES.COMPANION_VERSION_SKEW ||
+      currentPacket.archetype === BUILD_FAILURE_ARCHETYPES.PEER_DEP_CONFLICT)
+  ) {
+    const companionChanges = [];
+    const seenCompanions = new Set();
+    const menuEntries = Object.entries(currentPacket.verifiedCandidateMenu || {});
+    for (const unit of patchUnits) {
+      const targetVer = unit.targetVersion;
+      if (!targetVer) continue;
+      const targetParsed = parseVersion(targetVer);
+      const fam = resolveCohesiveBomFamily(unit.packageKey);
+      const hintedCompanions = new Set();
+      for (const h of COMPANION_FAMILY_HINTS) {
+        if (h.match.test(unit.packageKey)) {
+          for (const c of h.companions) hintedCompanions.add(c.toLowerCase());
+        }
+      }
+      for (const [menuPkg, menuInfo] of menuEntries) {
+        const lowerMenu = menuPkg.toLowerCase();
+        if (lowerMenu === unit.normKey || seenCompanions.has(lowerMenu)) continue;
+        const sameFamily =
+          hintedCompanions.has(lowerMenu) ||
+          (fam && resolveCohesiveBomFamily(menuPkg)?.id === fam.id);
+        if (!sameFamily) continue;
+        const ladder = (menuInfo?.sameMajorCandidateLadder || []).filter(
+          (v) => !quarantineRegistry?.isQuarantined?.(menuPkg, v)
+        );
+        if (ladder.length === 0) continue;
+        // Prefer exact matching targetVersion (e.g., jackson-core@2.15.4 matching jackson-databind@2.15.4),
+        // else highest safe version on matching major.minor, else latest safe minor in ladder
+        const exact = ladder.find((v) => v === targetVer);
+        const sameMinor = ladder
+          .filter((v) => {
+            const pv = parseVersion(v);
+            return pv.major === targetParsed.major && pv.minor === targetParsed.minor;
+          })
+          .sort(compareVersions)
+          .pop();
+        const chosen = exact || sameMinor || ladder[0];
+        if (!chosen || chosen === menuInfo.installedVersion) continue;
+        if (testedPackageVersions.has(`${lowerMenu}@${chosen}`)) continue;
+        seenCompanions.add(lowerMenu);
+        testedPackageVersions.add(`${lowerMenu}@${chosen}`);
+        companionChanges.push({
+          cveId: unit.cveIds[0] || 'BUILD-RECOVERY',
+          packageKey: menuPkg,
+          targetVersion: chosen
+        });
+      }
+    }
+
+    if (companionChanges.length > 0) {
+      const compHyp = {
+        action: RECOVERY_ACTIONS.ALIGN_COMPANION_OR_TRANSITIVE_MINOR,
+        changes: companionChanges,
+        rationale: `Stage 0B.5 deterministic companion-family alignment for ${currentPacket.archetype}: ${companionChanges.map((c) => `${c.packageKey}@${c.targetVersion}`).join(', ')}`
+      };
+      const check = validateRecoveryHypothesis({
+        hypothesis: compHyp,
+        packet: currentPacket,
+        minEolMonths,
+        referenceDate,
+        eolCatalog
+      });
+      if (check.valid) {
+        progress?.appStage?.({
+          appName,
+          stage: 'BUILD_RECOVERY_COMPANION_ALIGN',
+          detail: `Aligning ${companionChanges.length} cohesive companion package(s) at 0 tokens`
+        });
+        const beforeTry = captureManifestSnapshot(repoDir, [], repoMap);
+        try {
+          await applyVersionChangesViaAdapter({
+            repoDir,
+            adapter,
+            changes: compHyp.changes,
+            actionNote: 'Stage 0B.5 deterministic companion alignment'
+          });
+          const probeRes = await buildProbe({
+            attempt: 'stage-0b5-companion-align',
+            recoveryAction: compHyp.action,
+            trial: true,
+            skipQualityPlugins: true
+          });
+          trace.push({
+            stage: 'STAGE_0B5_COMPANION_ALIGNMENT',
+            tokensUsed: 0,
+            hypothesis: compHyp,
+            passed: Boolean(probeRes?.passed),
+            detail: probeRes?.passed
+              ? `Deterministic companion alignment resolved ${currentPacket.archetype} at 0 LLM tokens.`
+              : String(probeRes?.error || probeRes?.output || '').slice(0, 200)
+          });
+          if (probeRes?.passed) {
+            persistVerifiedRecoveryToFts5(
+              compHyp,
+              `Stage 0B.5 companion alignment fixed ${currentPacket.archetype}: ${companionChanges.map((c) => `${c.packageKey}@${c.targetVersion}`).join(', ')}`
+            );
+            return {
+              recovered: true,
+              partialQuickWinsPreserved: false,
+              recoveredBy: 'COMPUTATIONAL_COMPANION_ALIGNMENT_ZERO_TOKEN',
+              appliedChanges: compHyp.changes,
+              buildStatus: 'BUILD_PASSED_AFTER_AUTO_RECOVERY',
+              buildDetail: `Build recovered at 0 LLM tokens via Stage 0B.5 cohesive companion alignment (${companionChanges.map((c) => `${c.packageKey}@${c.targetVersion}`).join(', ')}).`,
+              buildResult: probeRes,
+              trace,
+              packet: currentPacket
+            };
+          }
+        } catch (err) {
+          trace.push({ stage: 'STAGE_0B5_COMPANION_ALIGNMENT', tokensUsed: 0, hypothesis: compHyp, passed: false, detail: err.message });
+        }
+        restoreManifestSnapshot(repoDir, beforeTry);
+      }
+    }
+  }
+
   // ── Stage 0C (0 LLM Tokens): Error-Guided 1-Build Removal + Binary ddmin Bisection over Unique Package Units ──
   let partialPreservation = null;
   if (patchUnits.length > 1 && prePatchSnapshot instanceof Map && adapter) {
@@ -1172,180 +1344,360 @@ export async function runBestEffortBuildRecovery({
     restoreManifestSnapshot(repoDir, failedSnapshot);
   }
 
-  // ── Stage 1-3 (Bounded Inferential Build-Failure Reasoner, <= maxHypotheses) ──
+  // ── Stage 1-3 (Bounded Inferential Build-Failure Reasoner, <= maxHypotheses, 1-Call Ranked Hypotheses + Negative Memory) ──
   const attemptHistory = [];
+  const inSessionNegativeMemory = [];
+  let llmCallsUsed = 0;
+  let hypothesesEvaluated = 0;
+  let lastFenceRejected = false;
+
+  const loadNegativeMemory = (sigId) => {
+    const persisted =
+      ledger && typeof ledger.listNegativeRepairMemory === 'function'
+        ? ledger.listNegativeRepairMemory({ errorSignatureId: sigId, ecosystem, limit: 8 })
+        : [];
+    return [...inSessionNegativeMemory, ...persisted].slice(0, 10);
+  };
+
+  const recordNegativeAttempt = (hypothesis, reason, outcomeType = 'BUILD_FAILED') => {
+    const changes = Array.isArray(hypothesis?.changes)
+      ? hypothesis.changes
+      : hypothesis?.packageKey && hypothesis?.targetVersion
+        ? [{ packageKey: hypothesis.packageKey, targetVersion: hypothesis.targetVersion }]
+        : [];
+    const primary = changes[0] || {};
+    const entry = {
+      applicationId: appName || path.basename(repoDir),
+      ecosystem: ecosystem || 'unknown',
+      errorSignatureId: currentPacket.errorSignature?.signatureId || 'unknown',
+      packageKey: primary.packageKey || hypothesis?.packageKey || null,
+      attemptedVersion: primary.targetVersion || hypothesis?.targetVersion || null,
+      attemptedAction: hypothesis?.action || 'UNKNOWN',
+      rejectionReason: String(reason || '').slice(0, 300),
+      outcomeType
+    };
+    inSessionNegativeMemory.unshift(entry);
+    if (ledger && typeof ledger.recordNegativeRepairAttempt === 'function') {
+      try {
+        ledger.recordNegativeRepairAttempt(entry);
+      } catch {
+        // non-fatal
+      }
+    }
+  };
+
+  // Inject any pre-existing SQLite negative repair memory into initial Stage 2 packet before first LLM call
+  const initialNegMem = loadNegativeMemory(currentPacket.errorSignature?.signatureId);
+  if (initialNegMem.length > 0) {
+    currentPacket = buildFailureReasoningPacket({
+      repoDir,
+      appName,
+      ecosystem,
+      buildOutput: initialOutput,
+      buildError: initialError,
+      buildLogPath: initialBuildResult?.logPath || null,
+      appliedCves,
+      nexusResultsByKey: enrichedNexusMap,
+      fts5Hint,
+      repoMap,
+      minEolMonths,
+      referenceDate,
+      eolCatalog,
+      attemptHistory,
+      negativeRepairMemory: initialNegMem
+    });
+  }
+
   if (typeof reasonerCallback === 'function' && currentPacket.recoverableByMinorSourcing) {
     const budget = Math.max(1, Math.min(3, Number(maxHypotheses) || 3));
-    for (let attempt = 1; attempt <= budget; attempt++) {
+    let exhaustedOrStopped = false;
+    for (let attempt = 1; attempt <= budget && !exhaustedOrStopped && hypothesesEvaluated < budget; attempt++) {
+      const modelRouting = selectModelForTask({
+        component: 'build_recovery',
+        passNumber: attempt,
+        priorAttemptsFailed: attemptHistory.length,
+        priorPolicyFenceRejected: lastFenceRejected
+      });
       progress?.appStage?.({
         appName,
         stage: 'BUILD_RECOVERY_REASONER',
-        detail: `Inferential build-failure reasoning hypothesis ${attempt}/${budget}`
+        detail: `Inferential build-failure reasoning call ${attempt}/${budget} (${modelRouting.tier})`
       });
 
-      let hypothesis = null;
+      const callStartMs = Date.now();
+      let rawResponse = null;
       try {
-        hypothesis = await reasonerCallback(currentPacket, { attempt, maxHypotheses: budget });
+        llmCallsUsed += 1;
+        rawResponse = await reasonerCallback(currentPacket, {
+          attempt,
+          maxHypotheses: budget,
+          remainingBudget: budget - hypothesesEvaluated,
+          modelRouting
+        });
       } catch (err) {
         trace.push({ stage: `STAGE_2_REASONER_${attempt}`, passed: false, detail: `Reasoner error: ${err.message}` });
         break;
       }
-      if (!hypothesis) break;
+      const callLatencyMs = Date.now() - callStartMs;
+      if (!rawResponse) break;
 
-      const fence = validateRecoveryHypothesis({
-        hypothesis,
-        packet: currentPacket,
-        minEolMonths,
-        referenceDate,
-        eolCatalog
-      });
-      if (!fence.valid) {
-        attemptHistory.push({
-          attempt,
+      // Support 1-Call rankedHypotheses: [H1, H2, H3] (or direct array) alongside legacy single-hypothesis object
+      const candidateBatch = Array.isArray(rawResponse)
+        ? rawResponse.filter(Boolean).slice(0, budget - hypothesesEvaluated)
+        : Array.isArray(rawResponse?.rankedHypotheses) && rawResponse.rankedHypotheses.length > 0
+          ? rawResponse.rankedHypotheses.filter(Boolean).slice(0, budget - hypothesesEvaluated)
+          : [rawResponse];
+
+      let batchRecovered = false;
+      let batchOutcomeCode = 'NO_CANDIDATE_PASSED';
+
+      for (let hIdx = 0; hIdx < candidateBatch.length && hypothesesEvaluated < budget; hIdx++) {
+        const hypothesis = candidateBatch[hIdx];
+        hypothesesEvaluated += 1;
+        const evalTag = candidateBatch.length > 1 ? `${attempt}_H${hIdx + 1}` : `${attempt}`;
+
+        const fence = validateRecoveryHypothesis({
           hypothesis,
-          rejectedByPolicyFence: true,
-          violations: fence.violations
+          packet: currentPacket,
+          minEolMonths,
+          referenceDate,
+          eolCatalog
         });
-        trace.push({
-          stage: `STAGE_2_POLICY_FENCE_${attempt}`,
-          hypothesis,
-          passed: false,
-          rejectedByPolicyFence: true,
-          violations: fence.violations
-        });
-        currentPacket = { ...currentPacket, attemptHistory: attemptHistory.slice(-3) };
-        continue;
-      }
-
-      if (hypothesis.action === RECOVERY_ACTIONS.STOP_AND_ESCALATE) {
-        trace.push({
-          stage: `STAGE_2_STOP_ESCALATE_${attempt}`,
-          hypothesis,
-          passed: false,
-          detail: hypothesis.rationale || 'Reasoner determined build failure requires human/environment intervention.'
-        });
-        break;
-      }
-
-      if (hypothesis.action === RECOVERY_ACTIONS.ISOLATE_POISON_PILL_KEEP_CLEAN_QUICK_WINS && partialPreservation) {
-        restoreManifestSnapshot(repoDir, partialPreservation.cleanSnapshot);
-        trace.push({
-          stage: `STAGE_2_ISOLATE_PARTIAL_${attempt}`,
-          hypothesis,
-          passed: true,
-          detail: `Reasoner confirmed isolating ${partialPreservation.breakingCveIds.join(', ')} while preserving ${partialPreservation.cleanCveIds.length} verified Quick Wins.`
-        });
-        return {
-          recovered: false,
-          partialQuickWinsPreserved: true,
-          recoveredBy: 'POISON_PILL_ISOLATION',
-          cleanCveIds: partialPreservation.cleanCveIds,
-          breakingCveIds: partialPreservation.breakingCveIds,
-          buildStatus: 'BUILD_PASSED_PARTIAL_QUICK_WINS',
-          buildDetail: `Preserved ${partialPreservation.cleanCveIds.length} verified Quick Win(s) (${partialPreservation.cleanCveIds.join(', ')}); isolated breaking CVE(s) (${partialPreservation.breakingCveIds.join(', ')}) for human/deep-dive review.`,
-          buildResult: partialPreservation.buildResult,
-          trace,
-          packet: currentPacket
-        };
-      }
-
-      const extraSnapshotPaths = Array.isArray(hypothesis?.fileEdits)
-        ? hypothesis.fileEdits.map((fe) => String(fe?.path || '').trim()).filter(Boolean)
-        : [];
-      const beforeTry = captureManifestSnapshot(repoDir, extraSnapshotPaths, repoMap);
-      try {
-        const changes = Array.isArray(hypothesis.changes)
-          ? hypothesis.changes
-          : hypothesis.packageKey && hypothesis.targetVersion
-            ? [{ packageKey: hypothesis.packageKey, targetVersion: hypothesis.targetVersion }]
-            : [];
-
-        if (changes.length > 0 && adapter) {
-          await applyVersionChangesViaAdapter({
-            repoDir,
-            adapter,
-            changes,
-            actionNote: `Inferential build recovery (${hypothesis.action}): ${hypothesis.rationale || ''}`
+        if (!fence.valid) {
+          lastFenceRejected = true;
+          recordNegativeAttempt(hypothesis, fence.violations.join('; '), 'POLICY_FENCE_REJECTED');
+          attemptHistory.push({
+            attempt: hypothesesEvaluated,
+            hypothesis,
+            rejectedByPolicyFence: true,
+            violations: fence.violations
           });
+          trace.push({
+            stage: `STAGE_2_POLICY_FENCE_${evalTag}`,
+            hypothesis,
+            passed: false,
+            rejectedByPolicyFence: true,
+            violations: fence.violations
+          });
+          continue;
+        }
+        lastFenceRejected = false;
+
+        if (hypothesis.action === RECOVERY_ACTIONS.STOP_AND_ESCALATE) {
+          trace.push({
+            stage: `STAGE_2_STOP_ESCALATE_${evalTag}`,
+            hypothesis,
+            passed: false,
+            detail: hypothesis.rationale || 'Reasoner determined build failure requires human/environment intervention.'
+          });
+          batchOutcomeCode = 'STOP_AND_ESCALATE';
+          exhaustedOrStopped = true;
+          break;
         }
 
-        if (hypothesis.action === RECOVERY_ACTIONS.SURGICAL_CALLSITE_FIX && Array.isArray(hypothesis.fileEdits)) {
-          for (const fe of hypothesis.fileEdits) {
-            const abs = path.join(repoDir, fe.path);
-            if (!fs.existsSync(abs)) continue;
-            const prev = fs.readFileSync(abs, 'utf8');
-            if (fe.target && typeof fe.replacement === 'string' && prev.includes(fe.target)) {
-              fs.writeFileSync(abs, prev.replace(fe.target, fe.replacement), 'utf8');
+        if (hypothesis.action === RECOVERY_ACTIONS.ISOLATE_POISON_PILL_KEEP_CLEAN_QUICK_WINS && partialPreservation) {
+          restoreManifestSnapshot(repoDir, partialPreservation.cleanSnapshot);
+          trace.push({
+            stage: `STAGE_2_ISOLATE_PARTIAL_${evalTag}`,
+            hypothesis,
+            passed: true,
+            detail: `Reasoner confirmed isolating ${partialPreservation.breakingCveIds.join(', ')} while preserving ${partialPreservation.cleanCveIds.length} verified Quick Wins.`
+          });
+          if (ledger && typeof ledger.recordLlmInvocation === 'function') {
+            try {
+              ledger.recordLlmInvocation({
+                applicationId: appName || path.basename(repoDir),
+                component: 'build_recovery',
+                modelTier: modelRouting.tier,
+                modelName: modelRouting.model,
+                passNumber: attempt,
+                escalated: modelRouting.escalated,
+                escalationReason: modelRouting.escalationReason,
+                promptTokens: rawResponse?.usage?.promptTokens ?? estimateTokensFromText(currentPacket.compactPromptDigest),
+                cachedTokens: rawResponse?.usage?.cachedTokens ?? 0,
+                completionTokens: rawResponse?.usage?.completionTokens ?? estimateTokensFromText(JSON.stringify(rawResponse)),
+                latencyMs: callLatencyMs,
+                succeeded: true,
+                outcomeCode: 'POISON_PILL_ISOLATION'
+              });
+            } catch {
+              // non-fatal
             }
           }
-        }
-
-        const probeRes = await buildProbe({ attempt: `stage-2-reasoner-${attempt}`, recoveryAction: hypothesis.action });
-        trace.push({
-          stage: `STAGE_2_REASONER_${attempt}`,
-          hypothesis,
-          passed: Boolean(probeRes?.passed),
-          detail: probeRes?.passed
-            ? `Inferential recovery succeeded (${hypothesis.action}).`
-            : String(probeRes?.error || probeRes?.output || '').slice(0, 220)
-        });
-
-        if (probeRes?.passed) {
-          // Promote verified fix into SQLite FTS5 flywheel so future repos solve at 0 LLM tokens!
-          if (changes.length > 0) {
-            persistVerifiedRecoveryToFts5(
-              { action: hypothesis.action, changes, rationale: hypothesis.rationale || '' },
-              `Verified ${hypothesis.action} (${changes.map((c) => `${c.packageKey}@${c.targetVersion}`).join(', ')})`
-            );
-          }
-          const updatedTargets = {};
-          for (const ch of changes) {
-            if (ch.cveId) updatedTargets[ch.cveId] = ch.targetVersion;
-          }
           return {
-            recovered: true,
-            partialQuickWinsPreserved: false,
-            recoveredBy: 'INFERENTIAL_REASONER_VERIFIED',
-            recoveryAction: hypothesis.action,
-            rationale: hypothesis.rationale || null,
-            appliedChanges: changes,
-            updatedTargetVersions: updatedTargets,
-            buildStatus: 'BUILD_PASSED_AFTER_AGENT_RECOVERY',
-            buildDetail: `Build recovered via bounded inferential reasoning (${hypothesis.action}: ${changes.map((c) => `${c.packageKey}@${c.targetVersion}`).join(', ') || 'surgical fix'}) — verified by real build/tests and saved to FTS5 flywheel.`,
-            buildResult: probeRes,
+            recovered: false,
+            partialQuickWinsPreserved: true,
+            recoveredBy: 'POISON_PILL_ISOLATION',
+            llmCallsUsed,
+            hypothesesEvaluated,
+            cleanCveIds: partialPreservation.cleanCveIds,
+            breakingCveIds: partialPreservation.breakingCveIds,
+            buildStatus: 'BUILD_PASSED_PARTIAL_QUICK_WINS',
+            buildDetail: `Preserved ${partialPreservation.cleanCveIds.length} verified Quick Win(s) (${partialPreservation.cleanCveIds.join(', ')}); isolated breaking CVE(s) (${partialPreservation.breakingCveIds.join(', ')}) for human/deep-dive review.`,
+            buildResult: partialPreservation.buildResult,
             trace,
             packet: currentPacket
           };
         }
 
-        // Roll back failed hypothesis and update packet with compact failure diff for next attempt
-        restoreManifestSnapshot(repoDir, beforeTry);
-        attemptHistory.push({
-          attempt,
-          hypothesis,
-          passed: false,
-          errorExcerpt: String(probeRes?.error || probeRes?.output || '').slice(0, 300)
-        });
-        currentPacket = buildFailureReasoningPacket({
-          repoDir,
-          appName,
-          ecosystem,
-          buildOutput: String(probeRes?.output || initialOutput),
-          buildError: String(probeRes?.error || initialError),
-          buildLogPath: probeRes?.logPath || initialBuildResult?.logPath || null,
-          appliedCves,
-          nexusResultsByKey: enrichedNexusMap,
-          fts5Hint,
-          repoMap,
-          minEolMonths,
-          referenceDate,
-          eolCatalog,
-          attemptHistory
-        });
-      } catch (err) {
-        restoreManifestSnapshot(repoDir, beforeTry);
-        attemptHistory.push({ attempt, hypothesis, passed: false, errorExcerpt: err.message });
-        trace.push({ stage: `STAGE_2_REASONER_${attempt}`, hypothesis, passed: false, detail: err.message });
+        const extraSnapshotPaths = Array.isArray(hypothesis?.fileEdits)
+          ? hypothesis.fileEdits.map((fe) => String(fe?.path || '').trim()).filter(Boolean)
+          : [];
+        const beforeTry = captureManifestSnapshot(repoDir, extraSnapshotPaths, repoMap);
+        try {
+          const changes = Array.isArray(hypothesis.changes)
+            ? hypothesis.changes
+            : hypothesis.packageKey && hypothesis.targetVersion
+              ? [{ packageKey: hypothesis.packageKey, targetVersion: hypothesis.targetVersion }]
+              : [];
+
+          if (changes.length > 0 && adapter) {
+            await applyVersionChangesViaAdapter({
+              repoDir,
+              adapter,
+              changes,
+              actionNote: `Inferential build recovery (${hypothesis.action}): ${hypothesis.rationale || ''}`
+            });
+          }
+
+          if (hypothesis.action === RECOVERY_ACTIONS.SURGICAL_CALLSITE_FIX && Array.isArray(hypothesis.fileEdits)) {
+            for (const fe of hypothesis.fileEdits) {
+              const abs = path.join(repoDir, fe.path);
+              if (!fs.existsSync(abs)) continue;
+              const prev = fs.readFileSync(abs, 'utf8');
+              if (fe.target && typeof fe.replacement === 'string' && prev.includes(fe.target)) {
+                fs.writeFileSync(abs, prev.replace(fe.target, fe.replacement), 'utf8');
+              }
+            }
+          }
+
+          const probeRes = await buildProbe({ attempt: `stage-2-reasoner-${evalTag}`, recoveryAction: hypothesis.action });
+          trace.push({
+            stage: `STAGE_2_REASONER_${evalTag}`,
+            hypothesis,
+            passed: Boolean(probeRes?.passed),
+            detail: probeRes?.passed
+              ? `Inferential recovery succeeded (${hypothesis.action}).`
+              : String(probeRes?.error || probeRes?.output || '').slice(0, 220)
+          });
+
+          if (probeRes?.passed) {
+            batchRecovered = true;
+            batchOutcomeCode = hypothesis.action;
+            if (ledger && typeof ledger.recordLlmInvocation === 'function') {
+              try {
+                ledger.recordLlmInvocation({
+                  applicationId: appName || path.basename(repoDir),
+                  component: 'build_recovery',
+                  modelTier: modelRouting.tier,
+                  modelName: modelRouting.model,
+                  passNumber: attempt,
+                  escalated: modelRouting.escalated,
+                  escalationReason: modelRouting.escalationReason,
+                  promptTokens: rawResponse?.usage?.promptTokens ?? estimateTokensFromText(currentPacket.compactPromptDigest),
+                  cachedTokens: rawResponse?.usage?.cachedTokens ?? 0,
+                  completionTokens: rawResponse?.usage?.completionTokens ?? estimateTokensFromText(JSON.stringify(rawResponse)),
+                  latencyMs: callLatencyMs,
+                  succeeded: true,
+                  outcomeCode: hypothesis.action
+                });
+              } catch {
+                // non-fatal
+              }
+            }
+            // Promote verified fix into SQLite FTS5 flywheel so future repos solve at 0 LLM tokens!
+            if (changes.length > 0) {
+              persistVerifiedRecoveryToFts5(
+                { action: hypothesis.action, changes, rationale: hypothesis.rationale || '' },
+                `Verified ${hypothesis.action} (${changes.map((c) => `${c.packageKey}@${c.targetVersion}`).join(', ')})`
+              );
+            }
+            const updatedTargets = {};
+            for (const ch of changes) {
+              if (ch.cveId) updatedTargets[ch.cveId] = ch.targetVersion;
+            }
+            return {
+              recovered: true,
+              partialQuickWinsPreserved: false,
+              recoveredBy: 'INFERENTIAL_REASONER_VERIFIED',
+              recoveryAction: hypothesis.action,
+              rationale: hypothesis.rationale || null,
+              llmCallsUsed,
+              hypothesesEvaluated,
+              modelRouting,
+              appliedChanges: changes,
+              updatedTargetVersions: updatedTargets,
+              buildStatus: 'BUILD_PASSED_AFTER_AGENT_RECOVERY',
+              buildDetail: `Build recovered via bounded inferential reasoning (${hypothesis.action}: ${changes.map((c) => `${c.packageKey}@${c.targetVersion}`).join(', ') || 'surgical fix'}) in ${llmCallsUsed} LLM call(s) — verified by real build/tests and saved to FTS5 flywheel.`,
+              buildResult: probeRes,
+              trace,
+              packet: currentPacket
+            };
+          }
+
+          // Roll back failed hypothesis, persist to negative_repair_memory, and advance to next ranked hypothesis!
+          restoreManifestSnapshot(repoDir, beforeTry);
+          const errSnippet = String(probeRes?.error || probeRes?.output || '').slice(0, 300);
+          recordNegativeAttempt(hypothesis, errSnippet || 'Build probe failed', 'BUILD_FAILED');
+          attemptHistory.push({
+            attempt: hypothesesEvaluated,
+            hypothesis,
+            passed: false,
+            errorExcerpt: errSnippet
+          });
+          currentPacket = buildFailureReasoningPacket({
+            repoDir,
+            appName,
+            ecosystem,
+            buildOutput: String(probeRes?.output || initialOutput),
+            buildError: String(probeRes?.error || initialError),
+            buildLogPath: probeRes?.logPath || initialBuildResult?.logPath || null,
+            appliedCves,
+            nexusResultsByKey: enrichedNexusMap,
+            fts5Hint,
+            repoMap,
+            minEolMonths,
+            referenceDate,
+            eolCatalog,
+            attemptHistory,
+            negativeRepairMemory: loadNegativeMemory(currentPacket.errorSignature?.signatureId)
+          });
+        } catch (err) {
+          restoreManifestSnapshot(repoDir, beforeTry);
+          recordNegativeAttempt(hypothesis, err.message, 'EXECUTION_ERROR');
+          attemptHistory.push({ attempt: hypothesesEvaluated, hypothesis, passed: false, errorExcerpt: err.message });
+          trace.push({ stage: `STAGE_2_REASONER_${evalTag}`, hypothesis, passed: false, detail: err.message });
+        }
+      }
+
+      if (!batchRecovered) {
+        if (ledger && typeof ledger.recordLlmInvocation === 'function') {
+          try {
+            ledger.recordLlmInvocation({
+              applicationId: appName || path.basename(repoDir),
+              component: 'build_recovery',
+              modelTier: modelRouting.tier,
+              modelName: modelRouting.model,
+              passNumber: attempt,
+              escalated: modelRouting.escalated,
+              escalationReason: modelRouting.escalationReason,
+              promptTokens: rawResponse?.usage?.promptTokens ?? estimateTokensFromText(currentPacket.compactPromptDigest),
+              cachedTokens: rawResponse?.usage?.cachedTokens ?? 0,
+              completionTokens: rawResponse?.usage?.completionTokens ?? estimateTokensFromText(JSON.stringify(rawResponse)),
+              latencyMs: callLatencyMs,
+              succeeded: false,
+              outcomeCode: batchOutcomeCode
+            });
+          } catch {
+            // non-fatal
+          }
+        }
+        // Rebuild packet with updated negative memory for next LLM call (if budget remains)
+        currentPacket = {
+          ...currentPacket,
+          attemptHistory: attemptHistory.slice(-3),
+          negativeRepairMemory: loadNegativeMemory(currentPacket.errorSignature?.signatureId)
+        };
       }
     }
   }

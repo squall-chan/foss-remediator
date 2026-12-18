@@ -75,28 +75,73 @@ export async function detect(repoDir) {
   return { matched: true, confidence: 0.95, buildTool: manifests.includes('pyproject.toml') ? 'uv/pip' : 'pip', manifests };
 }
 
+function parseTomlPackageLock(rawText) {
+  const out = [];
+  const blocks = String(rawText || '').split(/^\[\[package\]\]/m).slice(1);
+  for (const b of blocks) {
+    const name = b.match(/^\s*name\s*=\s*["']([^"']+)["']/m)?.[1];
+    const ver = b.match(/^\s*version\s*=\s*["']([^"']+)["']/m)?.[1];
+    if (name && ver) out.push({ name, version: ver });
+  }
+  return out;
+}
+
+function repoHasPythonExploitTests(repoDir) {
+  const testsDir = path.join(repoDir, 'tests');
+  if (!fs.existsSync(testsDir)) return false;
+  const stack = [testsDir];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, e.name);
+      if (e.isDirectory()) stack.push(full);
+      else if (e.name.endsWith('.py')) {
+        try {
+          if (/FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED/i.test(fs.readFileSync(full, 'utf8'))) return true;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export async function inventory(repoDir) {
   const components = [];
+  const seen = new Set();
+  const addComp = (name, version, direct = true, scope = 'runtime') => {
+    const k = String(name).toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k);
+    components.push({ group: null, name, version, scope, direct, purl: `pkg:pypi/${name}@${version}` });
+  };
+
   const reqPath = path.join(repoDir, 'requirements.txt');
   if (fs.existsSync(reqPath)) {
     for (const line of fs.readFileSync(reqPath, 'utf8').split(/\r?\n/)) {
       const clean = line.split('#')[0].trim();
       const m = clean.match(/^([a-zA-Z0-9._-]+)\s*==\s*([a-zA-Z0-9._+-]+)/);
-      if (m) {
-        components.push({ group: null, name: m[1], version: m[2], scope: 'runtime', direct: true, purl: `pkg:pypi/${m[1]}@${m[2]}` });
-      }
+      if (m) addComp(m[1], m[2], true, 'runtime');
     }
   }
   const pyprojPath = path.join(repoDir, 'pyproject.toml');
   if (fs.existsSync(pyprojPath)) {
     const toml = fs.readFileSync(pyprojPath, 'utf8');
     for (const m of toml.matchAll(/["']([a-zA-Z0-9._-]+)\s*(?:==|>=|~=)\s*([a-zA-Z0-9._+-]+)["']/g)) {
-      if (!components.some((c) => c.name.toLowerCase() === m[1].toLowerCase())) {
-        components.push({ group: null, name: m[1], version: m[2], scope: 'runtime', direct: true, purl: `pkg:pypi/${m[1]}@${m[2]}` });
-      }
+      addComp(m[1], m[2], true, 'runtime');
     }
   }
-  return { format: 'cyclonedx-1.5', resolutionSource: 'requirements-static', components, coConsumers: {} };
+  let resolutionSource = 'requirements-static';
+  for (const lockName of ['uv.lock', 'poetry.lock']) {
+    const lockPath = path.join(repoDir, lockName);
+    if (!fs.existsSync(lockPath)) continue;
+    resolutionSource = lockName;
+    for (const pkg of parseTomlPackageLock(fs.readFileSync(lockPath, 'utf8'))) {
+      addComp(pkg.name, pkg.version, false, 'transitive');
+    }
+  }
+  return { format: 'cyclonedx-1.5', resolutionSource, components, coConsumers: {} };
 }
 
 export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
@@ -281,10 +326,11 @@ export async function verify(repoDir, { verifyExploits = true, failFast = false,
   }
   const pytestArgs = failFast ? ['-q', '-x'] : ['-q'];
   const run = await runPytest(repoDir, pytestArgs, { phase: 'verify', env, signal, timeoutMs });
+  const hasExploitTests = verifyExploits && repoHasPythonExploitTests(repoDir);
   return {
     compiled: run.exitCode === 0,
     testsPassed: run.exitCode === 0,
-    exploitBlocked: run.exitCode === 0 && verifyExploits,
+    exploitBlocked: Boolean(run.exitCode === 0 && hasExploitTests),
     exitCode: run.exitCode,
     logPath: run.digest.logPath,
     digest: run.compactText

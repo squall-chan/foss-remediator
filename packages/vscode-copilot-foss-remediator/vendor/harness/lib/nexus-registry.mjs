@@ -127,13 +127,14 @@ async function querySingleRegistryUrl({
   const quarSet = new Set();
   const errors = [];
 
-  // 1. Nexus Repository REST API v1 search (with pagination up to 5 pages + per-origin protocol memory!)
+  // 1. Nexus Repository REST API v1 search (with &sort=version + assets[].lastModified extraction + pagination up to 5 pages)
+  const versionTimestamps = {};
   let searchUrl;
   if ((ecosystem === 'java-maven' || ecosystem === 'java-gradle') && pkg.includes(':')) {
     const [groupId, artifactId] = pkg.split(':');
-    searchUrl = `${resolvedNexusUrl}/service/rest/v1/search?maven.groupId=${encodeURIComponent(groupId)}&maven.artifactId=${encodeURIComponent(artifactId)}`;
+    searchUrl = `${resolvedNexusUrl}/service/rest/v1/search?maven.groupId=${encodeURIComponent(groupId)}&maven.artifactId=${encodeURIComponent(artifactId)}&sort=version`;
   } else {
-    searchUrl = `${resolvedNexusUrl}/service/rest/v1/search?name=${encodeURIComponent(pkg)}`;
+    searchUrl = `${resolvedNexusUrl}/service/rest/v1/search?name=${encodeURIComponent(pkg)}&sort=version`;
   }
 
   if (!_originRestUnsupported.has(resolvedNexusUrl)) {
@@ -163,13 +164,20 @@ async function querySingleRegistryUrl({
           for (const item of json.items || []) {
             const ver = item.version;
             if (!ver) continue;
+            const verStr = String(ver);
             const isQuarantined = Boolean(
               item.quarantined ||
                 String(item.repository || '').toLowerCase().includes('quarantine') ||
                 (item.assets || []).some((a) => a.quarantined || String(a.path || '').includes('-quarantine'))
             );
-            if (isQuarantined) quarSet.add(String(ver));
-            else availSet.add(String(ver));
+            for (const asset of item.assets || []) {
+              const lm = asset?.lastModified || asset?.blobCreated || null;
+              if (lm && (!versionTimestamps[verStr] || String(lm) > String(versionTimestamps[verStr]))) {
+                versionTimestamps[verStr] = String(lm);
+              }
+            }
+            if (isQuarantined) quarSet.add(verStr);
+            else availSet.add(verStr);
           }
           pageUrl = json.continuationToken
             ? `${searchUrl}&continuationToken=${encodeURIComponent(String(json.continuationToken))}`
@@ -189,7 +197,7 @@ async function querySingleRegistryUrl({
           source: 'nexus-rest-v1',
           availableVersions: Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions),
           quarantinedVersions: Array.from(quarSet).sort(compareVersions),
-          versionTimestamps: {},
+          versionTimestamps,
           errors
         };
       }
@@ -222,6 +230,17 @@ async function querySingleRegistryUrl({
   } else if (ecosystem === 'python-pip') {
     fallbackTargets.push({ kind: 'pypi-json', url: `${resolvedNexusUrl}/pypi/${encodeURIComponent(pkg)}/json` });
     fallbackTargets.push({ kind: 'pypi-simple', url: `${resolvedNexusUrl}/simple/${encodeURIComponent(pkg.toLowerCase())}/` });
+  } else if (ecosystem === 'go-mod') {
+    const escapedGo = pkg.replace(/[A-Z]/g, (c) => `!${c.toLowerCase()}`);
+    fallbackTargets.push({ kind: 'go-proxy-list', url: `${resolvedNexusUrl}/${escapedGo}/@v/list` });
+  } else if (ecosystem === 'dotnet-nuget') {
+    fallbackTargets.push({ kind: 'nuget-flat', url: `${resolvedNexusUrl}/v3-flatcontainer/${encodeURIComponent(pkg.toLowerCase())}/index.json` });
+  } else if (ecosystem === 'rust-cargo') {
+    fallbackTargets.push({ kind: 'crates-api', url: `${resolvedNexusUrl}/api/v1/crates/${encodeURIComponent(pkg)}` });
+  } else if (ecosystem === 'ruby-bundler') {
+    fallbackTargets.push({ kind: 'rubygems-api', url: `${resolvedNexusUrl}/api/v1/versions/${encodeURIComponent(pkg)}.json` });
+  } else if (ecosystem === 'php-composer' && pkg.includes('/')) {
+    fallbackTargets.push({ kind: 'composer-p2', url: `${resolvedNexusUrl}/p2/${pkg.toLowerCase()}.json` });
   }
 
   for (const target of fallbackTargets) {
@@ -259,6 +278,55 @@ async function querySingleRegistryUrl({
         const parsed = parsePypiRegistryMetadata(target.kind === 'pypi-json' ? JSON.parse(text) : text);
         if (parsed.versions.length > 0) {
           return { queried: true, registryUrl: resolvedNexusUrl, source: target.kind, availableVersions: parsed.versions, quarantinedVersions: [], versionTimestamps: parsed.versionTimestamps, errors };
+        }
+      } else if (target.kind === 'go-proxy-list') {
+        const versions = Array.from(new Set(text.split(/\r?\n/).map((s) => s.trim().replace(/^v/, '')).filter(Boolean))).sort(compareVersions);
+        if (versions.length > 0) {
+          return { queried: true, registryUrl: resolvedNexusUrl, source: 'go-proxy-list', availableVersions: versions, quarantinedVersions: [], versionTimestamps: {}, errors };
+        }
+      } else if (target.kind === 'nuget-flat') {
+        const json = JSON.parse(text);
+        const versions = Array.from(new Set((json.versions || []).map(String))).sort(compareVersions);
+        if (versions.length > 0) {
+          return { queried: true, registryUrl: resolvedNexusUrl, source: 'nuget-flatcontainer', availableVersions: versions, quarantinedVersions: [], versionTimestamps: {}, errors };
+        }
+      } else if (target.kind === 'crates-api') {
+        const json = JSON.parse(text);
+        const tsMap = {};
+        const versions = [];
+        for (const v of json.versions || []) {
+          if (!v?.num || v.yanked) continue;
+          versions.push(String(v.num));
+          if (v.created_at) tsMap[String(v.num)] = String(v.created_at);
+        }
+        if (versions.length > 0) {
+          return { queried: true, registryUrl: resolvedNexusUrl, source: 'crates-api', availableVersions: Array.from(new Set(versions)).sort(compareVersions), quarantinedVersions: [], versionTimestamps: tsMap, errors };
+        }
+      } else if (target.kind === 'rubygems-api') {
+        const arr = JSON.parse(text);
+        const tsMap = {};
+        const versions = [];
+        for (const v of Array.isArray(arr) ? arr : []) {
+          if (!v?.number || v.yanked) continue;
+          versions.push(String(v.number));
+          if (v.created_at) tsMap[String(v.number)] = String(v.created_at);
+        }
+        if (versions.length > 0) {
+          return { queried: true, registryUrl: resolvedNexusUrl, source: 'rubygems-api', availableVersions: Array.from(new Set(versions)).sort(compareVersions), quarantinedVersions: [], versionTimestamps: tsMap, errors };
+        }
+      } else if (target.kind === 'composer-p2') {
+        const json = JSON.parse(text);
+        const entries = json?.packages?.[pkg.toLowerCase()] || json?.packages?.[pkg] || [];
+        const tsMap = {};
+        const versions = [];
+        for (const v of Array.isArray(entries) ? entries : []) {
+          const num = String(v?.version || '').replace(/^v/, '');
+          if (!num || /dev/i.test(num)) continue;
+          versions.push(num);
+          if (v.time) tsMap[num] = String(v.time);
+        }
+        if (versions.length > 0) {
+          return { queried: true, registryUrl: resolvedNexusUrl, source: 'composer-p2', availableVersions: Array.from(new Set(versions)).sort(compareVersions), quarantinedVersions: [], versionTimestamps: tsMap, errors };
         }
       }
     } catch (err) {
@@ -455,11 +523,13 @@ export function buildNexusMinorCandidateLadder({
   quarantinedVersions = [],
   minEolMonths = 3,
   minReleaseAgeHours = 72,
-  enforceCooldown = false,
+  enforceCooldown = true,
+  isKev = false,
   referenceDate = null,
   eolCatalog = null,
   allowPrerelease = false
 } = {}) {
+  const effectiveEnforceCooldown = Boolean(enforceCooldown) && !Boolean(isKev);
   const installed = installedVersion ? parseVersion(installedVersion) : null;
   const minFloor = minSafeVersion || installedVersion || null;
   const floorMajor = minFloor ? parseVersion(minFloor).major : installed?.major ?? null;
@@ -503,7 +573,7 @@ export function buildNexusMinorCandidateLadder({
       const pubMs = Date.parse(iso);
       if (!Number.isNaN(pubMs)) {
         ageHours = Math.max(0, Math.round((nowMs - pubMs) / (1000 * 60 * 60)));
-        if (enforceCooldown && ageHours < minReleaseAgeHours) {
+        if (effectiveEnforceCooldown && ageHours < minReleaseAgeHours) {
           rejected.push({ version: ver, reason: `cooldown-lt-${minReleaseAgeHours}h`, ageHours });
           continue;
         }
@@ -550,10 +620,12 @@ export function reconcileFixWithNexus({
   quarantinedVersions = [],
   minEolMonths = 3,
   minReleaseAgeHours = 72,
-  enforceCooldown = false,
+  enforceCooldown = true,
+  isKev = false,
   referenceDate = null,
   eolCatalog = null
 }) {
+  const effectiveEnforceCooldown = Boolean(enforceCooldown) && !Boolean(isKev);
   const installed = parseVersion(installedVersion || '0.0.0');
   const reliableSorted = Array.from(new Set((reliableFixedVersions || []).filter(Boolean))).sort(compareVersions);
   const nexusQueried = Boolean(nexusInfo?.queried);
@@ -624,7 +696,7 @@ export function reconcileFixWithNexus({
         version: cand.version,
         reason: isQuarantined ? 'quarantined-in-nexus' : 'not-found-in-nexus'
       });
-    } else if (enforceCooldown && ageCheck.known && !ageCheck.mature) {
+    } else if (effectiveEnforceCooldown && ageCheck.known && !ageCheck.mature) {
       unavailableOrQuarantinedInNexus.push({
         version: cand.version,
         reason: `cooldown-lt-${minReleaseAgeHours}h`
@@ -658,7 +730,7 @@ export function reconcileFixWithNexus({
       const eol = evaluateEolHorizon(packageKey, ver, { referenceDate, minEolMonths, eolCatalog });
       if (!eol.safe) continue;
       const ageCheck = checkReleaseAge(ver);
-      if (enforceCooldown && ageCheck.known && !ageCheck.mature) continue;
+      if (effectiveEnforceCooldown && ageCheck.known && !ageCheck.mature) continue;
 
       const entry = {
         version: ver,

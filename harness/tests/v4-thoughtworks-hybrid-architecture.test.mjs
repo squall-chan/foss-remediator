@@ -245,14 +245,14 @@ test('tw-3: Bounded inferential build-failure reasoner + policy fence + SQLite F
 
   try {
     const skewedPom = `    <dependency>
-      <groupId>com.fasterxml.jackson.core</groupId>
-      <artifactId>jackson-databind</artifactId>
-      <version>2.17.2</version>
+      <groupId>org.springframework.cloud</groupId>
+      <artifactId>spring-cloud-openfeign-core</artifactId>
+      <version>4.1.4</version>
     </dependency>
     <dependency>
-      <groupId>com.fasterxml.jackson.core</groupId>
-      <artifactId>jackson-core</artifactId>
-      <version>2.13.4</version>
+      <groupId>io.github.openfeign</groupId>
+      <artifactId>feign-core</artifactId>
+      <version>13.1.0</version>
     </dependency>`;
     makeMavenRepo(repo1, skewedPom);
     makeMavenRepo(repo2, skewedPom);
@@ -261,22 +261,22 @@ test('tw-3: Bounded inferential build-failure reasoner + policy fence + SQLite F
     const det2 = await detectAdapter(repo2);
 
     const queryNexusFn = async ({ packageKey }) => {
-      if (packageKey === 'com.fasterxml.jackson.core:jackson-core') {
+      if (packageKey === 'io.github.openfeign:feign-core') {
         return {
           queried: true,
-          availableVersions: ['2.13.4', '2.15.4', '2.17.2', '3.0.0'],
-          quarantinedVersions: ['2.15.2']
+          availableVersions: ['13.1.0', '13.2.1', '13.3.1', '14.0.0'],
+          quarantinedVersions: ['13.2.0']
         };
       }
       return {
         queried: true,
-        availableVersions: ['2.13.4', '2.17.2'],
+        availableVersions: ['4.1.0', '4.1.4'],
         quarantinedVersions: []
       };
     };
 
     const skewError =
-      'java.lang.NoSuchMethodError: com.fasterxml.jackson.core.JsonFactory.streamReadConstraints() — mismatch between com.fasterxml.jackson.core:jackson-databind:2.17.2 and com.fasterxml.jackson.core:jackson-core:2.13.4';
+      'java.lang.NoSuchMethodError: feign.RequestTemplate.resolve() — cross-group mismatch between org.springframework.cloud:spring-cloud-openfeign-core:4.1.4 and io.github.openfeign:feign-core:13.1.0';
 
     let repo1Attempts = 0;
     const rec1 = await runBestEffortBuildRecovery({
@@ -286,49 +286,49 @@ test('tw-3: Bounded inferential build-failure reasoner + policy fence + SQLite F
       adapter: det1.adapter,
       appliedCves: [
         {
-          cveId: 'CVE-2022-42003',
-          packageKey: 'com.fasterxml.jackson.core:jackson-databind',
-          installedVersion: '2.13.4',
-          targetVersion: '2.17.2',
+          cveId: 'CVE-2024-99001',
+          packageKey: 'org.springframework.cloud:spring-cloud-openfeign-core',
+          installedVersion: '4.1.0',
+          targetVersion: '4.1.4',
           patched: true,
-          minSameMajorFixFloor: '2.15.2'
+          minSameMajorFixFloor: '4.1.2'
         }
       ],
       initialBuildResult: { passed: false, error: skewError },
       buildProbe: async () => {
         const pom = fs.readFileSync(path.join(repo1, 'pom.xml'), 'utf8');
-        const coreAligned = /<artifactId>jackson-core<\/artifactId>\s*<version>2\.17\.2<\/version>/.test(pom);
+        const coreAligned = /<artifactId>feign-core<\/artifactId>\s*<version>13\.3\.1<\/version>/.test(pom);
         return coreAligned ? { passed: true, output: 'BUILD SUCCESS' } : { passed: false, error: skewError };
       },
       queryNexusFn,
       ledger,
       reasonerCallback: async (packet, { attempt }) => {
         repo1Attempts += 1;
-        // Verify packet exposed closed Nexus candidate menu for companion jackson-core!
-        assert.ok(packet.verifiedCandidateMenu['com.fasterxml.jackson.core:jackson-core']);
+        // Verify packet exposed closed Nexus candidate menu for cross-group companion feign-core!
+        assert.ok(packet.verifiedCandidateMenu['io.github.openfeign:feign-core']);
         assert.deepEqual(
-          packet.verifiedCandidateMenu['com.fasterxml.jackson.core:jackson-core'].sameMajorCandidateLadder,
-          ['2.17.2', '2.15.4']
+          packet.verifiedCandidateMenu['io.github.openfeign:feign-core'].sameMajorCandidateLadder,
+          ['13.3.1', '13.2.1']
         );
         if (attempt === 1) {
           // Adversarial hallucinated version -> MUST be blocked by computational policy fence!
           return {
             action: RECOVERY_ACTIONS.ALIGN_COMPANION_OR_TRANSITIVE_MINOR,
-            changes: [{ packageKey: 'com.fasterxml.jackson.core:jackson-core', targetVersion: '2.99.99' }]
+            changes: [{ packageKey: 'io.github.openfeign:feign-core', targetVersion: '13.99.99' }]
           };
         }
         if (attempt === 2) {
           // Adversarial silent major jump -> MUST be blocked by GR-007!
           return {
             action: RECOVERY_ACTIONS.ALIGN_COMPANION_OR_TRANSITIVE_MINOR,
-            changes: [{ packageKey: 'com.fasterxml.jackson.core:jackson-core', targetVersion: '3.0.0' }]
+            changes: [{ packageKey: 'io.github.openfeign:feign-core', targetVersion: '14.0.0' }]
           };
         }
-        // Valid Turn 3 hypothesis: align companion jackson-core to verified 2.17.2!
+        // Valid Turn 3 hypothesis: align cross-group companion feign-core to verified 13.3.1!
         return {
           action: RECOVERY_ACTIONS.ALIGN_COMPANION_OR_TRANSITIVE_MINOR,
-          changes: [{ packageKey: 'com.fasterxml.jackson.core:jackson-core', targetVersion: '2.17.2' }],
-          rationale: 'Align companion jackson-core to matching minor 2.17.2 from verified Nexus menu'
+          changes: [{ packageKey: 'io.github.openfeign:feign-core', targetVersion: '13.3.1' }],
+          rationale: 'Align cross-group companion feign-core to compatible minor 13.3.1 from verified Nexus menu'
         };
       },
       referenceDate: '2026-12-17'
@@ -340,7 +340,7 @@ test('tw-3: Bounded inferential build-failure reasoner + policy fence + SQLite F
     assert.equal(rec1.trace.filter((t) => t.rejectedByPolicyFence).length, 2, 'must block both hallucinated & major-jump hypotheses');
     assert.ok(fs.existsSync(rec1.packet.packetPath), 'must persist BUILD_FAILURE_PACKET.json');
 
-    // Repo 2 hits the EXACT same companion skew -> Stage 0A FTS5 Flywheel solves it at 0 LLM calls!
+    // Repo 2 hits the EXACT same cross-group companion skew -> Stage 0A FTS5 Flywheel solves it at 0 LLM calls!
     let repo2ReasonerCalls = 0;
     const rec2 = await runBestEffortBuildRecovery({
       repoDir: repo2,
@@ -349,18 +349,18 @@ test('tw-3: Bounded inferential build-failure reasoner + policy fence + SQLite F
       adapter: det2.adapter,
       appliedCves: [
         {
-          cveId: 'CVE-2022-42003',
-          packageKey: 'com.fasterxml.jackson.core:jackson-databind',
-          installedVersion: '2.13.4',
-          targetVersion: '2.17.2',
+          cveId: 'CVE-2024-99001',
+          packageKey: 'org.springframework.cloud:spring-cloud-openfeign-core',
+          installedVersion: '4.1.0',
+          targetVersion: '4.1.4',
           patched: true,
-          minSameMajorFixFloor: '2.15.2'
+          minSameMajorFixFloor: '4.1.2'
         }
       ],
       initialBuildResult: { passed: false, error: skewError },
       buildProbe: async () => {
         const pom = fs.readFileSync(path.join(repo2, 'pom.xml'), 'utf8');
-        const coreAligned = /<artifactId>jackson-core<\/artifactId>\s*<version>2\.17\.2<\/version>/.test(pom);
+        const coreAligned = /<artifactId>feign-core<\/artifactId>\s*<version>13\.3\.1<\/version>/.test(pom);
         return coreAligned ? { passed: true, output: 'BUILD SUCCESS' } : { passed: false, error: skewError };
       },
       queryNexusFn,
@@ -390,7 +390,7 @@ test('tw-3: Bounded inferential build-failure reasoner + policy fence + SQLite F
     const wakePrompt = formatCoalescedWakePrompt(pending);
     assert.match(wakePrompt, /Pre-Assembled Escalation Packet \(Turn-1 Context\)/);
     assert.match(wakePrompt, /BUILD-FAILURE RECOVERY PACKET/);
-    assert.match(wakePrompt, /jackson-core/);
+    assert.match(wakePrompt, /feign-core/);
   } finally {
     ledger.close();
     fs.rmSync(dataDir, { recursive: true, force: true });

@@ -219,11 +219,35 @@ function stripXmlComments(xml) {
   return String(xml || '').replace(/<!--[\s\S]*?-->/g, '');
 }
 
+function extractPomModules(pomText) {
+  const clean = stripXmlComments(pomText);
+  const modBlock = clean.match(/<modules>([\s\S]*?)<\/modules>/);
+  if (!modBlock) return [];
+  const mods = [];
+  for (const m of modBlock[1].matchAll(/<module>([^<]+)<\/module>/g)) {
+    const val = m[1].trim();
+    if (val && !val.includes('..')) mods.push(val);
+  }
+  return Array.from(new Set(mods));
+}
+
+function maskXmlSections(xml, tags = []) {
+  let masked = String(xml || '').replace(/<!--[\s\S]*?-->/g, (m) => ' '.repeat(m.length));
+  for (const tag of tags) {
+    const re = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, 'g');
+    masked = masked.replace(re, (m) => ' '.repeat(m.length));
+  }
+  return masked;
+}
+
 function parsePomDependencies(pomText) {
   const cleanPom = stripXmlComments(pomText);
   const props = parsePomProperties(cleanPom);
   const deps = [];
-  const depsSection = cleanPom.replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/g, '');
+  // Exclude <dependencyManagement> AND <build><plugins> so plugin dependencies never pollute compile deps!
+  const depsSection = cleanPom
+    .replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/g, '')
+    .replace(/<build>[\s\S]*?<\/build>/g, '');
   for (const m of depsSection.matchAll(/<dependency>([\s\S]*?)<\/dependency>/g)) {
     const block = m[1];
     const groupId = block.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
@@ -279,6 +303,21 @@ export async function inventory(repoDir, { skipMavenExec = false, signal = null,
   const { deps } = parsePomDependencies(pomText);
   const bomGraph = parsePomHierarchy(pomText, { repoDir, pomPath: 'pom.xml' });
   const byKey = new Map(deps.map((d) => [`${d.group}:${d.name}`, d]));
+
+  // Multi-module Maven support: walk declared `<modules>` pom.xml files to capture submodule dependencies!
+  for (const modName of extractPomModules(pomText)) {
+    const subPom = path.join(repoDir, modName, 'pom.xml');
+    if (!fs.existsSync(subPom)) continue;
+    try {
+      const subDeps = parsePomDependencies(fs.readFileSync(subPom, 'utf8')).deps;
+      for (const sd of subDeps) {
+        const sk = `${sd.group}:${sd.name}`;
+        if (!byKey.has(sk)) byKey.set(sk, { ...sd, module: modName });
+      }
+    } catch {
+      // non-fatal
+    }
+  }
 
   // Include <parent> POM and <dependencyManagement> <scope>import</scope> BOMs in inventory
   // so CVEs targeting a Parent POM or imported BOM resolve installedVersion cleanly.
@@ -431,6 +470,15 @@ export async function reachability(repoDir, finding, { coConsumers = {}, bomGrap
   const mainRoot = path.join(repoDir, 'src', 'main');
   const files = collectJavaFiles(mainRoot);
   const resourceFiles = collectResourceFiles(path.join(mainRoot, 'resources'));
+  // Multi-module Maven reachability: also walk declared `<modules>` src/main & resources!
+  const rootPomPath = path.join(repoDir, 'pom.xml');
+  if (fs.existsSync(rootPomPath)) {
+    for (const modName of extractPomModules(fs.readFileSync(rootPomPath, 'utf8'))) {
+      const subMain = path.join(repoDir, modName, 'src', 'main');
+      collectJavaFiles(subMain, files);
+      collectResourceFiles(path.join(subMain, 'resources'), resourceFiles);
+    }
+  }
   const explicitPrefixes = (finding.importPrefixes || []).filter(Boolean);
   const derivedPrefixes = explicitPrefixes.length > 0 ? [] : deriveFallbackJavaPrefixes(finding.packageKey);
   const importPrefixes = explicitPrefixes.length > 0 ? explicitPrefixes : derivedPrefixes;
@@ -685,14 +733,26 @@ export async function remediate(repoDir, plan) {
         summary: `Refused to remove Maven ${bomRole.role} (${plan.packageKey}) — parent POMs and imported BOMs cannot be removed as dead dependencies.`
       };
     }
-    const depRe = new RegExp(
-      `\\s*<dependency>\\s*<groupId>${groupId.replace(/\./g, '\\.')}</groupId>\\s*<artifactId>${artifactId.replace(/\./g, '\\.')}</artifactId>[\\s\\S]*?</dependency>`,
-      'm'
-    );
-    if (!depRe.test(pom)) {
+    // Comment-stripped & <build>/<dependencyManagement>-scoped removal so commented XML or plugin deps are NEVER hit!
+    const maskedDirect = maskXmlSections(pom, ['build', 'dependencyManagement']);
+    let removeSpan = null;
+    for (const m of maskedDirect.matchAll(/<dependency>[\s\S]*?<\/dependency>/g)) {
+      const candidate = pom.slice(m.index, m.index + m[0].length);
+      const g = candidate.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
+      const a = candidate.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
+      if (g === groupId && a === artifactId) {
+        let start = m.index;
+        while (start > 0 && (pom[start - 1] === ' ' || pom[start - 1] === '\t')) start -= 1;
+        if (start > 0 && pom[start - 1] === '\n') start -= 1;
+        if (start > 0 && pom[start - 1] === '\r') start -= 1;
+        removeSpan = { start, end: m.index + m[0].length };
+        break;
+      }
+    }
+    if (!removeSpan) {
       return { applied: false, tier: 1, changedFiles: [], summary: `Dependency ${plan.packageKey} not found in pom.xml` };
     }
-    pom = pom.replace(depRe, '');
+    pom = pom.slice(0, removeSpan.start) + pom.slice(removeSpan.end);
     fs.writeFileSync(pomPath, pom, 'utf8');
     return {
       applied: true,
@@ -862,10 +922,10 @@ export async function remediate(repoDir, plan) {
   }
 
   if (plan.action === 'UPDATE_VERSION' && plan.targetVersion) {
-    // Find the exact non-commented <dependency>...</dependency> block matching groupId + artifactId
-    const withoutComments = pom.replace(/<!--[\s\S]*?-->/g, (m) => ' '.repeat(m.length));
+    // Scope search outside comments & <build><plugins> so plugin dependencies are never mis-edited!
+    const withoutCommentsAndBuild = maskXmlSections(pom, ['build']);
     let matchedBlock = null;
-    for (const m of withoutComments.matchAll(/<dependency>[\s\S]*?<\/dependency>/g)) {
+    for (const m of withoutCommentsAndBuild.matchAll(/<dependency>[\s\S]*?<\/dependency>/g)) {
       const candidate = pom.slice(m.index, m.index + m[0].length);
       const g = candidate.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
       const a = candidate.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
@@ -875,13 +935,18 @@ export async function remediate(repoDir, plan) {
       }
     }
     if (!matchedBlock) {
-      // Transitive dependency: pin minimally at TOP of <dependencyManagement><dependencies> (before any imported BOMs!)
+      // Transitive dependency: upsert minimally at TOP of <dependencyManagement><dependencies> (never creating duplicate blocks!)
       const commentLine = plan.temporaryComment ? `      <!-- ${plan.temporaryComment} -->\n` : '';
       const depEntry = `${commentLine}      <dependency>\n        <groupId>${groupId}</groupId>\n        <artifactId>${artifactId}</artifactId>\n        <version>${plan.targetVersion}</version>\n      </dependency>`;
       if (/<dependencyManagement>[\s\S]*?<dependencies>/.test(pom)) {
         pom = pom.replace(
           /(<dependencyManagement>[\s\S]*?<dependencies>)/,
           `$1\n${depEntry}`
+        );
+      } else if (/<dependencyManagement>\s*<\/dependencyManagement>/.test(pom)) {
+        pom = pom.replace(
+          /<dependencyManagement>\s*<\/dependencyManagement>/,
+          `<dependencyManagement>\n    <dependencies>\n${depEntry}\n    </dependencies>\n  </dependencyManagement>`
         );
       } else if (/<dependencies>/.test(pom)) {
         pom = pom.replace(

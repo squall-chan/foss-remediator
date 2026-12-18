@@ -71,18 +71,31 @@ node scripts/install-global.mjs --target all             # Both OpenCode v2 + VS
 npm test
 ```
 
-You should see all **125 automated tests pass** with `0` failures.
+You should see all **211 automated tests pass** with `0` failures.
 
 ### What Gets Installed (And Where)
 
 | Your Coding Tool | What `install-global.mjs` Sets Up Automatically |
 | :--- | :--- |
-| **OpenCode v2.5+** | Installs the pure-Markdown skill, guardrail plugin (`GR-001`–`GR-009`), 8 `foss_*` tools, slash commands (`/foss-run`, `/foss-preflight`, `/foss-review-brief`), and specialized agents into `~/.config/opencode/` (does **not** overwrite your API keys or models). |
-| **OpenCode v1.19.x** | Installs the v1 plugin + local stdio MCP server into `~/.config/opencode/` so all tools and guardrails work on v1.19.x. |
-| **VS Code GitHub Copilot** | Installs Copilot Skill, `PreToolUse`/`PostToolUse` guardrail hooks, custom agents, prompts into `~/.copilot/`, and registers the local MCP server in VS Code `mcp.json`. |
+| **OpenCode v2.5+** | Installs the pure-Markdown skill, guardrail plugin (`GR-001`–`GR-010v2` + `STOP-003`), 10 `foss_*` tools (including lean `foss_agent_context`), lean `.opencode/OPENCODE_INSTRUCTIONS.md`, slash commands (`/foss-run`, `/foss-preflight`, `/foss-review-brief`), and specialized agents into `~/.config/opencode/` (does **not** overwrite your API keys or models). |
+| **OpenCode v1.19.x** | Installs the native v1 plugin into `~/.config/opencode/` (single transport by default to avoid duplicate 18-tool schema bloat; pass `--use-mcp` only if you explicitly want local stdio MCP registered too). |
+| **VS Code GitHub Copilot** | Installs Copilot Skill, `PreToolUse`/`PostToolUse`/`Stop` guardrail hooks, all **5 synced agents** (`foss-orchestrator`, `foss-remediation-architect`, `foss-test-architect`, `foss-remediator`, `foss-review-summarizer`), prompts into `~/.copilot/`, and registers the local MCP server with `FOSS_WORKSPACE_DIR: "${workspaceFolder}"` in VS Code `mcp.json`. |
 | **Claude Code / Cursor / Codex / CI** | Run `node scripts/install-global.mjs --skill-only --agents-skills-dir ~/.agents/skills` for the pure-Markdown skill, and invoke the private core CLI at `packages/cyber-core-harness/cli.mjs`. |
 
-*(Tip: Want to test in an isolated folder without touching your normal OpenCode config? Add `--config-home /tmp/opencode-test` or `--config-home D:\dev-cache\opencode-test`.)*
+*(Tip: Want to test in an isolated folder without touching your normal OpenCode config? Add `--config-home /tmp/opencode-test` or `--config-home D:\dev-cache\opencode-test`. Note: `scripts/install-to-target.mjs` installs ONLY non-proprietary workspace configs and NEVER copies `harness/core/intelligence/` into target application repos.)*
+
+### Optional v5.2 / v6.0 Runtime Tuning Environment Variables
+
+| Env Var | Default | Purpose |
+| :--- | :--- | :--- |
+| `FOSS_LLM_TIER1_MODEL` | `tier1-fast` | Fast model for Golden-Master diff triage, review briefs, CVE symbol extraction, changelog distillation, Confluence prose & governance briefs |
+| `FOSS_LLM_TIER2_MODEL` | `tier2-balanced` | Balanced coding model for Pass-1 test synthesis, Meta `JiTTest` catching tests, Layer 3.5 reachability, Track E blueprints & Pass-1 OODA/build recovery |
+| `FOSS_LLM_TIER3_MODEL` | `tier3-frontier` | Frontier reasoning model used only on Escalate-on-Failure (`Pass >= 2`, Policy Fence rejection), novel BOM conflicts, Tier-2 Watchdog & Codemod Distillation |
+| `FOSS_MCP_MAX_BYTES` | `24576` (24 KB) | Pointer-over-Payload spill threshold in `mcp-server.mjs` (oversized JSON spills to `.foss-remediator/tool-spill/` while preserving scalar header fields) |
+| `FOSS_MCP_DEFERRED_TOOLS` | `0` (off) | Set to `1` to enable MCP 2025–2026 Deferred Tool Loading (`tools/list` exposes `<= 3` entry tools including `foss_tool_search`, cutting upfront schema context by ~80%) |
+| `FOSS_RESERVE_RATIO` | `0.10` (10%) | CPU/RAM reserve headroom ratio for eager adaptive concurrency (`--reserve-ratio`) |
+
+*(Security Defaults in v6.0: Untrusted target repo builds automatically run with sanitized subprocess environments stripping VCS/LLM/cloud/IQ secrets, `npm install` lockfile syncs pass `--ignore-scripts` by default, and Nexus version selection enforces a 72-hour release-age cooldown with automatic CISA KEV bypass.)*
 
 ---
 

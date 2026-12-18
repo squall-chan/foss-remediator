@@ -375,10 +375,13 @@ export function createSchedulerWatchdog({
   onWatchdogEvent = null,
   onWakeAgent = null,
   supervisorCallback = null,
+  ledger = null,
+  runId = 'default',
   tickIntervalMs = 15_000,
   stallThresholdMs = 300_000,
   stormWindowMs = 120_000,
   stormMinApps = 3,
+  stormBackoffStepsMs = [30_000, 60_000, 120_000],
   sawtoothWindowMs = 300_000,
   sawtoothMinFlips = 3,
   diskMinFreeMb = 2048,
@@ -391,6 +394,7 @@ export function createSchedulerWatchdog({
 } = {}) {
   const startedAtMs = nowFn();
   let lastCompletionAtMs = startedAtMs;
+  let lastActivityAtMs = 0;
   let totalCompletions = 0;
   let totalFailures = 0;
   let tickCount = 0;
@@ -406,6 +410,7 @@ export function createSchedulerWatchdog({
   let preDiskPrefetchEnabled = controlPlane.speculativePrefetchEnabled;
   let preDiskGlobalCeiling = controlPlane.globalCeiling;
   let stormPauseCount = 0;
+  let lastPauseEndedAtMs = 0;
   let authAlertEmitted = false;
 
   // Tier 2 state
@@ -508,6 +513,13 @@ export function createSchedulerWatchdog({
     if (recentOutcomes.length > 200) recentOutcomes.shift();
   };
 
+  const recordActivity = ({ repoUrl = null, appName = null, bytes = 0 } = {}) => {
+    void repoUrl;
+    void appName;
+    void bytes;
+    lastActivityAtMs = nowFn();
+  };
+
   const recordConcurrencyFlip = (ev = {}) => {
     const now = nowFn();
     const t = String(ev.type || '');
@@ -523,18 +535,22 @@ export function createSchedulerWatchdog({
       .slice(-5)
       .map((o) => ({ appName: o.appName, ecosystem: o.ecosystem, pattern: o.pattern, error: o.error }));
 
+    // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT — volatile tick/metrics moved to Zone 3!)
     const compactPromptDigest = [
-      `[SCHEDULER WATCHDOG ANOMALY | ${anomalyType} | tick=${tickCount}]`,
-      `Reason: ${anomalyReason}`,
-      `Progress: completed=${totalCompletions}, failures=${totalFailures}, active=${metrics.activeCount ?? 0}, ready=${metrics.readyCount ?? 0}, waitingDAG=${metrics.waitingDagCount ?? 0}`,
+      `[SCHEDULER WATCHDOG ANOMALY — STATIC PREFIX]`,
+      `Role: Tier-2 Portfolio Scheduler Watchdog strategist (control-plane tuning only).`,
+      `Allowed Typed Directives: ${Object.values(WATCHDOG_DIRECTIVES).join(' | ')}`,
+      `Hard Fence: NEVER disable GR-001..GR-010v2 or STOP-003 (verifyBuild). Return strict JSON directives only.`,
+      `--- SHARED ANOMALY CLASS ---`,
+      `Anomaly: ${anomalyType} | Reason: ${anomalyReason}`,
+      `--- VOLATILE LIVE TELEMETRY ---`,
+      `Tick: ${tickCount} | Progress: completed=${totalCompletions}, failures=${totalFailures}, active=${metrics.activeCount ?? 0}, ready=${metrics.readyCount ?? 0}, waitingDAG=${metrics.waitingDagCount ?? 0}`,
       `Control Plane: globalCeiling=${controlPlane.globalCeiling ?? 'auto'}, ecoCaps=${JSON.stringify(Object.fromEntries(controlPlane.ecosystemCaps))}, retryProfile=${controlPlane.retryProfile}, priority=${controlPlane.priorityMode}, paused=${controlPlane.launchPaused}`,
       ...(metrics.readyByEcosystem ? [`Ready Queue by Ecosystem: ${JSON.stringify(metrics.readyByEcosystem)}`] : []),
       ...(metrics.stalledUpstreams?.length
         ? [`Stalled/Failed Upstream DAG Blockers: ${metrics.stalledUpstreams.map((u) => `${u.appName} (blocks ${u.downstreamCount})`).join(', ')}`]
         : []),
-      ...(recentErrs.length > 0 ? ['Recent Failures:', ...recentErrs.map((e) => `  - ${e.appName} [${e.ecosystem}/${e.pattern}]: ${e.error.slice(0, 120)}`)] : []),
-      `Allowed Typed Directives: ${Object.values(WATCHDOG_DIRECTIVES).join(' | ')}`,
-      `Hard Fence: NEVER disable GR-001..GR-010 or STOP-003 (verifyBuild).`
+      ...(recentErrs.length > 0 ? ['Recent Failures:', ...recentErrs.map((e) => `  - ${e.appName} [${e.ecosystem}/${e.pattern}]: ${e.error.slice(0, 120)}`)] : [])
     ].join('\n');
 
     return {
@@ -604,6 +620,72 @@ export function createSchedulerWatchdog({
         pendingEffectivenessCheck = null;
       }
 
+      // ── 0.5. Bidirectional Live Tier-2 Watchdog Control Inbox (Wave 4 C->I #7) ──
+      // Polls pending external agent directives from SQLite `watchdog_control_inbox`, validates
+      // EVERY directive via `validateControlPlanePatch`, applies live under auto-revert monitoring,
+      // and records APPLIED / REJECTED status deterministically.
+      if (ledger && typeof ledger.consumePendingWatchdogInbox === 'function') {
+        try {
+          const pendingInbox = ledger.consumePendingWatchdogInbox(runId, { limit: 10 });
+          for (const entry of pendingInbox) {
+            const dirs = Array.isArray(entry.directives) ? entry.directives : [];
+            if (dirs.length === 0) {
+              ledger.markWatchdogInboxStatus(entry.id, { status: 'REJECTED', rejectionReason: 'Empty directives array' });
+              continue;
+            }
+            const preSnap = controlPlane.snapshotState();
+            let appliedCount = 0;
+            const rejections = [];
+            let lastAppliedPatch = null;
+            for (const dir of dirs) {
+              const res = applyGuardedPatch(dir, { source: 'TIER2_INBOX' });
+              if (res.applied) {
+                appliedCount += 1;
+                lastAppliedPatch = dir;
+              } else {
+                rejections.push(res.reason || 'Rejected by safety fence');
+              }
+            }
+            if (appliedCount > 0) {
+              pendingEffectivenessCheck = {
+                appliedAtTick: tickCount,
+                completionsAtApply: totalCompletions,
+                failuresAtApply: totalFailures,
+                preSnapshot: preSnap,
+                patch: lastAppliedPatch
+              };
+              const status = rejections.length > 0 ? 'PARTIAL_APPLIED' : 'APPLIED';
+              ledger.markWatchdogInboxStatus(entry.id, {
+                status,
+                rejectionReason: rejections.length > 0 ? rejections.join('; ') : null
+              });
+              tickEvents.push(
+                emitEvent({
+                  type: 'TIER2_INBOX_PATCH_APPLIED',
+                  inboxId: entry.id,
+                  sourceAgent: entry.sourceAgent,
+                  appliedCount,
+                  rejectedCount: rejections.length
+                })
+              );
+            } else {
+              const reason = rejections.join('; ') || 'All inbox directives blocked by safety fence';
+              ledger.markWatchdogInboxStatus(entry.id, { status: 'REJECTED', rejectionReason: reason });
+              tickEvents.push(
+                emitEvent({
+                  type: 'TIER2_INBOX_PATCH_REJECTED',
+                  inboxId: entry.id,
+                  sourceAgent: entry.sourceAgent,
+                  reason
+                })
+              );
+            }
+          }
+        } catch {
+          // non-fatal on minimal/read-only DB
+        }
+      }
+
       // ── 1. Tier-1 Pause-and-Probe Auto-Resume ──
       if (controlPlane.launchPaused && !controlPlane.humanEscalationActive) {
         let shouldResume = controlPlane.pauseUntilMs > 0 && now >= controlPlane.pauseUntilMs;
@@ -616,6 +698,7 @@ export function createSchedulerWatchdog({
           }
         }
         if (shouldResume) {
+          lastPauseEndedAtMs = now;
           applyGuardedPatch(
             { directive: WATCHDOG_DIRECTIVES.RESUME_LAUNCHES, rationale: 'Health probe healthy or pause window elapsed — resuming launches.' },
             { source: 'TIER1' }
@@ -682,7 +765,8 @@ export function createSchedulerWatchdog({
       }
 
       // ── 4. Tier-1 Correlated Fleet-Wide Failure Storm & 401 SSO Single-Alert (0 tokens) ──
-      const windowFailures = recentOutcomes.filter((o) => !o.ok && now - o.at <= stormWindowMs);
+      // Ignore pre-pause errors (o.at <= lastPauseEndedAtMs) so resuming from a Tier-1 pause NEVER immediately false-triggers Tier-2!
+      const windowFailures = recentOutcomes.filter((o) => !o.ok && o.at > lastPauseEndedAtMs && now - o.at <= stormWindowMs);
       const appsByPattern = new Map();
       for (const f of windowFailures) {
         if (!appsByPattern.has(f.pattern)) appsByPattern.set(f.pattern, new Set());
@@ -705,7 +789,7 @@ export function createSchedulerWatchdog({
         tickEvents.push({ type: 'TIER1_AUTH_STORM_SINGLE_ALERT', affectedApps: authApps.size });
       }
 
-      // 4B: Correlated Infra Storm (503 / 429 / socket reset) -> Pause-and-Probe!
+      // 4B: Correlated Infra Storm (503 / 429 / socket reset) -> Multi-Step Tier-1 Backoff (30s -> 60s -> 120s)!
       let activeStormPattern = null;
       let activeStormApps = 0;
       for (const [pat, appSet] of appsByPattern.entries()) {
@@ -718,18 +802,47 @@ export function createSchedulerWatchdog({
           break;
         }
       }
-      if (activeStormPattern && !controlPlane.launchPaused && stormPauseCount === 0) {
+      const backoffSteps =
+        Array.isArray(stormBackoffStepsMs) && stormBackoffStepsMs.length > 0 ? stormBackoffStepsMs : [30_000, 60_000, 120_000];
+      if (activeStormPattern && !controlPlane.launchPaused && stormPauseCount < backoffSteps.length) {
+        const pauseDurationMs = backoffSteps[stormPauseCount] || 30_000;
         stormPauseCount += 1;
         applyGuardedPatch(
           {
             directive: WATCHDOG_DIRECTIVES.PAUSE_AND_PROBE,
-            pauseMs: 30_000,
+            pauseMs: pauseDurationMs,
             probeOrigin: activeStormPattern,
-            rationale: `Correlated ${activeStormPattern} storm across ${activeStormApps} distinct apps — pausing new launches for 30s to protect RetryBudget and DLQ.`
+            rationale: `Correlated ${activeStormPattern} storm across ${activeStormApps} distinct apps — Tier-1 backoff #${stormPauseCount}/${backoffSteps.length} pausing launches for ${Math.round(pauseDurationMs / 1000)}s.`
           },
           { source: 'TIER1' }
         );
-        tickEvents.push({ type: 'TIER1_INFRA_STORM_PAUSED', pattern: activeStormPattern, affectedApps: activeStormApps });
+        tickEvents.push({
+          type: 'TIER1_INFRA_STORM_PAUSED',
+          pattern: activeStormPattern,
+          affectedApps: activeStormApps,
+          backoffStep: stormPauseCount,
+          pauseMs: pauseDurationMs
+        });
+      }
+
+      // 4C: Tier-1 Deterministic Unblock for Retry-Exhausted / Dead-Lettered Upstream DAG Blockers (0 tokens)
+      const allBlockedUpstreams = (metrics.stalledUpstreams || []).filter(
+        (u) => u.downstreamCount >= 2 && !controlPlane.unblockedUpstreamUrls.has(u.repoUrl)
+      );
+      for (const u of allBlockedUpstreams) {
+        if (u.retryExhausted || u.deadLettered) {
+          applyGuardedPatch(
+            {
+              directive: WATCHDOG_DIRECTIVES.UNBLOCK_STALLED_DAG_NODE,
+              upstreamRepoUrl: u.repoUrl,
+              fallbackStatus: 'BLOCKED_UPSTREAM_TACTICAL_OVERRIDE',
+              rationale: `Tier-1 deterministic DAG unblock: upstream ${u.appName} exhausted retries while blocking ${u.downstreamCount} downstream consumer(s).`
+            },
+            { source: 'TIER1' }
+          );
+          lastCompletionAtMs = now;
+          tickEvents.push({ type: 'TIER1_DETERMINISTIC_DAG_UNBLOCK', upstreamRepoUrl: u.repoUrl, downstreamCount: u.downstreamCount });
+        }
       }
 
       // ── 5. Tier-1 Memory-Starvation / Queue Unstick Kick (0 tokens) ──
@@ -745,25 +858,36 @@ export function createSchedulerWatchdog({
 
       const hasRemainingWork = (metrics.readyCount ?? 0) > 0 || (metrics.activeCount ?? 0) > 0 || (metrics.waitingDagCount ?? 0) > 0;
       const msStalled = now - lastCompletionAtMs;
-      const blockedUpstreams = (metrics.stalledUpstreams || []).filter(
-        (u) => u.downstreamCount >= 2 && !controlPlane.unblockedUpstreamUrls.has(u.repoUrl)
+      const effectiveStallThresholdMs = Math.max(
+        stallThresholdMs,
+        Math.round((Number(metrics.maxActiveExpectedDurationMs) || 0) * 1.5)
+      );
+      const hasLiveBuildActivity =
+        (metrics.activeCount ?? 0) > 0 &&
+        lastActivityAtMs > 0 &&
+        now - lastActivityAtMs < Math.min(effectiveStallThresholdMs, 60_000);
+      const blockedUpstreams = allBlockedUpstreams.filter(
+        (u) => !u.retryExhausted && !u.deadLettered && !controlPlane.unblockedUpstreamUrls.has(u.repoUrl)
       );
 
       if (blockedUpstreams.length > 0) {
         anomalyType = 'CRITICAL_DAG_BOTTLENECK';
         anomalyReason = `Upstream Parent BOM(s) [${blockedUpstreams.map((u) => `${u.appName} (blocks ${u.downstreamCount})`).join(', ')}] failed/stalled and are blocking downstream consumers.`;
-      } else if (activeStormPattern && stormPauseCount > 0) {
+      } else if (activeStormPattern && !controlPlane.launchPaused && stormPauseCount >= backoffSteps.length) {
         anomalyType = 'CORRELATED_FAILURE_STORM_PERSISTING';
-        anomalyReason = `Correlated ${activeStormPattern} failures across ${activeStormApps} apps persisted after Tier-1 pause-and-probe.`;
-      } else if (hasRemainingWork && msStalled >= stallThresholdMs) {
+        anomalyReason = `Correlated ${activeStormPattern} failures across ${activeStormApps} apps persisted after all ${backoffSteps.length} Tier-1 backoff pauses.`;
+      } else if (hasRemainingWork && msStalled >= effectiveStallThresholdMs && !hasLiveBuildActivity) {
         anomalyType = 'GLOBAL_STALL_DETECTED';
-        anomalyReason = `0 application completions for ${Math.round(msStalled / 1000)}s while ${metrics.readyCount ?? 0} queued / ${metrics.activeCount ?? 0} active.`;
-      } else if (recentOutcomes.length >= 4) {
-        const tail = recentOutcomes.slice(-8);
-        const failRate = tail.filter((o) => !o.ok).length / tail.length;
-        if (failRate >= 0.4 && hasRemainingWork) {
-          anomalyType = 'PERSISTENT_DEGRADATION';
-          anomalyReason = `High rolling failure rate (${Math.round(failRate * 100)}% over last ${tail.length} outcomes).`;
+        anomalyReason = `0 application completions for ${Math.round(msStalled / 1000)}s (threshold ${Math.round(effectiveStallThresholdMs / 1000)}s) while ${metrics.readyCount ?? 0} queued / ${metrics.activeCount ?? 0} active.`;
+      } else if (!controlPlane.isLaunchPaused(now)) {
+        const postPauseTail = recentOutcomes.filter((o) => o.at > lastPauseEndedAtMs).slice(-8);
+        // Filter PERSISTENT_DEGRADATION strictly to post-pause INFRA_PRESSURE (scheduler tuning cannot fix APP_DETERMINISTIC compile/test bugs!)
+        if (postPauseTail.length >= 4) {
+          const infraFailRate = postPauseTail.filter((o) => !o.ok && o.category === 'INFRA_PRESSURE').length / postPauseTail.length;
+          if (infraFailRate >= 0.4 && hasRemainingWork) {
+            anomalyType = 'PERSISTENT_DEGRADATION';
+            anomalyReason = `High rolling infrastructure failure rate (${Math.round(infraFailRate * 100)}% INFRA_PRESSURE over last ${postPauseTail.length} post-pause outcomes).`;
+          }
         }
       }
 
@@ -871,6 +995,7 @@ export function createSchedulerWatchdog({
     evaluateTick,
     recordCompletion,
     recordFailure,
+    recordActivity,
     recordConcurrencyFlip,
     getSummary
   };

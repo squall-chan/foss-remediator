@@ -97,13 +97,61 @@ export async function detect(repoDir) {
   return { matched: true, confidence: 0.95, buildTool, manifests: ['package.json'] };
 }
 
+function parsePnpmLockVersions(rawYaml) {
+  const locked = new Map();
+  // Match pnpm v6-v9 package headers like `  /lodash@4.17.21:` or `  'lodash@4.17.21':` or `  '@scope/pkg@1.2.3':`
+  for (const m of String(rawYaml || '').matchAll(/^\s{2,4}['"]?\/?(@?[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)?)[@/]([0-9]+\.[0-9]+\.[0-9]+[^:'"(\s]*)['"]?(?:\([^)]*\))?:/gm)) {
+    const name = m[1];
+    const ver = m[2];
+    if (name && ver && !locked.has(name)) locked.set(name, ver);
+  }
+  return locked;
+}
+
+function parseYarnLockVersions(rawLock) {
+  const locked = new Map();
+  const blocks = String(rawLock || '').split(/\r?\n\r?\n/);
+  for (const block of blocks) {
+    const nameM = block.match(/^['"]?(@?[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)?)@/m);
+    const verM = block.match(/^\s+version(?:\s+|:\s*)["']?([^"'\s]+)["']?/m);
+    if (nameM && verM && !locked.has(nameM[1])) {
+      locked.set(nameM[1], verM[1]);
+    }
+  }
+  return locked;
+}
+
+function repoHasExploitProofTests(repoDir) {
+  const files = walkCode(repoDir);
+  for (const f of files) {
+    const rel = normalizeRelPath(path.relative(repoDir, f));
+    if (!/(^|\/)(__tests__|tests?)\//i.test(rel) && !/(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(rel)) continue;
+    try {
+      const txt = fs.readFileSync(f, 'utf8');
+      if (/FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED/i.test(txt)) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
 export async function inventory(repoDir) {
   const pkgPath = path.join(repoDir, 'package.json');
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
   const lockPath = path.join(repoDir, 'package-lock.json');
+  const pnpmLockPath = path.join(repoDir, 'pnpm-lock.yaml');
+  const yarnLockPath = path.join(repoDir, 'yarn.lock');
+
   const lockPackages = fs.existsSync(lockPath)
     ? JSON.parse(fs.readFileSync(lockPath, 'utf8')).packages || {}
     : {};
+  const pnpmLocked = fs.existsSync(pnpmLockPath)
+    ? parsePnpmLockVersions(fs.readFileSync(pnpmLockPath, 'utf8'))
+    : new Map();
+  const yarnLocked = fs.existsSync(yarnLockPath)
+    ? parseYarnLockVersions(fs.readFileSync(yarnLockPath, 'utf8'))
+    : new Map();
 
   const components = [];
   const seenCompNames = new Set();
@@ -117,7 +165,10 @@ export async function inventory(repoDir) {
     ['override', pkg.pnpm?.overrides || {}]
   ]) {
     for (const [name, rawVer] of Object.entries(deps)) {
-      const lockedVer = scope === 'override' ? null : lockPackages[`node_modules/${name}`]?.version;
+      const lockedVer =
+        scope === 'override'
+          ? null
+          : lockPackages[`node_modules/${name}`]?.version || pnpmLocked.get(name) || yarnLocked.get(name) || null;
       const version = lockedVer || String(rawVer).replace(/^[\^~>=<\s]+/, '');
       if (!seenCompNames.has(name)) {
         seenCompNames.add(name);
@@ -130,6 +181,21 @@ export async function inventory(repoDir) {
           purl: `pkg:npm/${name}@${version}`
         });
       }
+    }
+  }
+
+  // Also include transitive locked packages from pnpm-lock.yaml / yarn.lock
+  for (const [name, version] of [...pnpmLocked.entries(), ...yarnLocked.entries()]) {
+    if (!seenCompNames.has(name)) {
+      seenCompNames.add(name);
+      components.push({
+        group: null,
+        name,
+        version,
+        scope: 'transitive',
+        direct: false,
+        purl: `pkg:npm/${name}@${version}`
+      });
     }
   }
 
@@ -146,9 +212,17 @@ export async function inventory(repoDir) {
     coConsumers[depName] = Array.from(set);
   }
 
+  const resolutionSource = fs.existsSync(lockPath)
+    ? 'package-lock.json'
+    : fs.existsSync(pnpmLockPath)
+      ? 'pnpm-lock.yaml'
+      : fs.existsSync(yarnLockPath)
+        ? 'yarn.lock'
+        : 'package-json-static';
+
   return {
     format: 'cyclonedx-1.5',
-    resolutionSource: fs.existsSync(lockPath) ? 'package-lock.json' : 'package-json-static',
+    resolutionSource,
     components,
     coConsumers
   };
@@ -280,9 +354,30 @@ export async function remediate(repoDir, plan) {
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }
 
-export async function verify(repoDir, { verifyExploits = true, signal = null, timeoutMs = 300_000 } = {}) {
+export async function verify(
+  repoDir,
+  {
+    verifyExploits = true,
+    syncLockfile = false,
+    allowInstallScripts = false,
+    signal = null,
+    timeoutMs = 300_000,
+    runNpmImpl = null
+  } = {}
+) {
+  const npmRunner = typeof runNpmImpl === 'function' ? runNpmImpl : runNpm;
   const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
+  let scriptsSuppressed = false;
+  if (syncLockfile) {
+    // v6.0-A P0 Supply-Chain Defense: suppress untrusted postinstall/preinstall lifecycle scripts by default
+    const installArgs = ['install', '--no-audit', '--no-fund', '--prefer-offline'];
+    if (!allowInstallScripts) {
+      installArgs.push('--ignore-scripts');
+      scriptsSuppressed = true;
+    }
+    await npmRunner(repoDir, installArgs, { phase: 'verify-sync', env, signal, timeoutMs });
+  }
   if (!pkg.scripts?.test && !pkg.scripts?.build) {
     return {
       compiled: false,
@@ -295,7 +390,7 @@ export async function verify(repoDir, { verifyExploits = true, signal = null, ti
   let testRun = null;
   if (pkg.scripts?.test) {
     const testArgs = /\bvitest\b/i.test(String(pkg.scripts.test)) ? ['test', '--', '--run'] : ['test'];
-    testRun = await runNpm(repoDir, testArgs, { phase: 'verify-test', env, signal, timeoutMs });
+    testRun = await npmRunner(repoDir, testArgs, { phase: 'verify-test', env, signal, timeoutMs });
   }
   let buildOk = true;
   let buildLog = null;
@@ -303,17 +398,19 @@ export async function verify(repoDir, { verifyExploits = true, signal = null, ti
   let buildExit = 0;
   // Fail-fast: skip `npm run build` if unit tests already failed (saves 15–60s on broken trials!)
   if (pkg.scripts?.build && (!testRun || testRun.exitCode === 0)) {
-    const buildRun = await runNpm(repoDir, ['run', 'build'], { phase: 'verify-build', env, signal, timeoutMs });
+    const buildRun = await npmRunner(repoDir, ['run', 'build'], { phase: 'verify-build', env, signal, timeoutMs });
     buildOk = buildRun.exitCode === 0;
     buildLog = buildRun.digest.logPath;
     buildDigest = buildRun.compactText;
     buildExit = buildRun.exitCode;
   }
   const testsPassed = testRun ? testRun.exitCode === 0 : buildOk;
+  const hasExploitTests = verifyExploits && repoHasExploitProofTests(repoDir);
   return {
     compiled: buildOk,
     testsPassed,
-    exploitBlocked: testsPassed && buildOk && verifyExploits,
+    exploitBlocked: Boolean(testsPassed && buildOk && hasExploitTests),
+    scriptsSuppressed,
     exitCode: testRun && testRun.exitCode !== 0 ? testRun.exitCode : buildExit,
     logPath: testRun?.digest?.logPath || buildLog,
     buildLogPath: buildLog,

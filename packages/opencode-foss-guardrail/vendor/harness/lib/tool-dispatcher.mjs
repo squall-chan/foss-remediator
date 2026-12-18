@@ -24,6 +24,9 @@ import { writeEvidenceBundle, writeHumanReviewReport, writeSessionSummary } from
 import { computeArchitecturalImpact } from './architectural-narrative.mjs';
 import { evaluateTestConfidence, generateTestPlan, runCallSiteMutationCheck, scaffoldTestCases, auditTestSuiteQuality } from './test-generator.mjs';
 import { executeDeterministicCodemod } from './codemod-executor.mjs';
+import { verifyAndDistillCodemod } from './codemod-distiller.mjs';
+import { draftGroundedGovernanceBrief } from './governance-brief-drafter.mjs';
+import { classifyAndPlanPrReviewThreads } from './pr-review-resolver.mjs';
 import { runEnvPreflight } from './env-preflight.mjs';
 import {
   aggregatePortfolioResults,
@@ -60,6 +63,7 @@ import {
   initSession,
   loadState,
   recordBaselineQuarantine,
+  recordBuildVerification,
   registerCve,
   saveState,
   sealBaselineFiles,
@@ -72,6 +76,7 @@ export const FOSS_TOOL_SCHEMAS = [
     name: 'foss_state',
     description:
       'Manage per-CVE FOSS remediation workflow state, phase transitions, baseline sealing, and human-approval markers in .foss-remediator/state.json.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -86,12 +91,23 @@ export const FOSS_TOOL_SCHEMAS = [
         compact: { type: 'boolean', description: 'Return compact Pointer-over-Payload summary to minimize LLM token footprint' }
       },
       required: ['action', 'targetDir']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string' },
+        activeCve: { type: 'string' },
+        phase: { type: 'string' },
+        spilledToDisk: { type: 'boolean' }
+      },
+      additionalProperties: true
     }
   },
   {
     name: 'foss_repo_map',
     description:
       'Build or query the compact structural source map (.foss-remediator/repo-map.json) and per-repo SQLite Code Knowledge Graph (.foss-remediator/code-graph.sqlite) for method/parameter-level call-site context and symbol lookups.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -105,12 +121,23 @@ export const FOSS_TOOL_SCHEMAS = [
         maxTokens: { type: 'number' }
       },
       required: ['action', 'targetDir']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ecosystem: { type: 'string' },
+        fileCount: { type: 'number' },
+        callSiteCount: { type: 'number' },
+        spilledToDisk: { type: 'boolean' }
+      },
+      additionalProperties: true
     }
   },
   {
     name: 'foss_sca',
     description:
       'Polyglot CI CSV/SCA/SBOM intake, Sonatype IQ report querying & enrichment, parallel divide-and-conquer portfolio remediation & executive summary aggregation, reachability triage, SemVer minor-first + >=3-month EOL track routing, and read-only Oracle 4 rescan.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -143,15 +170,27 @@ export const FOSS_TOOL_SCHEMAS = [
         scaReportPath: { type: 'string' },
         cveId: { type: 'string' },
         minEolMonths: { type: 'number' },
-        skipMavenExec: { type: 'boolean' }
+        skipMavenExec: { type: 'boolean' },
+        compact: { type: 'boolean', description: 'Return compact Pointer-over-Payload summary for single-run (default true)' }
       },
       required: ['action']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string' },
+        status: { type: 'string' },
+        totalApps: { type: 'number' },
+        spilledToDisk: { type: 'boolean' }
+      },
+      additionalProperties: true
     }
   },
   {
     name: 'foss_impact',
     description:
       'Deep-dive analyzer for Track D (Major upgrades: blast radius, code paths, FMEA, breaking APIs) and Track E (No upstream fix: 5-option remediation plan proposal).',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -164,11 +203,22 @@ export const FOSS_TOOL_SCHEMAS = [
         payloadJson: { type: 'string' }
       },
       required: ['targetDir', 'cveId']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        cveId: { type: 'string' },
+        track: { type: 'string' },
+        riskTier: { type: 'string' },
+        spilledToDisk: { type: 'boolean' }
+      },
+      additionalProperties: true
     }
   },
   {
     name: 'foss_vex',
     description: 'Emit and schema-validate a machine-readable OpenVEX v0.2.0 statement for Track A unreachable CVEs (0 code edits).',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -181,11 +231,21 @@ export const FOSS_TOOL_SCHEMAS = [
         evidenceRefs: { type: 'array', items: { type: 'string' } }
       },
       required: ['targetDir', 'cveId', 'productPurl', 'impactStatement']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        cveId: { type: 'string' },
+        vexPath: { type: 'string' },
+        valid: { type: 'boolean' }
+      },
+      additionalProperties: true
     }
   },
   {
     name: 'foss_golden_master',
     description: 'Capture deterministic Golden Master behavioral snapshots or diff baseline vs candidate snapshots.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -199,12 +259,22 @@ export const FOSS_TOOL_SCHEMAS = [
         payloadJson: { type: 'string' }
       },
       required: ['action', 'targetDir']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string' },
+        matched: { type: 'boolean' },
+        snapshotPath: { type: 'string' }
+      },
+      additionalProperties: true
     }
   },
   {
     name: 'foss_audit',
     description:
       'Manage Phase 3 rollback checkpoints, measure blast radius against budgets, emit HKMA compliance evidence bundles, and generate HUMAN_REVIEW_REPORT.md.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -218,6 +288,7 @@ export const FOSS_TOOL_SCHEMAS = [
             'rollback',
             'blast-radius',
             'codemod',
+            'verify-all',
             'ci-gate',
             'build-pass-feedback',
             'validate-and-apply-pivot',
@@ -228,7 +299,11 @@ export const FOSS_TOOL_SCHEMAS = [
             'ontology-bootstrap',
             'ontology-certify',
             'ontology-check-drift',
-            'record-sdlc-link'
+            'record-sdlc-link',
+            'distill-codemod',
+            'draft-governance-brief',
+            'watchdog-inbox-push',
+            'triage-pr-comments'
           ]
         },
         targetDir: { type: 'string' },
@@ -243,12 +318,22 @@ export const FOSS_TOOL_SCHEMAS = [
         payloadJson: { type: 'string' }
       },
       required: ['action', 'targetDir']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string' },
+        passed: { type: 'boolean' },
+        spilledToDisk: { type: 'boolean' }
+      },
+      additionalProperties: true
     }
   },
   {
     name: 'foss_test_gen',
     description:
       'Polyglot 6-dimension confidence test-case generator & scorer for Track D major upgrades and Track E EOL library removal/replacement.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -263,15 +348,59 @@ export const FOSS_TOOL_SCHEMAS = [
         enableMutationCheck: { type: 'boolean' },
         requireStructuredComments: { type: 'boolean', description: 'Enforce structured developer rationale comments (CVE, Call-Site, Return-Contract, Failure-Mode, Principles, Rationale)' },
         runBaselineTests: { type: 'boolean' },
-        coveragePath: { type: 'string' }
+        coveragePath: { type: 'string' },
+        compact: { type: 'boolean', description: 'Return compact synthesis-context omitting verbose testing catalog prose' }
       },
       required: ['action', 'targetDir', 'cveId']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        cveId: { type: 'string' },
+        confidenceScore: { type: 'number' },
+        passed: { type: 'boolean' },
+        spilledToDisk: { type: 'boolean' }
+      },
+      additionalProperties: true
+    }
+  },
+  {
+    name: 'foss_agent_context',
+    description:
+      'Lean read-only semantic context tool for subagents (4 actions: agent-context, pass-history, analysis-search, method-exposure) — cuts ~540 schema tokens/turn vs full foss_query.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['agent-context', 'pass-history', 'analysis-search', 'method-exposure'] },
+        dataDir: { type: 'string' },
+        dbPath: { type: 'string' },
+        role: { type: 'string', description: 'architect | test-architect | remediator | reviewer' },
+        applicationId: { type: 'string' },
+        cveId: { type: 'string' },
+        packageKey: { type: 'string' },
+        libraryMethod: { type: 'string' },
+        analysisId: { type: 'string' },
+        query: { type: 'string' },
+        entityType: { type: 'string' },
+        limit: { type: 'number' }
+      },
+      required: ['action']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        role: { type: 'string' },
+        spilledToDisk: { type: 'boolean' }
+      },
+      additionalProperties: true
     }
   },
   {
     name: 'foss_query',
     description:
       'Read-only structured query tool for external apps and agents: query latest daily vulnerabilities grouped by application_id, Day T vs Day T-1 diffs, multi-day burn-down trends, cross-org CVE blast searches, and equipped cyber tasks/skills from the SQLite WAL ledger.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -299,6 +428,7 @@ export const FOSS_TOOL_SCHEMAS = [
             'repo-bundles',
             'dlq-list',
             'dlq-stats',
+            'dlq-clusters',
             'workflow-status',
             'agent-context',
             'method-exposure',
@@ -336,6 +466,7 @@ export const FOSS_TOOL_SCHEMAS = [
         onlyOpen: { type: 'boolean' },
         includeFindings: { type: 'boolean', description: 'Include per-CVE rows in app-breakdown (default true)' },
         format: { type: 'string', enum: ['json', 'markdown'], description: 'Optional output format for app-breakdown / executive-kpis (default json)' },
+        compact: { type: 'boolean', description: 'Return compact Markdown-only response when format=markdown' },
         developersCount: { type: 'number', description: 'Number of developers for 3-7 day fix forecast (executive-kpis)' },
         effectiveHoursPerDay: { type: 'number', description: 'Effective coding/review hours per developer per day (default 5.0)' },
         days: { type: 'number' },
@@ -345,12 +476,176 @@ export const FOSS_TOOL_SCHEMAS = [
         skillDirs: { type: 'array', items: { type: 'string' } }
       },
       required: ['action']
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        snapshotDate: { type: 'string' },
+        totalApps: { type: 'number' },
+        spilledToDisk: { type: 'boolean' }
+      },
+      additionalProperties: true
     }
   }
 ];
 
+/**
+ * MCP 2025-2026 Deferred Tool Search Schema (exposed ONLY when `FOSS_MCP_DEFERRED_TOOLS=1`).
+ * Allows an agent to start with <=3 lightweight entry tools (~80% lower upfront schema context)
+ * and dynamically load full schemas for specialized tools on demand.
+ */
+export const FOSS_TOOL_SEARCH_SCHEMA = Object.freeze({
+  name: 'foss_tool_search',
+  description:
+    'Search and dynamically load full JSON schemas for deferred FOSS Remediator MCP tools (e.g., "vex", "golden_master", "test_gen", "audit", "impact", "query", "repo_map").',
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  inputSchema: {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: 'Keyword or tool/action name to search for' },
+      limit: { type: 'number', description: 'Max matching tool schemas to return (default 5)' }
+    },
+    required: ['query']
+  },
+  outputSchema: {
+    type: 'object',
+    properties: {
+      query: { type: 'string' },
+      matchedCount: { type: 'number' },
+      totalAvailable: { type: 'number' },
+      tools: { type: 'array', items: { type: 'object' } }
+    },
+    additionalProperties: true
+  }
+});
+
+export const DEFERRED_BOOTSTRAP_TOOL_NAMES = Object.freeze(['foss_sca', 'foss_agent_context']);
+
+/**
+ * Returns the compact bootstrap tool list for `FOSS_MCP_DEFERRED_TOOLS=1` (at most 3 tools:
+ * `foss_sca`, `foss_agent_context` [when permitted for role], plus `foss_tool_search`).
+ */
+export function getDeferredMcpTools(role = 'all', { exposure = 'core' } = {}) {
+  const permitted = filterToolsForRole(FOSS_TOOL_SCHEMAS, role, { exposure });
+  const bootstrap = permitted.filter((t) => DEFERRED_BOOTSTRAP_TOOL_NAMES.includes(t.name));
+  const selected = bootstrap.length > 0 ? bootstrap : permitted.slice(0, 2);
+  return [...selected, FOSS_TOOL_SEARCH_SCHEMA];
+}
+
+/**
+ * Searches permitted deferred tool schemas by tool name, description, or action enum tokens.
+ */
+export function searchDeferredFossTools(query = '', { role = 'all', exposure = 'core', limit = 5 } = {}) {
+  const permitted = filterToolsForRole(FOSS_TOOL_SCHEMAS, role, { exposure });
+  const tokens = String(query || '')
+    .toLowerCase()
+    .split(/[^a-z0-9_-]+/)
+    .filter(Boolean);
+  const scored = permitted
+    .map((tool) => {
+      const actions = tool.inputSchema?.properties?.action?.enum || [];
+      const haystack = `${tool.name} ${tool.description || ''} ${actions.join(' ')}`.toLowerCase();
+      let score = 0;
+      if (tokens.length === 0) {
+        score = 1;
+      } else {
+        for (const tok of tokens) {
+          if (tool.name.toLowerCase().includes(tok)) score += 10;
+          if (actions.some((a) => String(a).toLowerCase().includes(tok))) score += 6;
+          if (haystack.includes(tok)) score += 2;
+        }
+      }
+      return { tool, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, Math.max(1, Number(limit || 5)));
+
+  return {
+    query: String(query || ''),
+    matchedCount: scored.length,
+    totalAvailable: permitted.length,
+    tools: scored.map((s) => s.tool)
+  };
+}
+
+/**
+ * Builds an MCP 2025-06-18 `elicitation/create` Form Mode JSON-RPC 2.0 request for Track E
+ * `GR-008` Human-in-the-Loop architectural approval (replaces ad-hoc prose pauses with typed forms).
+ */
+export function buildTrackEElicitationRequest({
+  cveId,
+  packageKey,
+  options = [
+    'Option 1: Replace with Nexus-Approved Alternative Library',
+    'Option 2: Interim Virtual-Patch Compensating Control (WAF/Filter/JEP-290)',
+    'Option 3: Targeted Vendor Patch / Internal Fork',
+    'Option 4: Remove Unused Feature / Isolate Component',
+    'Option 5: Time-Bound AppSec Risk Acceptance Waiver'
+  ],
+  proposalPath = null,
+  virtualPatches = [],
+  requestId = `elicit-${Date.now()}`
+} = {}) {
+  const safeOptions = Array.isArray(options) && options.length > 0
+    ? options.map((o) => (typeof o === 'string' ? o : o.title || o.label || String(o)))
+    : ['Option 1: Replace Library', 'Option 2: Virtual Patch'];
+  return {
+    jsonrpc: '2.0',
+    id: requestId,
+    method: 'elicitation/create',
+    params: {
+      mode: 'form',
+      message: `GR-008 Track E Human-in-the-Loop Approval required for ${cveId || 'UNKNOWN_CVE'} (${packageKey || 'unknown-package'}).${proposalPath ? ` Proposal: ${proposalPath}.` : ''}${virtualPatches.length > 0 ? ` ${virtualPatches.length} interim virtual-patch shim(s) ready.` : ''}`,
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          selectedOption: {
+            type: 'string',
+            title: 'Approved Remediation Option',
+            enum: safeOptions
+          },
+          applyVirtualPatchInterim: {
+            type: 'boolean',
+            title: 'Apply interim virtual-patch compensating control immediately?',
+            default: virtualPatches.length > 0
+          },
+          approvalTicket: {
+            type: 'string',
+            title: 'Change / AppSec Approval Ticket (e.g. CHG0012345 or JIRA-SEC-42)'
+          },
+          rationale: {
+            type: 'string',
+            title: 'Approver Rationale / Constraints'
+          }
+        },
+        required: ['selectedOption']
+      }
+    }
+  };
+}
+
+/**
+ * Validates and normalizes an MCP `elicitation/create` client response into a structured GR-008 approval decision.
+ */
+export function parseTrackEElicitationResponse(response) {
+  const result = response?.result || response || {};
+  const action = String(result.action || 'cancel').toLowerCase();
+  const content = result.content && typeof result.content === 'object' ? result.content : {};
+  const approved = action === 'accept' && Boolean(content.selectedOption);
+  return {
+    approved,
+    action,
+    selectedOption: approved ? String(content.selectedOption) : null,
+    applyVirtualPatchInterim: Boolean(content.applyVirtualPatchInterim),
+    approvalTicket: content.approvalTicket ? String(content.approvalTicket) : null,
+    rationale: content.rationale ? String(content.rationale) : null
+  };
+}
+
 export const PROPRIETARY_CORE_ONLY_ACTIONS = Object.freeze({
   foss_audit: new Set(['ontology-bootstrap', 'ontology-certify', 'ontology-check-drift', 'record-sdlc-link']),
+  foss_agent_context: new Set(['agent-context', 'method-exposure', 'analysis-search', 'pass-history']),
   foss_query: new Set([
     'ontology-schema',
     'ontology-validate',
@@ -375,16 +670,69 @@ export function isProprietaryCoreAction(toolName, action) {
 }
 
 const ROLE_TOOL_ALLOWLIST = {
-  architect: new Set(['foss_repo_map', 'foss_impact', 'foss_sca', 'foss_query', 'foss_state']),
-  'remediation-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_sca', 'foss_query', 'foss_state']),
+  architect: new Set(['foss_repo_map', 'foss_impact', 'foss_sca', 'foss_agent_context', 'foss_query', 'foss_state']),
+  'remediation-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_sca', 'foss_agent_context', 'foss_query', 'foss_state']),
   triage: new Set(['foss_sca', 'foss_repo_map', 'foss_state', 'foss_vex', 'foss_impact']),
   remediator: new Set(['foss_state', 'foss_repo_map', 'foss_impact', 'foss_audit']),
-  'test-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_test_gen', 'foss_golden_master', 'foss_state', 'foss_query']),
+  'test-architect': new Set(['foss_repo_map', 'foss_impact', 'foss_test_gen', 'foss_golden_master', 'foss_state', 'foss_agent_context']),
   verifier: new Set(['foss_state', 'foss_sca', 'foss_golden_master', 'foss_audit']),
-  reviewer: new Set(['foss_audit', 'foss_repo_map', 'foss_state', 'foss_query']),
+  reviewer: new Set(['foss_audit', 'foss_repo_map', 'foss_state', 'foss_agent_context']),
   reader: new Set(['foss_query']),
   'thin-reader': new Set(['foss_query'])
 };
+
+// Action-level role scoping (Wave 3 B-OPT): strips mutating actions from read-only subagent roles
+// and removes ~500-900 unneeded enum tokens per turn while enforcing runtime permission checks!
+const ROLE_ACTION_ALLOWLIST = {
+  architect: {
+    foss_state: new Set(['status']),
+    foss_sca: new Set(['advisory-lookup', 'nexus-check', 'iq-query', 'rescan']),
+    foss_impact: new Set(['analyze', 'reachability-packet', 'verify-reachability-dossier', 'track-e-blueprint']),
+    foss_query: new Set(['agent-context', 'method-exposure', 'analysis-search', 'pass-history', 'bom-leverage', 'blast-graph', 'simulate-upgrade', 'search-knowledge'])
+  },
+  'remediation-architect': {
+    foss_state: new Set(['status']),
+    foss_sca: new Set(['advisory-lookup', 'nexus-check', 'iq-query', 'rescan']),
+    foss_impact: new Set(['analyze', 'reachability-packet', 'verify-reachability-dossier', 'track-e-blueprint']),
+    foss_query: new Set(['agent-context', 'method-exposure', 'analysis-search', 'pass-history', 'bom-leverage', 'blast-graph', 'simulate-upgrade', 'search-knowledge'])
+  },
+  reviewer: {
+    foss_state: new Set(['status']),
+    foss_audit: new Set(['blast-radius', 'check-completion', 'ci-gate', 'sdlc-context'])
+  },
+  'test-architect': {
+    foss_state: new Set(['status', 'seal-baseline', 'transition'])
+  }
+};
+
+export function isActionPermittedForRole(role = 'all', toolName, action) {
+  const normalized = String(role || 'all').trim().toLowerCase();
+  const toolAllow = ROLE_TOOL_ALLOWLIST[normalized];
+  if (toolAllow && !toolAllow.has(toolName)) return false;
+  const actionMap = ROLE_ACTION_ALLOWLIST[normalized];
+  const allowedActions = actionMap?.[toolName];
+  if (allowedActions && action && !allowedActions.has(String(action))) return false;
+  return true;
+}
+
+function scopeSchemaActionsForRole(toolSchema, role) {
+  const allowedActions = ROLE_ACTION_ALLOWLIST[role]?.[toolSchema.name];
+  if (!allowedActions) return toolSchema;
+  const props = { ...(toolSchema.inputSchema?.properties || {}) };
+  if (props.action?.enum) {
+    props.action = {
+      ...props.action,
+      enum: props.action.enum.filter((a) => allowedActions.has(a))
+    };
+  }
+  return {
+    ...toolSchema,
+    inputSchema: {
+      ...toolSchema.inputSchema,
+      properties: props
+    }
+  };
+}
 
 function stripProprietaryActionsFromSchema(toolSchema) {
   const blocked = PROPRIETARY_CORE_ONLY_ACTIONS[toolSchema.name];
@@ -407,10 +755,9 @@ function stripProprietaryActionsFromSchema(toolSchema) {
 }
 
 /**
- * Role-scoped tool schema filter (saves ~1,200-2,000 input tokens per subagent turn
- * by exposing only the subset of tools relevant to that agent's phase/role) AND
- * enforces the proprietary Core vs. Thin-Skill exposure boundary when
- * `exposure === 'thin-skill'` or `role` is `'thin-skill'` / `'thin-reader'`.
+ * Role-scoped tool & action schema filter (saves ~1,500-2,400 input tokens per subagent turn
+ * by exposing only the exact tools & actions relevant to that agent's role) AND enforces the
+ * proprietary Core vs. Thin-Skill exposure boundary when `exposure === 'thin-skill'`.
  */
 export function filterToolsForRole(
   schemas = FOSS_TOOL_SCHEMAS,
@@ -423,8 +770,16 @@ export function filterToolsForRole(
     normalized === 'thin-skill' ||
     normalized === 'thin-reader';
   const allow = ROLE_TOOL_ALLOWLIST[normalized];
-  const filtered = allow ? schemas.filter((s) => allow.has(s.name)) : schemas;
-  return isThinExposure ? filtered.map(stripProprietaryActionsFromSchema) : filtered;
+  let filtered = allow ? schemas.filter((s) => allow.has(s.name)) : schemas;
+  if (isThinExposure) {
+    filtered = filtered
+      .filter((s) => s.name !== 'foss_agent_context')
+      .map(stripProprietaryActionsFromSchema);
+  }
+  if (ROLE_ACTION_ALLOWLIST[normalized]) {
+    filtered = filtered.map((s) => scopeSchemaActionsForRole(s, normalized));
+  }
+  return filtered;
 }
 
 /**
@@ -820,7 +1175,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       const nexusVersionMap = input.nexusMapPath
         ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.nexusMapPath), 'utf8'))
         : {};
-      return await runSingleRepoDeterministicPipeline({
+      const singleOut = await runSingleRepoDeterministicPipeline({
         repoDir: dir,
         csvPath: input.csvPath ? path.resolve(workspaceDir, input.csvPath) : null,
         verifyBuild: input.verifyBuild !== false,
@@ -832,6 +1187,30 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         nexusUrl: input.nexusUrl || null,
         minEolMonths: Number(input.minEolMonths || 3)
       });
+      if (input.compact) {
+        return {
+          mode: singleOut.mode,
+          tokensUsed: singleOut.tokensUsed,
+          allClearedWithoutLlm: singleOut.allClearedWithoutLlm,
+          skipAdversarialReview: singleOut.skipAdversarialReview,
+          maxBlastScore: singleOut.maxBlastScore,
+          ecosystem: singleOut.result?.ecosystem || null,
+          buildStatus: singleOut.result?.buildStatus || null,
+          buildVerified: Boolean(singleOut.result?.buildVerified),
+          reviewReportPath: singleOut.result?.reviewReportPath || null,
+          cvesSummary: (singleOut.result?.cves || []).map((c) => ({
+            cveId: c.cveId,
+            pkg: c.packageKey,
+            track: c.track,
+            status: c.status,
+            cleared: Boolean(c.cleared),
+            targetVersion: c.targetVersion || null
+          })),
+          codemodResults: singleOut.codemodResults,
+          escalations: singleOut.escalations
+        };
+      }
+      return singleOut;
     }
 
     const dir = resolveDir(input.targetDir);
@@ -1230,18 +1609,186 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     }
     if (input.action === 'codemod') {
       const payload = input.payloadJson ? JSON.parse(input.payloadJson) : {};
+      const dryRun = Boolean(payload.dryRun);
       const det = await detectAdapter(dir);
-      const cveEntry = input.cveId ? state?.cves?.[String(input.cveId).toUpperCase()] : null;
-      return await executeDeterministicCodemod({
-        repoDir: dir,
-        ecosystem: payload.ecosystem || det.ecosystem,
-        packageKey: payload.packageKey || cveEntry?.packageKey,
-        installedVersion: payload.installedVersion || cveEntry?.installedVersion,
-        targetVersion: payload.targetVersion || cveEntry?.targetVersion,
-        cveId: input.cveId || payload.cveId || null,
-        dryRun: Boolean(payload.dryRun),
-        playbookDir: payload.playbookDir ? resolveDir(payload.playbookDir) : null
+      const cveKey = input.cveId ? String(input.cveId).toUpperCase() : payload.cveId ? String(payload.cveId).toUpperCase() : null;
+      const cveEntry = cveKey ? state?.cves?.[cveKey] : null;
+      let checkpointPath = null;
+      if (!dryRun && !payload.bypassBaselineCheck && cveEntry) {
+        const lockedPhases = new Set([PHASES.BASELINE_LOCKED, PHASES.REMEDIATED, PHASES.VERIFIED, PHASES.EVIDENCE_READY]);
+        if (!lockedPhases.has(cveEntry.phase)) {
+          return {
+            applied: false,
+            blocked: true,
+            rule: 'GR-001',
+            reason: `Baseline is not locked for ${cveKey} (current phase: ${cveEntry.phase || 'IDLE'}). Seal baseline characterization tests via foss_test_gen(action: "verify-and-seal") before applying live codemods (or pass dryRun: true).`
+          };
+        }
+      }
+      if (!dryRun && payload.autoCheckpoint !== false) {
+        try {
+          const cp = createCheckpoint(dir, cveKey || 'codemod');
+          checkpointPath = cp?.cpPath || cp?.checkpointPath || cp?.path || null;
+        } catch {
+          // non-fatal best-effort auto-checkpoint
+        }
+      }
+      const storeDir = input.dataDir ? resolveDir(input.dataDir) : payload.dataDir ? resolveDir(payload.dataDir) : null;
+      const explicitDbPath = input.dbPath ? resolveDir(input.dbPath) : payload.dbPath ? resolveDir(payload.dbPath) : null;
+      const cmLedger =
+        storeDir || explicitDbPath
+          ? openCyberLedger(storeDir, { readonly: false, dbPath: explicitDbPath })
+          : null;
+      try {
+        const cmRes = await executeDeterministicCodemod({
+          repoDir: dir,
+          ecosystem: payload.ecosystem || det.ecosystem,
+          packageKey: payload.packageKey || cveEntry?.packageKey,
+          installedVersion: payload.installedVersion || cveEntry?.installedVersion,
+          targetVersion: payload.targetVersion || cveEntry?.targetVersion,
+          cveId: cveKey,
+          dryRun,
+          ledger: cmLedger,
+          playbookDir: payload.playbookDir ? resolveDir(payload.playbookDir) : null
+        });
+        return { ...cmRes, ...(checkpointPath ? { checkpointPath } : {}) };
+      } finally {
+        cmLedger?.close?.();
+      }
+    }
+    if (input.action === 'verify-all') {
+      const payload = input.payloadJson ? JSON.parse(input.payloadJson) : {};
+      const det = await detectAdapter(dir);
+      const cveId = input.cveId ? String(input.cveId).toUpperCase() : state?.activeCveId || null;
+      const persisted = cveId ? state?.cves?.[cveId] || {} : {};
+
+      // Oracle 1 + 3: Real native build, test suite, and dual-mode offline exploit/removal proof
+      const t0 = Date.now();
+      let build = null;
+      if (payload.skipBuild) {
+        build = { skipped: true, passed: false, status: 'BUILD_NOT_EXECUTED_UNVERIFIED' };
+      } else {
+        const v = await det.adapter.verify(dir, {
+          verifyExploits: !payload.noExploits,
+          activeWorkers: 1
+        });
+        const passed = Boolean(v?.compiled !== false && v?.testsPassed);
+        const buildEvidence = {
+          attempted: true,
+          verified: passed,
+          status: passed ? 'BUILD_PASSED' : 'BUILD_FAILED',
+          exitCode: v?.exitCode ?? (passed ? 0 : 1),
+          durationMs: Date.now() - t0,
+          logPath: v?.logPath || v?.digest?.logPath || null,
+          excerpt: typeof v?.digest === 'string' ? v.digest : v?.digest?.compact || ''
+        };
+        recordBuildVerification(dir, buildEvidence);
+        build = {
+          passed,
+          compiled: v?.compiled !== false,
+          testsPassed: Boolean(v?.testsPassed),
+          exploitBlocked: Boolean(v?.exploitBlocked),
+          exitCode: buildEvidence.exitCode,
+          durationMs: buildEvidence.durationMs,
+          logPath: buildEvidence.logPath
+        };
+      }
+
+      // Oracle 2: Golden Master behavioral parity diff (if baseline & candidate exist)
+      const gmBase = path.join(getStateDir(dir), 'golden-master', 'baseline.json');
+      const gmCand = path.join(getStateDir(dir), 'golden-master', 'candidate.json');
+      let goldenMaster = { checked: false, matched: true, diffCount: 0, hardBlockedCount: 0 };
+      if (fs.existsSync(gmBase) && fs.existsSync(gmCand)) {
+        const gmDiff = diffGoldenMaster(gmBase, gmCand);
+        const triage = await triageGoldenMasterDiff({
+          baselinePath: gmBase,
+          candidatePath: gmCand,
+          cveId,
+          packageKey: persisted.packageKey || null,
+          installedVersion: persisted.installedVersion || null,
+          targetVersion: persisted.targetVersion || null,
+          repoDir: dir
+        });
+        goldenMaster = {
+          checked: true,
+          matched: gmDiff.matched,
+          diffCount: (gmDiff.diffs || []).length,
+          hardBlockedCount: (triage.hardBlocked || []).length,
+          verdict: triage.verdict
+        };
+      }
+
+      // Oracle 4: Read-only post-fix SCA rescan against updated dependency manifest
+      let scaRescan = { checked: false, cleared: null };
+      if (cveId && persisted.packageKey) {
+        const inv = await det.adapter.inventory(dir, { skipMavenExec: true });
+        const finding = normalizeScaInput([{ cveId, packageKey: persisted.packageKey }], {
+          format: 'csv',
+          repoInventory: inv,
+          overlayDir: getStateDir(dir)
+        })[0];
+        const minFixed = finding?.fixedVersions?.length
+          ? [...finding.fixedVersions].sort(compareVersions)[0]
+          : persisted.targetVersion || null;
+        const cleared =
+          !finding?.installedVersion ||
+          (minFixed ? compareVersions(finding.installedVersion, minFixed) >= 0 : false);
+        scaRescan = {
+          checked: true,
+          cveId,
+          packageKey: persisted.packageKey,
+          installedVersion: finding?.installedVersion || null,
+          minFixed,
+          cleared
+        };
+      }
+
+      // Oracle 5: Blast-radius & GR-002 sealed baseline verification
+      const blastRadius = measureBlastRadius(dir, {
+        policy: state?.policy || { maxNonTestFiles: 5, maxNetLines: 150 },
+        sealedBaselineFiles: state?.sealedBaselineFiles || []
       });
+
+      // Optional Evidence Bundle & Human Review Report emission in the same composite call
+      let evidence = null;
+      if (payload.emitEvidence !== false) {
+        let bundlePaths = null;
+        if (cveId) {
+          bundlePaths = writeEvidenceBundle(dir, cveId, {
+            packageKey: persisted.packageKey,
+            installedVersion: persisted.installedVersion,
+            targetVersion: persisted.targetVersion,
+            track: persisted.track,
+            status: build?.passed && blastRadius.passed ? PHASES.EVIDENCE_READY : persisted.phase || PHASES.REMEDIATED,
+            blastRadius,
+            oracles: { build, goldenMaster, scaRescan },
+            summary: payload.summary || `Composite 5-oracle verify-all completed (build=${build?.passed}, blast=${blastRadius.passed}).`
+          });
+        }
+        const review = writeHumanReviewReport(dir, {
+          blastRadius,
+          buildStatus: build?.passed ? 'BUILD_PASSED' : build?.status || 'BUILD_FAILED',
+          goldenMasterParity: goldenMaster
+        });
+        evidence = { ...(bundlePaths || {}), reportPath: review.reportPath };
+      }
+
+      const allOraclesPassed =
+        Boolean(build?.passed) &&
+        (!goldenMaster.checked || goldenMaster.hardBlockedCount === 0) &&
+        (!scaRescan.checked || Boolean(scaRescan.cleared)) &&
+        Boolean(blastRadius.passed);
+
+      return {
+        allOraclesPassed,
+        ecosystem: det.ecosystem,
+        cveId,
+        build,
+        goldenMaster,
+        scaRescan,
+        blastRadius,
+        evidence
+      };
     }
     if (input.action === 'bundle-evidence') {
       if (!input.cveId) throw new Error('cveId is required');
@@ -1356,6 +1903,32 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         ledger.close();
       }
     }
+    if (['distill-codemod', 'draft-governance-brief', 'watchdog-inbox-push', 'triage-pr-comments'].includes(input.action)) {
+      const payload = JSON.parse(input.payloadJson || '{}');
+      const storeDir = input.dataDir ? resolveDir(input.dataDir) : payload.dataDir ? resolveDir(payload.dataDir) : null;
+      const explicitDbPath = input.dbPath ? resolveDir(input.dbPath) : payload.dbPath ? resolveDir(payload.dbPath) : null;
+      const ledger =
+        storeDir || explicitDbPath
+          ? openCyberLedger(storeDir, { readonly: false, dbPath: explicitDbPath })
+          : null;
+      try {
+        if (input.action === 'distill-codemod') {
+          return await verifyAndDistillCodemod({ ...payload, ledger });
+        }
+        if (input.action === 'draft-governance-brief') {
+          return await draftGroundedGovernanceBrief({ ...payload, ledger });
+        }
+        if (input.action === 'watchdog-inbox-push') {
+          if (!ledger) throw new Error('dataDir or dbPath is required for watchdog-inbox-push');
+          return ledger.enqueueWatchdogControlPatch(payload);
+        }
+        if (input.action === 'triage-pr-comments') {
+          return await classifyAndPlanPrReviewThreads({ ...payload, ledger });
+        }
+      } finally {
+        ledger?.close?.();
+      }
+    }
     throw new Error(`Unsupported action: ${input.action}`);
   }
 
@@ -1393,11 +1966,26 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     });
     if (input.action === 'plan') return plan;
     if (input.action === 'synthesis-context') {
+      let synthCtx = plan.synthesisContext;
+      if (input.compact && synthCtx && typeof synthCtx === 'object') {
+        // Strip ~3.8KB verbose TESTING_PRINCIPLES catalog prose on compact MCP calls (already saved on disk in TEST_SYNTHESIS_BRIEF.md!)
+        const { testingPrinciplesBrief, ...restCtx } = synthCtx;
+        synthCtx = {
+          ...restCtx,
+          testingPrinciplesSummary: testingPrinciplesBrief
+            ? {
+                principleCodes: testingPrinciplesBrief.principleCodes || [],
+                requiresMutationCheck: Boolean(testingPrinciplesBrief.requiresMutationCheck),
+                briefPath: plan.synthesisBriefMdPath || null
+              }
+            : null
+        };
+      }
       return {
         cveId,
         synthesisContextPath: plan.synthesisContextPath,
         synthesisBriefMdPath: plan.synthesisBriefMdPath,
-        synthesisContext: plan.synthesisContext
+        synthesisContext: synthCtx
       };
     }
     if (input.action === 'scaffold') {
@@ -1550,6 +2138,46 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     throw new Error(`Unsupported action: ${input.action}`);
   }
 
+  if (name === 'foss_agent_context') {
+    const storeDir = input.dataDir ? resolveDir(input.dataDir) : null;
+    const explicitDbPath = input.dbPath ? resolveDir(input.dbPath) : null;
+    const ledger = openCyberLedger(storeDir, { readonly: true, dbPath: explicitDbPath });
+    try {
+      if (input.action === 'agent-context') {
+        return ledger.getAgentSemanticContext({
+          role: input.role || 'architect',
+          applicationId: input.applicationId || null,
+          cveId: input.cveId || null,
+          limit: Number(input.limit || 25)
+        });
+      }
+      if (input.action === 'method-exposure') {
+        return ledger.getOrgLibraryMethodExposure({
+          packageKey: input.packageKey || null,
+          libraryMethod: input.libraryMethod || null,
+          limit: Number(input.limit || 50)
+        });
+      }
+      if (input.action === 'analysis-search') {
+        return ledger.searchAnalysisFts({
+          query: input.query || '',
+          entityType: input.entityType || null,
+          limit: Number(input.limit || 15)
+        });
+      }
+      if (input.action === 'pass-history') {
+        return ledger.getRemediationPassHistory({
+          applicationId: input.applicationId || null,
+          analysisId: input.analysisId || null,
+          limit: Number(input.limit || 30)
+        });
+      }
+      throw new Error(`Unsupported foss_agent_context action: ${input.action}`);
+    } finally {
+      ledger.close();
+    }
+  }
+
   if (name === 'foss_query') {
     if (input.action === 'list-tasks') {
       return { tasks: listCyberTasks() };
@@ -1578,7 +2206,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           includeFindings: input.includeFindings !== false
         });
         if (String(input.format || '').toLowerCase() === 'markdown') {
-          return { ...res, markdown: renderAppVulnerabilityBreakdownMarkdown(res) };
+          const markdown = renderAppVulnerabilityBreakdownMarkdown(res);
+          return input.compact ? { format: 'markdown', snapshotDate: res.snapshotDate || null, markdown } : { ...res, markdown };
         }
         return res;
       }
@@ -1590,7 +2219,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           effectiveHoursPerDay: input.effectiveHoursPerDay != null ? Number(input.effectiveHoursPerDay) : 5.0
         });
         if (String(input.format || '').toLowerCase() === 'markdown') {
-          return { ...res, markdown: renderExecutiveKpiMarkdown(res) };
+          const markdown = renderExecutiveKpiMarkdown(res);
+          return input.compact ? { format: 'markdown', snapshotDate: res.snapshotDate || null, markdown } : { ...res, markdown };
         }
         return res;
       }
@@ -1706,6 +2336,15 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       }
       if (input.action === 'dlq-stats') {
         return ledger.getDeadLetterStats({ taskType });
+      }
+      if (input.action === 'dlq-clusters') {
+        return {
+          clusters: ledger.getDlqClusterTriagePackets({
+            status: input.status || 'PENDING_TRIAGE',
+            taskType,
+            maxClusters: Number(input.limit || 10)
+          })
+        };
       }
       if (input.action === 'workflow-status') {
         return ledger.getWorkflowStatus(input.workflowId || null) || { workflows: ledger.listWorkflows({ taskType }) };

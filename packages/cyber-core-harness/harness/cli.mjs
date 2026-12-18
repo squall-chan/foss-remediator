@@ -31,6 +31,24 @@ import {
   writeExecutivePortfolioSummary
 } from './lib/portfolio-orchestrator.mjs';
 import { executeDeterministicCodemod } from './lib/codemod-executor.mjs';
+import { exportDistilledRuleAsOpenRewriteYaml, verifyAndDistillCodemod } from './lib/codemod-distiller.mjs';
+import { evaluateCisaSsvcDecision, prioritizePortfolioWithSsvc } from './lib/ssvc-prioritizer.mjs';
+import {
+  diffPublicApiSignatures,
+  extractJarSignaturesViaJavap,
+  intersectAbiDiffWithCodeGraph,
+  parseDtsApiSignatures,
+  parseJavapPublicOutput,
+  parsePythonApiSignatures
+} from './lib/abi-diff-analyzer.mjs';
+import {
+  buildCycloneDx16WithCdxaAndVex,
+  emitInTotoDsseAttestation,
+  generateEphemeralEd25519KeyPair,
+  verifyDsseAttestation
+} from './lib/attestation-emitter.mjs';
+import { draftGroundedGovernanceBrief } from './lib/governance-brief-drafter.mjs';
+import { classifyAndPlanPrReviewThreads } from './lib/pr-review-resolver.mjs';
 import { buildPortfolioExecutionPlan } from './lib/portfolio-scheduler.mjs';
 import { loadIntelBundle, prefetchIntelBundle } from './lib/intel-prefetch.mjs';
 import {
@@ -103,7 +121,8 @@ function parseArgs(argv) {
 }
 
 function printJson(obj) {
-  process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
+  const pretty = Boolean(process.stdout.isTTY || process.env.FOSS_PRETTY_JSON === '1');
+  process.stdout.write((pretty ? JSON.stringify(obj, null, 2) : JSON.stringify(obj)) + '\n');
 }
 
 async function main() {
@@ -1403,9 +1422,19 @@ Usage:
       return;
     }
 
-    const readonly = sub === 'list' || sub === 'inspect' || sub === 'stats';
+    const readonly = sub === 'list' || sub === 'inspect' || sub === 'stats' || sub === 'triage-clusters';
     const ledger = openCyberLedger(storeDir, { readonly, dbPath: explicitDbPath, ontologyDir: explicitOntDir });
     try {
+      if (sub === 'triage-clusters') {
+        printJson({
+          clusters: ledger.getDlqClusterTriagePackets({
+            status: opts.status || 'PENDING_TRIAGE',
+            taskType,
+            maxClusters: Number(opts.limit || 10)
+          })
+        });
+        return;
+      }
       if (sub === 'list') {
         printJson({
           items: ledger.listDeadLetters({
@@ -1709,6 +1738,192 @@ Usage:
         repoDir: target
       })
     );
+    return;
+  }
+
+  if (cmd === 'distill-codemod') {
+    const payloadPath = opts.payload || positional[0];
+    if (!payloadPath) throw new Error('--payload <json-file> is required');
+    const payload = JSON.parse(fs.readFileSync(path.resolve(payloadPath), 'utf8'));
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const ledger = storeDir || explicitDbPath ? openCyberLedger(storeDir, { readonly: false, dbPath: explicitDbPath }) : null;
+    try {
+      printJson(await verifyAndDistillCodemod({ ...payload, ledger }));
+    } finally {
+      ledger?.close?.();
+    }
+    return;
+  }
+
+  if (cmd === 'draft-brief') {
+    const briefType = String(opts.type || positional[0] || 'SERVICENOW_CHG').toUpperCase();
+    const groundTruth = opts.evidence ? JSON.parse(fs.readFileSync(path.resolve(opts.evidence), 'utf8')) : {};
+    printJson(await draftGroundedGovernanceBrief({ briefType, groundTruth, audience: opts.audience || 'CAB / AppSec / Engineering' }));
+    return;
+  }
+
+  if (cmd === 'watchdog-inbox') {
+    const sub = opts.action || positional[0] || 'list';
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const ledger = openCyberLedger(storeDir, { readonly: sub === 'list', dbPath: explicitDbPath });
+    try {
+      if (sub === 'list') {
+        printJson({ items: ledger.listWatchdogInbox({ runId: opts['run-id'] || null, status: opts.status || null }) });
+        return;
+      }
+      if (sub === 'enqueue') {
+        const payload = opts.payload ? JSON.parse(fs.readFileSync(path.resolve(opts.payload), 'utf8')) : {};
+        printJson(ledger.enqueueWatchdogControlPatch({ runId: opts['run-id'] || payload.runId || 'default', ...payload }));
+        return;
+      }
+      throw new Error(`Unknown watchdog-inbox subcommand: ${sub}`);
+    } finally {
+      ledger.close();
+    }
+  }
+
+  if (cmd === 'pr-triage') {
+    const payloadPath = opts.payload || positional[0];
+    if (!payloadPath) throw new Error('--payload <json-file> is required');
+    const payload = JSON.parse(fs.readFileSync(path.resolve(payloadPath), 'utf8'));
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const ledger = storeDir || explicitDbPath ? openCyberLedger(storeDir, { readonly: false, dbPath: explicitDbPath }) : null;
+    try {
+      printJson(await classifyAndPlanPrReviewThreads({ ...payload, ledger }));
+    } finally {
+      ledger?.close?.();
+    }
+    return;
+  }
+
+  if (cmd === 'ssvc') {
+    if (opts.input) {
+      const payload = JSON.parse(fs.readFileSync(path.resolve(opts.input), 'utf8'));
+      const findings = Array.isArray(payload) ? payload : payload.findings || [payload];
+      printJson(
+        prioritizePortfolioWithSsvc(findings, {
+          appTier: opts.tier != null ? Number(opts.tier) : payload.appTier ?? 2,
+          hasPublicEndpoint: Boolean(opts.public || payload.hasPublicEndpoint)
+        })
+      );
+      return;
+    }
+    printJson(
+      evaluateCisaSsvcDecision({
+        kev: Boolean(opts.kev),
+        epss: opts.epss != null ? Number(opts.epss) : null,
+        cvss: opts.cvss != null ? Number(opts.cvss) : null,
+        severity: opts.severity || null,
+        cweId: opts.cwe || null,
+        reachability: opts.reachability || null,
+        hasPublicEndpoint: Boolean(opts.public),
+        appTier: opts.tier != null ? Number(opts.tier) : 2
+      })
+    );
+    return;
+  }
+
+  if (cmd === 'abi-diff') {
+    const oldFile = opts.old || positional[0];
+    const newFile = opts.new || positional[1];
+    if (!oldFile || !newFile) throw new Error('--old <file-or-jar> and --new <file-or-jar> are required');
+    const eco = String(opts.ecosystem || 'java-maven').toLowerCase();
+    const parseInput = (filePath) => {
+      const abs = path.resolve(filePath);
+      if (abs.endsWith('.jar')) return extractJarSignaturesViaJavap(abs);
+      const raw = fs.readFileSync(abs, 'utf8');
+      if (abs.endsWith('.d.ts') || eco.startsWith('node')) return parseDtsApiSignatures(raw);
+      if (abs.endsWith('.py') || abs.endsWith('.pyi') || eco.startsWith('python')) return parsePythonApiSignatures(raw);
+      return parseJavapPublicOutput(raw);
+    };
+    const oldApi = parseInput(oldFile);
+    const newApi = parseInput(newFile);
+    const diff = diffPublicApiSignatures(oldApi, newApi);
+    let impact = null;
+    if (opts['call-sites']) {
+      const sites = JSON.parse(fs.readFileSync(path.resolve(opts['call-sites']), 'utf8'));
+      impact = intersectAbiDiffWithCodeGraph(diff, Array.isArray(sites) ? sites : sites.callSites || []);
+    }
+    printJson({ diff, impact });
+    return;
+  }
+
+  if (cmd === 'attest') {
+    const inputObj = opts.input ? JSON.parse(fs.readFileSync(path.resolve(opts.input), 'utf8')) : {};
+    if (opts.verify) {
+      const envObj = JSON.parse(fs.readFileSync(path.resolve(opts.verify), 'utf8'));
+      const pubKeyPem = opts['public-key'] ? fs.readFileSync(path.resolve(opts['public-key']), 'utf8') : null;
+      printJson(verifyDsseAttestation(envObj, { publicKeyPem: pubKeyPem, hmacSecret: opts['hmac-secret'] || null }));
+      return;
+    }
+    const cdx = buildCycloneDx16WithCdxaAndVex({
+      appName: opts.app || inputObj.appName || 'unknown-app',
+      appVersion: opts.version || inputObj.appVersion || '1.0.0',
+      gitRepoUrl: inputObj.gitRepoUrl || null,
+      commitSha: opts.commit || inputObj.commitSha || null,
+      components: inputObj.components || [],
+      findings: inputObj.findings || [],
+      vexStatements: inputObj.vexStatements || [],
+      buildVerified: Boolean(inputObj.buildVerified ?? opts['build-verified']),
+      iqReportUrl: inputObj.iqReportUrl || null
+    });
+    if (opts['cdx-out']) {
+      fs.mkdirSync(path.dirname(path.resolve(opts['cdx-out'])), { recursive: true });
+      fs.writeFileSync(path.resolve(opts['cdx-out']), JSON.stringify(cdx.document, null, 2), 'utf8');
+    }
+    let signingKeyPem = opts['private-key'] ? fs.readFileSync(path.resolve(opts['private-key']), 'utf8') : null;
+    let ephemeralPublicKeyPem = null;
+    if (!signingKeyPem && opts['ephemeral-ed25519']) {
+      const kp = generateEphemeralEd25519KeyPair();
+      signingKeyPem = kp.privateKeyPem;
+      ephemeralPublicKeyPem = kp.publicKeyPem;
+    }
+    const dsse = emitInTotoDsseAttestation({
+      outPath: opts.out || null,
+      subjectName: opts.app || inputObj.appName || 'remediation-bundle',
+      commitSha: opts.commit || inputObj.commitSha || null,
+      diffSha256: inputObj.diffSha256 || null,
+      buildEvidence: inputObj.buildEvidence || { verified: Boolean(opts['build-verified']) },
+      ciGateResult: inputObj.ciGateResult || null,
+      iqReportUrl: inputObj.iqReportUrl || null,
+      sealedTestHashes: inputObj.sealedTestHashes || [],
+      cyclonedxSha256: cdx.sha256,
+      signingKeyPem,
+      hmacSecret: opts['hmac-secret'] || null
+    });
+    printJson({
+      cyclonedx: { sha256: cdx.sha256, summary: cdx.summary, outPath: opts['cdx-out'] ? path.resolve(opts['cdx-out']) : null },
+      dsse: { mode: dsse.mode, envelopeSha256: dsse.envelopeSha256, outPath: dsse.outPath, ephemeralPublicKeyPem }
+    });
+    return;
+  }
+
+  if (cmd === 'export-openrewrite') {
+    const rulePath = opts.rule || positional[0];
+    if (!rulePath) throw new Error('--rule <codemod-rule.json> is required');
+    const ruleObj = JSON.parse(fs.readFileSync(path.resolve(rulePath), 'utf8'));
+    printJson(exportDistilledRuleAsOpenRewriteYaml(ruleObj, { outPath: opts.out || null }));
+    return;
+  }
+
+  if (cmd === 'eval') {
+    const { runOfflineModelEvalSuite } = await import('../evals/foss-eval-runner.mjs');
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const ledger = storeDir || explicitDbPath ? openCyberLedger(storeDir, { readonly: false, dbPath: explicitDbPath }) : null;
+    try {
+      const evalRes = await runOfflineModelEvalSuite({
+        ledger,
+        modelName: opts.model || 'deterministic-v6-baseline'
+      });
+      printJson(evalRes);
+      if (!evalRes.promoted) process.exitCode = 1;
+    } finally {
+      ledger?.close?.();
+    }
     return;
   }
 

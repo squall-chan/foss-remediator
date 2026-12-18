@@ -151,6 +151,7 @@ export function initExecutiveMetricsSchema(db, ensureColumn) {
 
   // 2. Per-app token cost, CAS hit & automation tier
   ensureColumn(db, 'app_snapshots', 'llm_tokens_prompt', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'app_snapshots', 'llm_tokens_cached', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'app_snapshots', 'llm_tokens_completion', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'app_snapshots', 'llm_tokens_total', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'app_snapshots', 'estimated_cost_usd', 'REAL NOT NULL DEFAULT 0');
@@ -545,6 +546,52 @@ export function queryExecutiveKpiReport(
     dlqPending = 0;
   }
 
+  // Wave 3 (B-OPT): Pull structured per-component LLM ROI & KV-cache telemetry from v_llm_roi_by_component
+  let llmRoiByComponent = [];
+  let invPromptTokens = 0;
+  let invCachedTokens = 0;
+  let invCompletionTokens = 0;
+  let invTotalTokens = 0;
+  let invTotalCostUsd = 0;
+  let invCacheSavingsUsd = 0;
+  try {
+    const roiRows = db
+      .prepare(
+        `SELECT * FROM v_llm_roi_by_component
+         WHERE snapshot_date = ? AND task_type = ?
+         ORDER BY total_cost_usd DESC, component ASC`
+      )
+      .all(effectiveDate, taskType);
+    llmRoiByComponent = roiRows.map((r) => {
+      invPromptTokens += Number(r.prompt_tokens || 0);
+      invCachedTokens += Number(r.cached_tokens || 0);
+      invCompletionTokens += Number(r.completion_tokens || 0);
+      invTotalTokens += Number(r.total_tokens || 0);
+      invTotalCostUsd += Number(r.total_cost_usd || 0);
+      invCacheSavingsUsd += Number(r.total_cache_savings_usd || 0);
+      return {
+        component: r.component,
+        modelTier: r.model_tier,
+        totalInvocations: r.total_invocations,
+        succeededInvocations: r.succeeded_invocations,
+        successRatePct: r.success_rate_pct,
+        escalatedCount: r.escalated_count,
+        promptTokens: r.prompt_tokens,
+        cachedTokens: r.cached_tokens,
+        completionTokens: r.completion_tokens,
+        totalTokens: r.total_tokens,
+        kvCacheHitPct: r.kv_cache_hit_pct,
+        totalCostUsd: r.total_cost_usd,
+        totalCacheSavingsUsd: r.total_cache_savings_usd,
+        costPerSuccessUsd: r.cost_per_success_usd,
+        avgLatencyMs: r.avg_latency_ms
+      };
+    });
+  } catch {
+    llmRoiByComponent = [];
+  }
+  const kvCacheHitPct = invPromptTokens > 0 ? pct(invCachedTokens, invPromptTokens) : 0;
+
   let iqDegradedApps = 0;
   let failedBuildApps = 0;
   const appDurations = [];
@@ -566,11 +613,13 @@ export function queryExecutiveKpiReport(
   const totalKev = kpiRow?.kev_cves || 0;
   const quickWinsTotal = kpiRow?.quick_wins_total || 0;
   const quickWinsCritHigh = kpiRow?.quick_wins_critical_high || 0;
-  const totalTokens = Math.max(Number(kpiRow?.total_llm_tokens || 0), oodaTokensTotal);
+  const totalTokens = Math.max(Number(kpiRow?.total_llm_tokens || 0), oodaTokensTotal, invTotalTokens);
   const totalCostUsd =
-    Number(kpiRow?.total_estimated_cost_usd || 0) > 0
-      ? Number(kpiRow.total_estimated_cost_usd)
-      : estimateTokenCostUsd({ totalTokens });
+    invTotalCostUsd > 0
+      ? Number(invTotalCostUsd.toFixed(6))
+      : Number(kpiRow?.total_estimated_cost_usd || 0) > 0
+        ? Number(kpiRow.total_estimated_cost_usd)
+        : estimateTokenCostUsd({ totalTokens });
 
   // Realistic developer capacity assumption: default 1 dev per active repo (capped sensibly if huge) or caller-provided `--devs N`
   const effectiveDevs = Math.max(1, Number(developersCount) || Math.max(1, totalAppsScanned));
@@ -695,10 +744,16 @@ export function queryExecutiveKpiReport(
       oodaPassesExecuted: oodaPassesTotal,
       oodaDynamicRecoveries,
       totalLlmTokens: totalTokens,
+      llmTokensPrompt: invPromptTokens,
+      llmTokensCached: invCachedTokens,
+      llmTokensCompletion: invCompletionTokens,
+      kvCacheHitPct,
+      estimatedCacheSavingsUsd: Number(invCacheSavingsUsd.toFixed(6)),
       estimatedTotalCostUsd: totalCostUsd,
       avgCostPerAppUsd: totalAppsScanned > 0 ? Number((totalCostUsd / totalAppsScanned).toFixed(4)) : 0,
       avgCostPerCveUsd: totalCves > 0 ? Number((totalCostUsd / totalCves).toFixed(4)) : 0
     },
+    llmRoiByComponent,
     blockersAndGaps: {
       quarantinedCves: kpiRow?.quarantined_cves || 0,
       unverifiedBuildApps: failedBuildApps,
@@ -856,6 +911,26 @@ export function renderExecutiveKpiMarkdown(report) {
             ])
           )
         ]),
+    ...(Array.isArray(report.llmRoiByComponent) && report.llmRoiByComponent.length > 0
+      ? [
+          '',
+          '## 5. LLM Component ROI & KV-Cache Telemetry',
+          '| Component | Model Tier | Calls (OK%) | Prompt / Cached (Hit%) | Completion | Cost USD | Cache Savings | Cost/Success |',
+          '| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |',
+          ...report.llmRoiByComponent.map((r) =>
+            mdTableRow([
+              `\`${r.component}\``,
+              `\`${r.modelTier}\``,
+              `${r.totalInvocations} (${r.successRatePct}%)`,
+              `${r.promptTokens.toLocaleString()} / ${r.cachedTokens.toLocaleString()} (${r.kvCacheHitPct}%)`,
+              `${r.completionTokens.toLocaleString()}`,
+              `\\$${Number(r.totalCostUsd).toFixed(4)}`,
+              `\\$${Number(r.totalCacheSavingsUsd).toFixed(4)}`,
+              `\\$${Number(r.costPerSuccessUsd).toFixed(4)}`
+            ])
+          )
+        ]
+      : []),
     ''
   ];
 

@@ -316,7 +316,7 @@ export function getPreRemediationContext(
  *   - Discovers remote Parent BOM -> Consumer edges (solving remote-DAG blindness!)
  *   - Computes Graph Risk Priority Score per app (Tier-1 HKMA OR-2 + Toxic Combos + BOM Leverage)
  */
-export function seedSchedulerFromGraph(ledger, entries = [], { snapshotDate = null } = {}) {
+export function seedSchedulerFromGraph(ledger, entries = [], { snapshotDate = null, enableCanaryFirst = true } = {}) {
   const db = ledger?.db || null;
   if (!db || !entries.length) {
     return { persistedEdges: [], priorityByApp: {}, seededEdgeCount: 0 };
@@ -494,10 +494,67 @@ export function seedSchedulerFromGraph(ledger, entries = [], { snapshotDate = nu
     priorityByApp[e.repoUrl] = { score, tier, reasons };
   }
 
+  // 3. Canary-First Cohort Gating (Wave 2 I->C): schedule safest Tier-2/3 Canary first per multi-app
+  //    (packageKey, findingId) cohort so it writes verified FTS5 playbooks/codemods before Tier-1 followers launch!
+  let canaryCohorts = { cohortCount: 0, canaryEdgesAdded: 0, canaryApps: [] };
+  if (enableCanaryFirst) {
+    try {
+      const cohortPlan = selectCanaryCohortPlan(ledger, { snapshotDate: latestDate });
+      const canaryAppSet = new Set();
+      let canaryEdgesAdded = 0;
+      for (const c of cohortPlan?.cohorts || []) {
+        const canaryId = String(c.canaryApp?.applicationId || '').toLowerCase();
+        const canaryRepo = entryKeyByAppId.get(canaryId);
+        if (!canaryRepo) continue;
+        // Gate Tier-1 protected followers behind the Canary (and also boost Canary priority ahead of all followers)
+        const followers = [...(c.wave2Tier1ProtectedFollowers || []), ...(c.wave1StandardFollowers || [])];
+        const gatedTargets =
+          c.wave2Tier1ProtectedFollowers?.length > 0 ? c.wave2Tier1ProtectedFollowers : followers;
+        let gatedAny = false;
+        let maxFollowerScore = 0;
+        for (const f of gatedTargets) {
+          const followerRepo = entryKeyByAppId.get(String(f.applicationId || '').toLowerCase());
+          if (!followerRepo || followerRepo === canaryRepo) continue;
+          const fScore = priorityByApp[followerRepo]?.score || 0;
+          if (fScore > maxFollowerScore) maxFollowerScore = fScore;
+          const dedup = `${canaryRepo}->${followerRepo}`;
+          const reverse = `${followerRepo}->${canaryRepo}`;
+          if (seenEdge.has(dedup) || seenEdge.has(reverse)) continue;
+          seenEdge.add(dedup);
+          persistedEdges.push({
+            fromRepo: canaryRepo,
+            toRepo: followerRepo,
+            type: 'CANARY_COHORT_GATE',
+            viaPackage: c.packageKey || c.findingId || c.cohortKey,
+            cohortKey: c.cohortKey,
+            source: 'canary-cohort'
+          });
+          canaryEdgesAdded += 1;
+          gatedAny = true;
+        }
+        if (gatedAny) {
+          canaryAppSet.add(c.canaryApp.applicationId);
+          if (priorityByApp[canaryRepo]) {
+            priorityByApp[canaryRepo].score = Math.max(priorityByApp[canaryRepo].score + 120, maxFollowerScore + 25);
+            priorityByApp[canaryRepo].reasons.push(`CANARY_COHORT_LEADER(${c.packageKey || c.findingId})`);
+          }
+        }
+      }
+      canaryCohorts = {
+        cohortCount: cohortPlan?.cohortCount || 0,
+        canaryEdgesAdded,
+        canaryApps: Array.from(canaryAppSet)
+      };
+    } catch {
+      // non-fatal
+    }
+  }
+
   return {
     persistedEdges,
     priorityByApp,
     durationByApp,
+    canaryCohorts,
     seededEdgeCount: persistedEdges.length
   };
 }

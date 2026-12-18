@@ -633,23 +633,23 @@ test('v5-4: Runtime feedback-aware dynamic OODA loop pivots on Pass k failures, 
         adapter: fakeAdapter,
         ledger,
         activeCves: [
-          { cveId: 'CVE-2023-35116', packageKey: 'com.fasterxml.jackson.core:jackson-databind', installedVersion: '2.15.0', targetVersion: '2.15.4' }
+          { cveId: 'CVE-2024-99001', packageKey: 'org.springframework.cloud:spring-cloud-openfeign-core', installedVersion: '4.1.0', targetVersion: '4.1.4' }
         ],
         nexusVersionMap: {
-          'com.fasterxml.jackson.core:jackson-databind': { availableVersions: ['2.15.4', '2.15.3'] },
-          'com.fasterxml.jackson.core:jackson-core': { availableVersions: ['2.15.4', '2.15.3'] }
+          'org.springframework.cloud:spring-cloud-openfeign-core': { availableVersions: ['4.1.4', '4.1.3'] },
+          'io.github.openfeign:feign-core': { availableVersions: ['13.3.1', '13.2.1'] }
         },
         initialBuildResult: {
           passed: false,
           exitCode: 1,
-          error: 'java.lang.NoSuchMethodError: com.fasterxml.jackson.core:jackson-core:2.15.0 incompatible with jackson-databind:2.15.4'
+          error: 'java.lang.NoSuchMethodError: io.github.openfeign:feign-core:13.1.0 incompatible with spring-cloud-openfeign-core:4.1.4'
         },
         buildProbe: async () => {
-          // Passes ONLY once companion jackson-core is aligned to 2.15.4!
-          const ok = appliedVersions['com.fasterxml.jackson.core:jackson-core'] === '2.15.4';
+          // Passes ONLY once cross-group companion feign-core is aligned to 13.3.1!
+          const ok = appliedVersions['io.github.openfeign:feign-core'] === '13.3.1';
           return ok
             ? { passed: true, exitCode: 0, output: 'BUILD SUCCESS' }
-            : { passed: false, exitCode: 1, error: 'java.lang.NoSuchMethodError: com.fasterxml.jackson.core:jackson-core:2.15.0 incompatible with jackson-databind:2.15.4' };
+            : { passed: false, exitCode: 1, error: 'java.lang.NoSuchMethodError: io.github.openfeign:feign-core:13.1.0 incompatible with spring-cloud-openfeign-core:4.1.4' };
         },
         architectCallback: async (feedbackPacket) => {
           archTurn += 1;
@@ -657,12 +657,12 @@ test('v5-4: Runtime feedback-aware dynamic OODA loop pivots on Pass k failures, 
             // Turn 1 tests Policy Fence rejection (tries skipTests)
             return { pivot: DYNAMIC_PIVOTS.PIVOT_COMPANION_ALIGNMENT, skipTests: true };
           }
-          // Turn 2 inspects live-expanded Nexus menu for jackson-core and aligns it!
-          assert.ok(feedbackPacket.verifiedCandidateMenu['com.fasterxml.jackson.core:jackson-core']);
+          // Turn 2 inspects live-expanded Nexus menu for feign-core and aligns it!
+          assert.ok(feedbackPacket.verifiedCandidateMenu['io.github.openfeign:feign-core']);
           return {
             pivot: DYNAMIC_PIVOTS.PIVOT_COMPANION_ALIGNMENT,
-            changes: [{ packageKey: 'com.fasterxml.jackson.core:jackson-core', targetVersion: '2.15.4' }],
-            rationale: 'Align companion jackson-core to 2.15.4 matching jackson-databind'
+            changes: [{ packageKey: 'io.github.openfeign:feign-core', targetVersion: '13.3.1' }],
+            rationale: 'Align cross-group companion feign-core to 13.3.1 matching spring-cloud-openfeign-core'
           };
         }
       });

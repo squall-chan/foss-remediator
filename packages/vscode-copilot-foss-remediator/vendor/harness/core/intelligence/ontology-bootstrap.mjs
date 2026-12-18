@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { estimateTokensFromText, selectModelForTask } from '../../lib/inference-router.mjs';
 import { atomicWriteFileSync } from '../../lib/perf-cache.mjs';
 import {
   canonicalizePurl,
@@ -884,6 +885,16 @@ export function extractScopedOntologyDraft({
         corporatePackagePrefixes.push(cand);
       }
     }
+    for (const cand of llmCandidates.cabRules || []) {
+      if (!verifyCandidate(cand, 'cabRules')) continue;
+      const ruleText = String(cand.rule || '').trim();
+      if (ruleText && !cabRules.some((r) => r.rule === ruleText) && cabRules.length < 25) {
+        cabRules.push({
+          rule: ruleText.slice(0, 240),
+          provenance: cand.provenance
+        });
+      }
+    }
   }
 
   return {
@@ -1036,6 +1047,7 @@ export async function runOntologyBootstrap({
   repoPomParents = [],
   iqApps = [],
   llmCandidates = null,
+  proseReasonerCallback = null,
   autoCertify = false,
   certifiedBy = 'automated-scoped-bootstrap',
   env = process.env
@@ -1083,7 +1095,7 @@ export async function runOntologyBootstrap({
     env
   });
 
-  const draft = extractScopedOntologyDraft({
+  let draft = extractScopedOntologyDraft({
     pages: fetched.pages,
     allowedSpaces: Array.from(mergedSpaces),
     region: finalRegion,
@@ -1093,8 +1105,103 @@ export async function runOntologyBootstrap({
     iqApps,
     llmCandidates
   });
+
+  // Wave 4 (C->I #6): Bounded Confluence Prose Reasoner — runs ONLY on sanitized, scope-approved
+  // pages where deterministic table/regex extraction yielded sparse records, gated by verifyQuoteProvenance()!
+  let proseReasonerResult = null;
+  if (typeof proseReasonerCallback === 'function' && (draft.sourcePages || []).length > 0) {
+    const countByPage = new Map();
+    const bump = (pid) => {
+      if (!pid) return;
+      countByPage.set(String(pid), (countByPage.get(String(pid)) || 0) + 1);
+    };
+    for (const s of draft.slaMatrix || []) bump(s.provenance?.pageId);
+    for (const r of draft.approvedReplacements || []) bump(r.provenance?.pageId);
+    for (const c of draft.cabRules || []) bump(c.provenance?.pageId);
+
+    const acceptedIds = new Set((draft.sourcePages || []).map((p) => String(p.pageId)));
+    const sparsePages = (fetched.pages || [])
+      .filter((p) => acceptedIds.has(String(p.pageId)) && (countByPage.get(String(p.pageId)) || 0) < 2)
+      .map((p) => {
+        const sanitized = sanitizeUntrustedConfluenceText(p.text || p.body || '').sanitizedText;
+        return { pageId: String(p.pageId), title: p.title || '', spaceKey: p.spaceKey || '', sanitizedText: sanitized };
+      })
+      .filter((p) => p.sanitizedText.length >= 80)
+      .slice(0, 6);
+
+    if (sparsePages.length > 0) {
+      const modelRouting = selectModelForTask({ component: 'confluence_prose_reasoning' });
+      const compactPromptDigest = [
+        `[CONFLUENCE PROSE ONTOLOGY EXTRACTOR — STATIC PREFIX]`,
+        `Role: Tier-1 compliance prose extractor mining sparse FOSS/Cyber/SDLC Confluence pages into typed ontology rules.`,
+        `Hard Provenance Sensor: Every candidate in slaMatrix, approvedReplacements, corporatePackagePrefixes, or cabRules MUST include provenance: { pageId, exactQuote } copied VERBATIM from the sanitized pages below. Unverified quotes are rejected.`,
+        `Golden Source Note: Confluence replacements are non-authoritative SOP hints (verified against Internal Nexus at runtime).`,
+        `Output Contract: Return strict JSON { "slaMatrix": [...], "approvedReplacements": [...], "corporatePackagePrefixes": [...], "cabRules": [{ "rule": "...", "provenance": { "pageId": "...", "exactQuote": "..." } }] }.`,
+        `--- VOLATILE SANITIZED SPARSE PAGES (${sparsePages.length}) ---`,
+        ...sparsePages.map(
+          (p) => `### Page ${p.pageId} (${p.spaceKey}): ${p.title}\n${p.sanitizedText.slice(0, 1800)}`
+        )
+      ].join('\n');
+
+      const prosePacket = {
+        schemaVersion: '1.0',
+        region: finalRegion,
+        sparsePages: sparsePages.map((p) => ({ pageId: p.pageId, title: p.title, spaceKey: p.spaceKey })),
+        compactPromptDigest
+      };
+
+      const t0 = Date.now();
+      const extracted = await proseReasonerCallback(prosePacket, { modelRouting });
+      const latencyMs = Date.now() - t0;
+
+      const mergedCandidates = {
+        slaMatrix: [...(llmCandidates?.slaMatrix || []), ...(extracted?.slaMatrix || [])],
+        approvedReplacements: [...(llmCandidates?.approvedReplacements || []), ...(extracted?.approvedReplacements || [])],
+        corporatePackagePrefixes: [...(llmCandidates?.corporatePackagePrefixes || []), ...(extracted?.corporatePackagePrefixes || [])],
+        cabRules: [...(llmCandidates?.cabRules || []), ...(extracted?.cabRules || [])]
+      };
+
+      draft = extractScopedOntologyDraft({
+        pages: fetched.pages,
+        allowedSpaces: Array.from(mergedSpaces),
+        region: finalRegion,
+        activePacks: finalPacks,
+        ontologyVersion: finalVersion,
+        repoPomParents,
+        iqApps,
+        llmCandidates: mergedCandidates
+      });
+
+      proseReasonerResult = {
+        invoked: true,
+        sparsePagesCount: sparsePages.length,
+        modelRouting,
+        provenanceRejections: draft.auditSummary?.provenanceRejectionsCount || 0
+      };
+
+      if (ledger && typeof ledger.recordLlmInvocation === 'function') {
+        try {
+          ledger.recordLlmInvocation({
+            component: 'confluence_prose_reasoning',
+            modelTier: modelRouting.tier,
+            modelName: modelRouting.model,
+            promptTokens: extracted?.usage?.promptTokens ?? estimateTokensFromText(compactPromptDigest),
+            cachedTokens: extracted?.usage?.cachedTokens ?? 0,
+            completionTokens: extracted?.usage?.completionTokens ?? estimateTokensFromText(JSON.stringify(extracted || {})),
+            latencyMs,
+            succeeded: true,
+            outcomeCode: proseReasonerResult.provenanceRejections > 0 ? 'PROVENANCE_FILTERED' : 'PROSE_EXTRACTED'
+          });
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+  }
+
   draft.transportUsed = fetched.transportUsed;
   draft.fetchWarnings = fetched.warnings;
+  if (proseReasonerResult) draft.proseReasoner = proseReasonerResult;
 
   const draftPath = path.join(effectiveOntologyDir, 'ontology-bootstrap-draft.json');
   const reviewMdPath = path.join(effectiveOntologyDir, 'ONTOLOGY_BOOTSTRAP_REVIEW.md');

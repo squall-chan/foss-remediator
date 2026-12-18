@@ -6,7 +6,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { atomicWriteFileSync } from './perf-cache.mjs';
 import { computeDailyDiff, renderDailyDiffMarkdown } from './daily-diff.mjs';
-import { createDurableWorkflowStore, initDurableWorkflowSchema } from './durable-workflow.mjs';
+import {
+  buildDlqClusterTriagePackets,
+  createDurableWorkflowStore,
+  initDurableWorkflowSchema
+} from './durable-workflow.mjs';
+import { estimateInvocationCostUsd, MODEL_TIERS } from './inference-router.mjs';
+import { evaluateCisaSsvcDecision } from './ssvc-prioritizer.mjs';
 import {
   classifyFindingEffortAndBlocker,
   estimateTokenCostUsd,
@@ -250,6 +256,7 @@ function buildSingleAppBreakdown(app, { includeFindings = true } = {}) {
             kev: Boolean(f.kev),
             epss: f.epss ?? null,
             cwe: f.cwe || null,
+            ssvcDecision: f.ssvcDecision || null,
             reachability: f.reachability || null,
             track: f.track || null,
             status: f.status || null,
@@ -541,6 +548,7 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
   ensureColumn(db, 'findings', 'advisory_status', 'TEXT');
   ensureColumn(db, 'findings', 'nexus_status', 'TEXT');
   ensureColumn(db, 'findings', 'cwe', 'TEXT');
+  ensureColumn(db, 'findings', 'ssvc_decision', 'TEXT');
   ensureColumn(db, 'findings', 'detail_json', 'TEXT');
 
   // Native SQLite views for instant 1-line SQL querying of per-application vulnerability breakdowns & IQ report URLs
@@ -668,6 +676,184 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
       ON s.snapshot_date = f.snapshot_date
      AND s.task_type = f.task_type
      AND s.application_id = f.application_id;
+
+    -- Schema v8 (Wave 3 B-OPT): Negative Repair Memory (cross-pass & cross-repo DO NOT RETRY memory)
+    CREATE TABLE IF NOT EXISTS negative_repair_memory (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      snapshot_date TEXT NOT NULL,
+      application_id TEXT,
+      ecosystem TEXT NOT NULL DEFAULT 'unknown',
+      error_signature_id TEXT NOT NULL,
+      package_key TEXT,
+      attempted_version TEXT,
+      attempted_action TEXT NOT NULL,
+      rejection_reason TEXT NOT NULL,
+      outcome_type TEXT NOT NULL DEFAULT 'BUILD_FAILED',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_neg_repair_sig ON negative_repair_memory (error_signature_id, ecosystem);
+    CREATE INDEX IF NOT EXISTS idx_neg_repair_pkg ON negative_repair_memory (package_key, attempted_version);
+
+    -- Schema v8 (Wave 3 B-OPT): Structured LLM Invocation ROI Telemetry & Pre-Aggregated Component View
+    CREATE TABLE IF NOT EXISTS llm_invocations (
+      invocation_id TEXT PRIMARY KEY,
+      snapshot_date TEXT NOT NULL,
+      task_type TEXT NOT NULL DEFAULT 'foss-remediation',
+      application_id TEXT,
+      cve_id TEXT,
+      component TEXT NOT NULL,
+      model_tier TEXT NOT NULL,
+      model_name TEXT NOT NULL,
+      pass_number INTEGER NOT NULL DEFAULT 1,
+      escalated INTEGER NOT NULL DEFAULT 0,
+      escalation_reason TEXT,
+      prompt_tokens INTEGER NOT NULL DEFAULT 0,
+      cached_tokens INTEGER NOT NULL DEFAULT 0,
+      completion_tokens INTEGER NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      estimated_cost_usd REAL NOT NULL DEFAULT 0,
+      cache_savings_usd REAL NOT NULL DEFAULT 0,
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      succeeded INTEGER NOT NULL DEFAULT 1,
+      outcome_code TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_llm_inv_date_comp ON llm_invocations (snapshot_date, task_type, component);
+    CREATE INDEX IF NOT EXISTS idx_llm_inv_tier ON llm_invocations (model_tier, component);
+
+    DROP VIEW IF EXISTS v_llm_roi_by_component;
+    CREATE VIEW v_llm_roi_by_component AS
+    SELECT
+      snapshot_date,
+      task_type,
+      component,
+      model_tier,
+      COUNT(*) AS total_invocations,
+      SUM(CASE WHEN succeeded = 1 THEN 1 ELSE 0 END) AS succeeded_invocations,
+      ROUND(
+        CASE WHEN COUNT(*) > 0 THEN (SUM(CASE WHEN succeeded = 1 THEN 1 ELSE 0 END) * 100.0) / COUNT(*) ELSE 0.0 END,
+        1
+      ) AS success_rate_pct,
+      SUM(CASE WHEN escalated = 1 THEN 1 ELSE 0 END) AS escalated_count,
+      SUM(prompt_tokens) AS prompt_tokens,
+      SUM(cached_tokens) AS cached_tokens,
+      SUM(completion_tokens) AS completion_tokens,
+      SUM(total_tokens) AS total_tokens,
+      ROUND(
+        CASE WHEN SUM(prompt_tokens) > 0 THEN (SUM(cached_tokens) * 100.0) / SUM(prompt_tokens) ELSE 0.0 END,
+        1
+      ) AS kv_cache_hit_pct,
+      ROUND(SUM(estimated_cost_usd), 6) AS total_cost_usd,
+      ROUND(SUM(cache_savings_usd), 6) AS total_cache_savings_usd,
+      ROUND(
+        CASE WHEN SUM(CASE WHEN succeeded = 1 THEN 1 ELSE 0 END) > 0
+          THEN SUM(estimated_cost_usd) / SUM(CASE WHEN succeeded = 1 THEN 1 ELSE 0 END)
+          ELSE SUM(estimated_cost_usd)
+        END,
+        6
+      ) AS cost_per_success_usd,
+      ROUND(AVG(latency_ms), 0) AS avg_latency_ms
+    FROM llm_invocations
+    GROUP BY snapshot_date, task_type, component, model_tier;
+
+    -- Schema v9 (Wave 4 C->I): Distillation Flywheel, Symbol/Migration Intel, Watchdog Inbox & Team Conventions
+    CREATE TABLE IF NOT EXISTS verified_codemods (
+      rule_id TEXT PRIMARY KEY,
+      ecosystem TEXT NOT NULL,
+      package_key TEXT NOT NULL,
+      from_major INTEGER NOT NULL,
+      to_major INTEGER NOT NULL,
+      extensions_json TEXT NOT NULL,
+      operations_json TEXT NOT NULL,
+      replay_verified INTEGER NOT NULL DEFAULT 1,
+      source_repo TEXT,
+      cve_id TEXT,
+      rationale TEXT,
+      hit_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_verified_codemods_lookup
+      ON verified_codemods (ecosystem, package_key, from_major, to_major);
+
+    CREATE TABLE IF NOT EXISTS learned_cohesive_families (
+      family_id TEXT PRIMARY KEY,
+      ecosystem TEXT NOT NULL,
+      member_packages_json TEXT NOT NULL,
+      source_signature_id TEXT,
+      verified_count INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_learned_cohesive_eco ON learned_cohesive_families (ecosystem);
+
+    CREATE TABLE IF NOT EXISTS cve_symbol_intel (
+      cve_id TEXT NOT NULL,
+      ecosystem TEXT NOT NULL DEFAULT 'unknown',
+      package_key TEXT NOT NULL DEFAULT '',
+      import_prefixes_json TEXT NOT NULL,
+      vulnerable_classes_json TEXT NOT NULL,
+      vulnerable_methods_json TEXT NOT NULL,
+      safe_sibling_apis_json TEXT NOT NULL,
+      exploit_preconditions TEXT,
+      source TEXT NOT NULL DEFAULT 'LLM_VERIFIED',
+      auto_vex_blocked INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY (cve_id, ecosystem, package_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_cve_symbol_intel_cve ON cve_symbol_intel (cve_id);
+
+    CREATE TABLE IF NOT EXISTS library_migration_intel (
+      package_key TEXT NOT NULL,
+      ecosystem TEXT NOT NULL DEFAULT 'unknown',
+      from_version TEXT NOT NULL,
+      to_version TEXT NOT NULL,
+      method_impacts_json TEXT NOT NULL,
+      release_notes_url TEXT,
+      verified_quotes_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      PRIMARY KEY (package_key, ecosystem, from_version, to_version)
+    );
+
+    CREATE TABLE IF NOT EXISTS watchdog_control_inbox (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL DEFAULT 'default',
+      directives_json TEXT NOT NULL,
+      source_agent TEXT NOT NULL DEFAULT 'tier2-supervisor',
+      rationale TEXT,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      rejection_reason TEXT,
+      applied_at TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_watchdog_inbox_pending ON watchdog_control_inbox (run_id, status);
+
+    CREATE TABLE IF NOT EXISTS repo_team_conventions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      application_id TEXT,
+      repo_slug TEXT NOT NULL,
+      category TEXT NOT NULL,
+      rule_text TEXT NOT NULL,
+      source_pr TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_repo_conventions_slug ON repo_team_conventions (repo_slug, application_id);
+
+    -- Schema v10 (Wave v6.0): Pre-Existing Flaky Test Quarantine Registry
+    CREATE TABLE IF NOT EXISTS flaky_tests_registry (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      application_id TEXT,
+      repo_slug TEXT NOT NULL,
+      test_name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'QUARANTINED',
+      flake_count INTEGER NOT NULL DEFAULT 1,
+      last_attempts_to_pass INTEGER NOT NULL DEFAULT 1,
+      note TEXT,
+      updated_at TEXT NOT NULL,
+      UNIQUE(repo_slug, test_name)
+    );
+    CREATE INDEX IF NOT EXISTS idx_flaky_tests_repo ON flaky_tests_registry (repo_slug, status);
   `);
 
   initExecutiveMetricsSchema(db, ensureColumn);
@@ -951,6 +1137,7 @@ export function openCyberLedger(
           kev: Boolean(f.kev),
           epss: f.epss,
           cwe: f.cwe || null,
+          ssvcDecision: f.ssvc_decision || null,
           reachability: f.reachability,
           track: f.track,
           status: f.status,
@@ -1235,8 +1422,9 @@ export function openCyberLedger(
            blast_risk_tier, blast_score, confidence_score, recommended_action,
            plain_english_summary, deep_dive_path, proposal_path, vex_path,
            advisory_status, nexus_status, cwe, detail_json,
-           subsumed_by_parent, effort_tier, estimated_dev_hours, quarantined, blocker_category
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           subsumed_by_parent, effort_tier, estimated_dev_hours, quarantined, blocker_category,
+           ssvc_decision
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
       for (const f of findings) {
@@ -1262,6 +1450,19 @@ export function openCyberLedger(
           },
           app
         );
+        const ssvcEval = f.ssvcDecision
+          ? { decision: String(f.ssvcDecision).toUpperCase() }
+          : evaluateCisaSsvcDecision({
+              kev: f.kev,
+              epss: f.epss,
+              cvss: f.cvss,
+              severity: f.severity,
+              cweId: f.cwe || f.iqDetail?.cwe || null,
+              reachability: f.reachability,
+              hasPublicEndpoint: Boolean(f.hasPublicEndpoint ?? app.hasPublicEndpoint ?? false),
+              appTier: app.tier ?? 2,
+              cleared: Boolean(f.cleared)
+            });
         insertFindingStmt.run(
           snapshotDate,
           taskType,
@@ -1301,7 +1502,8 @@ export function openCyberLedger(
           effCls.effortTier,
           effCls.estimatedDevHours,
           effCls.quarantined ? 1 : 0,
-          effCls.blockerCategory
+          effCls.blockerCategory,
+          ssvcEval.decision
         );
       }
 
@@ -2311,6 +2513,11 @@ export function openCyberLedger(
       return durable.getDeadLetterStats(opts);
     },
 
+    getDlqClusterTriagePackets({ status = 'PENDING_TRIAGE', taskType = null, maxClusters = 10, limit = 200 } = {}) {
+      const items = durable.listDeadLetters({ status, taskType, limit });
+      return buildDlqClusterTriagePackets(items, { maxClusters });
+    },
+
     resolveDeadLetter(dlqId, opts = {}) {
       return durable.resolveDeadLetter(dlqId, opts);
     },
@@ -2378,6 +2585,699 @@ export function openCyberLedger(
 
     queryExecutiveKpis(opts = {}) {
       return queryExecutiveKpiReport(db, opts);
+    },
+
+    // Wave 3 (B-OPT): Cross-pass & cross-repo Negative Repair Memory (DO NOT RETRY failed versions/actions)
+    recordNegativeRepairAttempt({
+      snapshotDate = new Date().toISOString().slice(0, 10),
+      applicationId = null,
+      ecosystem = 'unknown',
+      errorSignatureId,
+      packageKey = null,
+      attemptedVersion = null,
+      attemptedAction = 'UNKNOWN',
+      rejectionReason = '',
+      outcomeType = 'BUILD_FAILED'
+    } = {}) {
+      if (!errorSignatureId) return { recorded: false };
+      const now = new Date().toISOString();
+      const pkg = packageKey ? String(packageKey).trim() : null;
+      const ver = attemptedVersion ? String(attemptedVersion).trim() : null;
+      const act = String(attemptedAction || 'UNKNOWN').trim();
+      const reason = String(rejectionReason || '').slice(0, 500);
+      const existing = db
+        .prepare(
+          `SELECT id FROM negative_repair_memory
+           WHERE error_signature_id = ?
+             AND ecosystem = ?
+             AND COALESCE(package_key, '') = COALESCE(?, '')
+             AND COALESCE(attempted_version, '') = COALESCE(?, '')
+             AND attempted_action = ?
+           LIMIT 1`
+        )
+        .get(String(errorSignatureId), String(ecosystem || 'unknown'), pkg, ver, act);
+      if (existing) {
+        db.prepare(
+          `UPDATE negative_repair_memory
+           SET rejection_reason = ?, outcome_type = ?, created_at = ?
+           WHERE id = ?`
+        ).run(reason, String(outcomeType || 'BUILD_FAILED'), now, existing.id);
+        return { recorded: true, updated: true, id: existing.id };
+      }
+      const res = db
+        .prepare(
+          `INSERT INTO negative_repair_memory (
+             snapshot_date, application_id, ecosystem, error_signature_id,
+             package_key, attempted_version, attempted_action, rejection_reason,
+             outcome_type, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          String(snapshotDate),
+          applicationId ? String(applicationId) : null,
+          String(ecosystem || 'unknown'),
+          String(errorSignatureId),
+          pkg,
+          ver,
+          act,
+          reason,
+          String(outcomeType || 'BUILD_FAILED'),
+          now
+        );
+      return { recorded: true, updated: false, id: Number(res.lastInsertRowid) };
+    },
+
+    listNegativeRepairMemory({ errorSignatureId = null, ecosystem = null, packageKey = null, limit = 12 } = {}) {
+      const clauses = [];
+      const params = [];
+      if (errorSignatureId) {
+        clauses.push('error_signature_id = ?');
+        params.push(String(errorSignatureId));
+      }
+      if (ecosystem) {
+        clauses.push('ecosystem = ?');
+        params.push(String(ecosystem));
+      }
+      if (packageKey) {
+        clauses.push('LOWER(package_key) = LOWER(?)');
+        params.push(String(packageKey));
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rows = db
+        .prepare(
+          `SELECT id, snapshot_date, application_id, ecosystem, error_signature_id,
+                  package_key, attempted_version, attempted_action, rejection_reason,
+                  outcome_type, created_at
+           FROM negative_repair_memory
+           ${where}
+           ORDER BY id DESC
+           LIMIT ?`
+        )
+        .all(...params, Math.max(1, Math.min(100, Number(limit) || 12)));
+      return rows.map((r) => ({
+        id: r.id,
+        snapshotDate: r.snapshot_date,
+        applicationId: r.application_id,
+        ecosystem: r.ecosystem,
+        errorSignatureId: r.error_signature_id,
+        packageKey: r.package_key,
+        attemptedVersion: r.attempted_version,
+        attemptedAction: r.attempted_action,
+        rejectionReason: r.rejection_reason,
+        outcomeType: r.outcome_type,
+        createdAt: r.created_at
+      }));
+    },
+
+    // Wave 3 (B-OPT): Structured Per-Component LLM ROI & KV-Cache Telemetry
+    recordLlmInvocation({
+      invocationId = null,
+      snapshotDate = new Date().toISOString().slice(0, 10),
+      taskType = 'foss-remediation',
+      applicationId = null,
+      cveId = null,
+      component = 'ooda_pivot',
+      modelTier = MODEL_TIERS.TIER_2_MID,
+      modelName = 'tier2-balanced',
+      passNumber = 1,
+      escalated = false,
+      escalationReason = null,
+      promptTokens = 0,
+      cachedTokens = 0,
+      completionTokens = 0,
+      estimatedCostUsd = null,
+      cacheSavingsUsd = null,
+      latencyMs = 0,
+      succeeded = true,
+      outcomeCode = null
+    } = {}) {
+      const id = invocationId || `inv-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const pTok = Math.max(0, Math.round(Number(promptTokens) || 0));
+      const cTok = Math.min(pTok, Math.max(0, Math.round(Number(cachedTokens) || 0)));
+      const outTok = Math.max(0, Math.round(Number(completionTokens) || 0));
+      const totalTok = pTok + outTok;
+      const costBreakdown = estimateInvocationCostUsd({
+        tier: modelTier,
+        promptTokens: pTok,
+        cachedTokens: cTok,
+        completionTokens: outTok
+      });
+      const finalCost = estimatedCostUsd != null ? Number(estimatedCostUsd) : costBreakdown.totalCostUsd;
+      const finalSavings = cacheSavingsUsd != null ? Number(cacheSavingsUsd) : costBreakdown.cacheSavingsUsd;
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO llm_invocations (
+           invocation_id, snapshot_date, task_type, application_id, cve_id,
+           component, model_tier, model_name, pass_number, escalated, escalation_reason,
+           prompt_tokens, cached_tokens, completion_tokens, total_tokens,
+           estimated_cost_usd, cache_savings_usd, latency_ms, succeeded, outcome_code, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        id,
+        String(snapshotDate),
+        String(taskType || 'foss-remediation'),
+        applicationId ? String(applicationId) : null,
+        cveId ? String(cveId) : null,
+        String(component || 'ooda_pivot'),
+        String(modelTier || MODEL_TIERS.TIER_2_MID),
+        String(modelName || 'tier2-balanced'),
+        Math.max(1, Number(passNumber) || 1),
+        escalated ? 1 : 0,
+        escalationReason ? String(escalationReason) : null,
+        pTok,
+        cTok,
+        outTok,
+        totalTok,
+        finalCost,
+        finalSavings,
+        Math.max(0, Math.round(Number(latencyMs) || 0)),
+        succeeded ? 1 : 0,
+        outcomeCode ? String(outcomeCode) : null,
+        now
+      );
+      return {
+        invocationId: id,
+        component: String(component),
+        modelTier: String(modelTier),
+        modelName: String(modelName),
+        promptTokens: pTok,
+        cachedTokens: cTok,
+        completionTokens: outTok,
+        totalTokens: totalTok,
+        estimatedCostUsd: finalCost,
+        cacheSavingsUsd: finalSavings
+      };
+    },
+
+    queryLlmRoiByComponent({ snapshotDate = null, taskType = 'foss-remediation', component = null } = {}) {
+      const clauses = ['task_type = ?'];
+      const params = [String(taskType || 'foss-remediation')];
+      if (snapshotDate) {
+        clauses.push('snapshot_date = ?');
+        params.push(String(snapshotDate));
+      }
+      if (component) {
+        clauses.push('component = ?');
+        params.push(String(component));
+      }
+      const rows = db
+        .prepare(
+          `SELECT * FROM v_llm_roi_by_component
+           WHERE ${clauses.join(' AND ')}
+           ORDER BY snapshot_date DESC, total_cost_usd DESC, component ASC`
+        )
+        .all(...params);
+      return rows.map((r) => ({
+        snapshotDate: r.snapshot_date,
+        taskType: r.task_type,
+        component: r.component,
+        modelTier: r.model_tier,
+        totalInvocations: r.total_invocations,
+        succeededInvocations: r.succeeded_invocations,
+        successRatePct: r.success_rate_pct,
+        escalatedCount: r.escalated_count,
+        promptTokens: r.prompt_tokens,
+        cachedTokens: r.cached_tokens,
+        completionTokens: r.completion_tokens,
+        totalTokens: r.total_tokens,
+        kvCacheHitPct: r.kv_cache_hit_pct,
+        totalCostUsd: r.total_cost_usd,
+        totalCacheSavingsUsd: r.total_cache_savings_usd,
+        costPerSuccessUsd: r.cost_per_success_usd,
+        avgLatencyMs: r.avg_latency_ms
+      }));
+    },
+
+    // Wave 4 (C->I): Verified Declarative Codemods & Learned Cohesive Families (Distillation Flywheel)
+    upsertVerifiedCodemod({
+      ruleId,
+      ecosystem,
+      packageKey,
+      fromMajor,
+      toMajor,
+      extensions = [],
+      operations = [],
+      replayVerified = true,
+      sourceRepo = null,
+      cveId = null,
+      rationale = ''
+    } = {}) {
+      if (!ruleId || !ecosystem || !packageKey) throw new Error('upsertVerifiedCodemod requires ruleId, ecosystem, packageKey');
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO verified_codemods (
+           rule_id, ecosystem, package_key, from_major, to_major,
+           extensions_json, operations_json, replay_verified, source_repo,
+           cve_id, rationale, hit_count, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+         ON CONFLICT(rule_id) DO UPDATE SET
+           extensions_json = excluded.extensions_json,
+           operations_json = excluded.operations_json,
+           replay_verified = excluded.replay_verified,
+           source_repo = COALESCE(excluded.source_repo, verified_codemods.source_repo),
+           cve_id = COALESCE(excluded.cve_id, verified_codemods.cve_id),
+           rationale = excluded.rationale,
+           updated_at = excluded.updated_at`
+      ).run(
+        String(ruleId),
+        String(ecosystem).toLowerCase(),
+        String(packageKey).toLowerCase(),
+        Number(fromMajor) || 0,
+        Number(toMajor) || 0,
+        JSON.stringify(extensions),
+        JSON.stringify(operations),
+        replayVerified ? 1 : 0,
+        sourceRepo ? String(sourceRepo) : null,
+        cveId ? String(cveId) : null,
+        String(rationale || '').slice(0, 500),
+        now,
+        now
+      );
+      return { saved: true, ruleId: String(ruleId) };
+    },
+
+    findVerifiedCodemod({ ecosystem, packageKey, fromMajor, toMajor } = {}) {
+      if (!ecosystem || !packageKey) return null;
+      const row = db
+        .prepare(
+          `SELECT * FROM verified_codemods
+           WHERE ecosystem = ? AND package_key = ? AND from_major = ? AND to_major = ? AND replay_verified = 1
+           ORDER BY hit_count DESC, updated_at DESC
+           LIMIT 1`
+        )
+        .get(
+          String(ecosystem).toLowerCase(),
+          String(packageKey).toLowerCase(),
+          Number(fromMajor) || 0,
+          Number(toMajor) || 0
+        );
+      if (!row) return null;
+      return {
+        ruleId: row.rule_id,
+        ecosystem: row.ecosystem,
+        packageKey: row.package_key,
+        fromMajor: row.from_major,
+        toMajor: row.to_major,
+        extensions: JSON.parse(row.extensions_json || '[]'),
+        operations: JSON.parse(row.operations_json || '[]'),
+        replayVerified: Boolean(row.replay_verified),
+        sourceRepo: row.source_repo,
+        cveId: row.cve_id,
+        rationale: row.rationale,
+        hitCount: row.hit_count,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at
+      };
+    },
+
+    incrementCodemodHitCount(ruleId) {
+      if (!ruleId) return;
+      db.prepare(`UPDATE verified_codemods SET hit_count = hit_count + 1, updated_at = ? WHERE rule_id = ?`).run(
+        new Date().toISOString(),
+        String(ruleId)
+      );
+    },
+
+    listVerifiedCodemods({ ecosystem = null, limit = 50 } = {}) {
+      const rows = ecosystem
+        ? db
+            .prepare(`SELECT * FROM verified_codemods WHERE ecosystem = ? ORDER BY hit_count DESC, updated_at DESC LIMIT ?`)
+            .all(String(ecosystem).toLowerCase(), Math.max(1, Math.min(200, Number(limit) || 50)))
+        : db
+            .prepare(`SELECT * FROM verified_codemods ORDER BY hit_count DESC, updated_at DESC LIMIT ?`)
+            .all(Math.max(1, Math.min(200, Number(limit) || 50)));
+      return rows.map((r) => ({
+        ruleId: r.rule_id,
+        ecosystem: r.ecosystem,
+        packageKey: r.package_key,
+        fromMajor: r.from_major,
+        toMajor: r.to_major,
+        extensions: JSON.parse(r.extensions_json || '[]'),
+        operations: JSON.parse(r.operations_json || '[]'),
+        replayVerified: Boolean(r.replay_verified),
+        sourceRepo: r.source_repo,
+        cveId: r.cve_id,
+        hitCount: r.hit_count
+      }));
+    },
+
+    upsertLearnedCohesiveFamily({ familyId, ecosystem, memberPackages = [], sourceSignatureId = null } = {}) {
+      if (!familyId || !ecosystem || !Array.isArray(memberPackages) || memberPackages.length < 2) return { saved: false };
+      const cleanPkgs = Array.from(new Set(memberPackages.map((p) => String(p).trim().toLowerCase()).filter(Boolean))).sort();
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO learned_cohesive_families (family_id, ecosystem, member_packages_json, source_signature_id, verified_count, updated_at)
+         VALUES (?, ?, ?, ?, 1, ?)
+         ON CONFLICT(family_id) DO UPDATE SET
+           member_packages_json = excluded.member_packages_json,
+           verified_count = learned_cohesive_families.verified_count + 1,
+           updated_at = excluded.updated_at`
+      ).run(String(familyId), String(ecosystem).toLowerCase(), JSON.stringify(cleanPkgs), sourceSignatureId || null, now);
+      return { saved: true, familyId: String(familyId), memberPackages: cleanPkgs };
+    },
+
+    listLearnedCohesiveFamilies({ ecosystem = null } = {}) {
+      const rows = ecosystem
+        ? db.prepare(`SELECT * FROM learned_cohesive_families WHERE ecosystem = ? ORDER BY verified_count DESC`).all(String(ecosystem).toLowerCase())
+        : db.prepare(`SELECT * FROM learned_cohesive_families ORDER BY verified_count DESC`).all();
+      return rows.map((r) => ({
+        familyId: r.family_id,
+        ecosystem: r.ecosystem,
+        memberPackages: JSON.parse(r.member_packages_json || '[]'),
+        sourceSignatureId: r.source_signature_id,
+        verifiedCount: r.verified_count,
+        updatedAt: r.updated_at
+      }));
+    },
+
+    // Wave 4 (C->I): Once-per-CVE Vulnerable Symbol Cache (90d TTL)
+    upsertCveSymbolIntel({
+      cveId,
+      ecosystem = 'unknown',
+      packageKey = '',
+      importPrefixes = [],
+      vulnerableClasses = [],
+      vulnerableMethods = [],
+      safeSiblingApis = [],
+      exploitPreconditions = '',
+      source = 'LLM_VERIFIED',
+      autoVexBlocked = false,
+      ttlDays = 90
+    } = {}) {
+      if (!cveId) return { saved: false };
+      const now = new Date();
+      const expires = new Date(now.getTime() + Math.max(1, Number(ttlDays) || 90) * 86400 * 1000);
+      db.prepare(
+        `INSERT INTO cve_symbol_intel (
+           cve_id, ecosystem, package_key, import_prefixes_json, vulnerable_classes_json,
+           vulnerable_methods_json, safe_sibling_apis_json, exploit_preconditions,
+           source, auto_vex_blocked, created_at, expires_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(cve_id, ecosystem, package_key) DO UPDATE SET
+           import_prefixes_json = excluded.import_prefixes_json,
+           vulnerable_classes_json = excluded.vulnerable_classes_json,
+           vulnerable_methods_json = excluded.vulnerable_methods_json,
+           safe_sibling_apis_json = excluded.safe_sibling_apis_json,
+           exploit_preconditions = excluded.exploit_preconditions,
+           source = excluded.source,
+           auto_vex_blocked = excluded.auto_vex_blocked,
+           expires_at = excluded.expires_at`
+      ).run(
+        String(cveId).toUpperCase(),
+        String(ecosystem || 'unknown').toLowerCase(),
+        String(packageKey || '').toLowerCase(),
+        JSON.stringify(importPrefixes),
+        JSON.stringify(vulnerableClasses),
+        JSON.stringify(vulnerableMethods),
+        JSON.stringify(safeSiblingApis),
+        String(exploitPreconditions || '').slice(0, 1000),
+        String(source || 'LLM_VERIFIED'),
+        autoVexBlocked ? 1 : 0,
+        now.toISOString(),
+        expires.toISOString()
+      );
+      return { saved: true, cveId: String(cveId).toUpperCase() };
+    },
+
+    getCveSymbolIntel({ cveId, ecosystem = null, packageKey = null, nowIso = new Date().toISOString() } = {}) {
+      if (!cveId) return null;
+      const clauses = ['cve_id = ?', 'expires_at >= ?'];
+      const params = [String(cveId).toUpperCase(), String(nowIso)];
+      if (ecosystem) {
+        clauses.push('ecosystem = ?');
+        params.push(String(ecosystem).toLowerCase());
+      }
+      if (packageKey) {
+        clauses.push('package_key = ?');
+        params.push(String(packageKey).toLowerCase());
+      }
+      const row = db
+        .prepare(`SELECT * FROM cve_symbol_intel WHERE ${clauses.join(' AND ')} ORDER BY created_at DESC LIMIT 1`)
+        .get(...params);
+      if (!row) return null;
+      return {
+        cveId: row.cve_id,
+        ecosystem: row.ecosystem,
+        packageKey: row.package_key,
+        importPrefixes: JSON.parse(row.import_prefixes_json || '[]'),
+        vulnerableClasses: JSON.parse(row.vulnerable_classes_json || '[]'),
+        vulnerableMethods: JSON.parse(row.vulnerable_methods_json || '[]'),
+        safeSiblingApis: JSON.parse(row.safe_sibling_apis_json || '[]'),
+        exploitPreconditions: row.exploit_preconditions,
+        source: row.source,
+        autoVexBlocked: Boolean(row.auto_vex_blocked),
+        createdAt: row.created_at,
+        expiresAt: row.expires_at
+      };
+    },
+
+    // Wave 4 (C->I): Symbol-Filtered Library Migration & Changelog Intel Cache
+    upsertLibraryMigrationIntel({
+      packageKey,
+      ecosystem = 'unknown',
+      fromVersion,
+      toVersion,
+      methodImpacts = [],
+      releaseNotesUrl = null,
+      verifiedQuotes = [],
+      ttlDays = 180
+    } = {}) {
+      if (!packageKey || !fromVersion || !toVersion) return { saved: false };
+      const now = new Date();
+      const expires = new Date(now.getTime() + Math.max(1, Number(ttlDays) || 180) * 86400 * 1000);
+      db.prepare(
+        `INSERT INTO library_migration_intel (
+           package_key, ecosystem, from_version, to_version,
+           method_impacts_json, release_notes_url, verified_quotes_json, created_at, expires_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(package_key, ecosystem, from_version, to_version) DO UPDATE SET
+           method_impacts_json = excluded.method_impacts_json,
+           release_notes_url = COALESCE(excluded.release_notes_url, library_migration_intel.release_notes_url),
+           verified_quotes_json = excluded.verified_quotes_json,
+           expires_at = excluded.expires_at`
+      ).run(
+        String(packageKey).toLowerCase(),
+        String(ecosystem || 'unknown').toLowerCase(),
+        String(fromVersion),
+        String(toVersion),
+        JSON.stringify(methodImpacts),
+        releaseNotesUrl ? String(releaseNotesUrl) : null,
+        JSON.stringify(verifiedQuotes),
+        now.toISOString(),
+        expires.toISOString()
+      );
+      return { saved: true, packageKey: String(packageKey).toLowerCase() };
+    },
+
+    getLibraryMigrationIntel({ packageKey, ecosystem = 'unknown', fromVersion, toVersion, nowIso = new Date().toISOString() } = {}) {
+      if (!packageKey || !fromVersion || !toVersion) return null;
+      const row = db
+        .prepare(
+          `SELECT * FROM library_migration_intel
+           WHERE package_key = ? AND ecosystem = ? AND from_version = ? AND to_version = ? AND expires_at >= ?
+           LIMIT 1`
+        )
+        .get(
+          String(packageKey).toLowerCase(),
+          String(ecosystem || 'unknown').toLowerCase(),
+          String(fromVersion),
+          String(toVersion),
+          String(nowIso)
+        );
+      if (!row) return null;
+      return {
+        packageKey: row.package_key,
+        ecosystem: row.ecosystem,
+        fromVersion: row.from_version,
+        toVersion: row.to_version,
+        methodImpacts: JSON.parse(row.method_impacts_json || '[]'),
+        releaseNotesUrl: row.release_notes_url,
+        verifiedQuotes: JSON.parse(row.verified_quotes_json || '[]'),
+        createdAt: row.created_at,
+        expiresAt: row.expires_at
+      };
+    },
+
+    // Wave 4 (C->I): Live Bidirectional Tier-2 Watchdog Control Inbox
+    enqueueWatchdogControlPatch({ runId = 'default', directives = [], sourceAgent = 'tier2-supervisor', rationale = '' } = {}) {
+      const now = new Date().toISOString();
+      const res = db
+        .prepare(
+          `INSERT INTO watchdog_control_inbox (run_id, directives_json, source_agent, rationale, status, created_at)
+           VALUES (?, ?, ?, ?, 'PENDING', ?)`
+        )
+        .run(
+          String(runId || 'default'),
+          JSON.stringify(Array.isArray(directives) ? directives : [directives]),
+          String(sourceAgent || 'tier2-supervisor'),
+          String(rationale || '').slice(0, 500),
+          now
+        );
+      return { queued: true, id: Number(res.lastInsertRowid), runId: String(runId || 'default') };
+    },
+
+    consumePendingWatchdogInbox(runId = 'default', { limit = 10 } = {}) {
+      const rows = db
+        .prepare(
+          `SELECT * FROM watchdog_control_inbox
+           WHERE (run_id = ? OR run_id = '*') AND status = 'PENDING'
+           ORDER BY id ASC
+           LIMIT ?`
+        )
+        .all(String(runId || 'default'), Math.max(1, Math.min(50, Number(limit) || 10)));
+      return rows.map((r) => ({
+        id: r.id,
+        runId: r.run_id,
+        directives: JSON.parse(r.directives_json || '[]'),
+        sourceAgent: r.source_agent,
+        rationale: r.rationale,
+        status: r.status,
+        createdAt: r.created_at
+      }));
+    },
+
+    markWatchdogInboxStatus(id, { status = 'APPLIED', rejectionReason = null } = {}) {
+      db.prepare(
+        `UPDATE watchdog_control_inbox SET status = ?, rejection_reason = ?, applied_at = ? WHERE id = ?`
+      ).run(String(status), rejectionReason ? String(rejectionReason).slice(0, 500) : null, new Date().toISOString(), Number(id));
+    },
+
+    listWatchdogInbox({ runId = null, status = null, limit = 30 } = {}) {
+      const clauses = [];
+      const params = [];
+      if (runId) {
+        clauses.push('run_id = ?');
+        params.push(String(runId));
+      }
+      if (status) {
+        clauses.push('status = ?');
+        params.push(String(status));
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      return db
+        .prepare(`SELECT * FROM watchdog_control_inbox ${where} ORDER BY id DESC LIMIT ?`)
+        .all(...params, Math.max(1, Math.min(100, Number(limit) || 30)))
+        .map((r) => ({
+          id: r.id,
+          runId: r.run_id,
+          directives: JSON.parse(r.directives_json || '[]'),
+          sourceAgent: r.source_agent,
+          rationale: r.rationale,
+          status: r.status,
+          rejectionReason: r.rejection_reason,
+          appliedAt: r.applied_at,
+          createdAt: r.created_at
+        }));
+    },
+
+    // Wave 4 (C->I): Squad PR Review Convention Memory
+    recordRepoTeamConvention({ applicationId = null, repoSlug, category = 'GENERAL', ruleText, sourcePr = null } = {}) {
+      if (!repoSlug || !ruleText) return { saved: false };
+      const existing = db
+        .prepare(`SELECT id FROM repo_team_conventions WHERE repo_slug = ? AND LOWER(rule_text) = LOWER(?) LIMIT 1`)
+        .get(String(repoSlug), String(ruleText).trim());
+      if (existing) return { saved: true, deduplicated: true, id: existing.id };
+      const res = db
+        .prepare(
+          `INSERT INTO repo_team_conventions (application_id, repo_slug, category, rule_text, source_pr, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          applicationId ? String(applicationId) : null,
+          String(repoSlug),
+          String(category || 'GENERAL').toUpperCase(),
+          String(ruleText).trim().slice(0, 600),
+          sourcePr ? String(sourcePr) : null,
+          new Date().toISOString()
+        );
+      return { saved: true, deduplicated: false, id: Number(res.lastInsertRowid) };
+    },
+
+    listRepoTeamConventions({ repoSlug = null, applicationId = null, limit = 25 } = {}) {
+      const clauses = [];
+      const params = [];
+      if (repoSlug) {
+        clauses.push('repo_slug = ?');
+        params.push(String(repoSlug));
+      }
+      if (applicationId) {
+        clauses.push('application_id = ?');
+        params.push(String(applicationId));
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      return db
+        .prepare(`SELECT * FROM repo_team_conventions ${where} ORDER BY id DESC LIMIT ?`)
+        .all(...params, Math.max(1, Math.min(100, Number(limit) || 25)))
+        .map((r) => ({
+          id: r.id,
+          applicationId: r.application_id,
+          repoSlug: r.repo_slug,
+          category: r.category,
+          ruleText: r.rule_text,
+          sourcePr: r.source_pr,
+          createdAt: r.created_at
+        }));
+    },
+
+    // Wave v6.0-A: Flaky-Test Quarantine Registry
+    recordFlakyTestObservation({
+      applicationId = null,
+      repoSlug,
+      testName,
+      status = 'QUARANTINED',
+      attemptsToPass = 1,
+      note = ''
+    } = {}) {
+      if (!repoSlug || !testName) return { saved: false };
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO flaky_tests_registry (
+           application_id, repo_slug, test_name, status, flake_count, last_attempts_to_pass, note, updated_at
+         ) VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+         ON CONFLICT(repo_slug, test_name) DO UPDATE SET
+           status = excluded.status,
+           flake_count = flaky_tests_registry.flake_count + 1,
+           last_attempts_to_pass = excluded.last_attempts_to_pass,
+           note = excluded.note,
+           updated_at = excluded.updated_at`
+      ).run(
+        applicationId ? String(applicationId) : null,
+        String(repoSlug),
+        String(testName),
+        String(status || 'QUARANTINED'),
+        Math.max(1, Number(attemptsToPass) || 1),
+        String(note || '').slice(0, 500),
+        now
+      );
+      return { saved: true, repoSlug: String(repoSlug), testName: String(testName) };
+    },
+
+    listFlakyTests({ repoSlug = null, status = null, limit = 50 } = {}) {
+      const clauses = [];
+      const params = [];
+      if (repoSlug) {
+        clauses.push('repo_slug = ?');
+        params.push(String(repoSlug));
+      }
+      if (status) {
+        clauses.push('status = ?');
+        params.push(String(status));
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      return db
+        .prepare(`SELECT * FROM flaky_tests_registry ${where} ORDER BY flake_count DESC, updated_at DESC LIMIT ?`)
+        .all(...params, Math.max(1, Math.min(200, Number(limit) || 50)))
+        .map((r) => ({
+          id: r.id,
+          applicationId: r.application_id,
+          repoSlug: r.repo_slug,
+          testName: r.test_name,
+          status: r.status,
+          flakeCount: r.flake_count,
+          lastAttemptsToPass: r.last_attempts_to_pass,
+          note: r.note,
+          updatedAt: r.updated_at
+        }));
     }
   };
 }

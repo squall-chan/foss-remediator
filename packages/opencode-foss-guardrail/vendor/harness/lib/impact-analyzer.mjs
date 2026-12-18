@@ -277,6 +277,11 @@ export function generateNoFixProposal({
       : ['Standard library equivalent or Nexus-verified actively maintained library'];
 
   const d3fendHint = graphContext?.ontologySafety?.d3fendCountermeasure || null;
+  const virtualPatchShims = generateTrackEVirtualPatchShims({
+    finding,
+    ecosystem: repoMap?.ecosystem || finding.ecosystem || 'unknown',
+    cweId: finding.cwe || finding.iqDetail?.cwe || null
+  });
 
   const options = [
     {
@@ -358,6 +363,7 @@ export function generateNoFixProposal({
     staleConfluenceWarning,
     bankApprovedReplacement: bankAlt,
     d3fendCountermeasure: d3fendHint,
+    virtualPatchShims,
     recommendedOptionId: options[0].id,
     options
   };
@@ -385,6 +391,9 @@ export function generateNoFixProposal({
         ]
       : []),
     ...(d3fendHint ? [`- **MITRE D3FEND Countermeasure:** ${d3fendHint}`] : []),
+    ...(virtualPatchShims.shims.length > 0
+      ? [`- **Ready-to-Deploy Interim Virtual-Patch Shims:** ${virtualPatchShims.shims.map((s) => `\`${s.kind}\``).join(', ')}`]
+      : []),
     ...(failureDiagnostics ? [`- **Escalation Trigger:** ${failureDiagnostics}`] : []),
     '',
     '## Plain-English Summary (What This Means for Your Team)',
@@ -410,6 +419,20 @@ export function generateNoFixProposal({
     '- [ ] AppSec / InfoSec validates compensating controls or SBOM clearance target',
     '- [ ] Generate wire-contract & removal-proof confidence tests via `foss_test_gen` before executing Option 1/2',
     '- [ ] To authorize execution of Option 1/2 in OpenCode, record `humanApprovedPlan: true` via `foss_state`',
+    ...(virtualPatchShims.shims.length > 0
+      ? [
+          '',
+          '## Interim Virtual-Patch Compensating Control Shims (Deployable While Awaiting Option 1 Sign-Off)',
+          ...virtualPatchShims.shims.flatMap((s) => [
+            `### ${s.title} (\`${s.kind}\`)`,
+            `- **Scope:** ${s.scope}`,
+            `\`\`\`${s.language}`,
+            s.snippet,
+            '\`\`\`',
+            ''
+          ])
+        ]
+      : []),
     ''
   ].join('\n');
 
@@ -551,15 +574,20 @@ export function buildTrackEBlueprintPacket({
   const nexusVerifiedPreferred = Boolean(effectiveAlt?.verifiedInNexus);
   const staleWarn = goldenReplacement?.staleConfluenceWarning || null;
 
+  // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT)
   const compactPromptDigest = [
-    `[TRACK E REPLACEMENT BLUEPRINT PACKET | ${finding?.cveId} | ${finding?.packageKey}@${finding?.installedVersion}]`,
-    `Ecosystem: ${ecosystem || repoMap?.ecosystem || 'unknown'} | Affected Call-Site Files: ${callSiteCodeSlices.map((c) => c.file).join(', ') || 'none'}`,
+    `[TRACK E REPLACEMENT BLUEPRINT PACKET — STATIC PREFIX]`,
+    `Role: Strategic Track E replacement architect (read-only; GR-008: do NOT mutate production code).`,
     `Authoritative Replacement Source: INTERNAL NEXUS GOLDEN SOURCE (Confluence is non-authoritative SOP guidance only).`,
+    `Task: Produce a repo-specific before/after micro-seam migration sketch (citing verbatim beforeExactQuote from files below), behavioral gotchas (redirect/timeout/TLS/charset defaults), and realistic T-shirt + hours effort estimate.`,
+    `--- SHARED CVE & GOLDEN REPLACEMENT CONTEXT ---`,
+    `CVE: ${finding?.cveId || 'UNKNOWN'} | Package: ${finding?.packageKey || 'unknown'}@${finding?.installedVersion || '?'} | Ecosystem: ${ecosystem || repoMap?.ecosystem || 'unknown'}`,
     `Preferred Replacement: ${preferredReplacement}${effectiveAlt?.goldenVersion && effectiveAlt.goldenVersion !== 'runtime-stdlib' ? `@${effectiveAlt.goldenVersion}` : ''} [${nexusVerifiedPreferred ? effectiveAlt.nexusVerificationStatus : 'PENDING_NEXUS_VERIFICATION'}]`,
     ...(staleWarn ? [`STALE CONFLUENCE REJECTED BY NEXUS: Do NOT use "${staleWarn.staleConfluencePkg}" (${staleWarn.nexusStatus}).`] : []),
-    `Detected Runtime Protocol Features: ${Array.from(detectedRuntimeFeatures).join(', ') || 'basic calls'}`,
     ...(ontologySafety?.d3fendCountermeasure ? [`MITRE D3FEND Hardening: ${ontologySafety.d3fendCountermeasure}`] : []),
-    `Task: Produce a repo-specific before/after micro-seam migration sketch (citing verbatim beforeExactQuote from files above), behavioral gotchas (redirect/timeout/TLS/charset defaults), and realistic T-shirt + hours effort estimate. Do NOT mutate production code (GR-008).`
+    `--- VOLATILE REPO CALL-SITE CONTEXT ---`,
+    `Affected Call-Site Files: ${callSiteCodeSlices.map((c) => c.file).join(', ') || 'none'}`,
+    `Detected Runtime Protocol Features: ${Array.from(detectedRuntimeFeatures).join(', ') || 'basic calls'}`
   ].join('\n');
 
   const packet = {
@@ -857,5 +885,141 @@ export async function synthesizeTrackEReplacementBlueprint({
     jsonPath,
     mdPath,
     packet
+  };
+}
+
+/**
+ * Generates concrete, immediately deployable interim Virtual-Patch Compensating Control Shims
+ * for Track E (`NO_FIX_REMEDIATION_PLAN`) vulnerabilities so teams can shrink exposure while
+ * awaiting GR-008 Architect / AppSec sign-off on Option 1 library replacement (v6.0-C).
+ */
+export function generateTrackEVirtualPatchShims({
+  finding = {},
+  ecosystem = 'unknown',
+  cweId = null
+} = {}) {
+  const eco = String(ecosystem || finding?.ecosystem || 'unknown').toLowerCase();
+  const cveId = String(finding?.cveId || finding?.findingId || 'UNKNOWN-CVE').toUpperCase();
+  const pkg = String(finding?.packageKey || 'affected-package');
+  const rawCwe = String(cweId || finding?.cwe || finding?.iqDetail?.cwe || '').toUpperCase();
+  const cweMatch = rawCwe.match(/CWE-(\d+)/);
+  const normCwe = cweMatch ? `CWE-${cweMatch[1]}` : null;
+  const blob = `${cveId} ${pkg} ${normCwe || ''} ${finding?.title || ''} ${finding?.remediationNotes || ''}`;
+  const isDeser = normCwe === 'CWE-502' || /deserializ|ObjectInputStream|InvokerTransformer|snakeyaml/i.test(blob);
+  const isXxe = normCwe === 'CWE-611' || /xxe|xml external entity|doctype/i.test(blob);
+  const isPathTraversal = normCwe === 'CWE-22' || /path traversal|\.\.\//i.test(blob);
+  const isProtoPollution = normCwe === 'CWE-1321' || /prototype pollution|__proto__/i.test(blob);
+
+  const shims = [];
+
+  if (eco.startsWith('java') || eco === 'unknown') {
+    if (isDeser) {
+      shims.push({
+        kind: 'JVM_JEP290_SERIAL_FILTER',
+        title: 'JVM JEP-290 Deserialization Filter (Deny-All Default)',
+        language: 'bash',
+        scope: `JVM startup option mitigating ${cveId} (${normCwe || 'CWE-502'}) in ${pkg} without code edits`,
+        snippet: `JAVA_TOOL_OPTIONS="\${JAVA_TOOL_OPTIONS} -Djdk.serialFilter=maxdepth=5;maxrefs=50;maxbytes=65536;java.base/*;!*"`
+      });
+    }
+    if (isXxe) {
+      shims.push({
+        kind: 'JAVA_XXE_PARSER_HARDENING',
+        title: 'JAXP DocumentBuilderFactory XXE Hardening Shim',
+        language: 'java',
+        scope: `Disable external entities / DOCTYPE declarations around ${pkg} (${cveId})`,
+        snippet: [
+          `// Interim Virtual Patch for ${cveId} (${pkg})`,
+          `DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();`,
+          `dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);`,
+          `dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);`,
+          `dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);`,
+          `dbf.setXIncludeAware(false);`,
+          `dbf.setExpandEntityReferences(false);`
+        ].join('\n')
+      });
+    }
+    shims.push({
+      kind: 'SPRING_ONCE_PER_REQUEST_FILTER',
+      title: 'Spring OncePerRequestFilter Input Guard Shim',
+      language: 'java',
+      scope: `Interim servlet-layer virtual patch blocking exploit payloads for ${cveId} (${pkg})`,
+      snippet: [
+        `// Interim Virtual Patch Filter for ${cveId} (${pkg}) — remove once Option 1 library swap completes`,
+        `@Component`,
+        `public class ${cveId.replace(/[^A-Za-z0-9]/g, '')}VirtualPatchFilter extends OncePerRequestFilter {`,
+        `  private static final Pattern BLOCKED = Pattern.compile(${isPathTraversal ? '"(\\\\.\\\\./|%2e%2e|%252e)"' : isDeser ? '"(rO0AB|!!javax\\\\.|!!java\\\\.lang\\\\.ProcessBuilder)"' : '"(\\\\$\{jndi:|\\\\$\\\\{script:|__proto__|<!DOCTYPE)"'}, Pattern.CASE_INSENSITIVE);`,
+        `  @Override`,
+        `  protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain) throws IOException, ServletException {`,
+        `    String uri = String.valueOf(req.getRequestURI()) + "?" + String.valueOf(req.getQueryString());`,
+        `    if (BLOCKED.matcher(uri).find()) { res.sendError(HttpServletResponse.SC_BAD_REQUEST, "Blocked by interim virtual patch (${cveId})"); return; }`,
+        `    chain.doFilter(req, res);`,
+        `  }`,
+        `}`
+      ].join('\n')
+    });
+  }
+
+  if (eco.startsWith('node')) {
+    shims.push({
+      kind: 'EXPRESS_VIRTUAL_PATCH_MIDDLEWARE',
+      title: 'Express Interim Request Guard Middleware',
+      language: 'javascript',
+      scope: `Interim HTTP middleware mitigating ${cveId} (${pkg}) before route dispatch`,
+      snippet: [
+        `// Interim Virtual Patch Middleware for ${cveId} (${pkg})`,
+        `export function virtualPatchGuard(req, res, next) {`,
+        `  const serialized = JSON.stringify({ url: req.originalUrl, body: req.body || null });`,
+        `  const blockedRe = ${isProtoPollution ? '/"(__proto__|constructor|prototype)"/i' : isPathTraversal ? '/(\\.\\.\\/|%2e%2e)/i' : '/(__proto__|constructor\\.prototype|\\.\\.\\/)/i'};`,
+        `  if (blockedRe.test(serialized)) return res.status(400).json({ error: 'Blocked by interim virtual patch (${cveId})' });`,
+        `  return next();`,
+        `}`
+      ].join('\n')
+    });
+  }
+
+  if (eco.startsWith('python')) {
+    shims.push({
+      kind: 'FLASK_BEFORE_REQUEST_GUARD',
+      title: 'Flask/WSGI before_request Virtual Patch Shim',
+      language: 'python',
+      scope: `Interim WSGI request sanitizer mitigating ${cveId} (${pkg})`,
+      snippet: [
+        `# Interim Virtual Patch Hook for ${cveId} (${pkg})`,
+        `import re`,
+        `from flask import abort, request`,
+        `_BLOCKED_RE = re.compile(r"${isDeser ? '!!python/|__reduce__' : isPathTraversal ? '\\.\\./|%2e%2e' : '\\{\\{.*__class__|!!python/|\\.\\./'}", re.IGNORECASE)`,
+        `def enforce_virtual_patch_${cveId.replace(/[^A-Za-z0-9]/g, '_').toLowerCase()}():`,
+        `    raw = f"{request.full_path} {request.get_data(as_text=True)[:4096]}"`,
+        `    if _BLOCKED_RE.search(raw):`,
+        `        abort(400, description="Blocked by interim virtual patch (${cveId})")`
+      ].join('\n')
+    });
+  }
+
+  // Universal ModSecurity / OWASP CRS WAF virtual patch rule (applicable across all ecosystems!)
+  const ruleNumericId = 990000 + (Math.abs(cveId.split('').reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 7)) % 9000);
+  const wafPattern = isDeser
+    ? '(?:rO0AB|!!javax\\.|!!java\\.lang\\.ProcessBuilder|!!python/)'
+    : isXxe
+      ? '(?:<!DOCTYPE|<!ENTITY)'
+      : isPathTraversal
+        ? '(?:\\.\\./|%2e%2e)'
+        : '(?:\\$\\{(?:jndi|script):|__proto__|<!ENTITY)';
+
+  shims.push({
+    kind: 'MODSECURITY_WAF_SECRULE',
+    title: 'Edge WAF / ModSecurity Virtual-Patch SecRule',
+    language: 'apacheconf',
+    scope: `Zero-code-edit perimeter virtual patch for ${cveId} (${pkg})`,
+    snippet: `SecRule REQUEST_URI|ARGS|REQUEST_BODY "@rx ${wafPattern}" "id:${ruleNumericId},phase:2,deny,status:403,log,msg:'Virtual Patch for ${cveId} (${pkg})'"`
+  });
+
+  return {
+    cveId,
+    packageKey: pkg,
+    ecosystem: eco,
+    cwe: normCwe,
+    shims
   };
 }

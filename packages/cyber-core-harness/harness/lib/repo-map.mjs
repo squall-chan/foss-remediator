@@ -560,7 +560,10 @@ export function queryDependencySlice(
     scanContext = null
   }
 ) {
-  const absRoot = path.resolve(repoDir || repoMap.repoDir);
+  if (!repoMap || !Array.isArray(repoMap.files)) {
+    return { callSites: [], snippets: [], reachingEndpoints: [], approxTokens: 0 };
+  }
+  const absRoot = path.resolve(repoDir || repoMap.repoDir || '.');
   const ctx = scanContext || createRepoScanContext(absRoot, repoMap);
   const byPath = new Map(repoMap.files.map((f) => [f.path, f]));
   const compiledSymbols = symbolPatterns.map((p) => new RegExp(p));

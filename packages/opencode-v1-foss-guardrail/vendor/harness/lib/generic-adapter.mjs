@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
 import { spawnAsync } from './exec-async.mjs';
+import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import { FAST_FAIL_BUILD_ABORT_RE } from './nexus-quarantine.mjs';
 import { getStateDir, normalizeRelPath } from './state-machine.mjs';
 
@@ -99,6 +100,25 @@ function parseManifestInventory(repoDir, profile, manifests) {
           });
         }
       }
+      // Also parse go.sum for transitive locked Go modules
+      const goSumPath = path.join(repoDir, 'go.sum');
+      if (fs.existsSync(goSumPath)) {
+        const seenGo = new Set(components.map((c) => c.name));
+        for (const sumLine of fs.readFileSync(goSumPath, 'utf8').split(/\r?\n/)) {
+          const sm = sumLine.trim().match(/^([a-zA-Z0-9._/-]+)\s+v([0-9][a-zA-Z0-9._+-]*?)(?:\/go\.mod)?\s+/);
+          if (sm && !seenGo.has(sm[1])) {
+            seenGo.add(sm[1]);
+            components.push({
+              group: null,
+              name: sm[1],
+              version: sm[2],
+              scope: 'transitive',
+              direct: false,
+              purl: `pkg:golang/${sm[1]}@v${sm[2]}`
+            });
+          }
+        }
+      }
     } else if (parser === 'cargo-toml') {
       let section = '';
       for (const line of raw.split(/\r?\n/)) {
@@ -122,6 +142,26 @@ function parseManifestInventory(repoDir, profile, manifests) {
             direct: true,
             purl: `pkg:cargo/${m[1]}@${version}`
           });
+        }
+      }
+      // Also parse Cargo.lock for transitive locked crates
+      const cargoLockPath = path.join(repoDir, 'Cargo.lock');
+      if (fs.existsSync(cargoLockPath)) {
+        const seenCrates = new Set(components.map((c) => c.name));
+        for (const block of fs.readFileSync(cargoLockPath, 'utf8').split(/^\[\[package\]\]/m).slice(1)) {
+          const cn = block.match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1];
+          const cv = block.match(/^\s*version\s*=\s*"([^"]+)"/m)?.[1];
+          if (cn && cv && !seenCrates.has(cn)) {
+            seenCrates.add(cn);
+            components.push({
+              group: null,
+              name: cn,
+              version: cv,
+              scope: 'transitive',
+              direct: false,
+              purl: `pkg:cargo/${cn}@${cv}`
+            });
+          }
         }
       }
     } else if (parser === 'gradle-dsl') {
@@ -451,14 +491,204 @@ export function createGenericAdapter(ecosystemId, profile) {
       // Execute test command (which compiles & tests in Go/Rust/.NET/Gradle) when distinct from compile-only buildCmd
       const primaryCmd = testCmd || buildCmd;
       const res = await runShellCommand(repoDir, primaryCmd, { phase: 'verify', env, signal, timeoutMs });
+      // Require >= 1 actual exploit/removal proof test in repo before asserting exploitBlocked: true
+      let hasExploitProofTest = false;
+      if (verifyExploits && res.exitCode === 0) {
+        const exts = new Set((profile.codeExtensions || []).map((e) => e.toLowerCase()));
+        const walkTestCheck = (d) => {
+          if (hasExploitProofTest || !fs.existsSync(d)) return;
+          for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+            if (['.git', 'node_modules', 'target', 'vendor', '.foss-remediator', 'bin', 'obj'].includes(e.name)) continue;
+            const full = path.join(d, e.name);
+            if (e.isDirectory()) walkTestCheck(full);
+            else if (exts.size === 0 || exts.has(path.extname(e.name).toLowerCase())) {
+              const rel = normalizeRelPath(path.relative(repoDir, full));
+              if (/(?:test|spec)/i.test(rel)) {
+                try {
+                  if (/FOSS_VERIFY_EXPLOITS|FOSS_VERIFY_REMOVED|foss\.verify\.(?:exploits|removed)/i.test(fs.readFileSync(full, 'utf8'))) {
+                    hasExploitProofTest = true;
+                    return;
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
+        };
+        walkTestCheck(repoDir);
+      }
       return {
         compiled: res.exitCode === 0,
         testsPassed: res.exitCode === 0,
-        exploitBlocked: res.exitCode === 0 && verifyExploits,
+        exploitBlocked: Boolean(res.exitCode === 0 && hasExploitProofTest),
         exitCode: res.exitCode,
         logPath: res.digest.logPath,
         digest: res.compactText
       };
     }
+  };
+}
+
+const FORBIDDEN_ECOSYSTEM_CMD_RE = /(?:^|[\s"'])(-DskipTests|-Dmaven\.test\.skip|--no-verify)\b|\b(?:rm\s+-rf|curl\s+[^|\n]*\|\s*(?:sh|bash)|wget\s+[^|\n]*\|\s*(?:sh|bash)|powershell\s+-enc|eval\s*\()\b|[;`]|\$\(/i;
+
+/**
+ * Deterministic Safety Sensor for exotic legacy `.foss-remediator/ecosystem.json` onboarding
+ * (Wave 4 C->I #10b): rejects GR-003 test-skip flags, shell injection, path traversal, or
+ * missing required fields before probing or writing to disk.
+ */
+export function validateEcosystemConfigCandidate(config = {}) {
+  const violations = [];
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    return { valid: false, violations: ['Ecosystem config must be a JSON object.'] };
+  }
+  if (!config.id || !/^[a-z0-9][a-z0-9._-]{1,40}$/i.test(String(config.id))) {
+    violations.push('INVALID_ID: ecosystem.json requires alphanumeric id (e.g. "java-ant", "scala-sbt", "cpp-cmake").');
+  }
+  const manifests = Array.isArray(config.manifests) ? config.manifests : [];
+  if (manifests.length === 0) {
+    violations.push('MISSING_MANIFESTS: ecosystem.json must declare at least 1 manifest filename.');
+  }
+  for (const m of manifests) {
+    if (String(m).includes('..') || path.isAbsolute(String(m))) {
+      violations.push(`UNSAFE_MANIFEST_PATH: "${m}" must be a relative filename/glob.`);
+    }
+  }
+  const cmds = config.commands || {};
+  if (!cmds.test && !cmds.build) {
+    violations.push('MISSING_BUILD_OR_TEST_CMD: STOP-003 requires a real native build or test command.');
+  }
+  for (const [k, v] of Object.entries(cmds)) {
+    if (!v) continue;
+    if (FORBIDDEN_ECOSYSTEM_CMD_RE.test(String(v))) {
+      violations.push(`FORBIDDEN_CMD_${k.toUpperCase()}: command contains blocked GR-003 flag or shell metacharacters.`);
+    }
+  }
+  return { valid: violations.length === 0, violations };
+}
+
+/**
+ * Validated Exotic Legacy `ecosystem.json` Onboarder (Wave 4 C->I #10b):
+ * Inspects legacy build files (Ant `build.xml`, SBT `build.sbt`, CMake `CMakeLists.txt`,
+ * Bazel `BUILD.bazel`, `Makefile`), optionally invokes Tier-1 Flash `onboarderCallback`,
+ * validates via `validateEcosystemConfigCandidate`, probes `inventory()` safely BEFORE
+ * writing `.foss-remediator/ecosystem.json`!
+ */
+export async function synthesizeAndProbeEcosystemConfig({
+  repoDir,
+  candidateConfig = null,
+  onboarderCallback = null,
+  ledger = null,
+  probeInventory = true,
+  writeConfig = true
+} = {}) {
+  const absRepo = path.resolve(repoDir);
+  const legacyHints = [];
+  const topFiles = fs.existsSync(absRepo)
+    ? fs.readdirSync(absRepo, { withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name)
+    : [];
+  const interesting = topFiles.filter((f) =>
+    /^(?:build\.xml|ivy\.xml|build\.sbt|CMakeLists\.txt|BUILD(?:\.bazel)?|WORKSPACE|Makefile|meson\.build|stack\.yaml|mix\.exs|pubspec\.yaml)$/i.test(f)
+  );
+  for (const fname of interesting.slice(0, 4)) {
+    try {
+      const content = fs.readFileSync(path.join(absRepo, fname), 'utf8').slice(0, 1200);
+      legacyHints.push({ file: fname, excerpt: content });
+    } catch {
+      // ignore
+    }
+  }
+
+  const compactPromptDigest = [
+    `[LEGACY ECOSYSTEM ONBOARDER — STATIC PREFIX]`,
+    `Role: Tier-1 build-system engineer synthesizing a declarative .foss-remediator/ecosystem.json profile for a legacy repository.`,
+    `Hard Safety Sensor: Must include id, manifests[], codeExtensions[], manifestParser, and real native commands.test/build (ZERO -DskipTests, --no-verify, shell pipes, or path traversal).`,
+    `Output Contract: Return strict JSON { "id", "name", "manifests": [...], "codeExtensions": [...], "manifestParser": "regex-kv|xml-regex|npm-json|composer-json|go-mod", "commands": { "build": "...", "test": "..." } }.`,
+    `--- VOLATILE LEGACY REPO FILES ---`,
+    `Top-Level Files: ${topFiles.slice(0, 25).join(', ') || 'none'}`,
+    ...legacyHints.map((h) => `### ${h.file}\n${h.excerpt}`)
+  ].join('\n');
+
+  const modelRouting = selectModelForTask({ component: 'ecosystem_onboarding' });
+  let cfg = candidateConfig;
+  let llmUsed = false;
+  let latencyMs = 0;
+
+  if (!cfg && typeof onboarderCallback === 'function') {
+    llmUsed = true;
+    const t0 = Date.now();
+    cfg = await onboarderCallback({ repoDir: absRepo, topFiles, legacyHints, compactPromptDigest }, { modelRouting });
+    latencyMs = Date.now() - t0;
+  }
+
+  const check = validateEcosystemConfigCandidate(cfg);
+  if (!check.valid) {
+    if (llmUsed && ledger && typeof ledger.recordLlmInvocation === 'function') {
+      try {
+        ledger.recordLlmInvocation({
+          component: 'ecosystem_onboarding',
+          modelTier: modelRouting.tier,
+          modelName: modelRouting.model,
+          promptTokens: cfg?.usage?.promptTokens ?? estimateTokensFromText(compactPromptDigest),
+          cachedTokens: cfg?.usage?.cachedTokens ?? 0,
+          completionTokens: cfg?.usage?.completionTokens ?? estimateTokensFromText(JSON.stringify(cfg || {})),
+          latencyMs,
+          succeeded: false,
+          outcomeCode: 'CONFIG_SAFETY_REJECTED'
+        });
+      } catch {
+        // non-fatal
+      }
+    }
+    return {
+      onboarded: false,
+      validated: false,
+      violations: check.violations,
+      modelRouting,
+      compactPromptDigest
+    };
+  }
+
+  let probedDependencies = null;
+  if (probeInventory) {
+    const adapter = createGenericAdapter(cfg.id, cfg);
+    const inv = await adapter.inventory(absRepo);
+    probedDependencies = Array.isArray(inv?.dependencies) ? inv.dependencies.length : 0;
+  }
+
+  let savedPath = null;
+  if (writeConfig) {
+    const stateDir = getStateDir(absRepo);
+    fs.mkdirSync(stateDir, { recursive: true });
+    savedPath = path.join(stateDir, 'ecosystem.json');
+    fs.writeFileSync(savedPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+  }
+
+  if (llmUsed && ledger && typeof ledger.recordLlmInvocation === 'function') {
+    try {
+      ledger.recordLlmInvocation({
+        component: 'ecosystem_onboarding',
+        modelTier: modelRouting.tier,
+        modelName: modelRouting.model,
+        promptTokens: cfg?.usage?.promptTokens ?? estimateTokensFromText(compactPromptDigest),
+        cachedTokens: cfg?.usage?.cachedTokens ?? 0,
+        completionTokens: cfg?.usage?.completionTokens ?? estimateTokensFromText(JSON.stringify(cfg)),
+        latencyMs,
+        succeeded: true,
+        outcomeCode: `ONBOARDED:${cfg.id}`
+      });
+    } catch {
+      // non-fatal
+    }
+  }
+
+  return {
+    onboarded: true,
+    validated: true,
+    config: cfg,
+    probedDependencies,
+    savedPath,
+    modelRouting,
+    compactPromptDigest
   };
 }

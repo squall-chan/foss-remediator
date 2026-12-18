@@ -1,11 +1,9 @@
 ---
-description: Run Phase 1 source mapping, reachability triage, SemVer/EOL track routing, and OpenVEX emission on a target repo.
-agent: foss-triage
+description: Run 1-call 0-token Phase 1 source mapping, reachability triage, internal IQ-first + Nexus reconciliation, SemVer/EOL track routing, and OpenVEX emission.
+agent: foss-orchestrator
 ---
 
-Perform Phase 1 triage on `$ARGUMENTS`:
-1. Build compact structural source map via `foss-repo-map` (`action: "build"`).
-2. Run `foss-sca` (`action: "triage-repo"`) enforcing SemVer minor-first and >= 3-month EOL horizon.
-3. For Track A unreachable CVEs, emit OpenVEX v0.2.0 via `foss-vex`.
-4. For Track D major upgrades and Track E no-fix CVEs, run `foss-impact` to produce coverage/impact or 5-option remediation proposals.
-Return a concise prioritized triage table.
+Perform deterministic 1-call Phase 1 triage on `$ARGUMENTS` (do NOT burn multiple sequential tool turns):
+1. Call `foss_sca` with `action: "single-run"` and `applyQuickWins: false` (plus any CSV path provided in `$ARGUMENTS`).
+   - This computes `repo-map.json` + `code-graph.sqlite`, runs 5-layer fail-closed reachability, triages internal Sonatype IQ -> Multi-Nexus with SemVer minor-first & `>= 3m` EOL (`GR-009`), emits Track A OpenVEX v0.2.0 documents, and generates Track D/E impact & test-synthesis briefs in **1 deterministic call**.
+2. Return a concise prioritized triage table grouped by Quick Wins (Tracks B/C/A) vs. Scrutiny (Tracks D/E) with links to generated deep dives.

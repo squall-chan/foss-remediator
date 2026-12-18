@@ -340,25 +340,28 @@ export function buildPortfolioExecutionPlan(
     }
   }
 
-  // Closed-Loop Graph Opportunity #4: merge persisted SQLite Parent-BOM edges (solves remote-DAG blindness before cloning!)
+  // Closed-Loop Graph Opportunity #4 + Canary-First Cohort Gating: merge persisted SQLite Parent-BOM & Canary edges
   for (const pe of graphSeed?.persistedEdges || []) {
     if (!nodes.has(pe.fromRepo) || !nodes.has(pe.toRepo) || pe.fromRepo === pe.toRepo) continue;
     const consumer = nodes.get(pe.toRepo);
     const producer = nodes.get(pe.fromRepo);
     if (consumer.upstreamDeps.some((u) => u.upstreamRepoUrl === pe.fromRepo)) continue;
+    const isCanaryGate = pe.type === 'CANARY_COHORT_GATE';
     const edge = {
       upstreamRepoUrl: pe.fromRepo,
       downstreamRepoUrl: pe.toRepo,
-      artifactKey: pe.viaPackage || 'persisted-bom',
-      edgeType: pe.type === 'IMPORTS_BOM' ? 'IMPORTED_BOM' : 'PARENT_POM',
+      artifactKey: pe.viaPackage || (isCanaryGate ? 'canary-cohort' : 'persisted-bom'),
+      edgeType: isCanaryGate ? 'CANARY_COHORT_GATE' : pe.type === 'IMPORTS_BOM' ? 'IMPORTED_BOM' : 'PARENT_POM',
       version: null,
-      priority: pe.type === 'IMPORTS_BOM' ? 2 : 1,
-      source: 'sqlite-graph'
+      priority: isCanaryGate ? 4 : pe.type === 'IMPORTS_BOM' ? 2 : 1,
+      source: pe.source || 'sqlite-graph'
     };
     edges.push(edge);
     consumer.upstreamDeps.push(edge);
     producer.downstreamConsumers.push(edge);
-    producer.isParentOrBomRepo = true;
+    if (!isCanaryGate) {
+      producer.isParentOrBomRepo = true;
+    }
   }
 
   // Kahn's topological layering into waves, with deterministic cycle-breaking fallback
@@ -509,6 +512,7 @@ export function buildPortfolioExecutionPlan(
         downstreamCount: n.downstreamConsumers.length,
         criticalPathDepth: criticalPathMemo.get(n.repoUrl) || 0,
         heftRankMs: heftRankMemo.get(n.repoUrl) || 0,
+        historicalDurationMs: Number(graphSeed?.durationByApp?.[n.repoUrl] || 0),
         graphPriorityScore: graphSeed?.priorityByApp?.[n.repoUrl]?.score || 0,
         estimatedMemoryMb: estimateWorkerMemoryMb(n.ecosystem, verifyBuild)
       }))
@@ -951,6 +955,66 @@ export async function executeWaveWithAdaptiveConcurrency(items, workerFn, contro
  * - Lane 5 (`PERSIST_AND_CLEANUP`): Persists results and runs workspace deletion in a non-blocking background pool
  *   (`cleanupConcurrency: 2`, cleanly drained before returning).
  */
+export function extractCveAffinityKey(entry = {}) {
+  const planNode = entry?.planNode || entry || {};
+  const job = entry?.job || {};
+  if (planNode.cveAffinityKey) return String(planNode.cveAffinityKey);
+  if (job.cveAffinityKey) return String(job.cveAffinityKey);
+  const rawCves = Array.isArray(job.cves) && job.cves.length > 0
+    ? job.cves
+    : Array.isArray(planNode.cves) && planNode.cves.length > 0
+      ? planNode.cves
+      : Array.isArray(planNode.cveIds) && planNode.cveIds.length > 0
+        ? planNode.cveIds
+        : [];
+  const normalizedKeys = rawCves
+    .map((c) => {
+      if (typeof c === 'string') return c.trim().toUpperCase();
+      return String(c?.cveId || c?.packageKey || '').trim().toUpperCase();
+    })
+    .filter(Boolean)
+    .sort();
+  if (normalizedKeys.length > 0) return normalizedKeys[0];
+  return String(planNode.primaryCveId || planNode.primaryPackageKey || planNode.ecosystem || '').trim().toUpperCase();
+}
+
+export function buildCveAffinityCounts(entries = []) {
+  const counts = new Map();
+  for (const e of entries || []) {
+    const k = extractCveAffinityKey(e);
+    if (!k) continue;
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  return counts;
+}
+
+export function compareReadyEntriesWithCveAffinity(a, b, affinityCounts = null) {
+  const cpDiff = (b.planNode.criticalPathDepth || 0) - (a.planNode.criticalPathDepth || 0);
+  if (cpDiff !== 0) return cpDiff;
+  const gpDiff = (b.planNode.graphPriorityScore || 0) - (a.planNode.graphPriorityScore || 0);
+  if (gpDiff !== 0) return gpDiff;
+  const dsDiff = (b.planNode.downstreamCount || 0) - (a.planNode.downstreamCount || 0);
+  if (dsDiff !== 0) return dsDiff;
+  // Coarse 15s HEFT bucket preserves long-pole-first while batching sibling repos sharing
+  // the same primary CVE/library consecutively to maximize Zone-2 KV-cache hits.
+  const heftBucketA = Math.round((a.planNode.heftRankMs || 0) / 15000);
+  const heftBucketB = Math.round((b.planNode.heftRankMs || 0) / 15000);
+  if (heftBucketB !== heftBucketA) return heftBucketB - heftBucketA;
+  const keyA = extractCveAffinityKey(a);
+  const keyB = extractCveAffinityKey(b);
+  if (keyA !== keyB) {
+    const cntA = affinityCounts?.get(keyA) || 0;
+    const cntB = affinityCounts?.get(keyB) || 0;
+    if (cntB !== cntA) return cntB - cntA;
+    if (keyA && !keyB) return -1;
+    if (!keyA && keyB) return 1;
+    return keyA.localeCompare(keyB);
+  }
+  const heftDiff = (b.planNode.heftRankMs || 0) - (a.planNode.heftRankMs || 0);
+  if (heftDiff !== 0) return heftDiff;
+  return String(a.planNode.appName || '').localeCompare(String(b.planNode.appName || ''));
+}
+
 export async function executeDagWithAdaptiveConcurrency({
   executionPlan,
   itemsByRepoUrl,
@@ -1040,19 +1104,9 @@ export async function executeDagWithAdaptiveConcurrency({
     nowFn: clockNow
   });
 
-  const defaultReadyCmp = (a, b) => {
-    const cpDiff = (b.planNode.criticalPathDepth || 0) - (a.planNode.criticalPathDepth || 0);
-    if (cpDiff !== 0) return cpDiff;
-    const gpDiff = (b.planNode.graphPriorityScore || 0) - (a.planNode.graphPriorityScore || 0);
-    if (gpDiff !== 0) return gpDiff;
-    const dsDiff = (b.planNode.downstreamCount || 0) - (a.planNode.downstreamCount || 0);
-    if (dsDiff !== 0) return dsDiff;
-    const heftDiff = (b.planNode.heftRankMs || 0) - (a.planNode.heftRankMs || 0);
-    if (heftDiff !== 0) return heftDiff;
-    return a.planNode.appName.localeCompare(b.planNode.appName);
-  };
-
   const sortReady = () => {
+    const affinityCounts = buildCveAffinityCounts(readyQueue);
+    const defaultReadyCmp = (a, b) => compareReadyEntriesWithCveAffinity(a, b, affinityCounts);
     readyQueue.sort((a, b) => controlPlane.compareReadyEntries(a, b, defaultReadyCmp));
   };
   sortReady();
@@ -1669,6 +1723,12 @@ export async function executeDagWithAdaptiveConcurrency({
               }
               if (retryPlan.notifyAgentImmediately && typeof onAgentWakeEvent === 'function') {
                 try {
+                  const escPkt = normalizedRes.escalationPacket || normalizedRes.buildRecovery?.packet || null;
+                  const errSig = escPkt?.signatureId || normalizedRes.buildRecovery?.signatureId || null;
+                  const parentBomLabel =
+                    entry.node?.dependsOn?.length > 0
+                      ? entry.node.dependsOn.map((d) => d.parentCoord || d.repoUrl).filter(Boolean).slice(0, 2).join(',')
+                      : null;
                   onAgentWakeEvent({
                     eventType: retryPlan.routeToDlqImmediately ? 'DLQ_POISON_PILL_IMMEDIATE' : 'DLQ_RETRY_EXHAUSTED',
                     priority: 'HIGH',
@@ -1676,6 +1736,11 @@ export async function executeDagWithAdaptiveConcurrency({
                     appName: dlqRecord.appName,
                     gitRepoUrl: url,
                     failurePattern: dlqRecord.failurePattern,
+                    errorSignatureId: errSig,
+                    ecosystem: normalizedRes.ecosystem || entry.node?.ecosystem || null,
+                    parentBom: parentBomLabel,
+                    escalationPacket: escPkt,
+                    evidencePaths: [normalizedRes.reviewReportPath, escPkt?.packetPath].filter(Boolean),
                     summary: dlqRecord.decisionReason || `${dlqRecord.appName} routed to DLQ (${dlqRecord.failurePattern})`,
                     suggestedAction: dlqRecord.suggestedAction
                   });
@@ -1727,17 +1792,28 @@ export async function executeDagWithAdaptiveConcurrency({
           const waitingDagCount = Array.from(inDegree.values()).filter((d) => d > 0).length;
           const nowMs = clockNow();
           const stalledUpstreams = [];
+          let maxActiveExpectedDurationMs = 0;
           for (const entry of allNodes) {
             const u = entry.planNode.repoUrl;
+            const started = activeStartByUrl.get(u);
+            const expectedDur = Number(entry.planNode.historicalDurationMs || 0);
+            if (started && expectedDur > maxActiveExpectedDurationMs) {
+              maxActiveExpectedDurationMs = expectedDur;
+            }
             if (entry.planNode.downstreamCount > 0 && !unblockedUpstreams.has(u)) {
-              const started = activeStartByUrl.get(u);
               const retries = retryAttemptsByUrl.get(u) || 0;
-              if (retries > 0 || (started && nowMs - started >= Math.max(10_000, (watchdogOptions?.upstreamStallMs ?? 120_000)))) {
+              const nodeStallThreshold = Math.max(
+                10_000,
+                watchdogOptions?.upstreamStallMs ?? 120_000,
+                Math.round(expectedDur * 1.5)
+              );
+              if (retries > 0 || (started && nowMs - started >= nodeStallThreshold)) {
                 stalledUpstreams.push({
                   repoUrl: u,
                   appName: entry.job.appName,
                   downstreamCount: entry.planNode.downstreamCount,
                   retries,
+                  retryExhausted: retries >= maxAppRetries && !started,
                   elapsedMs: started ? nowMs - started : 0
                 });
               }
@@ -1749,6 +1825,7 @@ export async function executeDagWithAdaptiveConcurrency({
             waitingDagCount,
             readyByEcosystem,
             activeByEcosystem: Object.fromEntries(activeByEcosystem.entries()),
+            maxActiveExpectedDurationMs,
             stalledUpstreams
           };
         },

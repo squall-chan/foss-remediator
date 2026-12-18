@@ -424,9 +424,9 @@ test('SOTA-5: End-to-End polyglot portfolio flow verifies Event-Driven DAG, Shar
 });
 
 test('SOTA-6: Token savings — minified MCP JSON, role-scoped tool schemas, and compact Pointer-over-Payload state', async () => {
-  // 1. Role-scoped tool schemas cut tool definitions from 9 down to 4 for remediator
+  // 1. Role-scoped tool schemas cut tool definitions from 10 down to 4 for remediator
   const remediatorTools = filterToolsForRole(FOSS_TOOL_SCHEMAS, 'remediator');
-  assert.equal(FOSS_TOOL_SCHEMAS.length, 9);
+  assert.equal(FOSS_TOOL_SCHEMAS.length, 10);
   assert.equal(remediatorTools.length, 4);
   assert.ok(!remediatorTools.some((t) => t.name === 'foss_sca'), 'Remediator subagent should not load heavy portfolio foss_sca schema');
 

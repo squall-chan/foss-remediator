@@ -1,12 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[A-Za-z]/g;
+
 const ERROR_LINE_PATTERN =
-  /(\[ERROR\]|ERROR:|FAILED|FAILURE|Exception|AssertionError|cannot find symbol|NoSuchMethodError|COMPILATION ERROR|Tests run:.*Failures:\s*[1-9]|Tests run:.*Errors:\s*[1-9]|BLOCKED)/i;
+  /(\[ERROR\]|ERROR:|FAILED|FAILURE|Exception|AssertionError|AssertionFailedError|cannot find symbol|NoSuchMethodError|NoClassDefFoundError|COMPILATION ERROR|Tests run:.*Failures:\s*[1-9]|Tests run:.*Errors:\s*[1-9]|TS\d{4}:|SyntaxError|TypeError|ImportError|ModuleNotFoundError|npm ERR!|ERESOLVE|^\s*FAIL\s+|error\[E\d+\]|error CS\d+|panic:|403 Forbidden|quarantin|BLOCKED)/i;
+
+export function stripAnsi(text) {
+  return String(text || '').replace(ANSI_ESCAPE_RE, '');
+}
 
 /**
  * Writes raw command stdout/stderr to disk and returns a token-bounded ACI digest
- * (<= maxLines) so coding agents never suffer context-window flooding from build logs.
+ * (<= maxLines) with ANSI escape codes stripped so coding agents never suffer
+ * context-window flooding from polyglot build logs.
  */
 export function compactToolOutput({
   logDir,
@@ -19,16 +26,18 @@ export function compactToolOutput({
   fs.mkdirSync(logDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const logPath = path.join(logDir, `${phase}-${stamp}.log`);
+  const cleanStdout = stripAnsi(rawStdout);
+  const cleanStderr = stripAnsi(rawStderr);
   const combined = [
-    rawStdout ? `=== STDOUT ===\n${rawStdout}` : '',
-    rawStderr ? `=== STDERR ===\n${rawStderr}` : ''
+    cleanStdout ? `=== STDOUT ===\n${cleanStdout}` : '',
+    cleanStderr ? `=== STDERR ===\n${cleanStderr}` : ''
   ]
     .filter(Boolean)
     .join('\n\n');
 
   fs.writeFileSync(logPath, combined, 'utf8');
 
-  const lines = `${rawStdout}\n${rawStderr}`
+  const lines = `${cleanStdout}\n${cleanStderr}`
     .split(/\r?\n/)
     .map((l) => l.trimEnd())
     .filter((l) => l.length > 0);

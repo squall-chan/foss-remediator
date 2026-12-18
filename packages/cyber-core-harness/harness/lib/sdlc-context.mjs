@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fetchWithResilience } from './resilience.mjs';
+import { fetchWithResilience, mapWithConcurrency } from './resilience.mjs';
 import { getStateDir } from './state-machine.mjs';
 
 const REPO_CONTEXT_CANDIDATES = [
@@ -697,15 +697,18 @@ export async function loadSdlcContext(
 
   const confluencePages = [];
   const warnings = [];
-  for (const url of allConfluenceUrls) {
-    const res = await fetchConfluencePage(url, {
+  const uniqueConfluenceUrls = Array.from(allConfluenceUrls);
+  const fetchedPages = await mapWithConcurrency(uniqueConfluenceUrls, 12, (url) =>
+    fetchConfluencePage(url, {
       confluenceMap,
       cacheDir,
       baseDir: absRepo,
       fetchImpl,
       allowNetwork,
       env
-    });
+    })
+  );
+  for (const res of fetchedPages) {
     if (res.loaded && res.page) {
       confluencePages.push({
         url: res.url,

@@ -426,7 +426,7 @@ public class App { ObjectMapper m = new ObjectMapper(); RestTemplate rt = new Re
 });
 
 test('computeAdaptiveConcurrencyFromHeadroom maximizes concurrency eagerly with 10% default reserve (90% utilization) and scales down live under memory pressure', () => {
-  // High-spec workstation (16 cores, 64 GB total, 48 GB free) -> eager 10% reserve & 32 ceiling
+  // High-spec workstation (16 cores, 64 GB total, 48 GB free) -> eager 10% reserve & 64 ceiling
   const highStatic = computeAdaptiveConcurrencyFromHeadroom({
     verifyBuild: false,
     hasJvmRepos: false,
@@ -436,7 +436,7 @@ test('computeAdaptiveConcurrencyFromHeadroom maximizes concurrency eagerly with 
   assert.equal(highStatic.mode, 'AUTO_HEADROOM');
   assert.equal(highStatic.reserveRatio, 0.1);
   assert.equal(highStatic.reserveMemMb, Math.round(65536 * 0.1));
-  assert.equal(highStatic.hardCeiling, 32);
+  assert.equal(highStatic.hardCeiling, 64);
   assert.equal(highStatic.computedConcurrency, 30);
 
   const highJvmBuild = computeAdaptiveConcurrencyFromHeadroom({

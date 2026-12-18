@@ -212,8 +212,8 @@ export function execFileAsync(command, args = [], options = {}) {
 /**
  * Bounded async concurrency semaphore (used for Sonatype IQ server lane & external scanner limits).
  */
-export function createAsyncSemaphore(maxConcurrent = 4) {
-  const limit = Math.max(1, Number(maxConcurrent) || 4);
+export function createAsyncSemaphore(maxConcurrent = 12) {
+  const limit = Math.max(1, Number(maxConcurrent) || 12);
   let active = 0;
   let peakActive = 0;
   const waiters = [];

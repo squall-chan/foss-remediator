@@ -34,8 +34,9 @@ export function estimateWorkerMemoryMb(ecosystem, verifyBuild = false) {
 export function computeAdaptiveConcurrencyFromHeadroom({
   verifyBuild = false,
   hasJvmRepos = false,
+  hasLightweightRepos = false,
   requestedConcurrency = 'auto',
-  hardCeiling = 32,
+  hardCeiling = 64,
   reserveRatio = null,
   systemProbe = null
 } = {}) {
@@ -63,8 +64,12 @@ export function computeAdaptiveConcurrencyFromHeadroom({
   );
   const availableForWorkersMb = Math.max(0, freeMemMb - reserveMemMb);
 
-  // Per-worker memory footprint depends on whether native builds (especially JVM/Maven) are executing
-  const perWorkerMb = !verifyBuild ? 256 : hasJvmRepos ? 1536 : 768;
+  // Per-worker memory footprint for slot sizing:
+  // - Pure-JVM portfolios use 1536 MB worst-case bound.
+  // - Mixed polyglot portfolios (JVM + JS/Python/Go/etc.) use 768 MB for slot ceiling while
+  //   executeDagWithAdaptiveConcurrency's live heterogeneous bin-packer enforces exact 1536 MB/JVM & 768 MB/non-JVM RAM!
+  const mixedPolyglotSlotPacking = Boolean(verifyBuild && hasJvmRepos && hasLightweightRepos);
+  const perWorkerMb = !verifyBuild ? 256 : hasJvmRepos && !hasLightweightRepos ? 1536 : 768;
 
   // CPU headroom: reserve ~10% of cores (min 1 core on >=4-core hosts); avoid double-penalizing light OS load.
   // For I/O-bound static triage allow 2x oversubscription.
@@ -75,7 +80,7 @@ export function computeAdaptiveConcurrencyFromHeadroom({
   const cpuBound = !verifyBuild ? Math.max(2, idleCores * 2) : idleCores;
   const memBound = Math.max(1, Math.floor(availableForWorkersMb / perWorkerMb));
 
-  const effectiveCeiling = Math.max(1, Number(hardCeiling) || 32);
+  const effectiveCeiling = Math.max(1, Number(hardCeiling) || 64);
   const headroomMax = Math.max(1, Math.min(cpuBound, memBound, effectiveCeiling));
   const isAuto =
     requestedConcurrency === 'auto' ||
@@ -97,6 +102,7 @@ export function computeAdaptiveConcurrencyFromHeadroom({
     reserveMemMb,
     availableForWorkersMb,
     perWorkerMb,
+    mixedPolyglotSlotPacking,
     cpuBound,
     memBound,
     hardCeiling: effectiveCeiling,
@@ -266,7 +272,7 @@ export function buildPortfolioExecutionPlan(
     maxConcurrency = 'auto',
     verifyBuild = false,
     reserveRatio = null,
-    hardCeiling = 32,
+    hardCeiling = 64,
     systemProbe = null,
     graphSeed = null
   } = {}
@@ -450,9 +456,11 @@ export function buildPortfolioExecutionPlan(
     const waveIndex = waves.length;
     const waveNodes = ready.map((r) => nodes.get(r));
     const hasJvmInWave = waveNodes.some((n) => n.ecosystem === 'java-maven' || n.ecosystem === 'java-gradle');
+    const hasLightweightInWave = waveNodes.some((n) => n.ecosystem !== 'java-maven' && n.ecosystem !== 'java-gradle');
     const waveHeadroom = computeAdaptiveConcurrencyFromHeadroom({
       verifyBuild,
       hasJvmRepos: hasJvmInWave,
+      hasLightweightRepos: hasLightweightInWave,
       requestedConcurrency: maxConcurrency,
       reserveRatio,
       hardCeiling,
@@ -507,9 +515,11 @@ export function buildPortfolioExecutionPlan(
   }
 
   const hasAnyJvm = Array.from(nodes.values()).some((n) => n.ecosystem === 'java-maven' || n.ecosystem === 'java-gradle');
+  const hasAnyLightweight = Array.from(nodes.values()).some((n) => n.ecosystem !== 'java-maven' && n.ecosystem !== 'java-gradle');
   const headroom = computeAdaptiveConcurrencyFromHeadroom({
     verifyBuild,
     hasJvmRepos: hasAnyJvm,
+    hasLightweightRepos: hasAnyLightweight,
     requestedConcurrency: maxConcurrency,
     reserveRatio,
     hardCeiling,
@@ -551,13 +561,15 @@ export class AdaptiveConcurrencyController {
     minConcurrency = 1,
     verifyBuild = false,
     hasJvmRepos = false,
+    hasLightweightRepos = false,
     reserveRatio = null,
-    hardCeiling = 32,
+    hardCeiling = 64,
     systemProbe = null,
     onEvent = null
   } = {}) {
     this.verifyBuild = Boolean(verifyBuild);
     this.hasJvmRepos = Boolean(hasJvmRepos);
+    this.hasLightweightRepos = Boolean(hasLightweightRepos);
     this.reserveRatio = reserveRatio;
     this.hardCeiling = hardCeiling;
     this.systemProbe = systemProbe;
@@ -566,6 +578,7 @@ export class AdaptiveConcurrencyController {
     this.initialHeadroom = computeAdaptiveConcurrencyFromHeadroom({
       verifyBuild: this.verifyBuild,
       hasJvmRepos: this.hasJvmRepos,
+      hasLightweightRepos: this.hasLightweightRepos,
       requestedConcurrency: maxConcurrency,
       reserveRatio: this.reserveRatio,
       hardCeiling: this.hardCeiling,
@@ -577,6 +590,7 @@ export class AdaptiveConcurrencyController {
       this.minConcurrency,
       Math.min(this.maxConcurrency, Number(initialConcurrency) || this.maxConcurrency)
     );
+    this.throttledByInfra = false;
     this.consecutiveSuccesses = 0;
     this.events = [];
   }
@@ -584,12 +598,14 @@ export class AdaptiveConcurrencyController {
   /**
    * Re-samples live CPU & memory headroom mid-wave:
    * - Scales down immediately if free RAM drops below 10% headroom reserve (prevents OOM).
-   * - Allows scaling ceiling back up eagerly when RAM/CPU frees up so waves finish at maximum speed.
+   * - Restores immediately when transient RAM pressure clears (if not throttled by infra 429/5xx)
+   *   so waves finish at maximum speed.
    */
   refreshFromHeadroom() {
     const sample = computeAdaptiveConcurrencyFromHeadroom({
       verifyBuild: this.verifyBuild,
       hasJvmRepos: this.hasJvmRepos,
+      hasLightweightRepos: this.hasLightweightRepos,
       requestedConcurrency: this.requestedConcurrency,
       reserveRatio: this.reserveRatio,
       hardCeiling: this.hardCeiling,
@@ -607,6 +623,17 @@ export class AdaptiveConcurrencyController {
       };
       this.events.push(ev);
       if (this.onEvent) this.onEvent(ev);
+    } else if (!this.throttledByInfra && this.currentLimit < sample.computedConcurrency) {
+      const prev = this.currentLimit;
+      this.currentLimit = sample.computedConcurrency;
+      const ev = {
+        type: 'HEADROOM_RECOVERED',
+        from: prev,
+        to: this.currentLimit,
+        reason: `CPU/memory headroom recovered (freeMem=${sample.freeMemMb}MB); eagerly restoring concurrency to ${this.currentLimit}`
+      };
+      this.events.push(ev);
+      if (this.onEvent) this.onEvent(ev);
     }
     return sample;
   }
@@ -614,16 +641,22 @@ export class AdaptiveConcurrencyController {
   recordSuccess({ appName, durationMs = 0 } = {}) {
     this.consecutiveSuccesses += 1;
     const sample = this.refreshFromHeadroom();
-    // Eager AIMD recovery: step up +1 on every healthy completion until back at the 90% live headroom ceiling
+    // Eager AIMD recovery: step up by ceil((target - current) / 4) (min +1) on every healthy completion
+    // so high-core hosts recover rapidly back to the 90% live headroom ceiling without thundering herd.
     if (this.consecutiveSuccesses >= 1 && this.currentLimit < sample.computedConcurrency) {
       const prev = this.currentLimit;
-      this.currentLimit = Math.min(sample.computedConcurrency, this.currentLimit + 1);
+      const gap = sample.computedConcurrency - this.currentLimit;
+      const step = Math.max(1, Math.ceil(gap / 4));
+      this.currentLimit = Math.min(sample.computedConcurrency, this.currentLimit + step);
+      if (this.currentLimit >= sample.computedConcurrency) {
+        this.throttledByInfra = false;
+      }
       this.consecutiveSuccesses = 0;
       const ev = {
         type: 'RAMP_UP',
         from: prev,
         to: this.currentLimit,
-        reason: `Healthy completion (${appName || 'worker'}, ${durationMs}ms) with headroom (freeMem=${sample.freeMemMb}MB); eagerly increasing concurrency`
+        reason: `Healthy completion (${appName || 'worker'}, ${durationMs}ms) with headroom (freeMem=${sample.freeMemMb}MB); eagerly increasing concurrency (+${this.currentLimit - prev})`
       };
       this.events.push(ev);
       if (this.onEvent) this.onEvent(ev);
@@ -646,6 +679,7 @@ export class AdaptiveConcurrencyController {
       this.events.push(ev);
       return;
     }
+    this.throttledByInfra = true;
     this.consecutiveSuccesses = 0;
     if (this.currentLimit > this.minConcurrency) {
       const prev = this.currentLimit;
@@ -918,7 +952,7 @@ export async function executeDagWithAdaptiveConcurrency({
   speculativeAcquireFn = null,
   maxSpeculativeIo = null,
   postScanConcurrency = null,
-  cleanupConcurrency = 4,
+  cleanupConcurrency = 8,
   appTimeoutMs = 0,
   maxAppRetries = 0,
   retryBackoffMs = 2000,
@@ -1012,7 +1046,10 @@ export async function executeDagWithAdaptiveConcurrency({
   // Lane 1 (IO_ACQUIRE): Eager speculative lookahead pre-acquisition for BOTH queued Wave 0 items AND blocked downstream repos!
   const speculativePromises = new Map();
   let speculativePrefetchedCount = 0;
-  const specLimit = Math.max(1, Number(maxSpeculativeIo) || Math.max(6, Math.min(16, controller.maxConcurrency || 6)));
+  const specLimit = Math.max(
+    1,
+    Number(maxSpeculativeIo) || Math.max(12, Math.min(32, (controller.maxConcurrency || 8) * 2))
+  );
   let activeSpecIo = 0;
 
   const pumpSpeculativeAcquire = () => {
@@ -1043,7 +1080,7 @@ export async function executeDagWithAdaptiveConcurrency({
   // Lane 4 (POST_REMEDIATION_SCAN): Eager decoupled concurrent lane that runs AFTER Lane 3 frees the heavy CPU/RAM slot
   const effectivePostScanLimit = Math.max(
     1,
-    Number(postScanConcurrency) || Math.max(6, Math.min(16, (controller.maxConcurrency || 4) * 2))
+    Number(postScanConcurrency) || Math.max(12, Math.min(32, (controller.maxConcurrency || 8) * 2))
   );
   const postScanQueue = [];
   let activePostScans = 0;
@@ -1133,8 +1170,10 @@ export async function executeDagWithAdaptiveConcurrency({
             pipelineMode: typeof postScanFn === 'function' ? 'FIVE_LANE_PIPELINED_DAG' : 'EVENT_DRIVEN_DAG',
             barrierStallsAvoided,
             speculativePrefetchedCount,
+            speculativeIoLimit: specLimit,
             postScanOverlaps,
             peakPostScans,
+            postScanLimit: effectivePostScanLimit,
             deferredRetriesAttempted,
             deferredRetriesRecovered,
             appTimeouts,

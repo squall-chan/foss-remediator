@@ -771,10 +771,10 @@ export async function spawnAsyncWithRetry(
 /**
  * Bounded-concurrency async mapper preserving input ordering.
  */
-export async function mapWithConcurrency(items = [], concurrency = 6, mapperFn) {
+export async function mapWithConcurrency(items = [], concurrency = 16, mapperFn) {
   const list = Array.isArray(items) ? items : [];
   if (list.length === 0) return [];
-  const limit = Math.max(1, Math.min(list.length, Number(concurrency) || 6));
+  const limit = Math.max(1, Math.min(list.length, Number(concurrency) || 16));
   const results = new Array(list.length);
   let cursor = 0;
 
@@ -794,8 +794,8 @@ export async function mapWithConcurrency(items = [], concurrency = 6, mapperFn) 
  * so heavy CPU build slots are NEVER stalled waiting on Windows `rm -rf` of `node_modules`/`target`).
  * Call `await pool.drain()` before exiting to guarantee all background tasks complete cleanly.
  */
-export function createBackgroundPool(maxConcurrent = 2) {
-  const limit = Math.max(1, Number(maxConcurrent) || 2);
+export function createBackgroundPool(maxConcurrent = 8) {
+  const limit = Math.max(1, Number(maxConcurrent) || 8);
   const queue = [];
   const inFlight = new Set();
   let submitted = 0;

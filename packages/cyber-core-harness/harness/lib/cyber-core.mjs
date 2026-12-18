@@ -463,7 +463,7 @@ export async function runDailyCyberOrgScan({
   iqEvalMap = {},
   iqScanExecutor = null,
   iqFetchImpl = undefined,
-  maxIqConcurrency = 6,
+  maxIqConcurrency = 12,
   advisoryMap = {},
   allowLiveAdvisory = false,
   advisoryFetchImpl = undefined,
@@ -654,6 +654,9 @@ export async function runDailyCyberOrgScan({
     hasAnyJvm = executionPlan.waves.some((w) =>
       w.repos.some((r) => r.ecosystem === 'java-maven' || r.ecosystem === 'java-gradle')
     );
+    const hasAnyLightweight = executionPlan.waves.some((w) =>
+      w.repos.some((r) => r.ecosystem !== 'java-maven' && r.ecosystem !== 'java-gradle')
+    );
 
     const runLogDir = path.join(resolvedDataDir, 'runs', resolvedRunId);
     const evidenceBundlesRoot = path.resolve(
@@ -690,6 +693,7 @@ export async function runDailyCyberOrgScan({
       maxConcurrency: concurrency,
       verifyBuild,
       hasJvmRepos: hasAnyJvm,
+      hasLightweightRepos: hasAnyLightweight,
       reserveRatio,
       systemProbe,
       onEvent: (ev) => progress.concurrencyAdjusted(ev)

@@ -74,7 +74,7 @@ function defaultDiskProbe(targetPath = os.tmpdir()) {
  *   - Hard-blocks ANY attempt to disable GR-001..GR-010, STOP-003 (`verifyBuild`), or skip tests.
  *   - Clamps all concurrency, timeout, delay, and pause parameters strictly into safe bounds.
  */
-export function validateControlPlanePatch(patch, { headroomMax = 32 } = {}) {
+export function validateControlPlanePatch(patch, { headroomMax = 64 } = {}) {
   const violations = [];
   if (!patch || typeof patch !== 'object') {
     return { valid: false, violations: ['Patch must be a structured JSON object.'], sanitized: null };
@@ -97,7 +97,7 @@ export function validateControlPlanePatch(patch, { headroomMax = 32 } = {}) {
     return { valid: false, violations, sanitized: null };
   }
 
-  const maxCap = Math.max(1, Number(headroomMax) || 32);
+  const maxCap = Math.max(1, Number(headroomMax) || 64);
   const sanitized = {
     directive,
     rationale: String(patch.rationale || '').slice(0, 260)
@@ -432,7 +432,7 @@ export function createSchedulerWatchdog({
   };
 
   const applyGuardedPatch = (patch, { source = 'TIER1' } = {}) => {
-    const headroomMax = controller?.maxConcurrency || controller?.initialHeadroom?.computedConcurrency || 32;
+    const headroomMax = controller?.maxConcurrency || controller?.initialHeadroom?.computedConcurrency || 64;
     const check = validateControlPlanePatch(patch, { headroomMax });
     if (!check.valid) {
       rejectedPatches.push({ at: new Date(nowFn()).toISOString(), source, patch, violations: check.violations });

@@ -557,7 +557,7 @@ export async function queryOsvPackageBatch(
  */
 export async function lookupReliableCveFixesBatch(
   items = [],
-  { concurrency = 6, cache = new Map(), ...options } = {}
+  { concurrency = 16, cache = new Map(), ...options } = {}
 ) {
   const uniqueEntries = [];
   const seen = new Set();
@@ -588,7 +588,7 @@ export async function lookupReliableCveFixesBatch(
   );
 
   const resultsByKey = new Map();
-  const limit = Math.max(1, Number(concurrency) || 6);
+  const limit = Math.max(1, Number(concurrency) || 16);
   let cursor = 0;
 
   async function worker() {

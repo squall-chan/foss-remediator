@@ -133,7 +133,7 @@ function buildPurl(ecosystem, packageKey, version) {
 /**
  * Lane 3 (`CPU_BUILD_PATCH`) core application remediation worker:
  * - Stage A (`Promise.all`): overlaps baseline native build probe with Sonatype IQ / Advisory / Multi-Nexus triage
- * - Stage B (`mapWithConcurrency: 6`): parallelizes 5-layer reachability & Nexus reconciliation across CVEs
+ * - Stage B (`mapWithConcurrency: 16`): parallelizes 5-layer reachability & Nexus reconciliation across CVEs
  * - Pass 1 (Parent BOMs) -> Pass 2 (Quick-Win manifest patches) with 0 repeated inventory() calls inside the loop
  * - Single batched post-patch inventory() + single post-remediation native build (`POST_REMEDIATION_BUILD`)
  *
@@ -408,7 +408,7 @@ export async function runAppBuildAndPatchPhase({
 
     if (findingsNeedingExternalFallback.length > 0) {
       const { resultsByKey: fallbackAdvisoryResults } = await lookupReliableCveFixesBatch(findingsNeedingExternalFallback, {
-        concurrency: 10,
+        concurrency: 16,
         ecosystem: det.ecosystem,
         overlayDir: getStateDir(repoDir),
         advisoryMap,
@@ -449,7 +449,7 @@ export async function runAppBuildAndPatchPhase({
 
     // Step 1B: Parallel multi-Nexus triage across all configured internal/multiple registries
     const { resultsByKey: nexusResults } = await queryNexusAvailableVersionsBatch(findings, {
-      concurrency: 10,
+      concurrency: 16,
       ecosystem: det.ecosystem,
       nexusUrl: offline ? null : nexusUrl,
       nexusUrls: offline ? null : nexusUrls,
@@ -489,12 +489,12 @@ export async function runAppBuildAndPatchPhase({
   } = intelOut;
 
   // ============================================================================
-  // CONCURRENT STAGE B (`mapWithConcurrency: 6`):
+  // CONCURRENT STAGE B (`mapWithConcurrency: 16`):
   // Parallelize per-CVE 5-layer reachability (including native jdeps/govulncheck),
   // graph pre-remediation context, and Nexus reconciliation!
   // ============================================================================
   const stageBStartedAt = Date.now();
-  const triagedItems = await mapWithConcurrency(findings, 10, async (finding) => {
+  const triagedItems = await mapWithConcurrency(findings, 16, async (finding) => {
     const advKey = `${finding.cveId}::${finding.packageKey || ''}::${det.ecosystem || ''}`;
     const advisoryInfo =
       advisoryResults.get(advKey) ||
@@ -1593,10 +1593,10 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     };
   };
 
-  // Sub-branch P2: Parallel Per-CVE Scrutiny, Test Scaffolding & Evidence Bundle Generation (10-way bounded concurrency)
+  // Sub-branch P2: Parallel Per-CVE Scrutiny, Test Scaffolding & Evidence Bundle Generation (16-way bounded concurrency)
   const pendingStateUpdates = [];
   const runPerCveEvidenceAndScrutiny = async () =>
-    mapWithConcurrency(plannedWorkItems, 10, async (w) => {
+    mapWithConcurrency(plannedWorkItems, 16, async (w) => {
       const {
         finding,
         reach,
@@ -3425,6 +3425,7 @@ export async function runParallelPortfolio({
   });
   const jobByRepoUrl = new Map(queue.map((j) => [j.repoUrl, j]));
   const hasAnyJvm = executionPlan.waves.some((w) => w.repos.some((r) => r.ecosystem === 'java-maven' || r.ecosystem === 'java-gradle'));
+  const hasAnyLightweight = executionPlan.waves.some((w) => w.repos.some((r) => r.ecosystem !== 'java-maven' && r.ecosystem !== 'java-gradle'));
 
   // Real-time parallel progress logger & periodic [ALIVE] liveness heartbeat (stderr + <outDir>/portfolio-run.log)
   const progress = createPortfolioProgressTracker({
@@ -3475,6 +3476,7 @@ export async function runParallelPortfolio({
     maxConcurrency: requestedConcurrency,
     verifyBuild,
     hasJvmRepos: hasAnyJvm,
+    hasLightweightRepos: hasAnyLightweight,
     reserveRatio,
     systemProbe,
     onEvent: (ev) => progress.concurrencyAdjusted(ev)
@@ -3492,30 +3494,46 @@ export async function runParallelPortfolio({
   });
   notifier.notifyStart({ maxConcurrency: controller.maxConcurrency, schedulingStrategy: executionPlan.strategy });
 
-  // Phase 0.25: Portfolio-Wide Overlapped Advisory + Batch EPSS Prefetch
-  // Deduplicates CVEs across the ENTIRE CSV and populates single-flight sharedAdvisoryCache
-  // concurrently with repo acquisition (zero thundering herd!)
-  const uniquePrefetchCves = new Set(queue.flatMap((j) => (j.rows || []).map((r) => r.cveId)).filter(Boolean));
+  // Phase 0.25: Portfolio-Wide Overlapped Advisory + Batch EPSS + Multi-Nexus Prefetch
+  // Deduplicates CVEs & packages across the ENTIRE CSV and populates single-flight shared caches
+  // concurrently with repo acquisition (zero thundering herd, eager 16-way I/O!)
+  const allPortfolioRows = queue.flatMap((j) => j.rows || []);
+  const uniquePrefetchCves = new Set(allPortfolioRows.map((r) => r.cveId).filter(Boolean));
   if (!effectiveOffline && (allowLiveAdvisory || Object.keys(mergedAdvisoryMap).length > 0)) {
     progress.prefetchStart(uniquePrefetchCves.size);
   }
-  const portfolioPrefetchPromise =
+  const hasPrefetchNexus = Boolean(!effectiveOffline && (nexusUrl || nexusUrls || Object.keys(mergedNexusMap).length > 0));
+  const portfolioPrefetchPromise = Promise.all([
     !effectiveOffline && (allowLiveAdvisory || Object.keys(mergedAdvisoryMap).length > 0)
-      ? lookupReliableCveFixesBatch(
-          queue.flatMap((j) => j.rows),
+      ? lookupReliableCveFixesBatch(allPortfolioRows, {
+          concurrency: 16,
+          advisoryMap: mergedAdvisoryMap,
+          kevFile: intelBundle.kevFile || process.env.FOSS_KEV_FILE || null,
+          cacheDir: effectiveAdvisoryCacheDir,
+          baseDir: path.dirname(resolvedCsvPath),
+          allowNetwork: allowLiveAdvisory,
+          circuitBreaker: networkCircuitBreaker,
+          ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {}),
+          cache: sharedAdvisoryCache
+        }).catch(() => null)
+      : Promise.resolve(null),
+    hasPrefetchNexus
+      ? queryNexusAvailableVersionsBatch(
+          allPortfolioRows.filter((r) => r.packageKey),
           {
-            concurrency: 8,
-            advisoryMap: mergedAdvisoryMap,
-            kevFile: intelBundle.kevFile || process.env.FOSS_KEV_FILE || null,
-            cacheDir: effectiveAdvisoryCacheDir,
+            concurrency: 16,
+            nexusUrl,
+            nexusUrls,
+            nexusVersionMap: mergedNexusMap,
+            cacheDir: effectiveNexusCacheDir,
             baseDir: path.dirname(resolvedCsvPath),
-            allowNetwork: allowLiveAdvisory,
             circuitBreaker: networkCircuitBreaker,
-            ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {}),
-            cache: sharedAdvisoryCache
+            ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {}),
+            cache: sharedNexusCache
           }
         ).catch(() => null)
-      : Promise.resolve(null);
+      : Promise.resolve(null)
+  ]);
 
   const nexusSignature = [nexusUrl, ...(Array.isArray(nexusUrls) ? nexusUrls : nexusUrls ? [nexusUrls] : [])]
     .filter(Boolean)

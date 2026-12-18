@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { detectAdapter } from './lib/adapter-loader.mjs';
 import { parseCiCsvFile, groupByRepo } from './lib/csv-intake.mjs';
-import { acquireRepo } from './lib/repo-manager.mjs';
+import { acquireRepo, acquireRepoAsync } from './lib/repo-manager.mjs';
+import { mapWithConcurrency } from './lib/resilience.mjs';
 import { buildRepoMap, queryDependencySlice } from './lib/repo-map.mjs';
 import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './lib/code-graph-sqlite.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './lib/sca-normalizer.mjs';
@@ -123,14 +124,14 @@ Usage:
   node harness/cli.mjs reachability-packet --target <repoDir> --cve <CVE-ID>
   node harness/cli.mjs track-e-blueprint --target <repoDir> --cve <CVE-ID>
   node harness/cli.mjs golden-diff-triage --target <repoDir> [--baseline <file>] [--candidate <file>] [--cve <CVE-ID>]
-  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--db-path <sqlite-file>] [--data-dir <dir>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--prefer-minor-over-vex] [--runtime-trace <file>] [--work-root <dir>] [--out-dir <dir>] [--concurrency 4] [--min-eol-months 3] [--no-aggregate] [--dry-run]
-  node harness/cli.mjs daily-run --catalog <org-repos.csv> [--db-path <sqlite-file>] [--data-dir <dir>] [--notify-webhook <url>] [--wake-dir <dir>] [--opencode-url <url>] [--post-scan-iq] [--resume]
+  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--db-path <sqlite-file>] [--data-dir <dir>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--prefer-minor-over-vex] [--runtime-trace <file>] [--work-root <dir>] [--out-dir <dir>] [--concurrency auto] [--min-eol-months 3] [--no-aggregate] [--dry-run]
+  node harness/cli.mjs daily-run --catalog <org-repos.csv> [--db-path <sqlite-file>] [--data-dir <dir>] [--concurrency auto] [--iq-concurrency 12] [--post-scan-concurrency auto] [--notify-webhook <url>] [--wake-dir <dir>] [--opencode-url <url>] [--post-scan-iq] [--resume]
   node harness/cli.mjs dlq <list|inspect|stats|redrive|resolve|dismiss> [--db-path <sqlite-file>] [--id <dlqId|appId>] [--pattern <PATTERN>] [--catalog <org-repos.csv>]
   node harness/cli.mjs workflow <list|status> [--db-path <sqlite-file>] [--id <workflowId>]
   node harness/cli.mjs wakeup <emit|pending|ack|push|watch> [--wake-dir <dir>] [--opencode-url <url>] [--session-id <id>]
   node harness/cli.mjs code-graph --target <repoDir> [--pkg <pkgKey>] [--cve <CVE-ID>] [--symbol <query>]
   node harness/cli.mjs query <app-breakdown|executive-kpis|latest-by-app|daily-diff|trend|search-cve|repo-bundles|dlq-list|dlq-stats|workflow-status|agent-context|method-exposure|analysis-search|pass-history|bom-leverage|blast-graph|toxic-combos|regulatory-posture|canary-plan|endpoint-exposure|simulate-upgrade> [--db-path <sqlite-file>] [--app-id <id>] [--devs <N>] [--hours-per-day 5] [--role <architect|test-architect|remediator|reviewer>] [--org-unit <unit>] [--ecosystem <eco>] [--min-severity <HIGH|CRITICAL>] [--only-open] [--format <json|markdown>]
-  node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--verify-build] [--concurrency 4] [--no-aggregate]
+  node harness/cli.mjs portfolio-retry --csv <inventory.csv> --out-dir <dir> [--repo-map <map.json>] [--verify-build] [--concurrency auto] [--no-aggregate]
   node harness/cli.mjs portfolio-aggregate --out-dir <dir> [--repos <dir1,dir2,...>] [--run-id <id>]
   node harness/cli.mjs record-quarantine --target <repoDir> --cve <CVE-ID> --log <build-error-log-or-text> [--seal <file1,file2>]
   node harness/cli.mjs check-completion --target <repoDir>
@@ -220,19 +221,21 @@ Usage:
     if (!cveId || !opts.pkg) throw new Error('--cve <CVE-ID> and --pkg <pkgKey> are required');
     const advisoryMap = opts['advisory-map'] ? JSON.parse(fs.readFileSync(opts['advisory-map'], 'utf8')) : {};
     const nexusVersionMap = opts['nexus-map'] ? JSON.parse(fs.readFileSync(opts['nexus-map'], 'utf8')) : {};
-    const advisory = await lookupReliableCveFix(cveId, {
-      packageKey: opts.pkg,
-      ecosystem: opts.ecosystem || null,
-      advisoryMap,
-      allowNetwork: Boolean(opts.live)
-    });
-    const nexusInfo = await queryNexusAvailableVersions({
-      ecosystem: opts.ecosystem || null,
-      packageKey: opts.pkg,
-      nexusUrl: opts['nexus-url'] || null,
-      nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null,
-      nexusVersionMap
-    });
+    const [advisory, nexusInfo] = await Promise.all([
+      lookupReliableCveFix(cveId, {
+        packageKey: opts.pkg,
+        ecosystem: opts.ecosystem || null,
+        advisoryMap,
+        allowNetwork: Boolean(opts.live)
+      }),
+      queryNexusAvailableVersions({
+        ecosystem: opts.ecosystem || null,
+        packageKey: opts.pkg,
+        nexusUrl: opts['nexus-url'] || null,
+        nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null,
+        nexusVersionMap
+      })
+    ]);
     const reconciliation = reconcileFixWithNexus({
       packageKey: opts.pkg,
       installedVersion: opts.installed || '0.0.0',
@@ -253,15 +256,17 @@ Usage:
     const runId = opts['run-id'] || new Date().toISOString().slice(0, 10);
     const { rows, warnings } = parseCiCsvFile(csvPath);
     const grouped = groupByRepo(rows);
-    const acquired = [];
-    for (const [repoUrl, repoRows] of grouped.entries()) {
+    const groupedEntries = Array.from(grouped.entries());
+    const intakeConcurrency =
+      opts.concurrency && opts.concurrency !== 'auto' ? Math.max(1, Number(opts.concurrency) || 12) : 12;
+    const acquired = await mapWithConcurrency(groupedEntries, intakeConcurrency, async ([repoUrl, repoRows]) => {
       const baseBranch = repoRows.find((r) => r.branch)?.branch || opts['base-branch'] || 'main';
-      const res = acquireRepo(repoUrl, { workRoot, repoMap, runId, baseBranch });
+      const res = await acquireRepoAsync(repoUrl, { workRoot, repoMap, runId, baseBranch });
       if (!loadState(res.repoDir)) {
         initSession(res.repoDir, { ecosystem: 'pending', repoUrl, branch: res.branch });
       }
-      acquired.push({ ...res, cves: repoRows.map((r) => r.cveId) });
-    }
+      return { ...res, cves: repoRows.map((r) => r.cveId) };
+    });
     printJson({ runId, totalRows: rows.length, warnings, repositories: acquired });
     return;
   }
@@ -328,14 +333,11 @@ Usage:
       enableNativeReachability: Boolean(opts['native-reachability']),
       preferMinorOverVex: Boolean(opts['prefer-minor-over-vex']),
       runtimeTrace,
-      verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
       useWorktree: Boolean(opts['use-worktree']),
       mirrorDir: opts['mirror-dir'] ? path.resolve(opts['mirror-dir']) : process.env.FOSS_GIT_MIRROR_DIR || null,
       diskCacheDir: opts['disk-cache-dir'] ? path.resolve(opts['disk-cache-dir']) : process.env.FOSS_DISK_CACHE_DIR || null,
       enableCasCache: Boolean(opts['cas-cache']) || process.env.FOSS_ENABLE_CAS_CACHE === 'true',
       speculativePrefetch: !opts['no-speculative-prefetch'],
-      showProgress: !opts.quiet,
-      heartbeatIntervalMs: opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
       outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : path.resolve('.foss-remediator/portfolio'),
       concurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
@@ -343,7 +345,7 @@ Usage:
       baseBranch: opts['base-branch'] || 'main',
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
       postScanIq: Boolean(opts['post-scan-iq']),
-      postScanConcurrency: opts['post-scan-concurrency'] != null ? Number(opts['post-scan-concurrency']) : null,
+      postScanConcurrency: opts['post-scan-concurrency'] != null && opts['post-scan-concurrency'] !== 'auto' ? Number(opts['post-scan-concurrency']) : null,
       appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : 600_000,
       maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
       evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
@@ -449,7 +451,7 @@ Usage:
       baseBranch: opts['base-branch'] || 'main',
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
       postScanIq: Boolean(opts['post-scan-iq']),
-      postScanConcurrency: opts['post-scan-concurrency'] != null ? Number(opts['post-scan-concurrency']) : null,
+      postScanConcurrency: opts['post-scan-concurrency'] != null && opts['post-scan-concurrency'] !== 'auto' ? Number(opts['post-scan-concurrency']) : null,
       appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : 600_000,
       maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
       evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
@@ -922,7 +924,7 @@ Usage:
       iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
       orgAgentMdPath: opts['org-agent-md'] ? path.resolve(opts['org-agent-md']) : null,
       iqEvalMap,
-      maxIqConcurrency: Number(opts['iq-concurrency'] || 6),
+      maxIqConcurrency: Number(opts['iq-concurrency'] || 12),
       advisoryMap,
       allowLiveAdvisory: Boolean(opts['live-advisory']),
       nexusUrl: opts['nexus-url'] || null,
@@ -931,7 +933,7 @@ Usage:
       confluenceMap,
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
       postScanIq: Boolean(opts['post-scan-iq']),
-      postScanConcurrency: opts['post-scan-concurrency'] != null ? Number(opts['post-scan-concurrency']) : null,
+      postScanConcurrency: opts['post-scan-concurrency'] != null && opts['post-scan-concurrency'] !== 'auto' ? Number(opts['post-scan-concurrency']) : null,
       appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : 600_000,
       maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
       resume: Boolean(opts.resume),

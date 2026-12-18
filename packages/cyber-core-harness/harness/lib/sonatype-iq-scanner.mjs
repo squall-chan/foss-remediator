@@ -357,11 +357,11 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
 
 /**
  * Creates a bounded concurrency coordinator for build-time Sonatype IQ discovery:
- * - Dedicated IQ Concurrency Semaphore (`maxIqConcurrency`, default 4, decoupled from local builds)
+ * - Dedicated IQ Concurrency Semaphore (`maxIqConcurrency`, default 12, decoupled from local builds)
  * - Per-`application_id` async mutex (prevents server-side IQ evaluation lock collisions)
  * - 10-second origin circuit breaker (fast-fails unreachable IQ servers across the org)
  */
-export function createIqDiscoveryCoordinator({ maxIqConcurrency = 6, circuitBreaker = null, circuitBreakerOptions = {} } = {}) {
+export function createIqDiscoveryCoordinator({ maxIqConcurrency = 12, circuitBreaker = null, circuitBreakerOptions = {} } = {}) {
   const semaphore = createAsyncSemaphore(maxIqConcurrency);
   const appMutex = createKeyedMutex();
   const unreachableOrigins = circuitBreaker || new OriginCircuitBreaker({

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { lookupReliableCveFixesBatch } from './advisory-lookup.mjs';
 import { parseCiCsvFile } from './csv-intake.mjs';
 import { parseNexusUrls, queryNexusAvailableVersionsBatch } from './nexus-registry.mjs';
+import { mapWithConcurrency } from './resilience.mjs';
 import { fetchSonatypeIqReport, parseSonatypeIqRef } from './sonatype-iq.mjs';
 
 function safeSlug(val) {
@@ -27,7 +28,7 @@ export async function prefetchIntelBundle({
   nexusUrl = process.env.NEXUS_URL || null,
   nexusUrls = process.env.NEXUS_URLS || null,
   allowLiveAdvisory = true,
-  concurrency = 6,
+  concurrency = 16,
   iqFetchImpl = undefined,
   advisoryFetchImpl = undefined,
   nexusFetchImpl = undefined,
@@ -44,22 +45,67 @@ export async function prefetchIntelBundle({
   const { rows, warnings: csvWarnings } = parseCiCsvFile(resolvedCsv);
   const warnings = [...csvWarnings];
 
-  // 1. Pre-fetch deduplicated Sonatype IQ reports
+  // Run IQ reports, CVE advisories, and Multi-Nexus queries concurrently via Promise.all
+  // with eager bounded I/O concurrency (default 16-way) for maximum pre-fetch speed.
   const uniqueIqRefs = Array.from(new Set(rows.map((r) => r.sonatypeIqReport).filter(Boolean)));
   const iqMap = {};
   const unreachableOrigins = new Set();
   const iqCache = new Map();
   let iqFetched = 0;
 
-  for (const ref of uniqueIqRefs) {
-    const res = await fetchSonatypeIqReport(ref, {
-      iqBaseUrl,
-      baseDir: path.dirname(resolvedCsv),
-      unreachableOrigins,
-      cache: iqCache,
+  const uniqueCves = new Map();
+  for (const r of rows) {
+    if (!r.cveId) continue;
+    const key = String(r.cveId).toUpperCase();
+    if (!uniqueCves.has(key)) {
+      uniqueCves.set(key, { cveId: key, packageKey: r.packageKey || null });
+    }
+  }
+  const advisoryMap = {};
+  const kevCves = [];
+  let advisoriesFetched = 0;
+
+  const nexusMap = {};
+  let nexusPackagesFetched = 0;
+  const resolvedNexusList = parseNexusUrls({ nexusUrl, nexusUrls, env });
+  const uniquePkgs =
+    resolvedNexusList.length > 0
+      ? Array.from(new Set(rows.map((r) => r.packageKey).filter(Boolean))).map((pkg) => ({
+          packageKey: pkg,
+          ecosystem: pkg.includes(':') ? 'java-maven' : 'node-npm'
+        }))
+      : [];
+
+  const [iqResults, advBatch, nexusBatch] = await Promise.all([
+    mapWithConcurrency(uniqueIqRefs, concurrency, async (ref) => ({
+      ref,
+      res: await fetchSonatypeIqReport(ref, {
+        iqBaseUrl,
+        baseDir: path.dirname(resolvedCsv),
+        unreachableOrigins,
+        cache: iqCache,
+        env,
+        ...(iqFetchImpl ? { fetchImpl: iqFetchImpl } : {})
+      })
+    })),
+    lookupReliableCveFixesBatch(Array.from(uniqueCves.values()), {
+      concurrency,
+      allowNetwork: allowLiveAdvisory,
       env,
-      ...(iqFetchImpl ? { fetchImpl: iqFetchImpl } : {})
-    });
+      ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {})
+    }),
+    uniquePkgs.length > 0
+      ? queryNexusAvailableVersionsBatch(uniquePkgs, {
+          concurrency,
+          nexusUrls: resolvedNexusList,
+          env,
+          ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {})
+        })
+      : Promise.resolve({ resultsByKey: new Map() })
+  ]);
+
+  // 1. Persist Sonatype IQ reports in deterministic order
+  for (const { ref, res } of iqResults) {
     if (res.loaded && res.data) {
       const parsed = parseSonatypeIqRef(ref);
       const fileName = `${parsed?.reportId || safeSlug(ref)}.json`;
@@ -73,25 +119,8 @@ export async function prefetchIntelBundle({
   }
   fs.writeFileSync(path.join(resolvedOut, 'iq-map.json'), JSON.stringify(iqMap, null, 2) + '\n', 'utf8');
 
-  // 2. Parallel pre-fetch of deduplicated CVE advisories (OSV.dev + NVD + CISA KEV + FIRST EPSS)
-  const uniqueCves = new Map();
-  for (const r of rows) {
-    if (!r.cveId) continue;
-    const key = String(r.cveId).toUpperCase();
-    if (!uniqueCves.has(key)) {
-      uniqueCves.set(key, { cveId: key, packageKey: r.packageKey || null });
-    }
-  }
-  const advisoryMap = {};
-  const kevCves = [];
-  let advisoriesFetched = 0;
-
-  const { resultsByKey: advResults } = await lookupReliableCveFixesBatch(Array.from(uniqueCves.values()), {
-    concurrency,
-    allowNetwork: allowLiveAdvisory,
-    env,
-    ...(advisoryFetchImpl ? { fetchImpl: advisoryFetchImpl } : {})
-  });
+  // 2. Persist CVE advisories & CISA KEV
+  const advResults = advBatch.resultsByKey;
   for (const { cveId } of uniqueCves.values()) {
     const adv = advResults.get(cveId);
     if (!adv) continue;
@@ -105,21 +134,9 @@ export async function prefetchIntelBundle({
   fs.writeFileSync(path.join(resolvedOut, 'advisory-map.json'), JSON.stringify(advisoryMap, null, 2) + '\n', 'utf8');
   fs.writeFileSync(path.join(resolvedOut, 'kev.json'), JSON.stringify(Array.from(new Set(kevCves)).sort(), null, 2) + '\n', 'utf8');
 
-  // 3. Parallel pre-fetch of internal/multiple Nexus available & quarantined versions
-  const nexusMap = {};
-  let nexusPackagesFetched = 0;
-  const resolvedNexusList = parseNexusUrls({ nexusUrl, nexusUrls, env });
-  if (resolvedNexusList.length > 0) {
-    const uniquePkgs = Array.from(new Set(rows.map((r) => r.packageKey).filter(Boolean))).map((pkg) => ({
-      packageKey: pkg,
-      ecosystem: pkg.includes(':') ? 'java-maven' : 'node-npm'
-    }));
-    const { resultsByKey: nexusResults } = await queryNexusAvailableVersionsBatch(uniquePkgs, {
-      concurrency,
-      nexusUrls: resolvedNexusList,
-      env,
-      ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {})
-    });
+  // 3. Persist internal/multiple Nexus available & quarantined versions
+  if (uniquePkgs.length > 0) {
+    const nexusResults = nexusBatch.resultsByKey;
     for (const { packageKey: pkg } of uniquePkgs) {
       const nRes = nexusResults.get(pkg.toLowerCase());
       if (nRes?.queried) {

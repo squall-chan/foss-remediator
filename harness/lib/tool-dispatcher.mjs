@@ -3,7 +3,8 @@ import path from 'node:path';
 
 import { detectAdapter } from './adapter-loader.mjs';
 import { groupByRepo, parseCiCsvFile } from './csv-intake.mjs';
-import { acquireRepo } from './repo-manager.mjs';
+import { acquireRepo, acquireRepoAsync } from './repo-manager.mjs';
+import { mapWithConcurrency } from './resilience.mjs';
 import { buildRepoMap, getCoverageMap, queryDependencySlice } from './repo-map.mjs';
 import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
@@ -127,7 +128,9 @@ export const FOSS_TOOL_SCHEMAS = [
         ecosystem: { type: 'string' },
         outDir: { type: 'string' },
         workRoot: { type: 'string' },
-        concurrency: { type: 'number' },
+        concurrency: {
+          description: 'Optional concurrency override (omit or pass "auto" for maximally eager 90%-headroom auto parallelism)'
+        },
         runId: { type: 'string' },
         applyQuickWins: { type: 'boolean' },
         skipAggregate: { type: 'boolean' },
@@ -597,12 +600,13 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         : {};
       const workRoot = path.resolve(workspaceDir, '.foss-remediator/workspaces');
       const runId = new Date().toISOString().slice(0, 10);
-      const repos = [];
-      for (const [repoUrl, repoRows] of grouped.entries()) {
-        const acq = acquireRepo(repoUrl, { workRoot, repoMap, runId });
+      const batchConcurrency =
+        input.concurrency && input.concurrency !== 'auto' ? Math.max(1, Number(input.concurrency) || 12) : 12;
+      const repos = await mapWithConcurrency(Array.from(grouped.entries()), batchConcurrency, async ([repoUrl, repoRows]) => {
+        const acq = await acquireRepoAsync(repoUrl, { workRoot, repoMap, runId });
         if (!loadState(acq.repoDir)) initSession(acq.repoDir, { ecosystem: 'pending', repoUrl, branch: acq.branch });
-        repos.push({ ...acq, cves: repoRows.map((r) => r.cveId) });
-      }
+        return { ...acq, cves: repoRows.map((r) => r.cveId) };
+      });
       return { runId, totalRows: rows.length, warnings, repositories: repos };
     }
 
@@ -648,18 +652,20 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       const nexusVersionMap = input.nexusMapPath
         ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.nexusMapPath), 'utf8'))
         : {};
-      const advisory = await lookupReliableCveFix(input.cveId, {
-        packageKey: input.packageKey,
-        ecosystem: input.ecosystem || null,
-        advisoryMap,
-        allowNetwork: Boolean(input.allowLiveAdvisory)
-      });
-      const nexusInfo = await queryNexusAvailableVersions({
-        ecosystem: input.ecosystem || null,
-        packageKey: input.packageKey,
-        nexusUrl: input.nexusUrl || null,
-        nexusVersionMap
-      });
+      const [advisory, nexusInfo] = await Promise.all([
+        lookupReliableCveFix(input.cveId, {
+          packageKey: input.packageKey,
+          ecosystem: input.ecosystem || null,
+          advisoryMap,
+          allowNetwork: Boolean(input.allowLiveAdvisory)
+        }),
+        queryNexusAvailableVersions({
+          ecosystem: input.ecosystem || null,
+          packageKey: input.packageKey,
+          nexusUrl: input.nexusUrl || null,
+          nexusVersionMap
+        })
+      ]);
       const reconciliation = reconcileFixWithNexus({
         packageKey: input.packageKey,
         installedVersion: input.installedVersion || '0.0.0',
@@ -751,7 +757,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         csvPath: path.resolve(workspaceDir, input.csvPath),
         outDir: path.resolve(workspaceDir, input.outDir || '.foss-remediator/portfolio'),
         repoMap,
-        concurrency: Number(input.concurrency || 4),
+        concurrency: input.concurrency && input.concurrency !== 'auto' ? Number(input.concurrency) : 'auto',
         runId: input.runId || null,
         skipAggregate: Boolean(input.skipAggregate)
       });

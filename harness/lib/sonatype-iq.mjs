@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { adaptCircuitBreaker, classifyHttpFailure, fetchWithResilience } from './resilience.mjs';
+import { adaptCircuitBreaker, classifyHttpFailure, fetchWithResilience, mapWithConcurrency } from './resilience.mjs';
 
 function slugifyRef(ref) {
   return String(ref || 'iq-report')
@@ -627,8 +627,11 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
 
   let reportsLoaded = (rows || []).some((r) => isAlreadyBuildEnriched(r)) ? 1 : 0;
   let reportsUnreachable = 0;
-  for (const ref of uniqueRefs) {
-    const res = await fetchSonatypeIqReport(ref, { ...options, cache });
+  const iqFetchConcurrency = Math.max(1, Number(options.concurrency) || 12);
+  const fetchedList = await mapWithConcurrency(uniqueRefs, iqFetchConcurrency, (ref) =>
+    fetchSonatypeIqReport(ref, { ...options, cache })
+  );
+  for (const res of fetchedList) {
     if (res.loaded) {
       reportsLoaded += 1;
     } else {

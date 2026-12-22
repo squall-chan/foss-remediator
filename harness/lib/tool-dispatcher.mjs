@@ -495,6 +495,7 @@ export const FOSS_TOOL_SCHEMAS = [
         customHtml: { type: 'string', description: 'Bespoke LLM-authored HTML to validate and hydrate with live SQLite context' },
         outPath: { type: 'string', description: 'Output HTML file path for dashboard-generate' },
         valueStreamMapPath: { type: 'string', description: 'Optional CSV/JSON value stream overlay file' },
+        ragPolicyPath: { type: 'string', description: 'Optional senior-aligned RAG policy JSON (RAG is omitted when unset)' },
         skillDirs: { type: 'array', items: { type: 'string' } }
       },
       required: ['action']
@@ -2434,7 +2435,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           filterEcosystem: input.ecosystem || null,
           minSeverity: input.minSeverity || null,
           onlyOpen: Boolean(input.onlyOpen),
-          valueStreamMapPath: input.valueStreamMapPath ? resolveDir(input.valueStreamMapPath) : null
+          valueStreamMapPath: input.valueStreamMapPath ? resolveDir(input.valueStreamMapPath) : null,
+          ragPolicyPath: input.ragPolicyPath ? resolveDir(input.ragPolicyPath) : null
         });
         return buildDashboardGenerationPacket({
           richContext: richCtx,
@@ -2461,7 +2463,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           filterEcosystem: input.ecosystem || null,
           minSeverity: input.minSeverity || null,
           onlyOpen: Boolean(input.onlyOpen),
-          valueStreamMapPath: input.valueStreamMapPath ? resolveDir(input.valueStreamMapPath) : null
+          valueStreamMapPath: input.valueStreamMapPath ? resolveDir(input.valueStreamMapPath) : null,
+          ragPolicyPath: input.ragPolicyPath ? resolveDir(input.ragPolicyPath) : null
         });
       }
       throw new Error(`Unsupported foss_query action: ${input.action}`);

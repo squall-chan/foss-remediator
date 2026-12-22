@@ -199,7 +199,9 @@ export async function extractRichSqliteDashboardContext(
     valueStreamMapPath = null,
     valueStreamOverlay = null,
     explicitPlan = null,
-    schemaReasonerCallback = null
+    schemaReasonerCallback = null,
+    ragPolicyPath = null,
+    ragThresholds = null
   } = {}
 ) {
   const overlay = valueStreamOverlay || (valueStreamMapPath ? parseValueStreamMapFile(valueStreamMapPath) : []);
@@ -209,7 +211,9 @@ export async function extractRichSqliteDashboardContext(
     filterValueStream,
     valueStreamOverlay: overlay,
     explicitPlan,
-    schemaReasonerCallback
+    schemaReasonerCallback,
+    ragPolicyPath,
+    ragThresholds
   });
 
   // Apply optional post-filters cleanly (ecosystem, minSeverity, onlyOpen)
@@ -534,10 +538,11 @@ export function buildDashboardGenerationPacket({
     'Core Rules:',
     '  1. ZERO external CDN scripts, fonts, or stylesheets (100% air-gapped banking HTML).',
     '  2. NEVER guess or invent value streams when `meta.hasValueStreamData === false`.',
-    '  3. NEVER invent metrics or fabricate CVE counts — bind strictly to the real SQLite context below.',
+    '  3. NEVER guess or invent RAG status (RED/AMBER/GREEN) when `meta.hasRagPolicy === false` — RAG thresholds must be aligned with senior leadership first.',
+    '  4. NEVER invent metrics or fabricate CVE counts — bind strictly to the real SQLite context below.',
     outputMode === 'custom-html'
-      ? '  4. Return complete standalone HTML reading live data from `window.__FOSS_SQLITE_CONTEXT__` (or `<script id="foss-dashboard-data" type="application/json">`). NO `eval()`, NO `new Function()`, NO external `fetch()`.'
-      : `  4. Return strictly JSON matching DashboardSpec: { "title": "...", "subtitle": "...", "theme": "editorial-ivory|obsidian-slate|cobalt-brief", "executiveCommentary": ["..."], "sections": [{ "id": "<widgetId>", "span": 1|2 }] } using ONLY widget IDs: ${AVAILABLE_WIDGETS.map((w) => w.id).join(', ')}.`
+      ? '  5. Return complete standalone HTML reading live data from `window.__FOSS_SQLITE_CONTEXT__` (or `<script id="foss-dashboard-data" type="application/json">`). NO `eval()`, NO `new Function()`, NO external `fetch()`.'
+      : `  5. Return strictly JSON matching DashboardSpec: { "title": "...", "subtitle": "...", "theme": "editorial-ivory|obsidian-slate|cobalt-brief", "executiveCommentary": ["..."], "sections": [{ "id": "<widgetId>", "span": 1|2 }] } using ONLY widget IDs: ${AVAILABLE_WIDGETS.map((w) => w.id).join(', ')}.`
   ].join('\n');
 
   const sharedWidgetCatalog = [
@@ -550,13 +555,13 @@ export function buildDashboardGenerationPacket({
   const volatileContext = [
     '--- LIVE SQLITE CONTEXT SUMMARY (GROUND TRUTH) ---',
     `User Goal: ${String(userPrompt || '').slice(0, 400)}`,
-    `Snapshot Date: ${richContext?.meta?.snapshotDate || 'N/A'} | Available Dates: ${(richContext?.meta?.availableDates || []).length} | Has Value Stream Data: ${Boolean(richContext?.meta?.hasValueStreamData)}`,
+    `Snapshot Date: ${richContext?.meta?.snapshotDate || 'N/A'} | Available Dates: ${(richContext?.meta?.availableDates || []).length} | Has Value Stream Data: ${Boolean(richContext?.meta?.hasValueStreamData)} | Has Senior-Aligned RAG Policy: ${Boolean(richContext?.meta?.hasRagPolicy)}`,
     `SQLite Tables Present: ${(richContext?.richSqliteExtras?.tablesPresent || []).join(', ') || 'reconciled-projection'}`,
     `Overall KPIs: appsScanned=${k.appsScanned ?? 0}, buildVerificationPct=${k.buildVerificationPct ?? 0}%, totalCves=${k.totalCves ?? 0}, clearedCves=${k.clearedCves ?? 0}, openCritical=${k.openCritical ?? 0}, openHigh=${k.openHigh ?? 0}, openKev=${k.openKev ?? 0}, zeroTokenPct=${k.zeroTokenAutomationPct ?? 0}%, llmCostUsd=$${k.totalEstimatedCostUsd ?? 0}`,
     `3-Tier Split: T1=${richContext?.tierSplit?.tier1QuickWins ?? 0} (${richContext?.tierSplit?.tier1Pct ?? 0}%), T2=${richContext?.tierSplit?.tier2MajorUpgrades ?? 0}, T3=${richContext?.tierSplit?.tier3NoFixEol ?? 0}`,
     `3-7d Forecast: 3d=${richContext?.fixForecast?.fixable3dCount ?? 0}, 7d=${richContext?.fixForecast?.fixable7dCount ?? 0}, openDevHours=${richContext?.fixForecast?.estimatedDevHoursOpen ?? 0}`,
     `SSVC Matrix: ACT=${richContext?.ssvcMatrix?.ACT ?? 0}, ATTEND=${richContext?.ssvcMatrix?.ATTEND ?? 0}, TRACK*=${richContext?.ssvcMatrix?.TRACK_STAR ?? 0}, TRACK=${richContext?.ssvcMatrix?.TRACK ?? 0}`,
-    `Value Streams (${(richContext?.valueStreams || []).length}): ${(richContext?.valueStreams || []).map((v) => `${v.valueStream}[${v.rag.code}]`).join(', ') || 'NOT_SUPPLEMENTED_YET'}`,
+    `Value Streams (${(richContext?.valueStreams || []).length}): ${(richContext?.valueStreams || []).map((v) => `${v.valueStream}${richContext?.meta?.hasRagPolicy && v.rag?.configured ? `[${v.rag.code}]` : `(${v.openCritical}C/${v.openHigh}H)`}`).join(', ') || 'NOT_SUPPLEMENTED_YET'}`,
     `Top Packages by App Leverage: ${(richContext?.packageLeverage || []).slice(0, 5).map((p) => `${p.packageKey}(${p.affectedApps} apps)`).join(', ') || 'none'}`,
     `Daily Diff Available: ${Boolean(richContext?.richSqliteExtras?.dailyDiff?.available)} | LLM ROI Rows: ${(richContext?.richSqliteExtras?.llmRoi?.byComponent || []).length} | DLQ Pending: ${richContext?.richSqliteExtras?.operations?.dlq?.pending ?? 0} | Distilled Codemods: ${richContext?.richSqliteExtras?.operations?.distilledCodemods?.totalRules ?? 0}`
   ].join('\n');
@@ -811,8 +816,8 @@ td { padding: 8px; border-bottom: 1px solid var(--border); }
     return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   }
   function ragHtml(r) {
-    const c = (r && r.code) || 'GREEN';
-    return '<span class="rag rag-' + esc(c) + '">' + esc((r && r.label) || c) + '</span>';
+    if (!CTX.meta || !CTX.meta.hasRagPolicy || !r || !r.configured || r.code === 'UNSET') return '';
+    return '<span class="rag rag-' + esc(r.code) + '">' + esc(r.label || r.code) + '</span>';
   }
   function appsScoped() {
     const a = CTX.applications || [];
@@ -834,8 +839,9 @@ td { padding: 8px; border-bottom: 1px solid var(--border); }
     const title = sec.title || null;
 
     if (sec.id === 'kpi-strip') {
+      const rBadge = ragHtml(CTX.ragStatus);
       return '<div class="kpi-strip">' +
-        '<div class="kpi-box"><div class="kpi-label">Overall Status & Coverage</div><div class="kpi-val">' + esc(k.scanCoveragePct ?? 100) + '%</div><div class="kpi-sub">' + ragHtml(CTX.ragStatus) + ' · ' + esc(k.appsScanned || 0) + ' apps (' + esc(k.buildVerificationPct ?? 100) + '% built)</div></div>' +
+        '<div class="kpi-box"><div class="kpi-label">Scan Coverage & Build</div><div class="kpi-val">' + esc(k.scanCoveragePct ?? 100) + '%</div><div class="kpi-sub">' + (rBadge ? rBadge + ' · ' : '') + esc(k.appsScanned || 0) + ' apps (' + esc(k.buildVerificationPct ?? 100) + '% built)</div></div>' +
         '<div class="kpi-box"><div class="kpi-label">Open Critical / High</div><div class="kpi-val" style="color:' + ((k.openCritical || 0) > 0 ? 'var(--crimson)' : 'var(--emerald)') + '">' + esc(k.openCriticalHigh || 0) + '</div><div class="kpi-sub">' + esc(k.openCritical || 0) + ' Crit · ' + esc(k.openHigh || 0) + ' High · <strong>' + esc(k.openKev || 0) + ' KEV</strong></div></div>' +
         '<div class="kpi-box"><div class="kpi-label">3-Tier Quick Wins</div><div class="kpi-val" style="color:var(--tier1)">' + esc(t.tier1Pct || 0) + '%</div><div class="kpi-sub">T1:' + esc(t.tier1QuickWins || 0) + ' · T2:' + esc(t.tier2MajorUpgrades || 0) + ' · T3:' + esc(t.tier3NoFixEol || 0) + '</div></div>' +
         '<div class="kpi-box"><div class="kpi-label">3-7 Day Fixable</div><div class="kpi-val">' + esc(fc.fixable3dCount || 0) + ' / ' + esc(fc.fixable7dCount || 0) + '</div><div class="kpi-sub">3d / 7d sprint · ' + esc(fc.estimatedDevHoursOpen || 0) + 'h est.</div></div>' +
@@ -851,15 +857,16 @@ td { padding: 8px; border-bottom: 1px solid var(--border); }
 
     if (sec.id === 'value-stream-leaderboard') {
       const hasVs = Boolean(CTX.meta && CTX.meta.hasValueStreamData);
+      const showRag = Boolean(CTX.meta && CTX.meta.hasRagPolicy);
       const list = hasVs ? (CTX.valueStreams || []) : (CTX.ecosystems || []);
       const hdr = hasVs ? 'Value Stream Status' : 'Ecosystem & Stack Posture';
       const rows = list.map(function (r) {
         const nm = hasVs ? r.valueStream : r.ecosystem;
         const tot = Math.max(1, (r.tier1Count || 0) + (r.tier2Count || 0) + (r.tier3Count || 0));
-        return '<tr><td><strong>' + esc(nm) + '</strong> <span class="mono" style="color:var(--muted)">(' + r.appsCount + ' apps)</span></td><td>' + ragHtml(r.rag) + '</td><td class="num">' + r.openCritical + '/' + r.openHigh + '</td><td class="num">' + r.clearanceRatePct + '%</td><td><div class="bar-track"><div class="bar-t1" style="width:' + ((r.tier1Count*100)/tot) + '%"></div><div class="bar-t2" style="width:' + ((r.tier2Count*100)/tot) + '%"></div><div class="bar-t3" style="width:' + ((r.tier3Count*100)/tot) + '%"></div></div></td></tr>';
+        return '<tr><td><strong>' + esc(nm) + '</strong> <span class="mono" style="color:var(--muted)">(' + r.appsCount + ' apps)</span></td>' + (showRag ? '<td>' + ragHtml(r.rag) + '</td>' : '') + '<td class="num">' + r.openCritical + '/' + r.openHigh + '</td><td class="num">' + r.clearanceRatePct + '%</td><td><div class="bar-track"><div class="bar-t1" style="width:' + ((r.tier1Count*100)/tot) + '%"></div><div class="bar-t2" style="width:' + ((r.tier2Count*100)/tot) + '%"></div><div class="bar-t3" style="width:' + ((r.tier3Count*100)/tot) + '%"></div></div></td></tr>';
       }).join('');
       return '<div class="panel-head"><h2 class="panel-title">' + esc(title || hdr) + '</h2><span class="panel-sub">' + (hasVs ? 'Explicit SQLite value_stream rollups' : 'Overall stats grouped by stack') + '</span></div>' +
-        '<div class="scroll"><table><thead><tr><th>' + (hasVs ? 'Value Stream' : 'Ecosystem') + '</th><th>RAG</th><th class="num">Open C/H</th><th class="num">Cleared</th><th>3-Tier</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5">No data</td></tr>') + '</tbody></table></div>';
+        '<div class="scroll"><table><thead><tr><th>' + (hasVs ? 'Value Stream' : 'Ecosystem') + '</th>' + (showRag ? '<th>RAG</th>' : '') + '<th class="num">Open C/H</th><th class="num">Cleared</th><th>3-Tier</th></tr></thead><tbody>' + (rows || '<tr><td colspan="5">No data</td></tr>') + '</tbody></table></div>';
     }
 
     if (sec.id === 'burndown-trend') {
@@ -966,11 +973,12 @@ td { padding: 8px; border-bottom: 1px solid var(--border); }
     if (sec.id === 'app-explorer') {
       const apps = appsScoped();
       const showVs = Boolean(CTX.meta && CTX.meta.hasValueStreamData);
+      const showRag = Boolean(CTX.meta && CTX.meta.hasRagPolicy);
       const rows = apps.map(function (a) {
-        return '<tr><td><strong>' + esc(a.appName) + '</strong></td>' + (showVs ? '<td>' + esc(a.valueStream || 'Unassigned') + '</td>' : '') + '<td class="mono">' + esc(a.ecosystem) + '</td><td>' + ragHtml(a.rag) + '</td><td class="mono">' + (a.buildVerified ? 'PASS' : 'CHECK') + '</td><td class="num">' + a.openCritical + '/' + a.openHigh + '/' + a.openMedium + '/' + a.openLow + '</td><td class="num">' + a.clearanceRatePct + '%</td></tr>';
+        return '<tr><td><strong>' + esc(a.appName) + '</strong></td>' + (showVs ? '<td>' + esc(a.valueStream || 'Unassigned') + '</td>' : '') + '<td class="mono">' + esc(a.ecosystem) + '</td>' + (showRag ? '<td>' + ragHtml(a.rag) + '</td>' : '') + '<td class="mono">' + (a.buildVerified ? 'PASS' : 'CHECK') + '</td><td class="num">' + a.openCritical + '/' + a.openHigh + '/' + a.openMedium + '/' + a.openLow + '</td><td class="num">' + a.clearanceRatePct + '%</td></tr>';
       }).join('');
       return '<div class="panel-head"><h2 class="panel-title">' + esc(title || 'Applications (' + apps.length + ')') + '</h2><span class="panel-sub">Per-application health scorecard</span></div>' +
-        '<div class="scroll"><table><thead><tr><th>Application</th>' + (showVs ? '<th>Value Stream</th>' : '') + '<th>Ecosystem</th><th>RAG</th><th>Build</th><th class="num">Open C/H/M/L</th><th class="num">Cleared</th></tr></thead><tbody>' + (rows || '<tr><td colspan="7">No apps</td></tr>') + '</tbody></table></div>';
+        '<div class="scroll"><table><thead><tr><th>Application</th>' + (showVs ? '<th>Value Stream</th>' : '') + '<th>Ecosystem</th>' + (showRag ? '<th>RAG</th>' : '') + '<th>Build</th><th class="num">Open C/H/M/L</th><th class="num">Cleared</th></tr></thead><tbody>' + (rows || '<tr><td colspan="7">No apps</td></tr>') + '</tbody></table></div>';
     }
 
     if (sec.id === 'cve-explorer') {
@@ -1137,7 +1145,9 @@ export async function generateDashboardFromSqlite({
   onlyOpen = false,
   valueStreamMapPath = null,
   explicitPlan = null,
-  schemaReasonerCallback = null
+  schemaReasonerCallback = null,
+  ragPolicyPath = null,
+  ragThresholds = null
 } = {}) {
   if (!dbPath) throw new Error('dbPath is required to generate dashboard HTML from SQLite');
   const richContext = await extractRichSqliteDashboardContext(dbPath, {
@@ -1149,7 +1159,9 @@ export async function generateDashboardFromSqlite({
     onlyOpen,
     valueStreamMapPath,
     explicitPlan,
-    schemaReasonerCallback
+    schemaReasonerCallback,
+    ragPolicyPath,
+    ragThresholds
   });
 
   let finalHtml = null;

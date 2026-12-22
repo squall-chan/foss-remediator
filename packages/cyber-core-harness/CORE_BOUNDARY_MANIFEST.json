@@ -23,5 +23,12 @@
       "packages/foss-remediator-skill",
       "packages/skills/secret-hygiene-skill"
     ]
+  },
+  "shareableStandaloneKits": {
+    "zeroHarnessCode": true,
+    "proprietaryCoreLeakageChecked": true,
+    "packages": [
+      "packages/foss-remediator-opencode-kit"
+    ]
   }
 }

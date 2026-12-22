@@ -1,0 +1,28 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "foss-orchestrator",
+  "instructions": [
+    ".opencode/OPENCODE_INSTRUCTIONS.md"
+  ],
+  "permissions": [
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "git status*", "effect": "allow" },
+    { "action": "shell", "resource": "git diff*", "effect": "allow" },
+    { "action": "shell", "resource": "git log*", "effect": "allow" },
+    { "action": "shell", "resource": "rg *", "effect": "allow" },
+    { "action": "shell", "resource": "npm test*", "effect": "allow" },
+    { "action": "shell", "resource": "npm ls*", "effect": "allow" },
+    { "action": "shell", "resource": "mvnw*", "effect": "allow" },
+    { "action": "shell", "resource": "*mvnw*", "effect": "allow" },
+    { "action": "shell", "resource": "mvn dependency:tree*", "effect": "allow" },
+    { "action": "shell", "resource": "pytest*", "effect": "allow" },
+    { "action": "shell", "resource": "go test*", "effect": "allow" },
+    { "action": "shell", "resource": "dotnet test*", "effect": "allow" },
+    { "action": "shell", "resource": "cargo test*", "effect": "allow" },
+    { "action": "shell", "resource": "sha256sum*", "effect": "allow" },
+    { "action": "shell", "resource": "* -DskipTests*", "effect": "deny" },
+    { "action": "shell", "resource": "* -Dmaven.test.skip*", "effect": "deny" },
+    { "action": "shell", "resource": "* --no-verify*", "effect": "deny" },
+    { "action": "shell", "resource": "*git push --force*", "effect": "deny" }
+  ]
+}

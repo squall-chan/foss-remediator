@@ -1958,6 +1958,7 @@ Usage:
       : path.join(path.resolve(rawStore || '.foss-remediator/cyber-ledger'), 'foss-ledger.sqlite');
     const explicitPlan = opts['schema-map'] ? JSON.parse(fs.readFileSync(path.resolve(opts['schema-map']), 'utf8')) : null;
     const vsMapPath = opts['value-stream-map'] ? path.resolve(opts['value-stream-map']) : null;
+    const ragPolicyPath = opts['rag-policy'] ? path.resolve(opts['rag-policy']) : null;
     const taskType = opts.task || 'foss-remediation';
 
     if (action === 'map-value-streams') {
@@ -2006,6 +2007,7 @@ Usage:
         minSeverity: opts['min-severity'] || null,
         onlyOpen: Boolean(opts['only-open']),
         valueStreamMapPath: vsMapPath,
+        ragPolicyPath,
         explicitPlan
       });
       if (opts.full) {
@@ -2048,6 +2050,7 @@ Usage:
         minSeverity: opts['min-severity'] || null,
         onlyOpen: Boolean(opts['only-open']),
         valueStreamMapPath: vsMapPath,
+        ragPolicyPath,
         explicitPlan
       });
       printJson(res);
@@ -2061,6 +2064,7 @@ Usage:
         taskType,
         filterValueStream: opts['value-stream'] || null,
         valueStreamMapPath: vsMapPath,
+        ragPolicyPath,
         explicitPlan
       });
       printJson(exportExecutiveDashboardHtml(outPath, data, { title: opts.title || undefined }));
@@ -2074,6 +2078,7 @@ Usage:
         host: opts.host || '127.0.0.1',
         taskType,
         valueStreamMapPath: vsMapPath,
+        ragPolicyPath,
         explicitPlan,
         title: opts.title || undefined
       });

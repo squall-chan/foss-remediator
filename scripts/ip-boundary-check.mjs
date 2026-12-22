@@ -110,3 +110,149 @@ export function assertCoreIntelligencePresent(coreHarnessDir) {
     );
   }
 }
+
+const STANDALONE_FORBIDDEN_CODE_RE = /\.(mjs|cjs|js|ts|py|sh|ps1|sqlite|db)$/i;
+const STANDALONE_HARD_COUPLING_PATTERNS = [
+  { id: 'KIT-HARNESS-IMPORT', re: /\.\.\/\.\.\/harness\//i },
+  { id: 'KIT-HARNESS-CLI', re: /\bnode\s+harness\//i },
+  { id: 'KIT-ADAPTER-PATH', re: /\badapters\/<ecosystem>/i },
+  { id: 'KIT-ORG-SCOPE', re: /@hkbank\//i }
+];
+const STANDALONE_MCP_TOOL_PATTERNS = [
+  {
+    id: 'KIT-HARNESS-MCP-TOOL',
+    re: /\bfoss_(?:sca|repo_map|test_gen|golden_master|state|audit|impact|query|agent_context|vex)\b/i
+  },
+  {
+    id: 'KIT-LEGACY-MCP-TOOL',
+    re: /\bfoss-(?:sca|repo-map|test-gen|golden-master|state|audit|impact|vex)\b/i
+  }
+];
+
+/**
+ * Validates that a shareable standalone OpenCode multi-agent + skill kit
+ * (e.g., packages/foss-remediator-opencode-kit/) is 100% carve-out-ready WITHOUT
+ * the private Cyber Core Harness:
+ *   - ZERO code/plugin/db files (only .md + root opencode.json)
+ *   - ZERO proprietary Graph/Ontology IP leakage
+ *   - ZERO internal org scope branding (@hkbank/)
+ *   - ZERO hard harness paths or nonexistent foss_* MCP tool requirements in agents/commands/instructions
+ *   - Valid opencode.json with mandatory safety shell denies
+ *   - ZERO deadlocked read-only agents (no tools: allowlist restricted to missing foss_* tools)
+ */
+export function scanStandaloneOpenCodeKit(kitDir) {
+  const issues = [];
+  if (!fs.existsSync(kitDir)) {
+    return [{ file: '.', line: 0, ruleId: 'KIT-MISSING', match: kitDir }];
+  }
+
+  // 1. Proprietary core IP leakage check across entire kit
+  for (const leak of scanDirectoryForProprietaryLeakage(kitDir)) {
+    issues.push(leak);
+  }
+
+  // 2. File-type & directory structure checks (NO plugins/, NO code/sqlite files)
+  if (fs.existsSync(path.join(kitDir, '.opencode', 'plugins'))) {
+    issues.push({
+      file: '.opencode/plugins',
+      line: 0,
+      ruleId: 'KIT-PLUGIN-FORBIDDEN',
+      match: '.opencode/plugins'
+    });
+  }
+
+  const walk = (d) => {
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, entry.name);
+      const rel = path.relative(kitDir, full).replace(/\\/g, '/');
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (STANDALONE_FORBIDDEN_CODE_RE.test(entry.name)) {
+        issues.push({ file: rel, line: 0, ruleId: 'KIT-CODE-FORBIDDEN', match: entry.name });
+        continue;
+      }
+      if (entry.name.endsWith('.json') && rel !== 'opencode.json') {
+        issues.push({ file: rel, line: 0, ruleId: 'KIT-EXTRA-JSON-FORBIDDEN', match: rel });
+        continue;
+      }
+
+      const content = fs.readFileSync(full, 'utf8');
+      const lines = content.split(/\r?\n/);
+      const isOperationalSurface =
+        rel === 'opencode.json' ||
+        rel === '.opencode/OPENCODE_INSTRUCTIONS.md' ||
+        rel.startsWith('.opencode/agents/') ||
+        rel.startsWith('.opencode/commands/');
+
+      for (let i = 0; i < lines.length; i++) {
+        for (const rule of STANDALONE_HARD_COUPLING_PATTERNS) {
+          const m = lines[i].match(rule.re);
+          if (m) issues.push({ file: rel, line: i + 1, ruleId: rule.id, match: m[0] });
+        }
+        if (isOperationalSurface) {
+          for (const rule of STANDALONE_MCP_TOOL_PATTERNS) {
+            const m = lines[i].match(rule.re);
+            if (m) issues.push({ file: rel, line: i + 1, ruleId: rule.id, match: m[0] });
+          }
+        }
+      }
+
+      // Agent-specific anti-deadlock check
+      if (rel.startsWith('.opencode/agents/') && rel.endsWith('.md')) {
+        const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+        if (!fmMatch) {
+          issues.push({ file: rel, line: 1, ruleId: 'KIT-AGENT-NO-FRONTMATTER', match: rel });
+        } else {
+          const fm = fmMatch[1];
+          if (/^tools:\s*$/m.test(fm) && /foss_/i.test(fm)) {
+            issues.push({ file: rel, line: 1, ruleId: 'KIT-AGENT-DEADLOCK-TOOLS', match: 'tools: foss_*' });
+          }
+          if (/edit:\s*deny/i.test(fm) && /"\*":\s*deny/i.test(fm) && !/:\s*allow/i.test(fm)) {
+            issues.push({ file: rel, line: 1, ruleId: 'KIT-AGENT-DEADLOCK-BASH', match: 'bash: "*": deny without allow' });
+          }
+        }
+      }
+    }
+  };
+  walk(kitDir);
+
+  // 3. Validate root opencode.json
+  const ocJsonPath = path.join(kitDir, 'opencode.json');
+  if (!fs.existsSync(ocJsonPath)) {
+    issues.push({ file: 'opencode.json', line: 0, ruleId: 'KIT-MISSING-OPENCODE-JSON', match: 'opencode.json' });
+  } else {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(ocJsonPath, 'utf8'));
+      if (!cfg.default_agent) {
+        issues.push({ file: 'opencode.json', line: 1, ruleId: 'KIT-NO-DEFAULT-AGENT', match: 'default_agent' });
+      }
+      const perms = Array.isArray(cfg.permissions) ? cfg.permissions : [];
+      const hasDeny = (needle) =>
+        perms.some((p) => p.effect === 'deny' && String(p.resource || '').includes(needle));
+      for (const reqDeny of ['-DskipTests', '--no-verify', 'git push --force']) {
+        if (!hasDeny(reqDeny)) {
+          issues.push({ file: 'opencode.json', line: 1, ruleId: 'KIT-MISSING-SAFETY-DENY', match: reqDeny });
+        }
+      }
+      for (const instrRel of Array.isArray(cfg.instructions) ? cfg.instructions : []) {
+        if (!fs.existsSync(path.join(kitDir, instrRel))) {
+          issues.push({ file: 'opencode.json', line: 1, ruleId: 'KIT-BROKEN-INSTRUCTION-PATH', match: instrRel });
+        }
+      }
+    } catch (err) {
+      issues.push({ file: 'opencode.json', line: 1, ruleId: 'KIT-INVALID-JSON', match: String(err.message) });
+    }
+  }
+
+  return issues;
+}
+
+export function assertStandaloneOpenCodeKitSafe(kitDir) {
+  const issues = scanStandaloneOpenCodeKit(kitDir);
+  if (issues.length > 0) {
+    const summary = issues.map((v) => `${v.file}:${v.line} [${v.ruleId}] "${v.match}"`).join('; ');
+    throw new Error(`STANDALONE OPENCODE KIT VALIDATION FAILED in ${kitDir}: ${summary}`);
+  }
+}

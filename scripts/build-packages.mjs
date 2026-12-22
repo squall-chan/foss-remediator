@@ -2,15 +2,16 @@
 /**
  * Builds all distribution packages with STRICT SEPARATION between:
  *
- *  [EXTERNAL / SHAREABLE — PURE MARKDOWN ONLY (ZERO PROPRIETARY JS CODE)]
- *   1. packages/foss-remediator-skill/              (Pure-Markdown agentskills.io Skill: SKILL.md + references/*.md ONLY)
- *   2. packages/skills/secret-hygiene-skill/        (Pure-Markdown second Cyber Skill demonstrating multi-task core versatility)
+ *  [EXTERNAL / SHAREABLE — ZERO PROPRIETARY JS CODE / ZERO PRIVATE CORE IP]
+ *   1. packages/foss-remediator-skill/              (Dual-Mode Pure-Markdown agentskills.io Skill: SKILL.md + references/*.md ONLY)
+ *   2. packages/foss-remediator-opencode-kit/       (Standalone Zero-Harness OpenCode Multi-Agent + Skill Kit: .opencode/ Markdown + opencode.json ONLY)
+ *   3. packages/skills/secret-hygiene-skill/        (Pure-Markdown second Cyber Skill demonstrating multi-task core versatility)
  *
  *  [PRIVATE / INTERNAL CORE HARNESS & PLATFORM ADAPTERS]
- *   3. packages/cyber-core-harness/                 (Private Cyber Core Harness: CLI + MCP Server + Pluggable Skill Engine + SQLite WAL Ledger)
- *   4. packages/opencode-foss-guardrail/            (OpenCode v2.5+ Plugin — @opencode/plugin)
- *   5. packages/opencode-v1-foss-guardrail/         (OpenCode v1.19.x Plugin — @opencode-ai/plugin)
- *   6. packages/vscode-copilot-foss-remediator/     (VS Code GitHub Copilot — MCP Server + Pre/Post Hooks + Agents + Prompts)
+ *   4. packages/cyber-core-harness/                 (Private Cyber Core Harness: CLI + MCP Server + Pluggable Skill Engine + SQLite WAL Ledger)
+ *   5. packages/opencode-foss-guardrail/            (OpenCode v2.5+ Plugin — @opencode/plugin)
+ *   6. packages/opencode-v1-foss-guardrail/         (OpenCode v1.19.x Plugin — @opencode-ai/plugin)
+ *   7. packages/vscode-copilot-foss-remediator/     (VS Code GitHub Copilot — MCP Server + Pre/Post Hooks + Agents + Prompts)
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,6 +21,7 @@ import {
   assertCoreIntelligencePresent,
   assertNoProprietaryCoreLeakage,
   assertPureMarkdownDir,
+  assertStandaloneOpenCodeKitSafe,
   REQUIRED_CORE_INTELLIGENCE_FILES
 } from './ip-boundary-check.mjs';
 
@@ -63,6 +65,7 @@ acquireBuildLock();
 process.on('exit', releaseBuildLock);
 
 const SKILL_DIR = path.join(ROOT, 'packages', 'foss-remediator-skill');
+const OPENCODE_KIT_DIR = path.join(ROOT, 'packages', 'foss-remediator-opencode-kit');
 const EXTRA_SKILLS_DIR = path.join(ROOT, 'packages', 'skills');
 const CORE_HARNESS_DIR = path.join(ROOT, 'packages', 'cyber-core-harness');
 const PLUGIN_V2_DIR = path.join(ROOT, 'packages', 'opencode-foss-guardrail');
@@ -127,6 +130,12 @@ if (fs.existsSync(EXTRA_SKILLS_DIR)) {
   assertNoProprietaryCoreLeakage(EXTRA_SKILLS_DIR);
 }
 
+// 1B. Sync dual-mode skill verbatim into the Shareable Standalone OpenCode Multi-Agent Kit & verify zero harness coupling / zero IP leakage
+if (fs.existsSync(OPENCODE_KIT_DIR)) {
+  copyCleanDir(SKILL_DIR, path.join(OPENCODE_KIT_DIR, '.opencode', 'skills', 'foss-remediator'));
+  assertStandaloneOpenCodeKitSafe(OPENCODE_KIT_DIR);
+}
+
 // 2. Private Core Cyber Harness Package (packages/cyber-core-harness/)
 fs.mkdirSync(CORE_HARNESS_DIR, { recursive: true });
 copyCleanDir(path.join(ROOT, 'harness'), path.join(CORE_HARNESS_DIR, 'harness'), { exclude: HARNESS_EXCLUDES });
@@ -174,6 +183,11 @@ fs.writeFileSync(
         pureMarkdownOnly: true,
         proprietaryCoreLeakageChecked: true,
         packages: ['packages/foss-remediator-skill', 'packages/skills/secret-hygiene-skill']
+      },
+      shareableStandaloneKits: {
+        zeroHarnessCode: true,
+        proprietaryCoreLeakageChecked: true,
+        packages: ['packages/foss-remediator-opencode-kit']
       }
     },
     null,
@@ -282,6 +296,7 @@ console.log(
     {
       built: true,
       pureMarkdownSkills: [SKILL_DIR, path.join(EXTRA_SKILLS_DIR, 'secret-hygiene-skill')],
+      standaloneOpenCodeKit: OPENCODE_KIT_DIR,
       coreHarnessPackage: CORE_HARNESS_DIR,
       skillPackage: SKILL_DIR,
       pluginV2Package: PLUGIN_V2_DIR,

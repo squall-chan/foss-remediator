@@ -331,19 +331,22 @@ test('v8-3: Zero guessing on Value Streams until explicitly supplemented (CSV ov
     assert.equal(cat.apps[0].orgUnit, 'HK-Retail');
     assert.equal(cat.apps[0].valueStream, null, 'Must never guess valueStream from orgUnit');
 
-    // 2. Ledger seeded WITHOUT value_stream -> hasValueStreamData = false, valueStreams = []
+    // 2. Ledger seeded WITHOUT value_stream & WITHOUT ragPolicy -> zero guessing on BOTH!
     seedCanonicalLedger(dbPath, { withValueStreams: false });
     const dashNoVs = await buildExecutiveDashboardData(dbPath);
     assert.equal(dashNoVs.meta.hasValueStreamData, false);
+    assert.equal(dashNoVs.meta.hasRagPolicy, false, 'Must NEVER guess RAG when no senior-aligned policy is supplied');
     assert.equal(dashNoVs.valueStreams.length, 0, 'Must NOT invent value streams when not supplemented');
     assert.equal(dashNoVs.overallKpis.appsScanned, 2);
     assert.equal(dashNoVs.ecosystems.length, 2);
-    assert.equal(dashNoVs.ragStatus.code, 'RED', 'Open KEV/Critical -> RED');
+    assert.equal(dashNoVs.ragStatus.configured, false);
+    assert.equal(dashNoVs.ragStatus.code, 'UNSET');
 
     const htmlNoVs = renderExecutiveDashboardHtml(dashNoVs, { mode: 'static' });
     assert.ok(htmlNoVs.includes('Value stream metadata has not been supplemented yet'));
+    assert.ok(htmlNoVs.includes('RAG Pending Senior Alignment'));
 
-    // 3. Read-time supplementation via --value-stream-map CSV (zero DB mutation!)
+    // 3. Read-time supplementation via --value-stream-map CSV (still zero guessed RAG until ragPolicy supplied!)
     const mapPath = path.join(tmp, 'value-streams.csv');
     fs.writeFileSync(mapPath, 'application_id,value_stream\npayments-api,HK Payments\nwealth-portal,Wealth Tech\n', 'utf8');
     const parsedMap = parseValueStreamMapFile(mapPath);
@@ -351,9 +354,22 @@ test('v8-3: Zero guessing on Value Streams until explicitly supplemented (CSV ov
 
     const dashWithOverlay = await buildExecutiveDashboardData(dbPath, { valueStreamMapPath: mapPath });
     assert.equal(dashWithOverlay.meta.hasValueStreamData, true);
+    assert.equal(dashWithOverlay.meta.hasRagPolicy, false);
     assert.equal(dashWithOverlay.valueStreams.length, 2);
-    const hkPay = dashWithOverlay.valueStreams.find((v) => v.valueStream === 'HK Payments');
-    const wealth = dashWithOverlay.valueStreams.find((v) => v.valueStream === 'Wealth Tech');
+    const hkPayNoRag = dashWithOverlay.valueStreams.find((v) => v.valueStream === 'HK Payments');
+    assert.equal(hkPayNoRag.rag.code, 'UNSET');
+
+    // 3b. Once seniors align on RAG thresholds (--rag-policy JSON), RAG activates deterministically!
+    const ragPolicyPath = path.join(tmp, 'rag-policy.json');
+    fs.writeFileSync(
+      ragPolicyPath,
+      JSON.stringify({ redOpenKevMin: 1, redOpenCriticalMin: 1, amberOpenHighMin: 1, amberBuildVerifiedBelowPct: 95 }),
+      'utf8'
+    );
+    const dashWithRag = await buildExecutiveDashboardData(dbPath, { valueStreamMapPath: mapPath, ragPolicyPath });
+    assert.equal(dashWithRag.meta.hasRagPolicy, true);
+    const hkPay = dashWithRag.valueStreams.find((v) => v.valueStream === 'HK Payments');
+    const wealth = dashWithRag.valueStreams.find((v) => v.valueStream === 'Wealth Tech');
     assert.equal(hkPay.rag.code, 'RED');
     assert.equal(wealth.rag.code, 'GREEN');
 
@@ -488,10 +504,13 @@ test('v8-5: Live Read-Only SQLite HTTP Server endpoints, security headers, CLI d
     assert.ok(!thinQuery.inputSchema.properties.action.enum.includes('schema-reconcile-packet'));
     assert.ok(!thinQuery.inputSchema.properties.action.enum.includes('apply-schema-reconciliation'));
 
-    // Verify RAG threshold helper
-    assert.equal(computeRagStatus({ openKev: 0, openCritical: 0, openHigh: 0, buildVerificationPct: 100, clearanceRatePct: 100 }).code, 'GREEN');
-    assert.equal(computeRagStatus({ openKev: 0, openCritical: 0, openHigh: 2, buildVerificationPct: 100, clearanceRatePct: 80 }).code, 'AMBER');
-    assert.equal(computeRagStatus({ openKev: 1, openCritical: 0, openHigh: 0, buildVerificationPct: 100, clearanceRatePct: 90 }).code, 'RED');
+    // Verify RAG threshold helper: UNSET by default (never guesses!), evaluates ONLY when policy supplied
+    assert.equal(computeRagStatus({ openKev: 5, openCritical: 10 }).code, 'UNSET');
+    assert.equal(computeRagStatus({ openKev: 5, openCritical: 10 }).configured, false);
+    const agreedPolicy = { redOpenKevMin: 1, redOpenCriticalMin: 1, amberOpenHighMin: 1, amberBuildVerifiedBelowPct: 95, amberClearanceBelowPct: 60 };
+    assert.equal(computeRagStatus({ openKev: 0, openCritical: 0, openHigh: 0, buildVerificationPct: 100, clearanceRatePct: 100 }, agreedPolicy).code, 'GREEN');
+    assert.equal(computeRagStatus({ openKev: 0, openCritical: 0, openHigh: 2, buildVerificationPct: 100, clearanceRatePct: 80 }, agreedPolicy).code, 'AMBER');
+    assert.equal(computeRagStatus({ openKev: 1, openCritical: 0, openHigh: 0, buildVerificationPct: 100, clearanceRatePct: 90 }, agreedPolicy).code, 'RED');
   } finally {
     rmTmp(tmp);
   }

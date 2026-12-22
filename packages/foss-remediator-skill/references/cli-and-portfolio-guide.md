@@ -1,6 +1,8 @@
-# CLI Reference, Daily Portfolio Automation & Adaptive Parallelism
+# CLI Reference, Daily Portfolio Automation & Adaptive Parallelism (Optional Harness Mode)
 
-This reference complements [SKILL.md](../SKILL.md) with concrete CLI workflows for the Cyber Core Harness (`node <cyber-core-harness>/cli.mjs ...`).
+This reference complements [SKILL.md](../SKILL.md) with concrete CLI workflows when the optional **Cyber Core Harness** (`node <cyber-core-harness>/cli.mjs ...`) is installed alongside this skill.
+
+> **Using This Skill Standalone (Without the Harness)?** Skip these CLI commands and follow [standalone-manual-workflow.md](standalone-manual-workflow.md) using native `git`, `rg`/`grep`, `mvn`/`npm`/`pytest`, `curl`, and `sha256sum`. Everything works end-to-end manually; the harness CLI below is purely an enterprise accelerator for `0`-token Quick Wins, adaptive DAG parallelism, SQLite persistence, `.xlsx` workbooks, and HTML dashboards.
 
 ## 1. Org-Wide Daily Run (Zero CVE IDs in Input)
 
@@ -45,9 +47,9 @@ node <cyber-core-harness>/cli.mjs dashboard context --db-path /mnt/cyber-data/fo
 node <cyber-core-harness>/cli.mjs dashboard validate-html --db-path /mnt/cyber-data/foss-ledger.sqlite --html custom-draft.html --out /mnt/cyber-data/CUSTOM_VERIFIED.html
 node <cyber-core-harness>/cli.mjs dashboard presets
 
-# Standard executive export, live read-only server, and optional value-stream mapping
-node <cyber-core-harness>/cli.mjs dashboard export --db-path /mnt/cyber-data/foss-ledger.sqlite --out /mnt/cyber-data/EXECUTIVE_DASHBOARD.html [--value-stream-map value-streams.csv]
-node <cyber-core-harness>/cli.mjs dashboard serve --db-path /mnt/cyber-data/foss-ledger.sqlite --port 8787 [--value-stream-map value-streams.csv]
+# Standard executive export, live read-only server, optional value-stream mapping, and senior-aligned RAG policy (RAG is omitted until supplied!)
+node <cyber-core-harness>/cli.mjs dashboard export --db-path /mnt/cyber-data/foss-ledger.sqlite --out /mnt/cyber-data/EXECUTIVE_DASHBOARD.html [--value-stream-map value-streams.csv] [--rag-policy rag-policy.json]
+node <cyber-core-harness>/cli.mjs dashboard serve --db-path /mnt/cyber-data/foss-ledger.sqlite --port 8787 [--value-stream-map value-streams.csv] [--rag-policy rag-policy.json]
 node <cyber-core-harness>/cli.mjs dashboard map-value-streams --db-path /mnt/cyber-data/foss-ledger.sqlite --map value-streams.csv
 ```
 

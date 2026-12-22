@@ -7,9 +7,11 @@
  *   - Mode 2 (`serve`):  Zero-dependency `node:http` read-only server backed by live SQLite via
  *                        `sqlite-schema-reconciler.mjs` (auto-healing schema drift & foreign schemas!)
  *
- * Strict Value-Stream Rule: NEVER guesses or synthesizes value streams when `value_stream` is not yet
- * provided. Shows overall portfolio + ecosystem + 3-tier + application stats cleanly until `value_stream`
- * metadata is supplemented (via catalog CSV, SQLite, or `--value-stream-map` overlay).
+ * Strict Non-Guessing Rules:
+ *   1. Value Streams: NEVER guesses or synthesizes value streams when `value_stream` is not yet provided.
+ *   2. RAG Status: NEVER guesses RED/AMBER/GREEN ratings by default — RAG thresholds must be aligned
+ *      with senior leadership first and supplied explicitly via `--rag-policy <rag-policy.json>` or
+ *      `ragThresholds`. Until then, dashboards display factual metrics only (`meta.hasRagPolicy = false`).
  */
 
 import fs from 'node:fs';
@@ -19,56 +21,70 @@ import { classifyRemediationTier } from './excel-exporter.mjs';
 import { classifyFindingEffortAndBlocker, EFFORT_TIERS } from './executive-metrics.mjs';
 import { readReconciledLedgerSnapshot } from './sqlite-schema-reconciler.mjs';
 
-export const DEFAULT_RAG_THRESHOLDS = Object.freeze({
-  redOpenKevMin: 1,
-  redOpenCriticalMin: 1,
-  redBuildVerifiedBelowPct: 70,
-  amberOpenHighMin: 1,
-  amberBuildVerifiedBelowPct: 95,
-  amberClearanceBelowPct: 60
-});
+/**
+ * Optional reference RAG threshold shape (NEVER applied automatically — must be aligned with
+ * senior leadership and passed explicitly via `--rag-policy` or `ragThresholds`).
+ */
+export const DEFAULT_RAG_THRESHOLDS = null;
+
+export function parseRagPolicyFile(policyPath) {
+  if (!policyPath) return null;
+  const raw = JSON.parse(fs.readFileSync(path.resolve(policyPath), 'utf8'));
+  if (!raw || typeof raw !== 'object' || raw.enabled === false) return null;
+  return raw;
+}
 
 export function computeRagStatus(
   { openKev = 0, openCritical = 0, openHigh = 0, buildVerificationPct = 100, clearanceRatePct = 100 } = {},
-  thresholds = DEFAULT_RAG_THRESHOLDS
+  thresholds = null
 ) {
-  const t = { ...DEFAULT_RAG_THRESHOLDS, ...(thresholds || {}) };
-  if (
-    Number(openKev) >= t.redOpenKevMin ||
-    Number(openCritical) >= t.redOpenCriticalMin ||
-    Number(buildVerificationPct) < t.redBuildVerifiedBelowPct
-  ) {
+  // Never guess RAG! Only classify RED/AMBER/GREEN when senior-aligned thresholds are explicitly supplied.
+  if (!thresholds || typeof thresholds !== 'object' || thresholds.enabled === false) {
     return {
+      configured: false,
+      code: 'UNSET',
+      label: 'RAG Pending Alignment',
+      reason: 'RAG thresholds not configured yet; align with senior leadership before enabling.'
+    };
+  }
+
+  const hasRedKev = thresholds.redOpenKevMin != null && Number(openKev) >= Number(thresholds.redOpenKevMin);
+  const hasRedCrit = thresholds.redOpenCriticalMin != null && Number(openCritical) >= Number(thresholds.redOpenCriticalMin);
+  const hasRedBuild = thresholds.redBuildVerifiedBelowPct != null && Number(buildVerificationPct) < Number(thresholds.redBuildVerifiedBelowPct);
+  if (hasRedKev || hasRedCrit || hasRedBuild) {
+    return {
+      configured: true,
       code: 'RED',
-      label: 'CRITICAL ACTION',
-      reason:
-        Number(openKev) >= t.redOpenKevMin
-          ? `${openKev} open CISA KEV finding(s)`
-          : Number(openCritical) >= t.redOpenCriticalMin
-            ? `${openCritical} open Critical CVE(s)`
-            : `Build verification at ${buildVerificationPct}% (< ${t.redBuildVerifiedBelowPct}%)`
+      label: thresholds.redLabel || 'RED',
+      reason: hasRedKev
+        ? `${openKev} open CISA KEV finding(s)`
+        : hasRedCrit
+          ? `${openCritical} open Critical CVE(s)`
+          : `Build verification at ${buildVerificationPct}% (< ${thresholds.redBuildVerifiedBelowPct}%)`
     };
   }
-  if (
-    Number(openHigh) >= t.amberOpenHighMin ||
-    Number(buildVerificationPct) < t.amberBuildVerifiedBelowPct ||
-    Number(clearanceRatePct) < t.amberClearanceBelowPct
-  ) {
+
+  const hasAmberHigh = thresholds.amberOpenHighMin != null && Number(openHigh) >= Number(thresholds.amberOpenHighMin);
+  const hasAmberBuild = thresholds.amberBuildVerifiedBelowPct != null && Number(buildVerificationPct) < Number(thresholds.amberBuildVerifiedBelowPct);
+  const hasAmberClear = thresholds.amberClearanceBelowPct != null && Number(clearanceRatePct) < Number(thresholds.amberClearanceBelowPct);
+  if (hasAmberHigh || hasAmberBuild || hasAmberClear) {
     return {
+      configured: true,
       code: 'AMBER',
-      label: 'ATTENTION NEEDED',
-      reason:
-        Number(openHigh) >= t.amberOpenHighMin
-          ? `${openHigh} open High CVE(s)`
-          : Number(buildVerificationPct) < t.amberBuildVerifiedBelowPct
-            ? `Build verification at ${buildVerificationPct}% (< ${t.amberBuildVerifiedBelowPct}%)`
-            : `Clearance rate at ${clearanceRatePct}% (< ${t.amberClearanceBelowPct}%)`
+      label: thresholds.amberLabel || 'AMBER',
+      reason: hasAmberHigh
+        ? `${openHigh} open High CVE(s)`
+        : hasAmberBuild
+          ? `Build verification at ${buildVerificationPct}% (< ${thresholds.amberBuildVerifiedBelowPct}%)`
+          : `Clearance rate at ${clearanceRatePct}% (< ${thresholds.amberClearanceBelowPct}%)`
     };
   }
+
   return {
+    configured: true,
     code: 'GREEN',
-    label: 'ON TRACK',
-    reason: '0 open KEV/Critical/High and healthy build verification'
+    label: thresholds.greenLabel || 'GREEN',
+    reason: 'Meets all senior-aligned RAG thresholds'
   };
 }
 
@@ -519,8 +535,8 @@ function aggregateDashboardModel({
         rag
       });
     }
-    const ragOrder = { RED: 3, AMBER: 2, GREEN: 1 };
-    valueStreams.sort((a, b) => (ragOrder[b.rag.code] - ragOrder[a.rag.code]) || (b.openCritical - a.openCritical) || (b.openHigh - a.openHigh));
+    const ragOrder = { RED: 3, AMBER: 2, GREEN: 1, UNSET: 0 };
+    valueStreams.sort((a, b) => ((ragOrder[b.rag?.code] || 0) - (ragOrder[a.rag?.code] || 0)) || (b.openCritical - a.openCritical) || (b.openHigh - a.openHigh));
   }
 
   // Ecosystem breakdown (always valuable — and takes primary left panel when value streams aren't supplemented yet!)
@@ -604,13 +620,16 @@ function aggregateDashboardModel({
   scopedApps.sort((a, b) => (b.openKev - a.openKev) || (b.openCritical - a.openCritical) || (b.openHigh - a.openHigh) || a.appName.localeCompare(b.appName));
   scopedFindings.sort((a, b) => Number(a.cleared) - Number(b.cleared) || (Number(b.kev) - Number(a.kev)) || (sevOrder[b.severity] - sevOrder[a.severity]) || a.cveId.localeCompare(b.cveId));
 
+  const hasRagPolicy = Boolean(ragThresholds && typeof ragThresholds === 'object' && ragThresholds.enabled !== false);
+
   return {
     meta: {
       generatedAt: new Date().toISOString(),
       snapshotDate,
       availableDates: availableDates.length > 0 ? availableDates : [snapshotDate],
       filterValueStream: filterValueStream || null,
-      hasValueStreamData
+      hasValueStreamData,
+      hasRagPolicy
     },
     schemaHealth: schemaHealth || {
       reconciled: true,
@@ -686,10 +705,12 @@ export async function buildExecutiveDashboardData(
     valueStreamOverlay = null,
     explicitPlan = null,
     schemaReasonerCallback = null,
-    ragThresholds = DEFAULT_RAG_THRESHOLDS
+    ragPolicyPath = null,
+    ragThresholds = null
   } = {}
 ) {
   const overlayEntries = valueStreamOverlay || (valueStreamMapPath ? parseValueStreamMapFile(valueStreamMapPath) : []);
+  const effectiveRagThresholds = ragThresholds || (ragPolicyPath ? parseRagPolicyFile(ragPolicyPath) : null);
   const snap = await readReconciledLedgerSnapshot(dbOrPath, {
     snapshotDate,
     taskType,
@@ -708,7 +729,7 @@ export async function buildExecutiveDashboardData(
     runs: snap.runs,
     schemaHealth: snap.schemaHealth,
     valueStreamOverlay: overlayEntries,
-    ragThresholds,
+    ragThresholds: effectiveRagThresholds,
     filterValueStream
   });
 }
@@ -722,9 +743,11 @@ export function buildExecutiveDashboardDataFromPortfolio(
   {
     history = [],
     valueStreamOverlay = [],
-    ragThresholds = DEFAULT_RAG_THRESHOLDS
+    ragPolicyPath = null,
+    ragThresholds = null
   } = {}
 ) {
+  const effectiveRagThresholds = ragThresholds || (ragPolicyPath ? parseRagPolicyFile(ragPolicyPath) : null);
   const snapshotDate = String(metrics?.generatedAt || new Date().toISOString()).slice(0, 10);
   const apps = [];
   const snaps = [];
@@ -818,7 +841,7 @@ export function buildExecutiveDashboardDataFromPortfolio(
     allFindings: findings,
     runs: [{ snapshot_date: snapshotDate, catalog_total_apps: metrics?.totalApps || apps.length }],
     valueStreamOverlay,
-    ragThresholds
+    ragThresholds: effectiveRagThresholds
   });
 }
 
@@ -1322,8 +1345,9 @@ a.link:hover { text-decoration: underline; }
     return '<span class="delta-pill ' + (isGood ? 'delta-good' : 'delta-bad') + '">' + sign + n + ' vs T-1</span>';
   }
   function ragBadge(rag) {
-    const code = (rag && rag.code) || 'GREEN';
-    const label = (rag && rag.label) || code;
+    if (!DATA.meta || !DATA.meta.hasRagPolicy || !rag || !rag.configured || rag.code === 'UNSET') return '';
+    const code = rag.code;
+    const label = rag.label || code;
     return '<span class="rag-pill rag-' + esc(code) + '"><span class="dot"></span>' + esc(label) + '</span>';
   }
 
@@ -1340,7 +1364,7 @@ a.link:hover { text-decoration: underline; }
   }
   function computeActiveStats() {
     if (!activeValueStream || !DATA.meta || !DATA.meta.hasValueStreamData) {
-      return { kpis: DATA.overallKpis || {}, tier: DATA.tierSplit || {}, forecast: DATA.fixForecast || {}, rag: DATA.ragStatus || { code: 'GREEN', label: 'ON TRACK' } };
+      return { kpis: DATA.overallKpis || {}, tier: DATA.tierSplit || {}, forecast: DATA.fixForecast || {}, rag: DATA.ragStatus || null };
     }
     const apps = scopedApps();
     const totalApps = apps.length;
@@ -1397,7 +1421,7 @@ a.link:hover { text-decoration: underline; }
         estimatedDevHoursOpen: hrs,
         effortBuckets: (DATA.fixForecast && DATA.fixForecast.effortBuckets) || []
       },
-      rag: (vsRec && vsRec.rag) || DATA.ragStatus || { code: 'GREEN', label: 'ON TRACK' }
+      rag: (vsRec && vsRec.rag) || DATA.ragStatus || null
     };
   }
 
@@ -1406,8 +1430,9 @@ a.link:hover { text-decoration: underline; }
     const sh = DATA.schemaHealth || {};
     const meta = DATA.meta || {};
     const scopeLabel = activeValueStream ? 'Value Stream: ' + activeValueStream : 'Overall Portfolio';
+    const ragHtml = ragBadge(active.rag);
     document.getElementById('mastheadMeta').innerHTML =
-      ragBadge(active.rag) +
+      (ragHtml ? ragHtml : '<span class="schema-pill" style="cursor:default">Factual Stats View · RAG Pending Senior Alignment</span>') +
       '<span>Scope: <strong>' + esc(scopeLabel) + '</strong></span>' +
       '<span>· Snapshot: <strong class="mono">' + esc(meta.snapshotDate || 'N/A') + '</strong></span>' +
       '<span>· Mode: <strong class="mono">' + esc(MODE.toUpperCase()) + '</strong></span>' +
@@ -1442,11 +1467,15 @@ a.link:hover { text-decoration: underline; }
       return;
     }
     const chips = ['<button class="vs-chip ' + (!activeValueStream ? 'active' : '') + '" data-vs="">All Value Streams (' + (DATA.valueStreams || []).length + ')</button>'];
+    const showRag = Boolean(DATA.meta && DATA.meta.hasRagPolicy);
     for (const vs of DATA.valueStreams || []) {
       const isAct = activeValueStream === vs.valueStream;
+      const dotHtml = showRag && vs.rag && vs.rag.configured
+        ? '<span class="dot" style="color:' + (vs.rag.code === 'RED' ? 'var(--crimson)' : vs.rag.code === 'AMBER' ? 'var(--amber)' : 'var(--emerald)') + '"></span>'
+        : '';
       chips.push(
         '<button class="vs-chip ' + (isAct ? 'active' : '') + '" data-vs="' + esc(vs.valueStream) + '">' +
-        '<span class="dot" style="color:' + (vs.rag.code === 'RED' ? 'var(--crimson)' : vs.rag.code === 'AMBER' ? 'var(--amber)' : 'var(--emerald)') + '"></span>' +
+        dotHtml +
         esc(vs.valueStream) + ' <span class="mono">(' + vs.openCritical + 'C/' + vs.openHigh + 'H)</span></button>'
       );
     }
@@ -1497,12 +1526,13 @@ a.link:hover { text-decoration: underline; }
 
   function renderPrimaryLeft() {
     const card = document.getElementById('primaryLeftCard');
+    const showRag = Boolean(DATA.meta && DATA.meta.hasRagPolicy);
     if (DATA.meta && DATA.meta.hasValueStreamData) {
       const rows = (DATA.valueStreams || []).map(function (v) {
         const tot = Math.max(1, v.tier1Count + v.tier2Count + v.tier3Count);
         return '<tr class="clickable" data-vs="' + esc(v.valueStream) + '">' +
           '<td><strong>' + esc(v.valueStream) + '</strong><div style="font-size:11px;color:var(--ink-muted)">' + v.appsCount + ' app(s) · ' + v.reposCount + ' repo(s)</div></td>' +
-          '<td>' + ragBadge(v.rag) + '</td>' +
+          (showRag ? '<td>' + ragBadge(v.rag) + '</td>' : '') +
           '<td class="num"><span style="color:var(--crimson);font-weight:700">' + v.openCritical + '</span> / <span style="color:var(--amber);font-weight:700">' + v.openHigh + '</span></td>' +
           '<td class="num">' + v.clearanceRatePct + '%</td>' +
           '<td class="num">' + v.fixable7dCount + '</td>' +
@@ -1511,7 +1541,7 @@ a.link:hover { text-decoration: underline; }
       }).join('');
       card.innerHTML =
         '<div class="panel-head"><h2 class="panel-title">Value Stream Status Leaderboard</h2><span class="panel-sub">Click any row to filter entire dashboard</span></div>' +
-        '<div class="table-scroll"><table><thead><tr><th>Value Stream</th><th>RAG</th><th class="num">Open C/H</th><th class="num">Cleared</th><th class="num">7d Fix</th><th>3-Tier Split</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+        '<div class="table-scroll"><table><thead><tr><th>Value Stream</th>' + (showRag ? '<th>RAG</th>' : '') + '<th class="num">Open C/H</th><th class="num">Cleared</th><th class="num">7d Fix</th><th>3-Tier Split</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
       card.querySelectorAll('tr.clickable').forEach(function (tr) {
         tr.onclick = function () {
           const vs = tr.getAttribute('data-vs');
@@ -1524,7 +1554,7 @@ a.link:hover { text-decoration: underline; }
         const tot = Math.max(1, e.tier1Count + e.tier2Count + e.tier3Count);
         return '<tr>' +
           '<td><strong class="mono">' + esc(e.ecosystem) + '</strong><div style="font-size:11px;color:var(--ink-muted)">' + e.appsCount + ' app(s) · Build ' + e.buildVerificationPct + '%</div></td>' +
-          '<td>' + ragBadge(e.rag) + '</td>' +
+          (showRag ? '<td>' + ragBadge(e.rag) + '</td>' : '') +
           '<td class="num"><span style="color:var(--crimson);font-weight:700">' + e.openCritical + '</span> / <span style="color:var(--amber);font-weight:700">' + e.openHigh + '</span></td>' +
           '<td class="num">' + e.clearanceRatePct + '%</td>' +
           '<td><div class="mini-bar"><div class="bar-t1" style="width:' + ((e.tier1Count * 100) / tot) + '%"></div><div class="bar-t2" style="width:' + ((e.tier2Count * 100) / tot) + '%"></div><div class="bar-t3" style="width:' + ((e.tier3Count * 100) / tot) + '%"></div></div></td>' +
@@ -1532,7 +1562,7 @@ a.link:hover { text-decoration: underline; }
       }).join('');
       card.innerHTML =
         '<div class="panel-head"><h2 class="panel-title">Technology Stack & Build Posture</h2><span class="panel-sub">Overall portfolio grouped by ecosystem</span></div>' +
-        '<div class="table-scroll"><table><thead><tr><th>Ecosystem</th><th>RAG</th><th class="num">Open C/H</th><th class="num">Cleared</th><th>3-Tier Split</th></tr></thead><tbody>' +
+        '<div class="table-scroll"><table><thead><tr><th>Ecosystem</th>' + (showRag ? '<th>RAG</th>' : '') + '<th class="num">Open C/H</th><th class="num">Cleared</th><th>3-Tier Split</th></tr></thead><tbody>' +
         (rows || '<tr><td colspan="5" style="color:var(--ink-muted)">No applications recorded in snapshot.</td></tr>') +
         '</tbody></table></div>';
     }
@@ -1657,7 +1687,8 @@ a.link:hover { text-decoration: underline; }
         return !q || (a.appName + ' ' + a.applicationId + ' ' + a.ecosystem + ' ' + (a.valueStream || '')).toLowerCase().includes(q);
       });
       const showVsCol = Boolean(DATA.meta && DATA.meta.hasValueStreamData);
-      tableHtml = '<div class="table-scroll"><table><thead><tr><th>Application</th>' + (showVsCol ? '<th>Value Stream</th>' : '') + '<th>Ecosystem</th><th>RAG</th><th>Build</th><th class="num">Open C/H/M/L</th><th class="num">T1/T2/T3</th><th class="num">Cleared</th><th>IQ Report</th></tr></thead><tbody>' +
+      const showRagCol = Boolean(DATA.meta && DATA.meta.hasRagPolicy);
+      tableHtml = '<div class="table-scroll"><table><thead><tr><th>Application</th>' + (showVsCol ? '<th>Value Stream</th>' : '') + '<th>Ecosystem</th>' + (showRagCol ? '<th>RAG</th>' : '') + '<th>Build</th><th class="num">Open C/H/M/L</th><th class="num">T1/T2/T3</th><th class="num">Cleared</th><th>IQ Report</th></tr></thead><tbody>' +
         filtered.map(function (a) {
           const iq = a.iqReportUrl && /^https?:\\/\\//i.test(a.iqReportUrl)
             ? '<a class="link" href="' + esc(a.iqReportUrl) + '" target="_blank" rel="noopener">Open IQ</a>'
@@ -1666,7 +1697,7 @@ a.link:hover { text-decoration: underline; }
             '<td><strong>' + esc(a.appName) + '</strong><div class="mono" style="color:var(--ink-muted);font-size:11px">' + esc(a.applicationId) + '</div></td>' +
             (showVsCol ? '<td>' + esc(a.valueStream || 'Unassigned') + '</td>' : '') +
             '<td class="mono">' + esc(a.ecosystem) + '</td>' +
-            '<td>' + ragBadge(a.rag) + '</td>' +
+            (showRagCol ? '<td>' + ragBadge(a.rag) + '</td>' : '') +
             '<td class="mono">' + (a.buildVerified ? '<span style="color:var(--emerald)">PASS</span>' : '<span style="color:var(--crimson)">CHECK</span>') + '</td>' +
             '<td class="num">' + a.openCritical + '/' + a.openHigh + '/' + a.openMedium + '/' + a.openLow + '</td>' +
             '<td class="num">' + a.tier1Count + '/' + a.tier2Count + '/' + a.tier3Count + '</td>' +
@@ -1805,7 +1836,8 @@ export async function startExecutiveDashboardServer({
   valueStreamOverlay = null,
   explicitPlan = null,
   schemaReasonerCallback = null,
-  ragThresholds = DEFAULT_RAG_THRESHOLDS,
+  ragPolicyPath = null,
+  ragThresholds = null,
   title = 'FOSS Remediation Executive Command'
 } = {}) {
   if (!dbPath) throw new Error('dbPath is required to start live executive dashboard server');
@@ -1819,6 +1851,7 @@ export async function startExecutiveDashboardServer({
       valueStreamOverlay,
       explicitPlan,
       schemaReasonerCallback,
+      ragPolicyPath,
       ragThresholds
     });
 
@@ -1859,7 +1892,9 @@ export async function startExecutiveDashboardServer({
             valueStreamMapPath,
             valueStreamOverlay,
             explicitPlan,
-            schemaReasonerCallback
+            schemaReasonerCallback,
+            ragPolicyPath,
+            ragThresholds
           });
           const html = renderCustomDashboardHtml(richCtx, presetParam, { mode: 'live' });
           setSecHeaders(res, 'text/html; charset=utf-8');

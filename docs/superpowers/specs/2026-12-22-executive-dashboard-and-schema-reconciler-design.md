@@ -1,7 +1,7 @@
 # Design Document: Hybrid Executive Remediation Dashboard & Self-Healing SQLite Schema Auto-Reconciler
 
 **Date:** 2026-12-22
-**Status:** Approved (User Direction: Do NOT guess value streams — show overall stats cleanly now; support optional `value_stream` supplementation later)
+**Status:** Approved (User Direction: Do NOT guess value streams or RAG thresholds — show factual stats cleanly now; support optional `value_stream` supplementation and senior-aligned `--rag-policy` later)
 **Target Repository:** `d:\Projects\foss-remediator`
 **Depends On:** [v6–v7 Spec](2026-12-22-v7-tiered-pr-delivery-dynamic-ooda-spec.md), [Architecture Principles](../../ARCHITECTURE.md)
 
@@ -67,11 +67,9 @@ This design delivers two tightly integrated capabilities that remain 100% aligne
    - `ensureColumn(db, 'applications', 'value_stream', 'TEXT')`
    - Persist `value_stream` in `upsertAppResult()` strictly as `null` unless explicitly provided.
    - Create pre-aggregated SQLite view **`v_value_stream_status`** grouping by `NULLIF(TRIM(a.value_stream), '')` and `(snapshot_date, task_type)` (with `hasValueStreamData: boolean` exposed cleanly to the UI so the Value Stream section renders automatically once supplemented and stays cleanly out of the way when not yet populated!).
-4. **Deterministic Portfolio & Value Stream RAG Status (Configurable):**
-   - **RED (`CRITICAL_ACTION`):** `open_kev > 0` OR `open_critical > 0` OR `build_verification_pct < 70`
-   - **AMBER (`ATTENTION_NEEDED`):** Not RED, and (`open_high > 0` OR `build_verification_pct < 95` OR `clearance_rate_pct < 60`)
-   - **GREEN (`ON_TRACK`):** Otherwise (`0` open KEV, `0` open Critical, `0` open High, `>= 95%` build verified)
-   - Thresholds live in an exported `DEFAULT_RAG_THRESHOLDS` constant overridable via options.
+4. **Zero Guessed RAG Policy (Senior-Aligned Opt-In Only):**
+   - **NEVER guess or auto-assign `RED` / `AMBER` / `GREEN` ratings by default.** When no RAG policy is supplied (`DEFAULT_RAG_THRESHOLDS = null`), `computeRagStatus()` returns `{ configured: false, code: 'UNSET', label: 'RAG Pending Alignment' }`, `meta.hasRagPolicy = false`, and the UI hides all RAG badges/columns in favor of pure factual metrics.
+   - Once senior leadership agrees on RAG thresholds, supply them explicitly via `--rag-policy <rag-policy.json>` (or `ragThresholds` object) to activate deterministic `RED` / `AMBER` / `GREEN` indicators across the masthead, Value Streams, ecosystems, and apps.
 
 ### 4.2 Self-Healing SQLite Schema Auto-Reconciler (`harness/lib/sqlite-schema-reconciler.mjs`)
 
@@ -189,7 +187,7 @@ flowchart TD
 2. **Strictly Read-Only Dashboard Reads & Zero Foreign-DB DDL:** `dashboard serve`, `dashboard export`, `dashboard schema-check`, and `query value-streams` ALWAYS open SQLite read-only (`{ readOnly: true }`) to avoid WAL write-lock contention with live `daily-run` writers; LLM reconciliation plans are strictly read-only projections (zero `ALTER TABLE` / DDL from LLMs), and verified plans fall back gracefully to `os.tmpdir()/foss-schema-cache/` + in-memory cache when both DB and folder are read-only.
 3. **Both Normalized Multi-Table & Flat Single-Table Partner DBs Supported:** The reconciler supports both canonical/normalized schemas AND flat 1-table partner dumps (e.g., `vulnerabilities(app_name, lob, cve_id, severity, fixed, scan_date)`) by synthesizing `applications`, `app_snapshots`, and `valueStreams` via deterministic `GROUP BY`.
 4. **Two-Step MCP + Programmatic Callback Wiring (No New Direct LLM HTTP Client):** Matches the repo's established OpenCode/MCP pattern (`schema-reconcile-packet` -> `apply-schema-reconciliation`) plus JS `schemaReasonerCallback` and CLI `--schema-map`, keeping the core zero-dependency and avoiding credential handling inside the read-only dashboard server.
-5. **Default RAG & Security:** Default RAG: `RED` if open KEV > 0 or Critical > 0 or build verified < 70%; `AMBER` if open High > 0 or build verified < 95% or clearance < 60%; `GREEN` otherwise (all overridable). `dashboard serve` binds to `127.0.0.1` by default (`--host 0.0.0.0` opt-in); LLM schema packets contain **strictly DDL metadata + `PRAGMA table_info` + failing error** (zero data rows / zero PII).
+5. **Zero Guessed RAG & Security:** RAG status is **never guessed** (`meta.hasRagPolicy = false` by default) and activates only when senior-aligned thresholds are supplied via `--rag-policy <rag-policy.json>` or `ragThresholds`. `dashboard serve` binds to `127.0.0.1` by default (`--host 0.0.0.0` opt-in); LLM schema packets contain **strictly DDL metadata + `PRAGMA table_info` + failing error** (zero data rows / zero PII).
 
 ---
 

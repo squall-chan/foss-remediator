@@ -4,7 +4,7 @@ To guarantee **before-and-after behavioral parity** when upgrading major version
 
 ## Non-Negotiable Principle: NEVER Static Templates — Mandatory Context-Backed LLM Synthesis (`P3` / `GR-010v2`)
 
-Static boilerplate templates and canned scaffolds (`--write-scaffold` / `action: "scaffold"`) are **strictly forbidden** (`STATIC_TEMPLATE_FORBIDDEN`). Every test MUST be synthesized by an LLM fed with:
+Static boilerplate templates and canned scaffolds (`--write-scaffold` / `action: "scaffold"`, or copy-pasted generic test skeletons) are **strictly forbidden** (`STATIC_TEMPLATE_FORBIDDEN`). Every test MUST be synthesized by an LLM fed with:
 1. **Exact original repository source snippets with line-numbered surrounding code (`±12` lines + `>>>` call-site marker)** showing the invoked library methods, passed arguments/option keys, and **downstream return-value usage & caller contracts**,
 2. **Full CVE report context** (CVSS, CWE, KEV/EPSS, Sonatype IQ policy/report, reachability path),
 3. **Library-specific major-upgrade failure modes & retired/changed method diagnostics** (breaking API changes, retired constructors/methods, silent default shifts, return-type/precision drift, exception shifts, security hardening),
@@ -43,7 +43,7 @@ Every synthesized test file and test case MUST include an idiomatic docblock/hea
 
 All 5 CVE-specific dimensions (`BOUNDARY_HAPPY_PATH`, `EDGE_AND_ERROR_CONTRACT`, `BREAKING_API_DELTA` / `WIRE_CONTRACT_SEAM`, `EXPLOIT_OR_REMOVAL_PROOF`) are scored **strictly against tests exercising the target CVE/call-site** (never inflated by unrelated smoke tests), paired with app-wide `FRAMEWORK_BOOTSTRAP`, 1:1 `CRITICAL` major-upgrade failure-mode coverage, and native line/branch coverage reports (JaCoCo, LCOV, Istanbul, Coverage.py, Cobertura).
 
-At merge time, `cli.mjs ci-gate` enforces **8 deterministic blocking checks (`CI-GATE-01`..`CI-GATE-08`, exiting `2` on regression)**: sealed baseline integrity, real build/test execution, dual-mode exploit proof, `GR-010v2` zero-static-template + structured-comment audit, call-site-scoped confidence + failure-mode coverage, fail-closed `P12` mutation sensitivity, Golden Master behavioral parity, and native call-site coverage proof.
+At merge time, enforce **8 blocking behavioral-parity checks (`CI-GATE-01`..`CI-GATE-08`)** — automated via `cli.mjs ci-gate` (exiting `2` on regression) when the Cyber Core Harness is installed, or manually verified in Standalone Mode per [standalone-manual-workflow.md](standalone-manual-workflow.md): sealed baseline integrity (`sha256sum`), real build/test execution, dual-mode exploit proof, `GR-010v2` zero-static-template + structured-comment audit, call-site-scoped confidence + failure-mode coverage, fail-closed `P12` mutation sensitivity, Golden Master behavioral parity, and native call-site coverage proof.
 
 ## Honest Residual Blind Spots (Verify in UAT/Staging)
 - Live TLS/mTLS PKI trust stores and SNI validation

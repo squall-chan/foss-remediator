@@ -14,8 +14,14 @@ node <cyber-core-harness>/cli.mjs daily-run \
   --post-scan-iq \
   --notify-webhook "$FOSS_NOTIFY_WEBHOOK_URL" \
   --no-heartbeat \
-  --prune-workspaces [--resume] [--app-timeout-ms 600000] [--max-app-retries 2]
+  --emit-tiered-packages \
+  --workspace-root /workspace \
+  --prune-workspaces [--resume] [--app-timeout-ms 1800000] [--max-app-retries 2]
 ```
+
+> **Generous Activity-Aware Build Timeouts:** Defaults are ecosystem-aware (`20 min` Java/Maven/Gradle/Rust, `15 min` Node/Python/.NET/Go, `30 min` portfolio app budget, scaling with module count & historical duration up to `60 min`) and extend dynamically while compiler/test output is actively streaming so slow enterprise repos are never falsely treated as failed.
+
+> **Senior Executive Reporting & Excel `.xlsx` Breakdown:** Every run emits a concise, data-centric `EXECUTIVE_PORTFOLIO_SUMMARY.md` (KPI scorecard, 3-tier delivery split, multi-run burn-down trend chart, Top-30 CVE ID breakdown) alongside a multi-sheet **`EXECUTIVE_CVE_BREAKDOWN.xlsx`** workbook.
 
 Read-only SQLite queries for dashboards, external apps, or other agents:
 
@@ -27,6 +33,22 @@ node <cyber-core-harness>/cli.mjs query repo-bundles --db-path /mnt/cyber-data/f
 node <cyber-core-harness>/cli.mjs query daily-diff --db-path /mnt/cyber-data/foss-ledger.sqlite
 node <cyber-core-harness>/cli.mjs query trend --db-path /mnt/cyber-data/foss-ledger.sqlite --days 30
 node <cyber-core-harness>/cli.mjs query search-cve --cve CVE-2022-42889 --db-path /mnt/cyber-data/foss-ledger.sqlite
+node <cyber-core-harness>/cli.mjs query value-streams --db-path /mnt/cyber-data/foss-ledger.sqlite
+```
+
+### Senior Executive & Custom HTML Dashboard Generation (Offline HTML + Live SQLite Server)
+```bash
+# Generate tailored standalone HTML dashboards from all rich SQLite context (4 presets or custom JSON spec)
+node <cyber-core-harness>/cli.mjs dashboard generate --db-path /mnt/cyber-data/foss-ledger.sqlite --preset ciso-risk --out /mnt/cyber-data/CISO_RISK_DASHBOARD.html
+node <cyber-core-harness>/cli.mjs dashboard generate --db-path /mnt/cyber-data/foss-ledger.sqlite --spec my-dashboard-spec.json --out /mnt/cyber-data/CUSTOM_DASHBOARD.html
+node <cyber-core-harness>/cli.mjs dashboard context --db-path /mnt/cyber-data/foss-ledger.sqlite --prompt "Board briefing focusing on KEV aging & Tier-1 quick wins"
+node <cyber-core-harness>/cli.mjs dashboard validate-html --db-path /mnt/cyber-data/foss-ledger.sqlite --html custom-draft.html --out /mnt/cyber-data/CUSTOM_VERIFIED.html
+node <cyber-core-harness>/cli.mjs dashboard presets
+
+# Standard executive export, live read-only server, and optional value-stream mapping
+node <cyber-core-harness>/cli.mjs dashboard export --db-path /mnt/cyber-data/foss-ledger.sqlite --out /mnt/cyber-data/EXECUTIVE_DASHBOARD.html [--value-stream-map value-streams.csv]
+node <cyber-core-harness>/cli.mjs dashboard serve --db-path /mnt/cyber-data/foss-ledger.sqlite --port 8787 [--value-stream-map value-streams.csv]
+node <cyber-core-harness>/cli.mjs dashboard map-value-streams --db-path /mnt/cyber-data/foss-ledger.sqlite --map value-streams.csv
 ```
 
 ## 2. Single-Repo & Portfolio Commands
@@ -60,7 +82,11 @@ node <cyber-core-harness>/cli.mjs gen-tests --target <repoDir> --cve <CVE-ID> --
 node <cyber-core-harness>/cli.mjs ci-gate --target <repoDir> --min-confidence 80 --run-build --run-mutation --require-golden-master --require-structured-comments
 node <cyber-core-harness>/cli.mjs evidence --target <repoDir> --cve <CVE-ID> --summary "<concise rationale>"
 node <cyber-core-harness>/cli.mjs review-report --target <repoDir> --test-summary "<test oracle summary>"
+node <cyber-core-harness>/cli.mjs tiered-package --target <repoDir> --workspace-root /workspace [--no-compress]
 ```
+
+### 3-Tier PR-Ready Packages under `/workspace/{repoSlug}`
+Generates isolated developer PR packages under `/workspace/{repoSlug}/` (`tier-1-quick-wins/`, `tier-2-track-d-major/`, `tier-3-track-e-nofix-eol/`) with detailed reports and separate build logs (`tier-1/2/3-build.log`) placed outside each `pr-package/` folder, `{repoSlug}-cve-breakdown.xlsx`, SHA-256 integrity manifest, and extreme archive compression (`tar.xz -9e` -> `tar.zst --ultra -22` -> `tar.gz level 9`) followed by automatic removal of the uncompressed directory to reclaim disk space.
 
 ## 3. Adaptive Parallelism, Caching & Offline Intel Failover
 

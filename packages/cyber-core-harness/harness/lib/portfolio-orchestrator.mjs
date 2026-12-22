@@ -22,6 +22,12 @@ import { classifyDeterministicHardBlockDiff, diffGoldenMaster } from './golden-m
 import { createOpenVexDocument, writeOpenVexFile } from './openvex.mjs';
 import { openCyberLedger } from './ledger-store.mjs';
 import { exportRepoEvidencePackage } from './repo-evidence-packager.mjs';
+import { classifyRemediationTier, exportExecutivePortfolioExcel } from './excel-exporter.mjs';
+import {
+  buildExecutiveDashboardDataFromPortfolio,
+  exportExecutiveDashboardHtml
+} from './executive-dashboard.mjs';
+import { buildTieredPrPackagesForRepo } from './tiered-pr-packager.mjs';
 import { acquireRepo, acquireRepoAsync, slugifyRepoUrl } from './repo-manager.mjs';
 import { buildRepoMap, createRepoScanContext, queryDependencySlice } from './repo-map.mjs';
 import { execFileAsync } from './exec-async.mjs';
@@ -39,6 +45,7 @@ import { enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
 import { loadIntelBundle } from './intel-prefetch.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine, SharedQuarantineRegistry } from './nexus-quarantine.mjs';
+import { runDynamicRemediationLoop } from './dynamic-remediation-loop.mjs';
 import { resolveContextAwarePaths } from './runtime-context.mjs';
 import { lookupReliableCveFix, lookupReliableCveFixesBatch } from './advisory-lookup.mjs';
 import {
@@ -181,8 +188,12 @@ export async function runAppBuildAndPatchPhase({
   runtimeTrace = null,
   externalReachabilityByCve = {},
   verifyBuild = true,
+  buildTimeoutMs = null,
   allowAutoCodemod = false,
   enableBuildRecovery = true,
+  enableDynamicOodaLoop = false,
+  architectCallback = null,
+  remediatorCallback = null,
   buildRecoveryReasoner = null,
   maxRecoveryHypotheses = 3,
   testSynthesizer = null,
@@ -215,7 +226,11 @@ export async function runAppBuildAndPatchPhase({
   runId = null,
   applicationId = null,
   tier = 2,
-  commitSha = null
+  commitSha = null,
+  workspaceOutputRoot = null,
+  emitTieredPrPackages = false,
+  compressTieredPackages = true,
+  removeOriginalAfterCompress = true
 }) {
   const startedAt = Date.now();
   progress?.appStage({ appName, stage: 'INDEX_MAP', detail: 'Detecting adapter & indexing repo-map' });
@@ -233,6 +248,7 @@ export async function runAppBuildAndPatchPhase({
           try {
             const c = await det.adapter.characterize(repoDir, {
               signal: probeArgs.signal || signal,
+              timeoutMs: probeArgs.timeoutMs ?? buildTimeoutMs,
               activeWorkers,
               localRepoPrefix
             });
@@ -267,6 +283,7 @@ export async function runAppBuildAndPatchPhase({
               installPomOverlay: !isTrial && Boolean(hasDownstreamDependents),
               activeWorkers,
               localRepoPrefix,
+              timeoutMs: probeArgs.timeoutMs ?? probeArgs?.recoveryMeta?.timeoutMs ?? buildTimeoutMs,
               signal: probeArgs.signal || signal
             });
             const passed = Boolean(v?.compiled !== false && v?.testsPassed);
@@ -1391,9 +1408,89 @@ export async function runAppBuildAndPatchPhase({
         buildStatus = postQ.quarantined ? 'BUILD_BLOCKED_QUARANTINE' : 'BUILD_FAILED';
         buildDetail = String(postRes?.error || postRes?.output || 'Build failed after best-effort Quick Wins.').slice(0, 300);
 
-        // Thoughtworks 4-Stage Best-Effort Build-Failure Recovery:
-        // Stage 0A (FTS5 replay) -> Stage 0B (Deduplicated Nexus ladder) -> Stage 0C (Error-guided + ddmin bisect) -> Stage 1-3 (Bounded Inferential Reasoner)
-        if (enableBuildRecovery) {
+        // Dynamic LLM-Reasoned OODA Loop (when architectCallback / enableDynamicOodaLoop is active)
+        // OR Thoughtworks 4-Stage Best-Effort Build-Failure Recovery:
+        if (enableDynamicOodaLoop || typeof architectCallback === 'function') {
+          const oodaActiveCves = plannedWorkItems.map((w) => ({
+            cveId: w.finding.cveId,
+            packageKey: w.finding.packageKey,
+            installedVersion: w.finding.installedVersion,
+            targetVersion: w.effectiveRoute.targetVersion,
+            track: w.effectiveRoute.track,
+            minFixFloor: w.nexusReconciliation?.minSameMajorFixFloor || w.effectiveRoute.targetVersion || null
+          }));
+          buildRecovery = await runDynamicRemediationLoop({
+            repoDir,
+            applicationId: applicationId || appName,
+            appName,
+            ecosystem: det.ecosystem,
+            snapshotDate: referenceDate,
+            adapter: det.adapter,
+            activeCves: oodaActiveCves,
+            initialBuildResult: postRes,
+            prePatchSnapshot,
+            buildProbe: (meta) =>
+              effectivePostBuildProbe({
+                repoUrl,
+                appName,
+                repoDir,
+                ecosystem: det.ecosystem,
+                cves: preliminaryCves,
+                timeoutMs: meta?.timeoutMs ?? buildTimeoutMs,
+                recoveryMeta: meta,
+                signal
+              }),
+            nexusUrl: offline ? null : nexusUrl,
+            nexusUrls: offline ? null : nexusUrls,
+            nexusVersionMap,
+            sealedBaselineFiles: existingTestFiles,
+            ledger,
+            repoMap,
+            architectCallback,
+            remediatorCallback,
+            buildTimeoutMs,
+            sdlcContext,
+            minEolMonths,
+            referenceDate,
+            progress
+          });
+          if (buildRecovery?.recovered) {
+            buildVerified = true;
+            buildStatus = buildRecovery.buildStatus || 'BUILD_PASSED_AFTER_DYNAMIC_PIVOT';
+            buildDetail = `Recovered via dynamic OODA loop (${buildRecovery.recoveredBy || buildRecovery.finalStrategyState})`;
+            buildExitCode = 0;
+            if (buildRecovery.updatedTargetVersions) {
+              for (const [cid, newVer] of Object.entries(buildRecovery.updatedTargetVersions)) {
+                const pw = plannedWorkItems.find((w) => w.finding.cveId === cid);
+                if (pw) pw.effectiveRoute.targetVersion = newVer;
+                const pc = preliminaryCves.find((c) => c.cveId === cid);
+                if (pc) pc.targetVersion = newVer;
+              }
+            }
+          } else if (buildRecovery?.partialQuickWinsPreserved) {
+            buildVerified = true;
+            buildStatus = 'BUILD_PASSED_PARTIAL_QUICK_WINS';
+            buildExitCode = 0;
+            const breakingSet = new Set([
+              ...(buildRecovery.breakingCveIds || []),
+              ...(buildRecovery.escalatedTrackDCves || []).map((e) => e.cveId).filter(Boolean)
+            ]);
+            for (const pw of plannedWorkItems) {
+              if (breakingSet.has(pw.finding.cveId)) {
+                pw.status = 'ESCALATED_BUILD_FAILURE';
+                pw.workKind = 'ERROR_BEST_EFFORT';
+                pw.cveError = 'Isolated breaking CVE during dynamic OODA pivot';
+              }
+            }
+            for (const pc of preliminaryCves) {
+              if (breakingSet.has(pc.cveId)) {
+                pc.status = 'ESCALATED_BUILD_FAILURE';
+                pc.cleared = false;
+                pc.prReady = false;
+              }
+            }
+          }
+        } else if (enableBuildRecovery) {
           const recoveryAppliedCves = plannedWorkItems.map((w) => ({
             cveId: w.finding.cveId,
             packageKey: w.finding.packageKey,
@@ -1598,6 +1695,11 @@ export async function runAppBuildAndPatchPhase({
       lockedParents,
       subsumedCves,
       compatibilityBlockedCves,
+      prePatchSnapshot,
+      workspaceOutputRoot,
+      emitTieredPrPackages,
+      compressTieredPackages,
+      removeOriginalAfterCompress,
       plannedWorkItems,
       preliminaryCves,
       codemodResults: lane3CodemodResults,
@@ -2069,7 +2171,9 @@ export async function finalizeAppPostRemediationPhase(ctx) {
             scanContext,
             precomputedArchitecturalImpact: imp.architecturalImpact || architecturalImpact,
             precomputedTestExemplar,
-            codeGraphPrebuilt
+            codeGraphPrebuilt,
+            sdlcContext,
+            buildErrorOutput: buildDetail || ''
           });
           let synthRes = null;
           if (typeof testSynthesizer === 'function') {
@@ -2257,7 +2361,9 @@ export async function finalizeAppPostRemediationPhase(ctx) {
             scanContext,
             precomputedArchitecturalImpact: prop.architecturalImpact || architecturalImpact,
             precomputedTestExemplar,
-            codeGraphPrebuilt
+            codeGraphPrebuilt,
+            sdlcContext,
+            buildErrorOutput: buildDetail || ''
           });
           let synthRes = null;
           if (typeof testSynthesizer === 'function') {
@@ -2752,6 +2858,90 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     null;
   const resolvedPostIqReportUrl = postRemediationScan?.reportUrl || null;
 
+  // Optional automatic 3-tier PR-ready packaging under `/workspace/{repoSlug}` + extreme compression
+  let tieredPrPackage = null;
+  if (ctx.emitTieredPrPackages || ctx.workspaceOutputRoot) {
+    try {
+      const baseFiles = {};
+      const tier1Files = {};
+      const snapFiles = ctx.prePatchSnapshot?.files || ctx.prePatchSnapshot || {};
+      for (const [rel, beforeContent] of Object.entries(snapFiles)) {
+        if (typeof beforeContent !== 'string') continue;
+        baseFiles[rel] = beforeContent;
+        const abs = path.join(repoDir, rel);
+        if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+          const afterContent = fs.readFileSync(abs, 'utf8');
+          if (afterContent !== beforeContent) tier1Files[rel] = afterContent;
+        }
+      }
+      const synthByCve = {};
+      for (const rec of cveRecords) {
+        const ctxJsonPath = path.join(getStateDir(repoDir), 'evidence', rec.cveId, 'test-synthesis-context.json');
+        if (fs.existsSync(ctxJsonPath)) {
+          try {
+            synthByCve[rec.cveId] = JSON.parse(fs.readFileSync(ctxJsonPath, 'utf8'));
+          } catch {
+            // ignore
+          }
+        }
+      }
+      const rawT1Log =
+        buildLogPath && fs.existsSync(buildLogPath)
+          ? fs.readFileSync(buildLogPath, 'utf8')
+          : `${buildStatus}: ${buildDetail || 'Tier 1 build completed'}\n`;
+      // Discover any real LLM-synthesized tests recorded on disk per CVE (Principle #10: zero static templates!)
+      const discoveredT1Tests = { ...(ctx.tier1Tests || {}) };
+      const discoveredT2Tests = { ...(ctx.tier2Tests || {}) };
+      const discoveredT3Tests = { ...(ctx.tier3Tests || {}) };
+      const repoState = loadState(repoDir);
+      for (const rec of cveRecords) {
+        const stCve = repoState?.cves?.[rec.cveId];
+        const testPaths = Array.from(new Set([...(stCve?.sealedBaselineFiles || []), ...(stCve?.generatedTests || [])]));
+        for (const relT of testPaths) {
+          const absT = path.isAbsolute(relT) ? relT : path.join(repoDir, relT);
+          if (!fs.existsSync(absT) || !fs.statSync(absT).isFile()) continue;
+          const relKey = normalizeRelPath(path.relative(repoDir, absT));
+          const code = fs.readFileSync(absT, 'utf8');
+          if (rec.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) discoveredT2Tests[relKey] = code;
+          else if (rec.track === TRACKS.NO_FIX_REMEDIATION_PLAN) discoveredT3Tests[relKey] = code;
+          else discoveredT1Tests[relKey] = code;
+        }
+      }
+      tieredPrPackage = await buildTieredPrPackagesForRepo({
+        repoUrl,
+        appName,
+        repoDir,
+        ecosystem: det.ecosystem,
+        branch,
+        snapshotDate: referenceDate,
+        workspaceOutputRoot: ctx.workspaceOutputRoot || null,
+        findings: cveRecords,
+        baseFiles,
+        tier1Files,
+        tier2Files: ctx.tier2Files || {},
+        tier3Files: ctx.tier3Files || {},
+        tier1Tests: discoveredT1Tests,
+        tier2Tests: discoveredT2Tests,
+        tier3Tests: discoveredT3Tests,
+        tier1BuildLog: rawT1Log,
+        tier1BuildStatus: buildStatus,
+        tier2BuildProbe: ctx.tier2BuildProbe || null,
+        tier3BuildProbe: ctx.tier3BuildProbe || null,
+        trackDRemediatorCallback: ctx.trackDRemediatorCallback || null,
+        tier2TestSynthesizerCallback: ctx.tier2TestSynthesizerCallback || null,
+        tier3TestSynthesizerCallback: ctx.tier3TestSynthesizerCallback || null,
+        testSynthesisContextByCve: synthByCve,
+        sdlcContext,
+        repoMap,
+        ledger,
+        compress: ctx.compressTieredPackages !== false,
+        removeOriginalAfterCompress: ctx.removeOriginalAfterCompress !== false
+      });
+    } catch (err) {
+      tieredPrPackage = { error: err.message };
+    }
+  }
+
   return {
     repoUrl,
     appName,
@@ -2765,6 +2955,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     buildDetail,
     buildEvidence,
     buildRecovery,
+    tieredPrPackage,
     escalationPacket: buildRecovery?.packet || null,
     postRemediationScan,
     iqReportUrl: resolvedIqReportUrl,
@@ -3419,26 +3610,92 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
     (a) =>
       a.buildVerified === true ||
       a.buildStatus === 'BUILD_PASSED' ||
-      a.buildStatus === 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK'
+      a.buildStatus === 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK' ||
+      a.buildStatus === 'BUILD_PASSED_AFTER_AUTO_RECOVERY' ||
+      a.buildStatus === 'BUILD_PASSED_PARTIAL_QUICK_WINS' ||
+      a.buildStatus === 'BUILD_PASSED_AFTER_DYNAMIC_PIVOT'
   ).length;
+  const buildVerifiedPct = metrics.totalApps > 0 ? Math.round((buildVerifiedApps / metrics.totalApps) * 100) : 100;
+  const allCveList = metrics.allCves || [];
+  const t1Total = allCveList.filter((c) => classifyRemediationTier(c).tierNumber === 1).length;
+  const t1Cleared = allCveList.filter((c) => classifyRemediationTier(c).tierNumber === 1 && (c.cleared || CLEARED_PHASES.has(c.status))).length;
+  const t2Total = allCveList.filter((c) => classifyRemediationTier(c).tierNumber === 2).length;
+  const t2Cleared = allCveList.filter((c) => classifyRemediationTier(c).tierNumber === 2 && (c.cleared || CLEARED_PHASES.has(c.status))).length;
+  const t3Total = allCveList.filter((c) => classifyRemediationTier(c).tierNumber === 3).length;
+  const t3Cleared = allCveList.filter((c) => classifyRemediationTier(c).tierNumber === 3 && (c.cleared || CLEARED_PHASES.has(c.status))).length;
+  const kevOpenCount = allCveList.filter((c) => !(c.cleared || CLEARED_PHASES.has(c.status)) && Boolean(c.kev)).length;
+  const ssvcUrgentCount = allCveList.filter(
+    (c) => !(c.cleared || CLEARED_PHASES.has(c.status)) && (c.ssvcDecision === 'ACT' || c.ssvcDecision === 'ATTEND')
+  ).length;
+
+  // Concise data-driven CVE ID Breakdown summary (grouped by distinct CVE ID for senior visibility; full per-repo slice in Excel)
+  const cveBreakdownMap = new Map();
+  for (const item of allCveList) {
+    const cid = String(item.cveId || 'UNKNOWN').toUpperCase();
+    if (!cveBreakdownMap.has(cid)) {
+      cveBreakdownMap.set(cid, {
+        cveId: cid,
+        severity: normalizeSeverity(item.severity),
+        kev: Boolean(item.kev),
+        ssvc: item.ssvcDecision || (item.kev ? 'ACT' : '-'),
+        tier: classifyRemediationTier(item).tierLabel,
+        packageKey: item.packageKey || '-',
+        apps: new Set(),
+        cleared: 0,
+        total: 0
+      });
+    }
+    const e = cveBreakdownMap.get(cid);
+    e.apps.add(item.appName || item.repoUrl || 'app');
+    e.total += 1;
+    if (item.cleared || CLEARED_PHASES.has(item.status)) e.cleared += 1;
+    if (item.kev) e.kev = true;
+  }
+  const cveBreakdownSummaryRows = Array.from(cveBreakdownMap.values())
+    .sort((a, b) => {
+      const sa = CRITICALITY_ORDER.indexOf(a.severity);
+      const sb = CRITICALITY_ORDER.indexOf(b.severity);
+      if (sa !== sb) return sa - sb;
+      return b.total - a.total;
+    })
+    .slice(0, 30)
+    .map((e) =>
+      mdTableRow([
+        `\`${e.cveId}\``,
+        `**${e.severity}**${e.kev ? ' (KEV)' : ''}`,
+        `\`${e.ssvc}\``,
+        e.tier,
+        `\`${e.packageKey}\``,
+        String(e.apps.size),
+        `${e.cleared}/${e.total}`
+      ])
+    );
+
   const execMd = [
     '# Executive Portfolio Summary — FOSS Vulnerability Remediation',
     '',
-    `> **Executive Takeaway:** Processed **${metrics.totalApps} application(s)** in parallel (concurrency **${metrics.concurrency}**, elapsed **${metrics.durationMs}ms**). **${buildVerifiedApps}/${metrics.totalApps} app(s)** passed real native build verification with evidence. Cleared **${metrics.clearedTotal} of ${metrics.totalCves}** vulnerabilities (**${metrics.clearanceRatePct}%** reduction via safe quick wins & attestations). **${metrics.remainingTotal} item(s) remain open** (**${metrics.remainingByCriticality.CRITICAL} CRITICAL**, **${metrics.remainingByCriticality.HIGH} HIGH**, **${metrics.remainingByCriticality.MEDIUM} MEDIUM**, **${metrics.remainingByCriticality.LOW} LOW**) awaiting major-upgrade verification or Architecture/AppSec sign-off.`,
+    `> **Executive Headline:** **${metrics.clearanceRatePct}%** immediate vulnerability reduction (**${metrics.clearedTotal}/${metrics.totalCves}** cleared across **${metrics.totalApps}** applications; **${buildVerifiedApps}/${metrics.totalApps}** [**${buildVerifiedPct}%**] real-build verified). **${metrics.remainingTotal} open** (**${metrics.remainingByCriticality.CRITICAL} Critical**, **${metrics.remainingByCriticality.HIGH} High**, **${kevOpenCount} KEV open**) | Trend vs. ${prev ? `Run ${prev.runId}` : 'Baseline'}: **${formatDelta(deltaRemaining)} open**, **${formatDelta(deltaCritHigh)} Critical+High**. Full filterable CVE workbook: [**EXECUTIVE_CVE_BREAKDOWN.xlsx**](./EXECUTIVE_CVE_BREAKDOWN.xlsx).`,
     '',
-    `- **Run ID:** \`${metrics.runId}\` | **Generated At:** ${metrics.timestamp}`,
-    `- **Divide & Conquer Execution:** ${metrics.succeededApps}/${metrics.totalApps} applications completed (${metrics.failedApps} failed) | **Build-Verified:** ${buildVerifiedApps}/${metrics.totalApps} | Parallel workers: \`${metrics.concurrency}\``,
-    `- **CVE Distribution:** **${metrics.uniqueDistinctCves ?? 0}** distinct CVEs across **${metrics.totalCves}** findings (**${(metrics.sharedCves || []).length}** shared cross-app CVEs · **${metrics.uniqueOnlyCveCount ?? 0}** app-specific unique CVEs)`,
+    '## Executive KPI Scorecard',
+    '',
+    '| Metric | Current Value | Signal / Trend |',
+    '| :--- | :---: | :--- |',
+    mdTableRow(['**Applications Scanned & Completed**', `**${metrics.succeededApps}/${metrics.totalApps}**`, `Failed: ${metrics.failedApps} | Build-Verified: **${buildVerifiedApps}/${metrics.totalApps} (${buildVerifiedPct}%)**`]),
+    mdTableRow(['**Total Findings (Distinct CVEs)**', `**${metrics.totalCves} (${metrics.uniqueDistinctCves ?? cveBreakdownMap.size})**`, `Shared cross-app CVEs: **${(metrics.sharedCves || []).length}** | App-unique: **${metrics.uniqueOnlyCveCount ?? 0}**`]),
+    mdTableRow(['**Immediate Clearance Rate**', `**${metrics.clearanceRatePct}% (${metrics.clearedTotal}/${metrics.totalCves})**`, `Delta vs ${prev ? `Run ${prev.runId}` : 'Baseline'}: Remaining Open **${formatDelta(deltaRemaining)}**`]),
+    mdTableRow(['**Open Risk Posture (Critical / High)**', `**${metrics.remainingByCriticality.CRITICAL}C / ${metrics.remainingByCriticality.HIGH}H**`, `Delta C+H: **${formatDelta(deltaCritHigh)}** | Open KEV: **${kevOpenCount}** | SSVC ACT/ATTEND: **${ssvcUrgentCount}**`]),
+    mdTableRow(['**3-Tier PR-Ready Delivery Split**', `**T1: ${t1Total} · T2: ${t2Total} · T3: ${t3Total}**`, `Tier 1 Quick Wins cleared: **${t1Cleared}/${t1Total}** · Tier 2 Major: **${t2Total - t2Cleared} open** · Tier 3 No-Fix/EOL: **${t3Total - t3Cleared} open**`]),
+    mdTableRow(['**Run Throughput & Metadata**', `**${metrics.durationMs}ms (x${metrics.concurrency})**`, `Run ID: \`${metrics.runId}\` | Excel: [\`EXECUTIVE_CVE_BREAKDOWN.xlsx\`](./EXECUTIVE_CVE_BREAKDOWN.xlsx)`]),
     ...((metrics.quarantinedTotal || 0) > 0
       ? [
-          `- **Nexus Firewall Quarantine Impact:** **${metrics.quarantinedTotal}** quarantined baseline finding(s) detected (**${metrics.quarantinedUnblocked}** auto-unblocked via Quick Wins under \`GR-002\`, **${metrics.quarantinedStillBlocked}** urgent build-blocker(s) requiring Scrutiny/Decision)`
+          '',
+          `- **Nexus Firewall Quarantine Impact:** **${metrics.quarantinedTotal}** quarantined baseline finding(s) (**${metrics.quarantinedUnblocked}** auto-unblocked via Quick Wins, **${metrics.quarantinedStillBlocked}** requiring Scrutiny/Decision).`
         ]
       : []),
-    `- **Trend vs. ${prev ? `Previous Run (${prev.runId})` : 'Pre-Remediation Baseline'}:** Remaining Open **${formatDelta(deltaRemaining)}** | Remaining Critical + High **${formatDelta(deltaCritHigh)}**`,
     ...((metrics.failedAppsList || []).length > 0
       ? [
           '',
-          `> **Partial Run Recovery Notice:** ${metrics.failedAppsList.length} application(s) failed during execution (${metrics.failedAppsList.map((f) => `\`${f.appName}\``).join(', ')}). Re-run only failed apps via \`portfolio-retry\` and then run standalone \`portfolio-aggregate\` without re-running completed apps.`
+          `> **Partial Run Recovery Notice:** ${metrics.failedAppsList.length} application(s) failed (${metrics.failedAppsList.map((f) => `\`${f.appName}\``).join(', ')}). Re-run failed apps via \`portfolio-retry\` and re-aggregate via \`portfolio-aggregate\`.`
         ]
       : []),
     '',
@@ -3615,26 +3872,44 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
         ]
       : []),
     '',
-    '## 5. Priority Executive Action Queue (Remaining Open Items)',
+    '## 5. CVE ID Breakdown & Priority Action Queue',
+    '',
+    ...(cveBreakdownSummaryRows.length > 0
+      ? [
+          '### Portfolio CVE ID Breakdown (Top 30 Distinct CVEs — Full Data in `EXECUTIVE_CVE_BREAKDOWN.xlsx`)',
+          '',
+          '| CVE ID | Severity | SSVC | Remediation Tier | Package | Affected Apps | Cleared / Total |',
+          '| :--- | :---: | :---: | :--- | :--- | :---: | :---: |',
+          ...cveBreakdownSummaryRows,
+          ''
+        ]
+      : []),
     ...(actionQueue.length > 0
       ? [
+          '### Priority Remaining Open Items',
           '',
           '| Criticality | Application | CVE | Package | Track | Recommended Next Step | SLA Due | Deep Dive |',
           '| :---: | :--- | :--- | :--- | :--- | :--- | :---: | :--- |',
           ...actionQueue
         ]
-      : ['', '- All portfolio vulnerabilities have been cleared or attested.']),
+      : ['- All portfolio vulnerabilities have been cleared or attested.']),
     '',
     '## 6. Governance & Compliance Posture (HKMA TM-G-1 / C-RAF)',
-    '- **Minimal-Impact Containment:** Quick wins are separated upfront so application teams can merge low-risk fixes immediately without waiting on major upgrades.',
-    '- **Zero Unilateral EOL Replacements (`GR-008`):** Every no-fix / EOL library is automatically paused with a 5-option trade-off matrix for Architecture & AppSec sign-off.',
-    '- **Machine-Readable Outputs:** Full inventory exported to [`portfolio-report.csv`](./portfolio-report.csv) and [`portfolio-metrics.json`](./portfolio-metrics.json); trend ledger persisted in [`portfolio-history.jsonl`](./portfolio-history.jsonl).',
+    '- **3-Tier PR-Ready Isolation:** Tier 1 (Quick Wins) ships immediately; Tier 2 (Major Upgrades) includes Tier 1; Tier 3 (No-Fix/EOL) includes Tier 1 ONLY (isolated from Tier 2) under `GR-008` governance.',
+    '- **Machine-Readable & Executive Outputs:** Interactive Dashboard [`EXECUTIVE_DASHBOARD.html`](./EXECUTIVE_DASHBOARD.html), Excel workbook [`EXECUTIVE_CVE_BREAKDOWN.xlsx`](./EXECUTIVE_CVE_BREAKDOWN.xlsx), CSV [`portfolio-report.csv`](./portfolio-report.csv), JSON [`portfolio-metrics.json`](./portfolio-metrics.json), and trend ledger [`portfolio-history.jsonl`](./portfolio-history.jsonl).',
     ''
   ].join('\n');
 
   const executiveSummaryPath = path.join(outDir, 'EXECUTIVE_PORTFOLIO_SUMMARY.md');
   const normalizedExecMd = normalizeMarkdown(execMd);
   fs.writeFileSync(executiveSummaryPath, normalizedExecMd, 'utf8');
+
+  const executiveExcelPath = path.join(outDir, 'EXECUTIVE_CVE_BREAKDOWN.xlsx');
+  exportExecutivePortfolioExcel(executiveExcelPath, metrics);
+
+  const executiveDashboardPath = path.join(outDir, 'EXECUTIVE_DASHBOARD.html');
+  const dashboardModel = buildExecutiveDashboardDataFromPortfolio(metrics, { history: fullHistory });
+  exportExecutiveDashboardHtml(executiveDashboardPath, dashboardModel);
 
   const metricsJsonPath = path.join(outDir, 'portfolio-metrics.json');
   const metricsJsonText = JSON.stringify({ ...metrics, historyLength: fullHistory.length }, null, 2) + '\n';
@@ -3646,6 +3921,10 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
   fs.mkdirSync(runArchiveDir, { recursive: true });
   const archivedExecutiveSummaryPath = path.join(runArchiveDir, 'EXECUTIVE_PORTFOLIO_SUMMARY.md');
   fs.writeFileSync(archivedExecutiveSummaryPath, normalizedExecMd, 'utf8');
+  const archivedExecutiveExcelPath = path.join(runArchiveDir, 'EXECUTIVE_CVE_BREAKDOWN.xlsx');
+  fs.copyFileSync(executiveExcelPath, archivedExecutiveExcelPath);
+  const archivedExecutiveDashboardPath = path.join(runArchiveDir, 'EXECUTIVE_DASHBOARD.html');
+  fs.copyFileSync(executiveDashboardPath, archivedExecutiveDashboardPath);
   fs.writeFileSync(path.join(runArchiveDir, 'portfolio-metrics.json'), metricsJsonText, 'utf8');
 
   // Ready-to-import Jira / ServiceNow ticket export (1 Quick-Win bundle per app + 1 Scrutiny ticket per Track D/E or KEV/Quarantine blocker)
@@ -3680,6 +3959,10 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
   return {
     executiveSummaryPath,
     archivedExecutiveSummaryPath,
+    executiveExcelPath,
+    archivedExecutiveExcelPath,
+    executiveDashboardPath,
+    archivedExecutiveDashboardPath,
     metricsJsonPath,
     ticketsJsonPath,
     ticketsCsvPath,
@@ -3802,8 +4085,12 @@ export async function runParallelPortfolio({
   runtimeTrace = null,
   externalReachabilityByCve = {},
   verifyBuild = true,
+  buildTimeoutMs = null,
   allowAutoCodemod = false,
   enableBuildRecovery = true,
+  enableDynamicOodaLoop = false,
+  architectCallback = null,
+  remediatorCallback = null,
   buildRecoveryReasoner = null,
   maxRecoveryHypotheses = 3,
   testSynthesizer = null,
@@ -3825,7 +4112,7 @@ export async function runParallelPortfolio({
   iqCoordinator = null,
   iqScanExecutor = null,
   postScanConcurrency = null,
-  appTimeoutMs = 600_000,
+  appTimeoutMs = 1_800_000,
   maxAppRetries = 2,
   retryBackoffMs = 2000,
   enableWatchdog = true,

@@ -316,7 +316,9 @@ export function analyzeMajorUpgradeFailureModes({
   cveDescription = null,
   breakingChanges = [],
   methodParamContext = null,
-  reachability = null
+  reachability = null,
+  abiDiff = null,
+  buildErrorOutput = ''
 } = {}) {
   const pkg = String(packageKey || '').toLowerCase();
   const fromV = parseVersion(installedVersion || '0.0.0');
@@ -558,9 +560,18 @@ export function analyzeMajorUpgradeFailureModes({
   }
 
   const allRequiredSotaPatterns = Array.from(new Set(failureModes.flatMap((m) => m.requiredSotaTestPatterns || []))).sort();
+  const retiredMethodImpacts = detectRetiredOrChangedMethodImpacts({
+    packageKey,
+    installedVersion,
+    targetVersion,
+    methodParamContext,
+    abiDiff,
+    failureModes,
+    buildErrorOutput
+  });
 
   return {
-    schemaVersion: '1.0.0',
+    schemaVersion: '1.1.0',
     packageKey,
     installedVersion,
     targetVersion,
@@ -570,6 +581,7 @@ export function analyzeMajorUpgradeFailureModes({
     totalFailureModes: failureModes.length,
     criticalFailureModes: failureModes.filter((m) => m.severity === 'CRITICAL').length,
     requiredSotaPatterns: allRequiredSotaPatterns,
+    retiredMethodImpacts,
     returnContractSummary: {
       accessedKeysOrProps: allAccessedKeys,
       expectedTypes: allExpectedTypes,
@@ -577,6 +589,189 @@ export function analyzeMajorUpgradeFailureModes({
       usageKinds: allReturnUsageKinds
     },
     failureModes
+  };
+}
+
+const KNOWN_RETIRED_METHOD_MIGRATIONS = [
+  {
+    matchPkg: /snakeyaml/i,
+    fromMaxMajor: 1,
+    toMinMajor: 2,
+    symbolRe: /(?:<init>|Constructor|SafeConstructor|Yaml)/i,
+    symbol: 'new Constructor() / new SafeConstructor() / new Yaml()',
+    changeKind: 'CONSTRUCTOR_RETIRED',
+    reason: 'SnakeYAML 2.0 retired zero-arg Constructor/SafeConstructor constructors in favor of explicit LoaderOptions.',
+    concreteFixStrategy: 'Instantiate `new LoaderOptions()` and pass it to `new SafeConstructor(loaderOptions)` or `new Constructor(TargetClass.class, loaderOptions)`.',
+    codeExampleBefore: 'Yaml yaml = new Yaml(new Constructor(RateConfig.class));',
+    codeExampleAfter: 'LoaderOptions opts = new LoaderOptions();\nYaml yaml = new Yaml(new Constructor(RateConfig.class, opts));'
+  },
+  {
+    matchPkg: /spring-security|spring-boot/i,
+    fromMaxMajor: 5,
+    toMinMajor: 3,
+    symbolRe: /(?:WebSecurityConfigurerAdapter|antMatchers|authorizeRequests)/i,
+    symbol: 'WebSecurityConfigurerAdapter / antMatchers() / authorizeRequests()',
+    changeKind: 'METHOD_AND_BASECLASS_RETIRED',
+    reason: 'Spring Security 6 / Boot 3 removed WebSecurityConfigurerAdapter and antMatchers() completely.',
+    concreteFixStrategy: 'Replace subclassing with a `@Bean SecurityFilterChain filterChain(HttpSecurity http)` using `authorizeHttpRequests` + `requestMatchers(...)` lambda DSL.',
+    codeExampleBefore: 'http.authorizeRequests().antMatchers("/health").permitAll();',
+    codeExampleAfter: 'http.authorizeHttpRequests(auth -> auth.requestMatchers("/health").permitAll());'
+  },
+  {
+    matchPkg: /\bmarked\b/i,
+    fromMaxMajor: 4,
+    toMinMajor: 5,
+    symbolRe: /(?:marked|parse|setOptions|Renderer|use|heading|link)/i,
+    symbol: 'marked(src, { mangle, headerIds, sanitize }) / Renderer(text, level)',
+    changeKind: 'OPTIONS_AND_SIGNATURE_RETIRED',
+    reason: 'marked v5+ removed `mangle`, `headerIds`, `sanitize`; v12+ migrated Renderer methods to token objects `{ tokens, depth }`.',
+    concreteFixStrategy: 'Use `marked.parse(src, { gfm: true, breaks: ... })` (remove retired options) and adapt custom Renderer hooks to destructure token objects.',
+    codeExampleBefore: 'marked(md, { sanitize: true, headerIds: false });',
+    codeExampleAfter: 'marked.parse(md, { gfm: true }); // apply DOMPurify/sanitizer externally'
+  },
+  {
+    matchPkg: /\bmistune\b/i,
+    fromMaxMajor: 1,
+    toMinMajor: 2,
+    symbolRe: /(?:Markdown|markdown|Renderer)/i,
+    symbol: 'mistune.Markdown(renderer=..., escape=True)',
+    changeKind: 'API_RETIRED',
+    reason: 'mistune v2/v3 replaced `mistune.Markdown(escape=...)` with `mistune.create_markdown(escape=True, plugins=[...])`.',
+    concreteFixStrategy: 'Switch to `mistune.create_markdown(escape=True, plugins=["table", "strikethrough", "url"])` and `HTMLRenderer`.',
+    codeExampleBefore: 'md = mistune.Markdown(escape=True)',
+    codeExampleAfter: 'md = mistune.create_markdown(escape=True, plugins=["table", "url"])'
+  },
+  {
+    matchPkg: /\bjackson-databind\b/i,
+    fromMaxMajor: 2,
+    toMinMajor: 2,
+    symbolRe: /enableDefaultTyping/i,
+    symbol: 'ObjectMapper.enableDefaultTyping()',
+    changeKind: 'UNSAFE_METHOD_RETIRED',
+    reason: 'Jackson deprecated/removed unsafe `enableDefaultTyping()` due to CWE-502 polymorphic deserialization RCE.',
+    concreteFixStrategy: 'Replace with `activateDefaultTyping(BasicPolymorphicTypeValidator.builder().allowIfSubType("com.yourorg.").build(), ...)` or remove polymorphic typing.',
+    codeExampleBefore: 'mapper.enableDefaultTyping();',
+    codeExampleAfter: 'mapper.activateDefaultTyping(BasicPolymorphicTypeValidator.builder().allowIfBaseType(AllowedBase.class).build(), ObjectMapper.DefaultTyping.NON_FINAL);'
+  },
+  {
+    matchPkg: /\bwerkzeug\b/i,
+    fromMaxMajor: 2,
+    toMinMajor: 3,
+    symbolRe: /(?:safe_str_cmp|url_quote|url_encode|url_decode|parse_rule)/i,
+    symbol: 'werkzeug.security.safe_str_cmp / werkzeug.urls.url_quote',
+    changeKind: 'METHOD_RETIRED',
+    reason: 'Werkzeug 3.0 removed `safe_str_cmp` and legacy `werkzeug.urls.url_*` helpers.',
+    concreteFixStrategy: 'Replace `safe_str_cmp` with Python stdlib `hmac.compare_digest` and `url_quote`/`url_encode` with `urllib.parse.quote`/`urlencode`.',
+    codeExampleBefore: 'from werkzeug.security import safe_str_cmp',
+    codeExampleAfter: 'import hmac  # use hmac.compare_digest(a, b)'
+  },
+  {
+    matchPkg: /\bpyyaml\b|\byaml\b/i,
+    fromMaxMajor: 5,
+    toMinMajor: 6,
+    symbolRe: /\bload\b/i,
+    symbol: 'yaml.load(stream) without Loader',
+    changeKind: 'SIGNATURE_BREAKING_REQUIREMENT',
+    reason: 'PyYAML 6.0 removed default Loader on `yaml.load(stream)`, throwing TypeError unless explicit `SafeLoader` or `yaml.safe_load()` is used.',
+    concreteFixStrategy: 'Replace `yaml.load(data)` with `yaml.safe_load(data)` (or `yaml.load(data, Loader=yaml.SafeLoader)`).',
+    codeExampleBefore: 'cfg = yaml.load(raw_yaml)',
+    codeExampleAfter: 'cfg = yaml.safe_load(raw_yaml)'
+  }
+];
+
+/**
+ * Detects methods/constructors retired, removed, or signature-changed during a major upgrade
+ * by combining curated upgrade profiles, 0-token ABI diff intersections, and real compiler/runtime errors.
+ */
+export function detectRetiredOrChangedMethodImpacts({
+  packageKey = '',
+  installedVersion = null,
+  targetVersion = null,
+  methodParamContext = null,
+  abiDiff = null,
+  failureModes = [],
+  buildErrorOutput = ''
+} = {}) {
+  const pkg = String(packageKey || '').toLowerCase();
+  const fromMajor = installedVersion ? parseVersion(installedVersion).major : 0;
+  const toMajor = targetVersion ? parseVersion(targetVersion).major : fromMajor + 1;
+  const sites = Array.isArray(methodParamContext?.callSiteGraph) ? methodParamContext.callSiteGraph : [];
+  const impacts = [];
+  const seen = new Set();
+
+  const pushImpact = (entry) => {
+    const key = `${entry.changeKind}:${String(entry.symbol || '').toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    impacts.push(entry);
+  };
+
+  for (const rule of KNOWN_RETIRED_METHOD_MIGRATIONS) {
+    if (!rule.matchPkg.test(pkg)) continue;
+    if (toMajor < rule.toMinMajor) continue;
+    const matchedSites = sites
+      .filter((s) => rule.symbolRe.test(`${s.invocation?.libraryClass || ''}.${s.invocation?.libraryMethod || ''} ${s.invocation?.exactCallText || ''}`))
+      .map((s) => `${s.file}:${s.line} (${s.invocation?.exactCallText || s.invocation?.libraryMethod})`);
+    if (matchedSites.length > 0 || (fromMajor <= rule.fromMaxMajor && toMajor >= rule.toMinMajor)) {
+      pushImpact({
+        source: matchedSites.length > 0 ? 'CALL_SITE_MATCHED_RETIREMENT' : 'LIBRARY_UPGRADE_RETIREMENT_CATALOG',
+        symbol: rule.symbol,
+        changeKind: rule.changeKind,
+        affectedSites: matchedSites,
+        reason: rule.reason,
+        concreteFixStrategy: rule.concreteFixStrategy,
+        codeExampleBefore: rule.codeExampleBefore,
+        codeExampleAfter: rule.codeExampleAfter
+      });
+    }
+  }
+
+  for (const brk of abiDiff?.impactedCallSites || abiDiff?.breakingChanges || []) {
+    pushImpact({
+      source: 'ABI_DIFF_BYTECODE_EXACT',
+      symbol: brk.symbol || `${brk.className || ''}.${brk.methodName || ''}`,
+      changeKind: brk.changeKind || 'REMOVED_METHOD',
+      affectedSites: Array.isArray(brk.matchedRepoCalls) ? brk.matchedRepoCalls : [],
+      reason: `ABI diff between ${installedVersion || 'old'} and ${targetVersion || 'new'} detected ${brk.changeKind || 'breaking change'}: old="${brk.oldSignature || ''}" -> new="${(brk.newSignatures || []).join(' | ') || 'REMOVED'}".`,
+      concreteFixStrategy: (brk.newSignatures || []).length > 0
+        ? `Update repo call sites to match replacement overload: ${(brk.newSignatures || []).slice(0, 2).join(' OR ')}.`
+        : `Method/symbol was retired in ${targetVersion || 'target version'}; migrate call sites to the replacement API or wrap behind a local micro-seam adapter.`,
+      codeExampleBefore: brk.oldSignature || null,
+      codeExampleAfter: (brk.newSignatures || [])[0] || null
+    });
+  }
+
+  const errText = String(buildErrorOutput || '');
+  if (errText) {
+    const errPatterns = [
+      { re: /cannot find symbol[\s\S]{0,120}?symbol:\s*(?:method|class|constructor)\s+([^\r\n]+)/gi, kind: 'COMPILER_MISSING_SYMBOL' },
+      { re: /no suitable constructor found for\s+([^\r\n]+)/gi, kind: 'COMPILER_CONSTRUCTOR_BREAK' },
+      { re: /NoSuchMethodError:\s*([^\r\n]+)/gi, kind: 'RUNTIME_NOSUCHMETHOD' },
+      { re: /AttributeError:\s*module\s+['"][^'"]+['"]\s+has no attribute\s+['"]([^'"]+)['"]/gi, kind: 'PYTHON_RETIRED_ATTRIBUTE' },
+      { re: /TypeError:\s*([A-Za-z0-9_.$]+)\s+is not a function/gi, kind: 'JS_RETIRED_FUNCTION' }
+    ];
+    for (const ep of errPatterns) {
+      for (const m of errText.matchAll(ep.re)) {
+        const sym = String(m[1] || '').trim().slice(0, 120);
+        if (!sym) continue;
+        pushImpact({
+          source: 'LIVE_BUILD_ERROR_FEEDBACK',
+          symbol: sym,
+          changeKind: ep.kind,
+          affectedSites: sites.slice(0, 4).map((s) => `${s.file}:${s.line}`),
+          reason: `Real build/test execution failed with ${ep.kind} referencing retired/changed symbol "${sym}".`,
+          concreteFixStrategy: `Inspect the call-site surrounding lines and migrate "${sym}" to the replacement API in ${packageKey}@${targetVersion || 'target'}, preserving exact return-value & exception contracts verified by characterization tests.`,
+          codeExampleBefore: null,
+          codeExampleAfter: null
+        });
+      }
+    }
+  }
+
+  return {
+    hasRetiredMethodBreaks: impacts.length > 0,
+    count: impacts.length,
+    impacts
   };
 }
 
@@ -610,6 +805,21 @@ export function renderMajorUpgradeFailureModesMarkdown(analysis) {
     lines.push(`- **Required SOTA Testing Patterns:** ${fm.requiredSotaTestPatterns.map((p) => `\`${p}\``).join(', ')}`);
     for (const a of fm.mustAssert || []) {
       lines.push(`  - Must assert: ${a}`);
+    }
+    lines.push('');
+  }
+  if (analysis.retiredMethodImpacts?.impacts?.length > 0) {
+    lines.push('### Retired / Signature-Changed Library Methods & Concrete Fix Guidance', '');
+    for (const rm of analysis.retiredMethodImpacts.impacts) {
+      lines.push(`- **\`${rm.symbol}\`** (\`${rm.changeKind}\` | source: \`${rm.source}\`)`);
+      lines.push(`  - **Why It Breaks:** ${rm.reason}`);
+      if (rm.affectedSites?.length) {
+        lines.push(`  - **Affected Repo Call Sites:** ${rm.affectedSites.map((s) => `\`${s}\``).join(', ')}`);
+      }
+      lines.push(`  - **Concrete Fix Strategy:** ${rm.concreteFixStrategy}`);
+      if (rm.codeExampleBefore && rm.codeExampleAfter) {
+        lines.push(`  - **Migration Sketch:** \`${rm.codeExampleBefore.replace(/\n/g, ' ')}\` -> \`${rm.codeExampleAfter.replace(/\n/g, ' ')}\``);
+      }
     }
     lines.push('');
   }

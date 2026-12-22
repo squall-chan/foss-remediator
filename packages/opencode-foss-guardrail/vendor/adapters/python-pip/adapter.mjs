@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
-import { spawnAsync } from '../../harness/lib/exec-async.mjs';
+import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
 import { FAST_FAIL_BUILD_ABORT_RE } from '../../harness/lib/nexus-quarantine.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
 
@@ -43,14 +43,17 @@ function stripPythonComments(source) {
   return noDoc.replace(/(["'])(?:\\.|(?!\1).)*\1|#[^\r\n]*/g, (m, q) => (q ? m : ''));
 }
 
-async function runPytest(repoDir, args, { phase = 'pytest', env = {}, signal = null, timeoutMs = 300_000 } = {}) {
+async function runPytest(repoDir, args, { phase = 'pytest', env = {}, signal = null, timeoutMs = null } = {}) {
+  const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'python-pip', phase: 'build', requestedTimeoutMs: timeoutMs });
   const py = resolvePythonExecutable(repoDir);
   const res = await spawnAsync(py, ['-m', 'pytest', ...args], {
     cwd: repoDir,
     env: { ...process.env, ...env },
     maxBuffer: 15 * 1024 * 1024,
     signal,
-    timeoutMs,
+    timeoutMs: adaptive.timeoutMs,
+    idleTimeoutMs: adaptive.idleTimeoutMs,
+    maxTimeoutMs: adaptive.maxTimeoutMs,
     abortOnOutputPattern: FAST_FAIL_BUILD_ABORT_RE
   });
   const digest = compactToolOutput({
@@ -243,7 +246,7 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   };
 }
 
-export async function characterize(repoDir, { signal = null, timeoutMs = 300_000 } = {}) {
+export async function characterize(repoDir, { signal = null, timeoutMs = null } = {}) {
   const testsDir = path.join(repoDir, 'tests');
   if (!fs.existsSync(testsDir)) {
     return { passed: true, blueprint: true, message: 'No tests/ directory found; add pytest characterization tests.' };
@@ -290,7 +293,7 @@ export async function remediate(repoDir, plan) {
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }
 
-export async function verify(repoDir, { verifyExploits = true, failFast = false, signal = null, timeoutMs = 300_000 } = {}) {
+export async function verify(repoDir, { verifyExploits = true, failFast = false, signal = null, timeoutMs = null } = {}) {
   const testsDir = path.join(repoDir, 'tests');
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
   if (!fs.existsSync(testsDir)) {

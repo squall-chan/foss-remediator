@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import { detectAdapter } from './adapter-loader.mjs';
 import { groupByRepo, parseCiCsvFile } from './csv-intake.mjs';
@@ -50,6 +51,12 @@ import {
 } from './sonatype-iq.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
 import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown, renderExecutiveKpiMarkdown } from './ledger-store.mjs';
+import {
+  buildDashboardGenerationPacket,
+  extractRichSqliteDashboardContext,
+  generateDashboardFromSqlite
+} from './dashboard-generator.mjs';
+import { reconcileSqliteSchema } from './sqlite-schema-reconciler.mjs';
 import { discoverMarkdownSkills, listCyberTasks } from './cyber-core.mjs';
 import {
   certifyOntologyDraft,
@@ -433,7 +440,12 @@ export const FOSS_TOOL_SCHEMAS = [
             'agent-context',
             'method-exposure',
             'analysis-search',
-            'pass-history'
+            'pass-history',
+            'value-streams',
+            'schema-reconcile-packet',
+            'apply-schema-reconciliation',
+            'dashboard-context',
+            'dashboard-generate'
           ]
         },
         dataDir: { type: 'string', description: 'Path to mounted persistent Cyber Ledger data directory (or CYBER_DATA_DIR / FOSS_DATA_DIR)' },
@@ -473,6 +485,16 @@ export const FOSS_TOOL_SCHEMAS = [
         status: { type: 'string' },
         failurePattern: { type: 'string' },
         workflowId: { type: 'string' },
+        planJson: { type: 'string', description: 'JSON schema reconciliation plan for apply-schema-reconciliation' },
+        preset: { type: 'string', description: 'Dashboard preset: executive | ciso-risk | engineering-delivery | ai-roi-ops' },
+        theme: { type: 'string', description: 'Dashboard theme: editorial-ivory | obsidian-slate | cobalt-brief' },
+        title: { type: 'string' },
+        userPrompt: { type: 'string', description: 'User goal for dashboard-context LLM authoring packet' },
+        outputMode: { type: 'string', enum: ['spec', 'custom-html'], description: 'Target LLM output format for dashboard-context' },
+        specJson: { type: 'string', description: 'Custom declarative DashboardSpec JSON for dashboard-generate' },
+        customHtml: { type: 'string', description: 'Bespoke LLM-authored HTML to validate and hydrate with live SQLite context' },
+        outPath: { type: 'string', description: 'Output HTML file path for dashboard-generate' },
+        valueStreamMapPath: { type: 'string', description: 'Optional CSV/JSON value stream overlay file' },
         skillDirs: { type: 'array', items: { type: 'string' } }
       },
       required: ['action']
@@ -660,7 +682,9 @@ export const PROPRIETARY_CORE_ONLY_ACTIONS = Object.freeze({
     'agent-context',
     'method-exposure',
     'analysis-search',
-    'pass-history'
+    'pass-history',
+    'schema-reconcile-packet',
+    'apply-schema-reconciliation'
   ])
 });
 
@@ -2376,6 +2400,68 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           applicationId: input.applicationId || null,
           analysisId: input.analysisId || null,
           limit: Number(input.limit || 30)
+        });
+      }
+      if (input.action === 'value-streams') {
+        return ledger.queryValueStreamStatus({
+          snapshotDate: input.snapshotDate || null,
+          taskType
+        });
+      }
+      if (input.action === 'schema-reconcile-packet' || input.action === 'apply-schema-reconciliation') {
+        const targetDb = explicitDbPath || ledger.dbPath;
+        const roDb = new DatabaseSync(targetDb, { readOnly: true });
+        try {
+          const explicitPlan =
+            input.action === 'apply-schema-reconciliation' && input.planJson
+              ? JSON.parse(input.planJson)
+              : null;
+          return await reconcileSqliteSchema(roDb, {
+            dbPath: targetDb,
+            readonly: true,
+            explicitPlan,
+            useCache: input.action !== 'schema-reconcile-packet'
+          });
+        } finally {
+          roDb.close();
+        }
+      }
+      if (input.action === 'dashboard-context') {
+        const targetDb = explicitDbPath || ledger.dbPath;
+        const richCtx = await extractRichSqliteDashboardContext(targetDb, {
+          snapshotDate: input.snapshotDate || null,
+          taskType,
+          filterEcosystem: input.ecosystem || null,
+          minSeverity: input.minSeverity || null,
+          onlyOpen: Boolean(input.onlyOpen),
+          valueStreamMapPath: input.valueStreamMapPath ? resolveDir(input.valueStreamMapPath) : null
+        });
+        return buildDashboardGenerationPacket({
+          richContext: richCtx,
+          userPrompt: input.userPrompt || 'Generate a tailored senior dashboard HTML from SQLite context',
+          outputMode: input.outputMode === 'custom-html' ? 'custom-html' : 'spec'
+        });
+      }
+      if (input.action === 'dashboard-generate') {
+        const targetDb = explicitDbPath || ledger.dbPath;
+        const specObj = input.specJson ? JSON.parse(input.specJson) : null;
+        const outFile = input.outPath
+          ? resolveDir(input.outPath)
+          : path.join(path.dirname(targetDb), `DASHBOARD_${input.preset || specObj?.preset || 'custom'}.html`);
+        return await generateDashboardFromSqlite({
+          dbPath: targetDb,
+          outPath: outFile,
+          preset: input.preset || specObj?.preset || 'executive',
+          spec: specObj,
+          customHtml: input.customHtml || null,
+          theme: input.theme || null,
+          title: input.title || null,
+          snapshotDate: input.snapshotDate || null,
+          taskType,
+          filterEcosystem: input.ecosystem || null,
+          minSeverity: input.minSeverity || null,
+          onlyOpen: Boolean(input.onlyOpen),
+          valueStreamMapPath: input.valueStreamMapPath ? resolveDir(input.valueStreamMapPath) : null
         });
       }
       throw new Error(`Unsupported foss_query action: ${input.action}`);

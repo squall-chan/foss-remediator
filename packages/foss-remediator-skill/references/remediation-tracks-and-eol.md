@@ -18,3 +18,14 @@
 ## Imminent-EOL Rejection Rule (`GR-009`)
 - Every candidate version is checked against `eol-lifecycle.json` (and configurable `--min-eol-months`, default `3` = `90` days).
 - Example: Spring Boot `4.0.x` with `< 3` months remaining OSS support is deterministically rejected in favor of `4.1.x`.
+
+## 3-Tier PR-Ready Delivery & Fixing-Tiering Isolation (`/workspace/{repoSlug}`)
+
+Per-repository PR-ready packages follow strict fixing-tiering prioritization (`Tier 1 -> Tier 2 -> Tier 3`) with reports and isolated build logs placed **outside** each `pr-package/` folder:
+
+| Tier | Output Folder | Included Fixes & Isolation Rule | Outside Report & Build Log |
+| :--- | :--- | :--- | :--- |
+| **Tier 1 (Quick Wins)** | `tier-1-quick-wins/` | Dead dependency removals (Track B) + Minor/Patch upgrades (Track C) + OpenVEX (Track A) ONLY. | `TIER_1_QUICK_WINS_REPORT.md` (FQN \| Type \| Upgrade \| Change table) + `tier-1-build.log` |
+| **Tier 2 (Major Upgrades)** | `tier-2-track-d-major/` | **ALL Tier 1 fixes** + Track D Major upgrades, retired-method code adaptations, Confluence architecture context & richly commented SOTA tests. | `TIER_2_TRACK_D_MAJOR_REPORT.md` + `tier-2-build.log` |
+| **Tier 3 (No-Fix / EOL)** | `tier-3-track-e-nofix-eol/` | **ALL Tier 1 fixes** + Track E context-specific Remove/Replace analysis, interim virtual patches & seam tests (**strictly EXCLUDES Tier 2**). | `TIER_3_TRACK_E_NOFIX_EOL_REPORT.md` + `tier-3-build.log` |
+

@@ -13,6 +13,7 @@ import {
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { readPersistedSdlcContext } from './sdlc-context.mjs';
 import { buildQuarantineRecoveryPlan } from './nexus-quarantine.mjs';
+import { classifyRemediationTier, inferDependencyTypeLabel, inferUpgradeTypeLabel } from './excel-exporter.mjs';
 
 function readJsonIfExists(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return null;
@@ -951,6 +952,30 @@ export function writeHumanReviewReport(
         ]
       : ['- None in this scan.']),
     ...(buckets.other.length > 0 ? ['', '### 2C. Other Findings', '', ...renderSectionTable(buckets.other)] : []),
+    '',
+    '## CVE ID Breakdown (Complete Inventory)',
+    '',
+    ...(cveEntries.length > 0
+      ? [
+          '| CVE ID | Tier | Fully Qualified Package Name | Type | Upgrade | Change (From -> To) | Severity | Status |',
+          '| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: |',
+          ...cveEntries.map((c) => {
+            const tier = classifyRemediationTier(c);
+            const fromV = c.installedVersion || '-';
+            const toV = c.track === 'DEAD_DEPENDENCY_REMOVAL' ? 'REMOVED' : c.targetVersion || 'N/A';
+            return mdTableRow([
+              `\`${c.cveId}\``,
+              tier.tierLabel,
+              `\`${c.packageKey || '-'}\``,
+              inferDependencyTypeLabel(c),
+              inferUpgradeTypeLabel(c),
+              `\`${fromV} -> ${toV}\``,
+              `**${c.severity || 'UNKNOWN'}**${c.kev || c.advisoryInfo?.kev ? ' (KEV)' : ''}`,
+              `**${c.phase || c.status || '-'}**`
+            ]);
+          })
+        ]
+      : ['- Zero CVEs in this scan.']),
     '',
     '## 3. Change-Set Safety Check (Minimal-Impact Diff)',
     blastRadius

@@ -5,10 +5,11 @@ To guarantee **before-and-after behavioral parity** when upgrading major version
 ## Non-Negotiable Principle: NEVER Static Templates — Mandatory Context-Backed LLM Synthesis (`P3` / `GR-010v2`)
 
 Static boilerplate templates and canned scaffolds (`--write-scaffold` / `action: "scaffold"`) are **strictly forbidden** (`STATIC_TEMPLATE_FORBIDDEN`). Every test MUST be synthesized by an LLM fed with:
-1. **Exact original repository source snippets** showing the invoked library methods, passed arguments/option keys, and **downstream return-value usage & caller contracts**,
+1. **Exact original repository source snippets with line-numbered surrounding code (`±12` lines + `>>>` call-site marker)** showing the invoked library methods, passed arguments/option keys, and **downstream return-value usage & caller contracts**,
 2. **Full CVE report context** (CVSS, CWE, KEV/EPSS, Sonatype IQ policy/report, reachability path),
-3. **Library-specific major-upgrade failure modes** (breaking API changes, silent default shifts, return-type/precision drift, exception shifts, security hardening), and
-4. **The repository's own existing test exemplar** for idiomatic style and framework wiring.
+3. **Library-specific major-upgrade failure modes & retired/changed method diagnostics** (breaking API changes, retired constructors/methods, silent default shifts, return-type/precision drift, exception shifts, security hardening),
+4. **Repository Confluence architecture & `Agent.md` invariants**, and
+5. **The repository's own existing test exemplar** for idiomatic style and framework wiring, organized cleanly by tier (`pr-package/tests/tier-{1,2,3}-*/`).
 
 ### Mandatory 6-Tag Structured Developer Rationale Comments
 

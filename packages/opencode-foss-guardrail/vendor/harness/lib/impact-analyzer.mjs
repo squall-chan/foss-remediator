@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getCoverageMap, queryDependencySlice } from './repo-map.mjs';
@@ -15,6 +16,7 @@ import {
 import { evaluateEolHorizon } from './sca-normalizer.mjs';
 import { verifyExactCodeQuoteInRepo } from './semantic-reachability.mjs';
 import { queryMethodParamContext } from './code-graph-sqlite.mjs';
+import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import {
   analyzeMajorUpgradeFailureModes,
   renderMajorUpgradeFailureModesMarkdown
@@ -575,11 +577,14 @@ export function buildTrackEBlueprintPacket({
   const staleWarn = goldenReplacement?.staleConfluenceWarning || null;
 
   // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT)
-  const compactPromptDigest = [
+  const trackEStaticPrefix = [
     `[TRACK E REPLACEMENT BLUEPRINT PACKET — STATIC PREFIX]`,
     `Role: Strategic Track E replacement architect (read-only; GR-008: do NOT mutate production code).`,
     `Authoritative Replacement Source: INTERNAL NEXUS GOLDEN SOURCE (Confluence is non-authoritative SOP guidance only).`,
-    `Task: Produce a repo-specific before/after micro-seam migration sketch (citing verbatim beforeExactQuote from files below), behavioral gotchas (redirect/timeout/TLS/charset defaults), and realistic T-shirt + hours effort estimate.`,
+    `Task: Produce a repo-specific before/after micro-seam migration sketch (citing verbatim beforeExactQuote from files below), behavioral gotchas (redirect/timeout/TLS/charset defaults), and realistic T-shirt + hours effort estimate.`
+  ].join('\n');
+  const compactPromptDigest = [
+    trackEStaticPrefix,
     `--- SHARED CVE & GOLDEN REPLACEMENT CONTEXT ---`,
     `CVE: ${finding?.cveId || 'UNKNOWN'} | Package: ${finding?.packageKey || 'unknown'}@${finding?.installedVersion || '?'} | Ecosystem: ${ecosystem || repoMap?.ecosystem || 'unknown'}`,
     `Preferred Replacement: ${preferredReplacement}${effectiveAlt?.goldenVersion && effectiveAlt.goldenVersion !== 'runtime-stdlib' ? `@${effectiveAlt.goldenVersion}` : ''} [${nexusVerifiedPreferred ? effectiveAlt.nexusVerificationStatus : 'PENDING_NEXUS_VERIFICATION'}]`,
@@ -606,6 +611,9 @@ export function buildTrackEBlueprintPacket({
     ontologySafety: ontologySafety || null,
     detectedRuntimeFeatures: Array.from(detectedRuntimeFeatures),
     callSiteCodeSlices,
+    modelRouting: selectModelForTask({ component: 'track_e_blueprint', passNumber: 1 }),
+    staticPrefixHash: crypto.createHash('sha256').update(trackEStaticPrefix).digest('hex').slice(0, 16),
+    estimatedTokens: estimateTokensFromText(compactPromptDigest),
     compactPromptDigest
   };
 
@@ -1021,5 +1029,126 @@ export function generateTrackEVirtualPatchShims({
     ecosystem: eco,
     cwe: normCwe,
     shims
+  };
+}
+
+/**
+ * Builds the comprehensive Tier-2 Track D Rich LLM Analysis / Triage / Remediation / Build / Test
+ * Context Packet (v7.0) unifying all 5 context pillars:
+ *   1. Original repo call-site line-level surrounding code (+/-12 lines with >>> marker) + method/param/return usage
+ *   2. Full CVE report context (CVSS, KEV, EPSS, CWE, IQ threat/policy, vulnerable symbols)
+ *   3. All library-specific major-upgrade failure modes + retired/changed method migration recipes
+ *   4. Repo-specific Confluence architecture & Agent.md SDLC constraints
+ *   5. Industry SOTA testing design principles (P1-P12) & 6-tag structured developer comment contract
+ */
+export function buildTrackDRemediationPacket({
+  repoDir,
+  finding,
+  repoMap = null,
+  slice = null,
+  reachability = null,
+  sdlcContext = null,
+  abiDiff = null,
+  buildErrorOutput = '',
+  testSynthesisContext = null,
+  graphContext = null,
+  passNumber = 1,
+  priorAttemptsFailed = 0,
+  priorPolicyFenceRejected = false
+} = {}) {
+  const eco = repoMap?.ecosystem || finding?.ecosystem || 'unknown';
+  const callSites = testSynthesisContext?.callSiteCodeSlices || [];
+  const failureModes = testSynthesisContext?.majorUpgradeFailureModes?.failureModes || [];
+  const retiredMethods = testSynthesisContext?.retiredMethodImpacts?.impacts || [];
+  const confluenceArch = testSynthesisContext?.confluenceArchitectureContext || (sdlcContext
+    ? {
+        agentFiles: (sdlcContext.agentFiles || []).map((f) => f.path || f),
+        confluencePages: (sdlcContext.confluencePages || []).map((p) => ({
+          title: p.title || 'Confluence Architecture Page',
+          url: p.url || null,
+          excerpt: String(p.excerpt || p.summary || p.fullText || '').slice(0, 600)
+        })),
+        sdlcDirectives: (sdlcContext.sdlcDirectives || []).slice(0, 10)
+      }
+    : null);
+
+  const staticPrefix = [
+    '[TRACK D MAJOR UPGRADE REMEDIATION & TEST PACKET — STATIC PREFIX]',
+    'Role: Context-Specific Major-Upgrade Remediator & SOTA Test Architect.',
+    'Objective: Analyze -> Triage -> Remediate (adapting retired/removed library methods and changed behaviors!) -> Build -> Test.',
+    'Mandatory Constraints:',
+    '  1. Preserve 100% behavioral parity on all downstream return-value consumers & caller contracts.',
+    '  2. Whenever the new major library retires or changes a method signature, generate the minimal surgical adapter/call-site fix strictly within GR-005 diff budgets (<= 5 files, <= 150 net lines).',
+    '  3. Author repo-specific SOTA tests (P1-P12, ZERO static templates, GR-010v2) with 6-tag structured developer comments (`CVE:`, `Call-Site:`, `Return-Contract:`, `Failure-Mode:`, `Principles:`, `Rationale:`).',
+    '  4. Respect every repo-specific Confluence architecture invariant & SDLC directive below.',
+    '  5. Run real native build + tests (STOP-003); NEVER skip tests or mock the upgraded library.'
+  ].join('\n');
+
+  const sharedContext = [
+    '--- CVE & MAJOR UPGRADE FAILURE-MODE CONTEXT ---',
+    `CVE: ${finding?.cveId || 'UNKNOWN'} | Ecosystem: ${eco} | Package: ${finding?.packageKey}@${finding?.installedVersion || '?'} -> ${finding?.targetVersion || '?'}`,
+    `Severity: ${finding?.severity || 'UNKNOWN'}${finding?.cvss != null ? ` (CVSS ${finding.cvss})` : ''}${finding?.kev ? ' [CISA KEV]' : ''}${finding?.cwe ? ` | ${finding.cwe}` : ''}`,
+    `All Identified Major-Upgrade Failure Modes (${failureModes.length}):`,
+    ...(failureModes.length > 0
+      ? failureModes.map((fm) => `  - [${fm.code} | ${fm.severity}] ${fm.concreteFailureMechanism}`)
+      : ['  - Inspect ABI changes, default behavior shifts, exception hierarchies, and serialization parity.']),
+    `Retired / Signature-Changed Methods Requiring Code Fixes (${retiredMethods.length}):`,
+    ...(retiredMethods.length > 0
+      ? retiredMethods.map((rm) => `  - [${rm.changeKind}] ${rm.symbol} -> Fix: ${rm.concreteFixStrategy}`)
+      : ['  - None detected statically; verify via live compiler/test output.'])
+  ].join('\n');
+
+  const volatileRepoContext = [
+    '--- REPO CALL-SITE SURROUNDING CODE & CONFLUENCE ARCHITECTURE ---',
+    ...(confluenceArch?.confluencePages?.length
+      ? [
+          'Confluence Repo Architecture Context:',
+          ...confluenceArch.confluencePages.slice(0, 4).map((p) => `  - ${p.title} (${p.url || 'internal'}): ${p.excerpt || 'see page'}`)
+        ]
+      : []),
+    ...(confluenceArch?.sdlcDirectives?.length
+      ? ['Repo SDLC / Architecture Invariants:', ...confluenceArch.sdlcDirectives.slice(0, 6).map((d) => `  - ${d}`)]
+      : []),
+    `Original Repo Call Sites with Surrounding Lines (${callSites.length}):`,
+    ...callSites.slice(0, 5).flatMap((cs, i) => [
+      `  Call Site #${i + 1}: ${cs.file}:${cs.line} (${cs.enclosingMethod || 'method'}) -> ${cs.libraryCall || cs.exactCallText || ''}`,
+      ...(cs.surroundingCodeWithLines ? [cs.surroundingCodeWithLines] : cs.snippet ? [cs.snippet.slice(0, 1200)] : [])
+    ]),
+    ...(buildErrorOutput ? [`Latest Build / Compiler Failure Output:\n${String(buildErrorOutput).slice(-2500)}`] : [])
+  ].join('\n');
+
+  const compactPromptDigest = [staticPrefix, sharedContext, volatileRepoContext].join('\n\n');
+  const modelRouting = selectModelForTask({
+    component: 'surgical_implement',
+    passNumber,
+    priorAttemptsFailed,
+    priorPolicyFenceRejected,
+    isNovelBomConflict: Boolean(retiredMethods.length >= 2 && buildErrorOutput)
+  });
+
+  return {
+    schemaVersion: '1.1.0',
+    track: 'MAJOR_UPGRADE_DEEP_DIVE',
+    cveId: finding?.cveId || null,
+    packageKey: finding?.packageKey || null,
+    installedVersion: finding?.installedVersion || null,
+    targetVersion: finding?.targetVersion || null,
+    ecosystem: eco,
+    callSites,
+    failureModes,
+    retiredMethods,
+    confluenceArchitectureContext: confluenceArch,
+    abiDiffSummary: abiDiff
+      ? {
+          totalBreaking: abiDiff.totalUpstreamBreakingChanges ?? (abiDiff.breakingChanges || []).length,
+          impactedCount: (abiDiff.impactedCallSites || []).length,
+          zeroBreakingImpactProven: Boolean(abiDiff.zeroBreakingImpactProven)
+        }
+      : null,
+    graphIntelligence: graphContext || null,
+    modelRouting,
+    staticPrefixHash: crypto.createHash('sha256').update(staticPrefix).digest('hex').slice(0, 16),
+    estimatedTokens: estimateTokensFromText(compactPromptDigest),
+    compactPromptDigest
   };
 }

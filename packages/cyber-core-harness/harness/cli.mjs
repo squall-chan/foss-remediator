@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { detectAdapter } from './lib/adapter-loader.mjs';
 import { parseCiCsvFile, groupByRepo } from './lib/csv-intake.mjs';
 import { acquireRepo, acquireRepoAsync } from './lib/repo-manager.mjs';
@@ -47,6 +48,22 @@ import {
   generateEphemeralEd25519KeyPair,
   verifyDsseAttestation
 } from './lib/attestation-emitter.mjs';
+import { buildTieredPrPackagesForRepo } from './lib/tiered-pr-packager.mjs';
+import {
+  buildExecutiveDashboardData,
+  exportExecutiveDashboardHtml,
+  parseValueStreamMapFile,
+  startExecutiveDashboardServer
+} from './lib/executive-dashboard.mjs';
+import {
+  AVAILABLE_WIDGETS,
+  buildDashboardGenerationPacket,
+  DASHBOARD_PRESETS,
+  DASHBOARD_THEMES,
+  extractRichSqliteDashboardContext,
+  generateDashboardFromSqlite
+} from './lib/dashboard-generator.mjs';
+import { reconcileSqliteSchema } from './lib/sqlite-schema-reconciler.mjs';
 import { draftGroundedGovernanceBrief } from './lib/governance-brief-drafter.mjs';
 import { classifyAndPlanPrReviewThreads } from './lib/pr-review-resolver.mjs';
 import { buildPortfolioExecutionPlan } from './lib/portfolio-scheduler.mjs';
@@ -1112,6 +1129,14 @@ Usage:
         );
         return;
       }
+      if (action === 'value-streams') {
+        const res = ledger.queryValueStreamStatus({
+          snapshotDate: opts.date || null,
+          taskType
+        });
+        printJson(res);
+        return;
+      }
       if (action === 'ontology-schema') {
         printJson(ledger.queryOntologySchema());
         return;
@@ -1907,6 +1932,162 @@ Usage:
     const ruleObj = JSON.parse(fs.readFileSync(path.resolve(rulePath), 'utf8'));
     printJson(exportDistilledRuleAsOpenRewriteYaml(ruleObj, { outPath: opts.out || null }));
     return;
+  }
+
+  if (cmd === 'tiered-package') {
+    const payloadPath = opts.payload || positional[0];
+    if (!payloadPath) throw new Error('--payload <json-file> is required');
+    const payload = JSON.parse(fs.readFileSync(path.resolve(payloadPath), 'utf8'));
+    const res = await buildTieredPrPackagesForRepo({
+      ...payload,
+      ...(opts['repo-slug'] ? { repoSlug: opts['repo-slug'] } : {}),
+      ...(opts['workspace-root'] ? { workspaceOutputRoot: path.resolve(opts['workspace-root']) } : {}),
+      compress: !opts['no-compress'],
+      removeOriginalAfterCompress: !opts['keep-uncompressed']
+    });
+    printJson(res);
+    return;
+  }
+
+  if (cmd === 'dashboard') {
+    const action = positional[0] || opts.action || 'export';
+    const rawDbPath = opts['db-path'] || opts.db || process.env.CYBER_LEDGER_DB_PATH || process.env.FOSS_LEDGER_DB_PATH || null;
+    const rawStore = opts.store || opts['data-dir'] || process.env.CYBER_DATA_DIR || process.env.FOSS_DATA_DIR || null;
+    const targetDbPath = rawDbPath
+      ? path.resolve(rawDbPath)
+      : path.join(path.resolve(rawStore || '.foss-remediator/cyber-ledger'), 'foss-ledger.sqlite');
+    const explicitPlan = opts['schema-map'] ? JSON.parse(fs.readFileSync(path.resolve(opts['schema-map']), 'utf8')) : null;
+    const vsMapPath = opts['value-stream-map'] ? path.resolve(opts['value-stream-map']) : null;
+    const taskType = opts.task || 'foss-remediation';
+
+    if (action === 'map-value-streams') {
+      const mapFile = opts.map || opts['value-stream-map'] || positional[1];
+      if (!mapFile) throw new Error('--map <csv|json> is required for dashboard map-value-streams');
+      const entries = parseValueStreamMapFile(mapFile);
+      const ledger = openCyberLedger(rawStore ? path.resolve(rawStore) : null, { readonly: false, dbPath: targetDbPath });
+      try {
+        printJson(ledger.updateApplicationValueStreams(entries));
+      } finally {
+        ledger.close();
+      }
+      return;
+    }
+
+    if (action === 'schema-check') {
+      const db = new DatabaseSync(targetDbPath, { readOnly: true });
+      try {
+        const res = await reconcileSqliteSchema(db, {
+          dbPath: targetDbPath,
+          readonly: true,
+          explicitPlan
+        });
+        printJson(res);
+      } finally {
+        db.close();
+      }
+      return;
+    }
+
+    if (action === 'presets') {
+      printJson({
+        presets: Object.values(DASHBOARD_PRESETS),
+        themes: Object.keys(DASHBOARD_THEMES),
+        widgets: AVAILABLE_WIDGETS
+      });
+      return;
+    }
+
+    if (action === 'context') {
+      const richCtx = await extractRichSqliteDashboardContext(targetDbPath, {
+        snapshotDate: opts.date || null,
+        taskType,
+        filterValueStream: opts['value-stream'] || null,
+        filterEcosystem: opts.ecosystem || null,
+        minSeverity: opts['min-severity'] || null,
+        onlyOpen: Boolean(opts['only-open']),
+        valueStreamMapPath: vsMapPath,
+        explicitPlan
+      });
+      if (opts.full) {
+        printJson(richCtx);
+      } else {
+        printJson(
+          buildDashboardGenerationPacket({
+            richContext: richCtx,
+            userPrompt: opts.prompt || 'Generate a tailored HTML dashboard from rich SQLite remediation context',
+            outputMode: opts['output-mode'] === 'custom-html' ? 'custom-html' : 'spec'
+          })
+        );
+      }
+      return;
+    }
+
+    if (action === 'generate' || action === 'validate-html') {
+      const specObj = opts.spec ? JSON.parse(fs.readFileSync(path.resolve(opts.spec), 'utf8')) : null;
+      const customHtml = opts.html ? fs.readFileSync(path.resolve(opts.html), 'utf8') : null;
+      if (action === 'validate-html' && !customHtml) {
+        throw new Error('--html <draft.html> is required for dashboard validate-html');
+      }
+      const preset = opts.preset || specObj?.preset || 'executive';
+      const outPath = path.resolve(
+        opts.out || path.join(path.dirname(targetDbPath), `DASHBOARD_${preset}.html`)
+      );
+      const res = await generateDashboardFromSqlite({
+        dbPath: targetDbPath,
+        outPath,
+        preset,
+        spec: specObj,
+        customHtml,
+        theme: opts.theme || null,
+        title: opts.title || null,
+        subtitle: opts.subtitle || null,
+        snapshotDate: opts.date || null,
+        taskType,
+        filterValueStream: opts['value-stream'] || null,
+        filterEcosystem: opts.ecosystem || null,
+        minSeverity: opts['min-severity'] || null,
+        onlyOpen: Boolean(opts['only-open']),
+        valueStreamMapPath: vsMapPath,
+        explicitPlan
+      });
+      printJson(res);
+      return;
+    }
+
+    if (action === 'export') {
+      const outPath = path.resolve(opts.out || path.join(path.dirname(targetDbPath), 'EXECUTIVE_DASHBOARD.html'));
+      const data = await buildExecutiveDashboardData(targetDbPath, {
+        snapshotDate: opts.date || null,
+        taskType,
+        filterValueStream: opts['value-stream'] || null,
+        valueStreamMapPath: vsMapPath,
+        explicitPlan
+      });
+      printJson(exportExecutiveDashboardHtml(outPath, data, { title: opts.title || undefined }));
+      return;
+    }
+
+    if (action === 'serve') {
+      const srv = await startExecutiveDashboardServer({
+        dbPath: targetDbPath,
+        port: Number(opts.port || 8787),
+        host: opts.host || '127.0.0.1',
+        taskType,
+        valueStreamMapPath: vsMapPath,
+        explicitPlan,
+        title: opts.title || undefined
+      });
+      printJson({ listening: true, url: srv.url, host: srv.host, port: srv.port, dbPath: targetDbPath });
+      const shutdown = async () => {
+        await srv.close();
+        process.exit(0);
+      };
+      process.once('SIGINT', shutdown);
+      process.once('SIGTERM', shutdown);
+      return;
+    }
+
+    throw new Error(`Unknown dashboard action: ${action}. Use generate | export | serve | context | validate-html | presets | schema-check | map-value-streams.`);
   }
 
   if (cmd === 'eval') {

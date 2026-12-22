@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
-import { spawnAsync } from '../../harness/lib/exec-async.mjs';
+import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
 import { FAST_FAIL_BUILD_ABORT_RE } from '../../harness/lib/nexus-quarantine.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
 
@@ -50,7 +50,8 @@ function resolveNodePkgManager(repoDir) {
   return { bin: isWin ? 'npm.cmd' : 'npm', isWinCmd: isWin };
 }
 
-async function runNpm(repoDir, args, { phase = 'npm', env = {}, signal = null, timeoutMs = 300_000 } = {}) {
+async function runNpm(repoDir, args, { phase = 'npm', env = {}, signal = null, timeoutMs = null } = {}) {
+  const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'node-npm', phase: 'build', requestedTimeoutMs: timeoutMs });
   const { bin, isWinCmd } = resolveNodePkgManager(repoDir);
   const mergedEnv = {
     npm_config_audit: 'false',
@@ -66,7 +67,9 @@ async function runNpm(repoDir, args, { phase = 'npm', env = {}, signal = null, t
     env: mergedEnv,
     maxBuffer: 15 * 1024 * 1024,
     signal,
-    timeoutMs,
+    timeoutMs: adaptive.timeoutMs,
+    idleTimeoutMs: adaptive.idleTimeoutMs,
+    maxTimeoutMs: adaptive.maxTimeoutMs,
     abortOnOutputPattern: FAST_FAIL_BUILD_ABORT_RE
   };
   const res = isWinCmd
@@ -304,7 +307,7 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   };
 }
 
-export async function characterize(repoDir, { signal = null, timeoutMs = 300_000 } = {}) {
+export async function characterize(repoDir, { signal = null, timeoutMs = null } = {}) {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
   if (!pkg.scripts?.test) {
     return { passed: true, blueprint: true, message: 'No npm test script defined; add Vitest/Jest characterization tests.' };
@@ -361,7 +364,7 @@ export async function verify(
     syncLockfile = false,
     allowInstallScripts = false,
     signal = null,
-    timeoutMs = 300_000,
+    timeoutMs = null,
     runNpmImpl = null
   } = {}
 ) {

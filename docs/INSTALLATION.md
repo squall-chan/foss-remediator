@@ -71,7 +71,7 @@ node scripts/install-global.mjs --target all             # Both OpenCode v2 + VS
 npm test
 ```
 
-You should see all **211 automated tests pass** with `0` failures.
+You should see all **217 automated tests pass** with `0` failures.
 
 ### What Gets Installed (And Where)
 
@@ -93,6 +93,9 @@ You should see all **211 automated tests pass** with `0` failures.
 | `FOSS_LLM_TIER3_MODEL` | `tier3-frontier` | Frontier reasoning model used only on Escalate-on-Failure (`Pass >= 2`, Policy Fence rejection), novel BOM conflicts, Tier-2 Watchdog & Codemod Distillation |
 | `FOSS_MCP_MAX_BYTES` | `24576` (24 KB) | Pointer-over-Payload spill threshold in `mcp-server.mjs` (oversized JSON spills to `.foss-remediator/tool-spill/` while preserving scalar header fields) |
 | `FOSS_MCP_DEFERRED_TOOLS` | `0` (off) | Set to `1` to enable MCP 2025–2026 Deferred Tool Loading (`tools/list` exposes `<= 3` entry tools including `foss_tool_search`, cutting upfront schema context by ~80%) |
+| `FOSS_WORKSPACE_OUTPUT_ROOT` | `/workspace` (Linux) / `./workspace` (Win) | Base root folder where 3-tier PR-ready `/workspace/{repoSlug}` packages & extreme compressed archives are written |
+| `FOSS_BUILD_TIMEOUT_MS` | `1200000` (Java/Rust) / `900000` (others) | Generous default build/test timeout (15–20 min) with live stdout/stderr activity extension up to `FOSS_MAX_BUILD_TIMEOUT_MS` (`3600000` = 60 min) |
+| `FOSS_APP_TIMEOUT_MS` | `1800000` (30 min) | Generous per-application portfolio execution deadline aligned with dynamic timeout pivots |
 | `FOSS_RESERVE_RATIO` | `0.10` (10%) | CPU/RAM reserve headroom ratio for eager adaptive concurrency (`--reserve-ratio`) |
 
 *(Security Defaults in v6.0: Untrusted target repo builds automatically run with sanitized subprocess environments stripping VCS/LLM/cloud/IQ secrets, `npm install` lockfile syncs pass `--ignore-scripts` by default, and Nexus version selection enforces a 72-hour release-age cooldown with automatic CISA KEV bypass.)*

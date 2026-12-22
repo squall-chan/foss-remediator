@@ -1,7 +1,7 @@
 # Design Document: Polyglot Minimal-Impact FOSS Vulnerability Remediation Framework for OpenCode
 
 **Date:** 2026-12-11  
-**Status:** Ready for User Approval (Builder Review Passed)  
+**Status:** Baseline Architecture Spec (Evolved & Extended by [v3 Daily IQ Ledger Spec](2026-12-16-org-daily-iq-ledger-design.md), [v4 Global Ontology/Graph Spec](2026-12-16-global-v4-ontology-graph-design.md), and [v6–v7 3-Tier PR Delivery, Dynamic OODA & Inferential-Computational ROI Spec](2026-12-22-v7-tiered-pr-delivery-dynamic-ooda-spec.md))  
 **Target Repository:** `d:\Projects\foss-remediator`  
 **Related Research:** [Industry Research Report](../../research/2026-12-11-foss-remediation-industry-research.md)
 

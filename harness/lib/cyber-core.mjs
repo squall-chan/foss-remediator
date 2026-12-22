@@ -7,6 +7,7 @@ import { parseOrgRepoCatalogFile } from './csv-intake.mjs';
 import { execFileAsync } from './exec-async.mjs';
 import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import { openCyberLedger, resolveLedgerPaths } from './ledger-store.mjs';
+import { buildExecutiveDashboardData, exportExecutiveDashboardHtml } from './executive-dashboard.mjs';
 import { seedSchedulerFromGraph } from '../core/intelligence/graph-advisor.mjs';
 import { SharedQuarantineRegistry } from './nexus-quarantine.mjs';
 import { createRunNotifier } from './notifier.mjs';
@@ -698,7 +699,7 @@ export async function runDailyCyberOrgScan({
   postRemediationScanFn = null,
   postScanIq = false,
   postScanConcurrency = null,
-  appTimeoutMs = 600_000,
+  appTimeoutMs = 1_800_000,
   maxAppRetries = 2,
   retryBackoffMs = 2000,
   resume = false,
@@ -1196,7 +1197,10 @@ export async function runDailyCyberOrgScan({
           runId: resolvedRunId,
           snapshotDate,
           taskType: driver.id,
-          app: result
+          app: {
+            ...result,
+            ...(appEntry.valueStream ? { valueStream: appEntry.valueStream } : {})
+          }
         });
         ledger.durable.recordStepCheckpoint({
           workflowId: resolvedWorkflowId,
@@ -1284,8 +1288,27 @@ export async function runDailyCyberOrgScan({
       }
     });
 
+    // Auto-export self-contained offline Executive Dashboard HTML alongside snapshot & latest/
+    let executiveDashboardPath = null;
+    let latestExecutiveDashboardPath = null;
+    try {
+      const dashData = await buildExecutiveDashboardData(resolvedDbPath, {
+        snapshotDate,
+        taskType: driver.id
+      });
+      const snapDir = path.dirname(finalized.paths.snapshotPath || path.join(resolvedDataDir, 'snapshots', snapshotDate, 'snapshot.json'));
+      executiveDashboardPath = path.join(snapDir, 'EXECUTIVE_DASHBOARD.html');
+      latestExecutiveDashboardPath = path.join(resolvedDataDir, 'latest', 'EXECUTIVE_DASHBOARD.html');
+      exportExecutiveDashboardHtml(executiveDashboardPath, dashData);
+      exportExecutiveDashboardHtml(latestExecutiveDashboardPath, dashData);
+    } catch {
+      // non-fatal
+    }
+
     const fullPaths = {
       ...finalized.paths,
+      executiveDashboardPath,
+      latestExecutiveDashboardPath,
       evidenceBundlesDir: evidenceBundlesRoot,
       latestEvidenceBundlesDir: latestEvidenceBundlesRoot,
       runStatusPath: notifier.paths.statusJsonPath,

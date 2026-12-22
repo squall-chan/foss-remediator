@@ -25,6 +25,47 @@ import {
   renderTestConfidenceMarkdown
 } from './architectural-narrative.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
+import { readPersistedSdlcContext } from './sdlc-context.mjs';
+
+function extractLineNumberedSurroundingCode(repoDir, relFile, targetLine = 1, radius = 12) {
+  if (!repoDir || !relFile) return null;
+  const abs = path.isAbsolute(relFile) ? relFile : path.join(repoDir, relFile);
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
+  try {
+    const lines = fs.readFileSync(abs, 'utf8').split(/\r?\n/);
+    const ln = Math.max(1, Math.min(lines.length, Number(targetLine) || 1));
+    const start = Math.max(1, ln - radius);
+    const end = Math.min(lines.length, ln + radius);
+    const numbered = [];
+    for (let i = start; i <= end; i++) {
+      const marker = i === ln ? '>>>' : '   ';
+      numbered.push(`${marker} L${String(i).padStart(4, ' ')} | ${lines[i - 1]}`);
+    }
+    return { startLine: start, endLine: end, callLine: ln, text: numbered.join('\n') };
+  } catch {
+    return null;
+  }
+}
+
+function summarizeConfluenceArchitectureContext(repoDir, sdlcContext = null) {
+  const ctx = sdlcContext || (repoDir ? readPersistedSdlcContext(repoDir) : null);
+  if (!ctx) return null;
+  const pages = (ctx.confluencePages || []).map((p) => ({
+    title: p.title || 'Confluence Architecture / SDLC Page',
+    url: p.url || null,
+    loaded: Boolean(p.loaded),
+    excerpt: String(p.excerpt || p.summary || p.fullText || '').replace(/\s+/g, ' ').trim().slice(0, 600)
+  }));
+  const directives = Array.isArray(ctx.sdlcDirectives) ? ctx.sdlcDirectives.slice(0, 10) : [];
+  const agentFiles = (ctx.agentFiles || []).map((f) => f.path || f).filter(Boolean);
+  if (pages.length === 0 && directives.length === 0 && agentFiles.length === 0) return null;
+  return {
+    agentFiles,
+    confluencePages: pages,
+    sdlcDirectives: directives,
+    agentGuidance: ctx.agentGuidance || null
+  };
+}
 
 export const TEST_DIMENSIONS = Object.freeze({
   BOUNDARY_HAPPY_PATH: 'BOUNDARY_HAPPY_PATH',
@@ -98,7 +139,10 @@ export function generateTestPlan({
   scanContext = null,
   precomputedArchitecturalImpact = null,
   precomputedTestExemplar = undefined,
-  codeGraphPrebuilt = false
+  codeGraphPrebuilt = false,
+  sdlcContext = null,
+  abiDiff = null,
+  buildErrorOutput = ''
 }) {
   const isRemovalOrNoFix =
     track === TRACKS.NO_FIX_REMEDIATION_PLAN || track === TRACKS.DEAD_DEPENDENCY_REMOVAL;
@@ -263,7 +307,10 @@ export function generateTestPlan({
     bankApprovedAlt,
     reachabilityDossier,
     precomputedTestExemplar,
-    codeGraphPrebuilt
+    codeGraphPrebuilt,
+    sdlcContext,
+    abiDiff,
+    buildErrorOutput
   });
   fs.writeFileSync(synthesisContextPath, JSON.stringify(synthesisContext, null, 2) + '\n', 'utf8');
   if (synthesisContext?.testingPrinciplesBrief) {
@@ -494,7 +541,10 @@ export function buildTestSynthesisContext({
   bankApprovedAlt = null,
   reachabilityDossier = null,
   precomputedTestExemplar = undefined,
-  codeGraphPrebuilt = false
+  codeGraphPrebuilt = false,
+  sdlcContext = null,
+  abiDiff = null,
+  buildErrorOutput = ''
 } = {}) {
   const trigger = shouldSynthesizeTests({
     track,
@@ -536,6 +586,7 @@ export function buildTestSynthesisContext({
       if (seenFiles.has(k)) continue;
       seenFiles.add(k);
       const ru = site.invocation?.returnUsage || {};
+      const surrounding = extractLineNumberedSurroundingCode(repoDir, site.file, site.line, 12);
       callSiteCodeSlices.push({
         file: site.file,
         line: site.line,
@@ -563,7 +614,9 @@ export function buildTestSynthesisContext({
         branchGuards: site.invocation?.branchGuards || [],
         dtoSchemas: site.dtoSchemas || [],
         diCollaboratorsToMock: site.diCollaboratorsToMock || [],
-        snippet: String(site.enclosingMethod?.body || site.invocation?.exactCallText || '').slice(0, 2200)
+        surroundingCodeWithLines: surrounding?.text || null,
+        surroundingWindow: surrounding ? { startLine: surrounding.startLine, endLine: surrounding.endLine, callLine: surrounding.callLine } : null,
+        snippet: String(site.enclosingMethod?.body || surrounding?.text || site.invocation?.exactCallText || '').slice(0, 2200)
       });
     }
   } else if (Array.isArray(slice?.snippets) && slice.snippets.length > 0) {
@@ -625,8 +678,11 @@ export function buildTestSynthesisContext({
     cveDescription,
     breakingChanges: combinedBreakingChanges,
     methodParamContext,
-    reachability
+    reachability,
+    abiDiff,
+    buildErrorOutput
   });
+  const confluenceArchitectureContext = summarizeConfluenceArchitectureContext(repoDir, sdlcContext);
 
   const spec = testSpec || buildTestSpecPacket({ repoDir, repoMap, ecosystem, finding, slice, targetFiles });
   const requiredDimensions = Array.from(new Set((testCases || []).map((tc) => tc.dimension)));
@@ -700,7 +756,11 @@ export function buildTestSynthesisContext({
       ...(retUsageParts.length ? [`    Return Usage: ${retUsageParts.join(' ; ')}`] : []),
       ...(downstreamText ? [downstreamText] : []),
       ...(callerText ? [callerText] : []),
-      ...(cs.snippet ? [`    Repo Snippet:\n${String(cs.snippet).split(/\r?\n/).slice(0, 14).map((l) => `      ${l}`).join('\n')}`] : [])
+      ...(cs.surroundingCodeWithLines
+        ? [`    Surrounding Repo Lines (with >>> call-site marker):\n${String(cs.surroundingCodeWithLines).split(/\r?\n/).slice(0, 18).map((l) => `      ${l}`).join('\n')}`]
+        : cs.snippet
+          ? [`    Repo Snippet:\n${String(cs.snippet).split(/\r?\n/).slice(0, 14).map((l) => `      ${l}`).join('\n')}`]
+          : [])
     ];
   });
 
@@ -710,6 +770,24 @@ export function buildTestSynthesisContext({
       (fm) =>
         `  - [${fm.code} | ${fm.category} | ${fm.severity}] (${(fm.requiredSotaTestPatterns || []).join(',')}) ${fm.concreteFailureMechanism.slice(0, 210)} | Assert: ${(fm.mustAssert || [])[0] || ''}`
     );
+
+  const inlineRetiredMethods = (majorUpgradeFailureModes?.retiredMethodImpacts?.impacts || [])
+    .slice(0, 5)
+    .map(
+      (rm) =>
+        `  - [${rm.changeKind}] ${rm.symbol}: ${rm.reason} | Fix: ${rm.concreteFixStrategy}`
+    );
+
+  const inlineConfluenceArch = confluenceArchitectureContext
+    ? [
+        ...(confluenceArchitectureContext.confluencePages || [])
+          .slice(0, 3)
+          .map((p) => `  - Confluence: ${p.title}${p.url ? ` (${p.url})` : ''}${p.excerpt ? ` — ${p.excerpt.slice(0, 240)}` : ''}`),
+        ...(confluenceArchitectureContext.sdlcDirectives || [])
+          .slice(0, 4)
+          .map((d) => `  - Repo SDLC/Architecture Directive: ${d}`)
+      ]
+    : [];
 
   const structuredCommentExample = buildStructuredCommentExample({
     ecosystem,
@@ -744,6 +822,8 @@ export function buildTestSynthesisContext({
       ? [`Confirmed Attack Path (Layer 3.5): ${confirmedAttackPath.entryPoint || '?'} -> ${confirmedAttackPath.sinkCall || '?'} (payload hint: ${confirmedAttackPath.suggestedOfflineExploitPayload || 'see dossier'})`]
       : []),
     ...(inlineFailureModes.length ? [`Major-Version Upgrade Failure Modes to Guard (${majorUpgradeFailureModes.totalFailureModes}):`, ...inlineFailureModes] : []),
+    ...(inlineRetiredMethods.length ? [`Retired / Changed Library Methods & Required Code Fixes (${majorUpgradeFailureModes.retiredMethodImpacts.count}):`, ...inlineRetiredMethods] : []),
+    ...(inlineConfluenceArch.length ? ['Repo-Specific Confluence Architecture & SDLC Context:', ...inlineConfluenceArch] : []),
     '',
     '[REPO-SPECIFIC CALL SITES, PARAMETERS, RETURN-VALUE USAGE & EXEMPLAR]',
     `Call-Site Files: ${(targetFiles || []).slice(0, 4).join(', ') || 'none'}`,
@@ -771,6 +851,8 @@ export function buildTestSynthesisContext({
     confirmedAttackPath,
     methodParamContext,
     majorUpgradeFailureModes,
+    retiredMethodImpacts: majorUpgradeFailureModes?.retiredMethodImpacts || { hasRetiredMethodBreaks: false, count: 0, impacts: [] },
+    confluenceArchitectureContext,
     testingPrinciplesBrief,
     testSpec: spec,
     callSiteCodeSlices,

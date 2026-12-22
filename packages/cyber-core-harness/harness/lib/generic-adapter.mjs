@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
-import { spawnAsync } from './exec-async.mjs';
+import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from './exec-async.mjs';
 import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import { FAST_FAIL_BUILD_ABORT_RE } from './nexus-quarantine.mjs';
 import { getStateDir, normalizeRelPath } from './state-machine.mjs';
@@ -257,14 +257,17 @@ function parseManifestInventory(repoDir, profile, manifests) {
   return components;
 }
 
-async function runShellCommand(repoDir, cmdLine, { phase = 'generic-cmd', env = {}, signal = null, timeoutMs = 300_000 } = {}) {
+async function runShellCommand(repoDir, cmdLine, { phase = 'generic-cmd', ecosystem = 'default', env = {}, signal = null, timeoutMs = null } = {}) {
+  const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem, phase: 'build', requestedTimeoutMs: timeoutMs });
   const isWin = process.platform === 'win32';
   const spawnOpts = {
     cwd: repoDir,
     env: { DOTNET_CLI_TELEMETRY_OPTOUT: '1', ...process.env, ...env },
     maxBuffer: 15 * 1024 * 1024,
     signal,
-    timeoutMs,
+    timeoutMs: adaptive.timeoutMs,
+    idleTimeoutMs: adaptive.idleTimeoutMs,
+    maxTimeoutMs: adaptive.maxTimeoutMs,
     abortOnOutputPattern: FAST_FAIL_BUILD_ABORT_RE
   };
   const res = isWin
@@ -411,7 +414,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       };
     },
 
-    async characterize(repoDir, { signal = null, timeoutMs = 300_000 } = {}) {
+    async characterize(repoDir, { signal = null, timeoutMs = null } = {}) {
       const cmd = profile.commands?.test;
       if (!cmd) {
         return {
@@ -473,7 +476,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
     },
 
-    async verify(repoDir, { verifyExploits = true, signal = null, timeoutMs = 300_000 } = {}) {
+    async verify(repoDir, { verifyExploits = true, signal = null, timeoutMs = null } = {}) {
       const buildCmd = profile.commands?.build || null;
       const testCmd = profile.commands?.test || null;
       if (!buildCmd && !testCmd) {

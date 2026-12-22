@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
-import { spawnAsync } from '../../harness/lib/exec-async.mjs';
+import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
 import {
   findStaleOverridesAfterParentUpgrade,
   matchFindingToBomRole,
@@ -152,7 +152,7 @@ async function runMaven(
   phase = 'maven',
   {
     signal = null,
-    timeoutMs = 300_000,
+    timeoutMs = null,
     activeWorkers = 1,
     allowParallelReactor = true,
     localRepoPrefix = null,
@@ -160,6 +160,11 @@ async function runMaven(
     fastFailOnQuarantine = true
   } = {}
 ) {
+  const adaptive = resolveAdaptiveBuildTimeoutMs({
+    ecosystem: 'java-maven',
+    phase: phase.includes('inventory') || phase.includes('resolve') ? 'inventory' : 'build',
+    requestedTimeoutMs: timeoutMs
+  });
   const { exe, isMvnd } = resolveMavenExecutable(repoDir);
   const fullArgs = buildParallelMavenFlags(repoDir, args, {
     activeWorkers,
@@ -173,7 +178,9 @@ async function runMaven(
     cwd: repoDir,
     maxBuffer: 15 * 1024 * 1024,
     signal,
-    timeoutMs,
+    timeoutMs: adaptive.timeoutMs,
+    idleTimeoutMs: adaptive.idleTimeoutMs,
+    maxTimeoutMs: adaptive.maxTimeoutMs,
     ...(fastFailOnQuarantine ? { abortOnOutputPattern: FAST_FAIL_BUILD_ABORT_RE } : {})
   };
   const res = isWinCmd
@@ -297,7 +304,7 @@ export async function detect(repoDir) {
   return { matched: false, confidence: 0, buildTool: null, manifests: [] };
 }
 
-export async function inventory(repoDir, { skipMavenExec = false, signal = null, timeoutMs = 120_000, localRepoPrefix = null } = {}) {
+export async function inventory(repoDir, { skipMavenExec = false, signal = null, timeoutMs = 300_000, localRepoPrefix = null } = {}) {
   const pomPath = path.join(repoDir, 'pom.xml');
   const pomText = fs.readFileSync(pomPath, 'utf8');
   const { deps } = parsePomDependencies(pomText);
@@ -595,11 +602,11 @@ export async function reachability(repoDir, finding, { coConsumers = {}, bomGrap
   };
 }
 
-export async function characterize(repoDir, { testClass = null, signal = null, timeoutMs = 300_000, activeWorkers = 1, localRepoPrefix = null } = {}) {
+export async function characterize(repoDir, { testClass = null, signal = null, timeoutMs = null, activeWorkers = 1, localRepoPrefix = null } = {}) {
   if (!testClass && isPomOnlyParentRepo(repoDir)) {
     const run = await runMaven(repoDir, ['-B', 'validate'], 'characterize-pom-only', {
       signal,
-      timeoutMs: Math.min(timeoutMs, 60_000),
+      timeoutMs: timeoutMs != null ? Math.min(timeoutMs, 180_000) : 180_000,
       activeWorkers,
       localRepoPrefix
     });
@@ -628,7 +635,7 @@ export async function characterize(repoDir, { testClass = null, signal = null, t
  * Fast 3–8s Maven dependency pre-resolution gate (`dependency:resolve -DincludeScope=test`)
  * that catches Nexus 403 quarantine or missing transitive POMs BEFORE javac / Spring Boot tests start!
  */
-export async function resolveDependencies(repoDir, { signal = null, timeoutMs = 45_000, activeWorkers = 1, localRepoPrefix = null } = {}) {
+export async function resolveDependencies(repoDir, { signal = null, timeoutMs = 180_000, activeWorkers = 1, localRepoPrefix = null } = {}) {
   const run = await runMaven(repoDir, ['-B', 'dependency:resolve', '-DincludeScope=test'], 'pre-resolve', {
     signal,
     timeoutMs,
@@ -1023,7 +1030,7 @@ export async function verify(
     localRepoPrefix = null,
     activeWorkers = 1,
     signal = null,
-    timeoutMs = 300_000
+    timeoutMs = null
   } = {}
 ) {
   // POM-only Parent BOM fast-path (<2s): validate + install -N into run-scoped Split Local Repo overlay
@@ -1032,7 +1039,7 @@ export async function verify(
     const pomGoals = installPomOverlay ? ['-B', 'validate', 'install', '-N'] : ['-B', 'validate'];
     const run = await runMaven(repoDir, pomGoals, 'verify-pom-only', {
       signal,
-      timeoutMs: Math.min(timeoutMs, 60_000),
+      timeoutMs: timeoutMs != null ? Math.min(timeoutMs, 180_000) : 180_000,
       activeWorkers,
       localRepoPrefix
     });

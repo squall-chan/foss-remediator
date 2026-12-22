@@ -369,6 +369,19 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
   ```
   Exits `0` only when all 4 promotion gates (`pass@1 >= 85%`, Policy Fence violations `<= 5%`, `P12` mutant kill `>= 90%`, avg cost `<= $0.15/CVE`) pass.
 
+### Scenario J — v7.0 3-Tier PR-Ready `/workspace/{repoSlug}` Delivery, Excel `.xlsx` Breakdowns & Extreme Compression
+- **Generate Isolated 3-Tier PR-Ready Packages under `/workspace/{repoSlug}`:**
+  ```bash
+  node packages/cyber-core-harness/cli.mjs tiered-package \
+    --payload repo-tiered-input.json \
+    --workspace-root /workspace
+  ```
+  - **Tier 1 (`tier-1-quick-wins/`):** Dead removals + minor/patch upgrades + `TIER_1_QUICK_WINS_REPORT.md` (with `Fully Qualified Package Name | Type | Upgrade | Change` table) + isolated `tier-1-build.log`.
+  - **Tier 2 (`tier-2-track-d-major/`):** **Bundles all Tier 1 fixes** + Track D major upgrades, retired-method fixes, call-site line-level surrounding code, library failure modes, repo Confluence architecture info, richly commented tests, and isolated `tier-2-build.log`.
+  - **Tier 3 (`tier-3-track-e-nofix-eol/`):** **Bundles all Tier 1 fixes ONLY (excludes Tier 2)** + remove/replace analysis, deployable virtual-patch shims, richly commented seam tests, and isolated `tier-3-build.log`.
+  - **Excel & Extreme Compression:** Writes `{repoSlug}-cve-breakdown.xlsx` (and portfolio `EXECUTIVE_CVE_BREAKDOWN.xlsx`), compresses `/workspace/{repoSlug}` with extreme compression (`tar.xz -9e` -> `tar.zst --ultra -22` -> `tar.gz level 9`), writes `{repoSlug}.archive.sha256`, and removes the uncompressed directory to save disk space (pass `--keep-uncompressed` to retain it during debugging).
+- **Generous Activity-Aware Timeouts:** Default build timeouts start at 15–20 min (`30` min per portfolio app, scaling up to `60` min while live stdout/stderr progresses). Override via `FOSS_BUILD_TIMEOUT_MS` / `FOSS_APP_TIMEOUT_MS` or let the dynamic OODA loop issue `PIVOT_EXTEND_BUILD_TIMEOUT` automatically.
+
 ---
 
 ## 5. Enforced Guardrail Reference (`GR-001`–`GR-010v2`, `STOP-003`)

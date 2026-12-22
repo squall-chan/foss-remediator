@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnAsync } from '../../harness/lib/exec-async.mjs';
+import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
 import { normalizeRelPath } from '../../harness/lib/state-machine.mjs';
 
 const IGNORE_DIRS = new Set(['.git', 'bin', 'obj', 'packages', 'TestResults', '.vs', 'node_modules', '.foss-remediator']);
@@ -114,10 +114,17 @@ export async function reachability(repoDir, finding) {
   return { status, confidence: 0.85, packageReferenceCount, symbolMatchCount, reflectionHitCount, transitiveDependents: 0, evidence };
 }
 
-async function runDotnetTest(repoDir, { timeoutMs = 180000, filter = null, spawnImpl = spawnAsync, signal = null } = {}) {
+async function runDotnetTest(repoDir, { timeoutMs = null, filter = null, spawnImpl = spawnAsync, signal = null } = {}) {
+  const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'dotnet-nuget', phase: 'build', requestedTimeoutMs: timeoutMs });
   const args = ['test', '--nologo', '--verbosity', 'minimal'];
   if (filter) args.push('--filter', String(filter));
-  const res = await spawnImpl('dotnet', args, { cwd: repoDir, timeoutMs, signal });
+  const res = await spawnImpl('dotnet', args, {
+    cwd: repoDir,
+    timeoutMs: adaptive.timeoutMs,
+    idleTimeoutMs: adaptive.idleTimeoutMs,
+    maxTimeoutMs: adaptive.maxTimeoutMs,
+    signal
+  });
   const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
   const toolMissing = res.error?.code === 'ENOENT' || /not recognized|ENOENT|cannot find the file/i.test(String(res.error?.message || ''));
   const passed = !toolMissing && !res.error && res.status === 0;

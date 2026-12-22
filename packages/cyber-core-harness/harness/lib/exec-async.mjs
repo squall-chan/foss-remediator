@@ -81,11 +81,73 @@ export function killProcessTree(child) {
   }
 }
 
+export const DEFAULT_BUILD_TIMEOUTS_MS = Object.freeze({
+  'java-maven': 1_200_000,   // 20 min baseline for multi-module Maven + tests
+  'java-gradle': 1_200_000,  // 20 min baseline for Gradle daemons + tests
+  'node-npm': 900_000,       // 15 min baseline for npm/tsc/vitest/webpack builds
+  'python-pip': 900_000,     // 15 min baseline for pytest + integration suites
+  'dotnet-nuget': 900_000,   // 15 min baseline for dotnet restore + test
+  'go-mod': 900_000,
+  'rust-cargo': 1_200_000,   // Rust release/test compilation can legitimately run long
+  default: 900_000,
+  app: 1_800_000,            // 30 min default portfolio app budget
+  hardMax: 3_600_000         // 60 min absolute safety ceiling with activity extension
+});
+
+/**
+ * Resolves generous, ecosystem- and repo-size-aware build timeouts aligned with the dynamic
+ * remediation plan so large/slow repositories are NEVER falsely failed by a short default timeout.
+ * Explicit caller `requestedTimeoutMs` always wins (preserving unit-test overrides).
+ */
+export function resolveAdaptiveBuildTimeoutMs({
+  ecosystem = 'default',
+  phase = 'build',
+  moduleCount = 1,
+  repoFileCount = 0,
+  historicalDurationMs = 0,
+  requestedTimeoutMs = null,
+  env = process.env
+} = {}) {
+  const hardMax = Math.max(
+    DEFAULT_BUILD_TIMEOUTS_MS.hardMax,
+    Number(env?.FOSS_MAX_BUILD_TIMEOUT_MS || DEFAULT_BUILD_TIMEOUTS_MS.hardMax)
+  );
+  if (requestedTimeoutMs != null && Number.isFinite(Number(requestedTimeoutMs)) && Number(requestedTimeoutMs) > 0) {
+    const req = Number(requestedTimeoutMs);
+    return {
+      timeoutMs: req,
+      idleTimeoutMs: Math.min(req, 600_000),
+      maxTimeoutMs: Math.max(req, Math.min(hardMax, req * 2))
+    };
+  }
+  const envKey = phase === 'app' ? env?.FOSS_APP_TIMEOUT_MS : env?.FOSS_BUILD_TIMEOUT_MS;
+  const envOverride = envKey != null && Number.isFinite(Number(envKey)) && Number(envKey) > 0 ? Number(envKey) : null;
+  const ecoKey = String(ecosystem || 'default').toLowerCase();
+  const base =
+    envOverride ??
+    (phase === 'app'
+      ? DEFAULT_BUILD_TIMEOUTS_MS.app
+      : phase === 'inventory' || phase === 'resolve'
+        ? 300_000
+        : DEFAULT_BUILD_TIMEOUTS_MS[ecoKey] || DEFAULT_BUILD_TIMEOUTS_MS.default);
+
+  const extraModulesBonus = Math.max(0, Number(moduleCount || 1) - 1) * 120_000;
+  const largeRepoBonus = Number(repoFileCount || 0) > 250 ? 300_000 : 0;
+  const historicalFloor =
+    Number(historicalDurationMs || 0) > 0 ? Math.round(Number(historicalDurationMs) * 2.5) : 0;
+
+  const timeoutMs = Math.min(hardMax, Math.max(base + extraModulesBonus + largeRepoBonus, historicalFloor));
+  const idleTimeoutMs = Math.min(timeoutMs, Math.max(300_000, Math.round(timeoutMs * 0.5)));
+  const maxTimeoutMs = Math.min(hardMax, Math.max(timeoutMs * 2, DEFAULT_BUILD_TIMEOUTS_MS.hardMax));
+  return { timeoutMs, idleTimeoutMs, maxTimeoutMs };
+}
+
 /**
  * Non-blocking async process runner replacing spawnSync/execFileSync on hot parallel paths.
- * Streams stdout/stderr with bounded memory caps and full process-tree timeout cleanup so
- * concurrent portfolio workers execute in true parallel without freezing the Node.js event loop
- * or leaking orphaned child processes.
+ * Streams stdout/stderr with bounded memory caps, optional activity-aware rolling timeout extension
+ * (so actively compiling/testing slow repos are never prematurely killed), and full process-tree
+ * timeout cleanup so concurrent portfolio workers execute in true parallel without freezing the
+ * Node.js event loop or leaking orphaned child processes.
  */
 export function spawnAsync(
   command,
@@ -96,6 +158,8 @@ export function spawnAsync(
     sanitizeEnv = true,
     allowEnvKeys = [],
     timeoutMs = 0,
+    idleTimeoutMs = 0,
+    maxTimeoutMs = 0,
     maxBuffer = 15 * 1024 * 1024,
     windowsHide = true,
     signal = null,
@@ -104,6 +168,7 @@ export function spawnAsync(
   } = {}
 ) {
   const effectiveEnv = sanitizeEnv ? buildSanitizedSubprocessEnv(env, { allowEnvKeys }) : env;
+  const startedAt = Date.now();
   return new Promise((resolve) => {
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -114,17 +179,19 @@ export function spawnAsync(
     let aborted = false;
     let earlyAborted = false;
     let earlyAbortMatch = null;
+    let extendedByActivity = false;
     let tailWindow = '';
 
     if (signal?.aborted) {
       const err = new Error(`Process aborted before start: ${command}`);
       err.name = 'AbortError';
-      resolve({ status: 130, stdout: '', stderr: '', timedOut: false, aborted: true, earlyAborted: false, earlyAbortMatch: null, error: err });
+      resolve({ status: 130, stdout: '', stderr: '', timedOut: false, aborted: true, earlyAborted: false, earlyAbortMatch: null, extendedByActivity: false, elapsedMs: 0, error: err });
       return;
     }
 
     let child = null;
     let timer = null;
+    let hardTimer = null;
 
     const onAbort = () => {
       aborted = true;
@@ -138,6 +205,7 @@ export function spawnAsync(
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      if (hardTimer) clearTimeout(hardTimer);
       if (signal) signal.removeEventListener?.('abort', onAbort);
       resolve({
         status: status ?? (error ? 1 : 0),
@@ -147,11 +215,35 @@ export function spawnAsync(
         aborted,
         earlyAborted,
         earlyAbortMatch,
+        extendedByActivity,
+        elapsedMs: Date.now() - startedAt,
         error
       });
     };
 
+    const effectiveIdleMs = Number(idleTimeoutMs || 0);
+    const effectiveHardMs =
+      effectiveIdleMs > 0
+        ? Math.max(Number(maxTimeoutMs || 0), Number(timeoutMs || 0), effectiveIdleMs * 2)
+        : Number(timeoutMs || 0);
+
+    const armInactivityTimer = () => {
+      if (settled || effectiveIdleMs <= 0) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child);
+        finish(124, new Error(`Process stalled with no output for ${effectiveIdleMs}ms (elapsed ${Date.now() - startedAt}ms): ${command}`));
+      }, effectiveIdleMs);
+    };
+
     const checkEarlyAbort = (chunk, streamName) => {
+      if (effectiveIdleMs > 0 && !settled) {
+        if (timeoutMs > 0 && Date.now() - startedAt > timeoutMs * 0.5) {
+          extendedByActivity = true;
+        }
+        armInactivityTimer();
+      }
       if (typeof onChunk === 'function') {
         try {
           onChunk(chunk, streamName);
@@ -195,14 +287,22 @@ export function spawnAsync(
       signal.addEventListener?.('abort', onAbort, { once: true });
     }
 
-    timer =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            killProcessTree(child);
-            finish(124, new Error(`Process timed out after ${timeoutMs}ms: ${command}`));
-          }, timeoutMs)
-        : null;
+    if (effectiveIdleMs > 0) {
+      armInactivityTimer();
+      if (effectiveHardMs > 0) {
+        hardTimer = setTimeout(() => {
+          timedOut = true;
+          killProcessTree(child);
+          finish(124, new Error(`Process exceeded hard ceiling of ${effectiveHardMs}ms: ${command}`));
+        }, effectiveHardMs);
+      }
+    } else if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(child);
+        finish(124, new Error(`Process timed out after ${timeoutMs}ms: ${command}`));
+      }, timeoutMs);
+    }
 
     if (child.stdout) {
       child.stdout.setEncoding('utf8');

@@ -12,6 +12,7 @@ import {
   initDurableWorkflowSchema
 } from './durable-workflow.mjs';
 import { estimateInvocationCostUsd, MODEL_TIERS } from './inference-router.mjs';
+import { repairCanonicalSchemaDriftSync } from './sqlite-schema-reconciler.mjs';
 import { evaluateCisaSsvcDecision } from './ssvc-prioritizer.mjs';
 import {
   classifyFindingEffortAndBlocker,
@@ -394,7 +395,7 @@ function ensureColumn(db, tableName, colName, colDef) {
   }
 }
 
-const LEDGER_SCHEMA_VERSION = 7;
+const LEDGER_SCHEMA_VERSION = 8;
 
 function initSchema(db, { sqliteStrategy = null } = {}) {
   const preferJournal = sqliteStrategy?.preferJournalMode === 'DELETE' ? 'DELETE' : 'WAL';
@@ -856,6 +857,48 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
     CREATE INDEX IF NOT EXISTS idx_flaky_tests_repo ON flaky_tests_registry (repo_slug, status);
   `);
 
+  // Optional Value Stream column (kept NULL until explicitly provided or supplemented later — never guessed!)
+  ensureColumn(db, 'applications', 'value_stream', 'TEXT');
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_apps_value_stream ON applications (value_stream);
+
+    CREATE TABLE IF NOT EXISTS schema_reconciliation_cache (
+      fingerprint TEXT PRIMARY KEY,
+      plan_json TEXT NOT NULL,
+      strategy TEXT NOT NULL,
+      reconciled_at TEXT NOT NULL,
+      verified INTEGER NOT NULL DEFAULT 1
+    );
+
+    DROP VIEW IF EXISTS v_value_stream_status;
+    CREATE VIEW v_value_stream_status AS
+    SELECT
+      s.snapshot_date,
+      s.task_type,
+      NULLIF(TRIM(COALESCE(a.value_stream, '')), '') AS value_stream,
+      COUNT(DISTINCT s.application_id) AS apps_count,
+      COUNT(DISTINCT COALESCE(NULLIF(a.git_repo_url, ''), s.application_id)) AS repos_count,
+      SUM(CASE WHEN s.build_verified = 1 THEN 1 ELSE 0 END) AS build_verified_apps,
+      ROUND(
+        CASE WHEN COUNT(DISTINCT s.application_id) > 0
+          THEN (SUM(CASE WHEN s.build_verified = 1 THEN 1 ELSE 0 END) * 100.0) / COUNT(DISTINCT s.application_id)
+          ELSE 100.0 END,
+        1
+      ) AS build_verification_pct,
+      COALESCE(SUM(s.total_findings), 0) AS total_cves,
+      COALESCE(SUM(s.cleared_findings), 0) AS cleared_cves,
+      COALESCE(SUM(s.total_findings - s.cleared_findings), 0) AS open_cves,
+      COALESCE(SUM(s.open_critical), 0) AS open_critical,
+      COALESCE(SUM(s.open_high), 0) AS open_high,
+      COALESCE(SUM(s.open_medium), 0) AS open_medium,
+      COALESCE(SUM(s.open_low), 0) AS open_low,
+      COALESCE(SUM(s.llm_tokens_total), 0) AS total_llm_tokens,
+      ROUND(COALESCE(SUM(s.estimated_cost_usd), 0), 4) AS total_estimated_cost_usd
+    FROM app_snapshots s
+    LEFT JOIN applications a ON a.application_id = s.application_id
+    GROUP BY s.snapshot_date, s.task_type, NULLIF(TRIM(COALESCE(a.value_stream, '')), '');
+  `);
+
   initExecutiveMetricsSchema(db, ensureColumn);
 }
 
@@ -972,12 +1015,18 @@ export function openCyberLedger(
       PRAGMA mmap_size = ${mmapSize};
     `);
     const currentSchemaVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version || 0);
-    if (currentSchemaVersion < LEDGER_SCHEMA_VERSION) {
+    const hasCoreOntologyTable = Boolean(
+      db.prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='ontology_classes'`).get()
+    );
+    if (currentSchemaVersion < LEDGER_SCHEMA_VERSION || !hasCoreOntologyTable) {
       initSchema(db, { sqliteStrategy });
       initOntologyAndGraphSchema(db);
       initStructuredAnalysisSchema(db, { disableMmap: Boolean(sqliteStrategy?.disableMmap) });
       initDurableWorkflowSchema(db);
       db.exec(`PRAGMA user_version = ${LEDGER_SCHEMA_VERSION};`);
+    } else {
+      // Tier-0 0-token self-healing: repair any missing canonical column drift even if user_version is current
+      repairCanonicalSchemaDriftSync(db);
     }
     ontologyHydration = hydrateOntologyFromMountedDir(db, finalOntologyDir, { readonly: false });
   } else {
@@ -1235,8 +1284,8 @@ export function openCyberLedger(
       db.exec('BEGIN IMMEDIATE;');
       try {
       db.prepare(
-        `INSERT INTO applications (application_id, app_name, git_repo_url, subpath, default_branch, ecosystem, org_unit, owner_team, iq_server_url, latest_iq_report_url, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO applications (application_id, app_name, git_repo_url, subpath, default_branch, ecosystem, org_unit, value_stream, owner_team, iq_server_url, latest_iq_report_url, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(application_id) DO UPDATE SET
            app_name = excluded.app_name,
            git_repo_url = excluded.git_repo_url,
@@ -1244,6 +1293,7 @@ export function openCyberLedger(
            default_branch = excluded.default_branch,
            ecosystem = excluded.ecosystem,
            org_unit = COALESCE(excluded.org_unit, applications.org_unit),
+           value_stream = COALESCE(excluded.value_stream, applications.value_stream),
            owner_team = COALESCE(excluded.owner_team, applications.owner_team),
            iq_server_url = COALESCE(excluded.iq_server_url, applications.iq_server_url),
            latest_iq_report_url = COALESCE(excluded.latest_iq_report_url, applications.latest_iq_report_url),
@@ -1256,6 +1306,7 @@ export function openCyberLedger(
         app.defaultBranch || app.branch || 'main',
         app.ecosystem || 'unknown',
         app.orgUnit || null,
+        app.valueStream ? String(app.valueStream).trim() || null : null,
         app.ownerTeam || null,
         app.iqServerUrl || null,
         resolvedIqReportUrl,
@@ -3278,6 +3329,120 @@ export function openCyberLedger(
           note: r.note,
           updatedAt: r.updated_at
         }));
+    },
+
+    /**
+     * Supplements `applications.value_stream` later without re-scanning repos.
+     * Accepts an array of `{ applicationId?, gitRepoUrl?, valueStream }` entries.
+     */
+    updateApplicationValueStreams(entries = []) {
+      if (readonly) throw new Error('Cannot update value streams on a read-only ledger');
+      ensureColumn(db, 'applications', 'value_stream', 'TEXT');
+      let updated = 0;
+      const now = new Date().toISOString();
+      const byAppStmt = db.prepare(
+        `UPDATE applications SET value_stream = ?, updated_at = ? WHERE LOWER(application_id) = LOWER(?)`
+      );
+      const byRepoStmt = db.prepare(
+        `UPDATE applications SET value_stream = ?, updated_at = ? WHERE LOWER(git_repo_url) = LOWER(?)`
+      );
+      db.exec('BEGIN IMMEDIATE;');
+      try {
+        for (const item of entries || []) {
+          const vs = String(item?.valueStream ?? item?.value_stream ?? '').trim();
+          if (!vs) continue;
+          const appId = item?.applicationId || item?.application_id || null;
+          const repoUrl = item?.gitRepoUrl || item?.git_repo_url || item?.repoUrl || null;
+          if (appId) {
+            const res = byAppStmt.run(vs, now, String(appId).trim());
+            updated += Number(res.changes || 0);
+          } else if (repoUrl) {
+            const res = byRepoStmt.run(vs, now, String(repoUrl).trim());
+            updated += Number(res.changes || 0);
+          }
+        }
+        db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+      return { updated, totalInput: (entries || []).length };
+    },
+
+    /**
+     * Queries value-stream-level status rollups without guessing missing values.
+     * Reports `hasValueStreamData: false` cleanly when no `value_stream` is populated yet.
+     */
+    queryValueStreamStatus({ snapshotDate = null, taskType = 'foss-remediation' } = {}) {
+      const targetDate =
+        snapshotDate ||
+        db
+          .prepare(`SELECT MAX(snapshot_date) AS d FROM app_snapshots WHERE task_type = ?`)
+          .get(taskType)?.d ||
+        null;
+      if (!targetDate) {
+        return { snapshotDate: null, taskType, hasValueStreamData: false, valueStreams: [] };
+      }
+      const cols = new Set(db.prepare(`PRAGMA table_info(applications)`).all().map((c) => c.name));
+      const vsExpr = cols.has('value_stream') ? `NULLIF(TRIM(COALESCE(a.value_stream, '')), '')` : `NULL`;
+      const rows = db
+        .prepare(
+          `SELECT
+             ${vsExpr} AS value_stream,
+             COUNT(DISTINCT s.application_id) AS apps_count,
+             COUNT(DISTINCT COALESCE(NULLIF(a.git_repo_url, ''), s.application_id)) AS repos_count,
+             SUM(CASE WHEN s.build_verified = 1 THEN 1 ELSE 0 END) AS build_verified_apps,
+             COALESCE(SUM(s.total_findings), 0) AS total_cves,
+             COALESCE(SUM(s.cleared_findings), 0) AS cleared_cves,
+             COALESCE(SUM(s.total_findings - s.cleared_findings), 0) AS open_cves,
+             COALESCE(SUM(s.open_critical), 0) AS open_critical,
+             COALESCE(SUM(s.open_high), 0) AS open_high,
+             COALESCE(SUM(s.open_medium), 0) AS open_medium,
+             COALESCE(SUM(s.open_low), 0) AS open_low,
+             COALESCE(SUM(s.llm_tokens_total), 0) AS total_llm_tokens,
+             ROUND(COALESCE(SUM(s.estimated_cost_usd), 0), 4) AS total_estimated_cost_usd
+           FROM app_snapshots s
+           LEFT JOIN applications a ON a.application_id = s.application_id
+           WHERE s.snapshot_date = ? AND s.task_type = ?
+           GROUP BY ${vsExpr}
+           ORDER BY open_critical DESC, open_high DESC, open_cves DESC`
+        )
+        .all(targetDate, taskType);
+
+      const hasValueStreamData = rows.some((r) => Boolean(r.value_stream));
+      return {
+        snapshotDate: targetDate,
+        taskType,
+        hasValueStreamData,
+        valueStreams: rows.map((r) => {
+          const appsCount = Number(r.apps_count || 0);
+          const buildVerifiedApps = Number(r.build_verified_apps || 0);
+          const totalCves = Number(r.total_cves || 0);
+          const clearedCves = Number(r.cleared_cves || 0);
+          return {
+            valueStream: r.value_stream || null,
+            label: r.value_stream || 'Unassigned (Not Supplemented Yet)',
+            appsCount,
+            reposCount: Number(r.repos_count || 0),
+            buildVerifiedApps,
+            buildVerificationPct: appsCount > 0 ? Number(((buildVerifiedApps * 100) / appsCount).toFixed(1)) : 100,
+            totalCves,
+            clearedCves,
+            openCves: Number(r.open_cves || 0),
+            clearanceRatePct: totalCves > 0 ? Number(((clearedCves * 100) / totalCves).toFixed(1)) : 100,
+            openCritical: Number(r.open_critical || 0),
+            openHigh: Number(r.open_high || 0),
+            openMedium: Number(r.open_medium || 0),
+            openLow: Number(r.open_low || 0),
+            totalLlmTokens: Number(r.total_llm_tokens || 0),
+            totalEstimatedCostUsd: Number(r.total_estimated_cost_usd || 0)
+          };
+        })
+      };
     }
   };
 }

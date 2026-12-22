@@ -15,13 +15,22 @@ import {
 import { snapshotWorkspaceFiles } from './blast-radius.mjs';
 import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { executeDeterministicCodemod } from './codemod-executor.mjs';
+import { resolveAdaptiveBuildTimeoutMs } from './exec-async.mjs';
 import { runFastLocalSyntaxPrecheck } from './flaky-test-quarantine.mjs';
 import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
+import { detectRetiredOrChangedMethodImpacts } from './major-upgrade-failure-modes.mjs';
 import { buildNexusMinorCandidateLadder, queryNexusAvailableVersions } from './nexus-registry.mjs';
 import { mapWithConcurrency } from './resilience.mjs';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
+import { readPersistedSdlcContext } from './sdlc-context.mjs';
 import { getStateDir, normalizeRelPath, TRACKS } from './state-machine.mjs';
 import { recordBuildErrorRecoveryRecipe } from '../core/intelligence/graph-advisor.mjs';
+
+export const FIXING_TIER_PRIORITY = Object.freeze([
+  'TIER_1_QUICK_WINS',      // Dead dependency removal (Track B) + Minor/Patch (Track C) + OpenVEX (Track A) — ALWAYS preserve & ship first
+  'TIER_2_TRACK_D_MAJOR',   // Major version upgrades (Track D) built on top of Tier 1 with retired-method adaptation & SOTA tests
+  'TIER_3_TRACK_E_NOFIX_EOL' // No-fix / EOL (Track E) built on top of Tier 1 ONLY (independent from Tier 2)
+]);
 
 export const DYNAMIC_PIVOTS = Object.freeze({
   PIVOT_COMPANION_ALIGNMENT: 'PIVOT_COMPANION_ALIGNMENT',
@@ -30,6 +39,7 @@ export const DYNAMIC_PIVOTS = Object.freeze({
   PIVOT_ESCALATE_TRACK: 'PIVOT_ESCALATE_TRACK',
   PIVOT_SYNTHESIZE_MISSING_TESTS: 'PIVOT_SYNTHESIZE_MISSING_TESTS',
   PIVOT_CODEMOD_OR_ADAPTER: 'PIVOT_CODEMOD_OR_ADAPTER',
+  PIVOT_EXTEND_BUILD_TIMEOUT: 'PIVOT_EXTEND_BUILD_TIMEOUT',
   PIVOT_PORTFOLIO_DAG_MUTATION: 'PIVOT_PORTFOLIO_DAG_MUTATION',
   TERMINATE_PARTIAL_OR_ESCALATE: 'TERMINATE_PARTIAL_OR_ESCALATE'
 });
@@ -117,7 +127,9 @@ export function buildPassFeedbackPacket({
   verifiedCandidateMenu = {},
   goldenDiffVerdict = null,
   priorPasses = [],
-  negativeRepairMemory = []
+  negativeRepairMemory = [],
+  sdlcContext = null,
+  currentBuildTimeoutMs = null
 } = {}) {
   const combined = `${buildError || ''}\n${buildOutput || ''}`;
   const classified = classifyBuildFailureArchetype({ output: buildOutput, error: buildError, ecosystem });
@@ -183,22 +195,39 @@ export function buildPassFeedbackPacket({
       `  - DO NOT RETRY ${n.attemptedAction || 'PIVOT'}${n.packageKey ? ` (${n.packageKey}${n.attemptedVersion ? `@${n.attemptedVersion}` : ''})` : ''} [${n.outcomeType || 'FAILED'}]: ${String(n.rejectionReason || '').slice(0, 120)}`
   );
 
-  // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT):
-  // Zone 1: Immutable Architect Role / Allowed Pivots / Guardrails / JSON Schema
-  // Zone 2: Shared Ecosystem / Archetype / Active CVEs / Implicated Packages
-  // Zone 3: Volatile App / Pass # / Signature / Negative Memory / Delta / Symbols / ACI Logs
+  const primaryCve = (activeCves || [])[0] || {};
+  const retiredMethodImpacts = detectRetiredOrChangedMethodImpacts({
+    packageKey: primaryCve.packageKey || implicatedPackages[0]?.packageKey || '',
+    installedVersion: primaryCve.installedVersion || null,
+    targetVersion: primaryCve.targetVersion || null,
+    buildErrorOutput: combined
+  });
+  const effectiveSdlc = sdlcContext || (repoDir && fs.existsSync(repoDir) ? readPersistedSdlcContext(repoDir) : null);
+  const confluenceArchDirectives = [
+    ...((effectiveSdlc?.confluencePages || []).slice(0, 3).map((p) => `${p.title || 'Confluence'}: ${String(p.excerpt || p.summary || '').slice(0, 180)}`)),
+    ...((effectiveSdlc?.sdlcDirectives || []).slice(0, 4))
+  ].filter(Boolean);
+  const isBuildTimeoutFailure = /timed?\s*out|stalled with no output|APP_TIMEOUT|exitCode=124/i.test(`${combined} exitCode=${buildExitCode}`);
+
+  // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT + v7.0 Fixing-Tiering Dynamic Plan):
+  // Zone 1: Immutable Architect Role / Fixing-Tiering Priority / Allowed Pivots / Guardrails / JSON Schema
+  // Zone 2: Shared Ecosystem / Archetype / Active CVEs / Implicated Packages / Retired Method Impacts
+  // Zone 3: Volatile App / Pass # / Signature / Timeout / Negative Memory / Delta / Symbols / ACI Logs
   const compactPromptDigest = [
     `[RUNTIME OODA DYNAMIC PIVOT — STATIC PREFIX]`,
-    `Role: @foss-remediation-architect read-only dynamic remediation strategist.`,
+    `Role: @foss-remediation-architect read-only dynamic remediation strategist (NOT a static compile-once DAG).`,
+    `Fixing-Tiering Prioritization Principle: ${FIXING_TIER_PRIORITY.join(' -> ')}. Always isolate and preserve clean Tier-1 Quick Wins (dead removals + minor/patch upgrades) via PIVOT_SPLIT_BATCH before tackling breaking Track D major upgrades (Tier 2) or Track E no-fix/EOL (Tier 3). If a slow repo build timed out legitimately, use PIVOT_EXTEND_BUILD_TIMEOUT instead of treating it as a permanent failure.`,
     `Allowed Dynamic Pivots: ${Object.values(DYNAMIC_PIVOTS).join(' | ')}`,
     `Guardrails: GR-001..GR-010v2, STOP-003 (mandatory real build). Pick ONLY verified non-quarantined Nexus versions; never weaken sealed tests or repeat rejected attempts.`,
     `Output Contract: Return strict JSON \`StrategyPivotDirective\` (and optional \`rankedHypotheses: [H1, H2, H3]\` ranked by confidence).`,
     `--- SHARED CVE & ARCHETYPE CONTEXT ---`,
-    `Ecosystem: ${ecosystem || 'unknown'} | Archetype: ${classified.archetype}`,
+    `Ecosystem: ${ecosystem || 'unknown'} | Archetype: ${classified.archetype}${isBuildTimeoutFailure ? ' [BUILD_TIMEOUT_DETECTED — CONSIDER PIVOT_EXTEND_BUILD_TIMEOUT]' : ''}`,
     `Active CVEs: ${(activeCves || []).map((c) => `${c.cveId}:${c.packageKey}@${c.targetVersion || c.installedVersion}`).join(', ') || 'none'}`,
     ...(implicatedPackages.length ? [`Implicated Packages: ${implicatedPackages.map((p) => `${p.packageKey}${p.detectedVersion ? `@${p.detectedVersion}` : ''}`).join(', ')}`] : []),
+    ...(retiredMethodImpacts.impacts.length ? [`Retired/Changed Method Impacts (${retiredMethodImpacts.count}): ${retiredMethodImpacts.impacts.slice(0, 4).map((r) => `${r.symbol} -> ${r.concreteFixStrategy}`).join(' | ')}`] : []),
+    ...(confluenceArchDirectives.length ? [`Repo Confluence / Architecture Context: ${confluenceArchDirectives.join(' | ')}`] : []),
     `--- VOLATILE PASS FEEDBACK ---`,
-    `App: ${appName} | Pass #${passNumber} | Signature: ${errorSignatureId} | ExitCode: ${buildExitCode}`,
+    `App: ${appName} | Pass #${passNumber} | Signature: ${errorSignatureId} | ExitCode: ${buildExitCode}${currentBuildTimeoutMs ? ` | CurrentBuildTimeoutMs: ${currentBuildTimeoutMs}` : ''}`,
     `Delta vs Prior Pass: ${deltaSummary}`,
     ...(negativeMemoryLines.length ? ['Negative Repair Memory (DO NOT RETRY):', ...negativeMemoryLines] : []),
     ...(failingSymbols.length ? [`Failing Symbols: ${failingSymbols.join(', ')}`] : []),
@@ -209,11 +238,14 @@ export function buildPassFeedbackPacket({
   ].join('\n');
 
   return {
-    schemaVersion: '2.0.0',
+    schemaVersion: '2.1.0',
     passNumber,
     appName,
     ecosystem,
     buildExitCode,
+    currentBuildTimeoutMs,
+    isBuildTimeoutFailure,
+    fixingTierPriority: FIXING_TIER_PRIORITY,
     errorArchetype: classified.archetype,
     quarantine: classified.quarantine,
     recoverableByMinorSourcing: classified.recoverableByMinorSourcing,
@@ -221,6 +253,8 @@ export function buildPassFeedbackPacket({
     failingSymbols,
     failingTests,
     implicatedPackages,
+    retiredMethodImpacts,
+    confluenceArchDirectives,
     codeGraphMatches,
     goldenDiffVerdict,
     verifiedCandidateMenu,
@@ -407,18 +441,26 @@ export async function runDynamicRemediationLoop({
   maxPasses = 5,
   maxFullBuildRounds = null,
   enableFastSyntaxPrecheck = true,
+  buildTimeoutMs = null,
+  sdlcContext = null,
   minEolMonths = 3,
   referenceDate = new Date().toISOString().slice(0, 10),
   eolCatalog = null,
   progress = null
 } = {}) {
   const effectiveAppId = applicationId || appName;
+  let activeBuildTimeoutMs = resolveAdaptiveBuildTimeoutMs({
+    ecosystem,
+    phase: 'build',
+    requestedTimeoutMs: buildTimeoutMs
+  }).timeoutMs;
   const passRecords = [];
   let passNumber = 0;
   let lastPassId = null;
   let currentActiveCves = [...(activeCves || [])];
   const escalatedTrackDCves = [];
   const preservedCleanCves = [];
+  const updatedTargetVersions = {};
   const dagMutations = [];
   const verifiedMenu = {};
   const nexusInfoByKey = new Map();
@@ -564,7 +606,9 @@ export async function runDynamicRemediationLoop({
     buildExitCode: curBuildRes?.exitCode ?? 1,
     activeCves: currentActiveCves,
     verifiedCandidateMenu: verifiedMenu,
-    priorPasses: passRecords
+    priorPasses: passRecords,
+    sdlcContext,
+    currentBuildTimeoutMs: activeBuildTimeoutMs
   });
 
   persistPass({
@@ -616,6 +660,9 @@ export async function runDynamicRemediationLoop({
     });
 
     if (detRec.recovered) {
+      if (detRec.updatedTargetVersions && typeof detRec.updatedTargetVersions === 'object') {
+        Object.assign(updatedTargetVersions, detRec.updatedTargetVersions);
+      }
       passNumber += 1;
       persistPass({
         passNumber,
@@ -635,6 +682,8 @@ export async function runDynamicRemediationLoop({
         passesExecuted: passNumber,
         analysisId: effectiveAnalysisId,
         passRecords,
+        updatedTargetVersions,
+        breakingCveIds: [],
         escalatedTrackDCves,
         preservedCleanCves,
         dagMutations
@@ -946,6 +995,8 @@ export async function runDynamicRemediationLoop({
             passesExecuted: passNumber,
             analysisId: effectiveAnalysisId,
             passRecords,
+            updatedTargetVersions,
+            breakingCveIds: isolated.map((i) => i.cveId),
             preservedCleanCves,
             escalatedTrackDCves,
             dagMutations
@@ -1012,6 +1063,10 @@ export async function runDynamicRemediationLoop({
         } catch {
           // non-fatal
         }
+      } else if (pivot === DYNAMIC_PIVOTS.PIVOT_EXTEND_BUILD_TIMEOUT) {
+        strategyState = 'BUILD_TIMEOUT_EXTENDED';
+        const mult = Math.max(1.25, Math.min(3.0, Number(directive.timeoutMultiplier || 1.75)));
+        activeBuildTimeoutMs = Math.min(3_600_000, Math.round(activeBuildTimeoutMs * mult));
       } else if (pivot === DYNAMIC_PIVOTS.PIVOT_PORTFOLIO_DAG_MUTATION) {
         strategyState = 'PORTFOLIO_DAG_MUTATED';
         const mut = {
@@ -1081,11 +1136,21 @@ export async function runDynamicRemediationLoop({
         fullBuildRoundsUsed += 1;
         probeRes =
           typeof buildProbe === 'function'
-            ? await buildProbe({ passNumber, action: pivot, directive })
+            ? await buildProbe({ passNumber, action: pivot, directive, timeoutMs: activeBuildTimeoutMs })
             : { passed: false, error: 'No buildProbe supplied' };
       }
 
       if (probeRes?.passed) {
+        for (const ch of directive.changes || []) {
+          if (!ch?.targetVersion) continue;
+          const matchedCves = currentActiveCves.filter(
+            (c) => (ch.cveId && c.cveId === ch.cveId) || (ch.packageKey && c.packageKey === ch.packageKey)
+          );
+          for (const mc of matchedCves) {
+            mc.targetVersion = ch.targetVersion;
+            updatedTargetVersions[mc.cveId] = ch.targetVersion;
+          }
+        }
         persistPass({
           passNumber,
           activeCves: currentActiveCves.map((c) => c.cveId),
@@ -1144,6 +1209,8 @@ export async function runDynamicRemediationLoop({
           modelRouting: activeModelRouting,
           analysisId: effectiveAnalysisId,
           passRecords,
+          updatedTargetVersions,
+          breakingCveIds: [],
           preservedCleanCves,
           escalatedTrackDCves,
           dagMutations
@@ -1239,6 +1306,8 @@ export async function runDynamicRemediationLoop({
     llmCallsUsed,
     analysisId: effectiveAnalysisId,
     passRecords,
+    updatedTargetVersions,
+    breakingCveIds: escalatedTrackDCves.map((e) => e.cveId).filter(Boolean),
     preservedCleanCves,
     escalatedTrackDCves,
     dagMutations

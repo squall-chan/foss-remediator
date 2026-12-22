@@ -48,6 +48,8 @@ export const COMPONENT_BASE_TIER = Object.freeze({
   secret_fp_triage: MODEL_TIERS.TIER_1_FAST,
   pr_review_triage: MODEL_TIERS.TIER_1_FAST,
   ecosystem_onboarding: MODEL_TIERS.TIER_1_FAST,
+  schema_reconciliation: MODEL_TIERS.TIER_1_FAST,
+  dashboard_authoring: MODEL_TIERS.TIER_1_FAST,
 
   // Tier 2: Pass-1 code/test synthesis, reachability, recovery, Track E blueprint
   test_synthesis: MODEL_TIERS.TIER_2_MID,

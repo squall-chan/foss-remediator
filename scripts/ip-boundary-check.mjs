@@ -112,6 +112,7 @@ export function assertCoreIntelligencePresent(coreHarnessDir) {
 }
 
 const STANDALONE_FORBIDDEN_CODE_RE = /\.(mjs|cjs|js|ts|py|sh|ps1|sqlite|db)$/i;
+const ALLOWED_KIT_LITE_SCRIPT_RE = /^\.opencode\/skills\/foss-remediator\/scripts\/lite-[a-z0-9-]+\.mjs$/;
 const STANDALONE_HARD_COUPLING_PATTERNS = [
   { id: 'KIT-HARNESS-IMPORT', re: /\.\.\/\.\.\/harness\//i },
   { id: 'KIT-HARNESS-CLI', re: /\bnode\s+harness\//i },
@@ -119,6 +120,13 @@ const STANDALONE_HARD_COUPLING_PATTERNS = [
   { id: 'KIT-CORE-CLI-REF', re: /\b(?:cyber-core-harness|opencode-foss-guardrail|cli\.mjs)\b/i },
   { id: 'KIT-ADAPTER-PATH', re: /\badapters\/<ecosystem>/i },
   { id: 'KIT-ORG-SCOPE', re: /@hkbank\//i }
+];
+const STANDALONE_LITE_SCRIPT_PRIVATE_API_PATTERNS = [
+  { id: 'KIT-LITE-NO-SQLITE', re: /\b(?:node:sqlite|better-sqlite3|DatabaseSync|foss-ledger\.sqlite|code-graph\.sqlite)\b/i },
+  {
+    id: 'KIT-LITE-NO-PRIVATE-ENGINE',
+    re: /\b(?:portfolio-scheduler|portfolio-orchestrator|cyber-core|mcp-server|executive-dashboard|excel-exporter|opencode-v1-wakeup|maven-bom-resolver|tiered-pr-packager|dynamic-remediation-loop|build-failure-recovery|scheduler-watchdog)\b/i
+  }
 ];
 const STANDALONE_MCP_TOOL_PATTERNS = [
   {
@@ -135,7 +143,9 @@ const STANDALONE_MCP_TOOL_PATTERNS = [
  * Validates that a shareable standalone OpenCode multi-agent + skill kit
  * (e.g., packages/foss-remediator-opencode-kit/) is 100% carve-out-ready WITHOUT
  * the private Cyber Core Harness:
- *   - ZERO code/plugin/db files (only .md + root opencode.json)
+ *   - ZERO plugins, ZERO databases, ZERO code files outside `.opencode/skills/foss-remediator/scripts/lite-*.mjs`
+ *   - Degraded lite scripts MUST be pure zero-dependency Node.js (`node:*` / `./lite-*.mjs` imports only),
+ *     stateless (NO SQLite, NO fleet scheduler/watchdog/dashboard/Excel/ontology/graph engines)
  *   - ZERO proprietary Graph/Ontology IP leakage
  *   - ZERO internal org scope branding (@hkbank/)
  *   - ZERO hard harness paths or nonexistent foss_* MCP tool requirements in agents/commands/instructions
@@ -171,7 +181,8 @@ export function scanStandaloneOpenCodeKit(kitDir) {
         walk(full);
         continue;
       }
-      if (STANDALONE_FORBIDDEN_CODE_RE.test(entry.name)) {
+      const isAllowedLiteScript = ALLOWED_KIT_LITE_SCRIPT_RE.test(rel);
+      if (STANDALONE_FORBIDDEN_CODE_RE.test(entry.name) && !isAllowedLiteScript) {
         issues.push({ file: rel, line: 0, ruleId: 'KIT-CODE-FORBIDDEN', match: entry.name });
         continue;
       }
@@ -190,7 +201,8 @@ export function scanStandaloneOpenCodeKit(kitDir) {
         rel === 'opencode.json' ||
         rel === '.opencode/OPENCODE_INSTRUCTIONS.md' ||
         rel.startsWith('.opencode/agents/') ||
-        rel.startsWith('.opencode/commands/');
+        rel.startsWith('.opencode/commands/') ||
+        isAllowedLiteScript;
 
       for (let i = 0; i < lines.length; i++) {
         for (const rule of STANDALONE_HARD_COUPLING_PATTERNS) {
@@ -201,6 +213,22 @@ export function scanStandaloneOpenCodeKit(kitDir) {
           for (const rule of STANDALONE_MCP_TOOL_PATTERNS) {
             const m = lines[i].match(rule.re);
             if (m) issues.push({ file: rel, line: i + 1, ruleId: rule.id, match: m[0] });
+          }
+        }
+        if (isAllowedLiteScript) {
+          for (const rule of STANDALONE_LITE_SCRIPT_PRIVATE_API_PATTERNS) {
+            const m = lines[i].match(rule.re);
+            if (m) issues.push({ file: rel, line: i + 1, ruleId: rule.id, match: m[0] });
+          }
+          // Enforce zero third-party deps & zero parent-directory escape imports in lite scripts
+          const impMatch = lines[i].match(/^\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/);
+          if (impMatch) {
+            const spec = impMatch[1];
+            const isNodeBuiltin = spec.startsWith('node:');
+            const isSiblingLite = /^\.\/lite-[a-z0-9-]+\.mjs$/.test(spec);
+            if (!isNodeBuiltin && !isSiblingLite) {
+              issues.push({ file: rel, line: i + 1, ruleId: 'KIT-LITE-FORBIDDEN-IMPORT', match: spec });
+            }
           }
         }
       }

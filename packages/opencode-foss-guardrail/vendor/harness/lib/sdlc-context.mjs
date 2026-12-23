@@ -187,9 +187,20 @@ export function extractAgentDirectives(content) {
     }
 
     // Extensible cyber tool URLs for equipping other cyber skills (SonarQube, SAST, Nexus, etc.)
+    // Collect ALL internal Nexus / Artifactory URLs across comma/space-separated lines (never stop at the first!)
+    if (/(?:^|[^a-z])(?:nexus|artifactory)[\s_-]*(?:repos?|registr(?:y|ies)|urls?|mirrors?)/i.test(line)) {
+      const allLineUrls = line.match(/https?:\/\/[^\s)>"'`,;]+/gi) || [];
+      if (!Array.isArray(cyberToolUrls.nexusUrls)) cyberToolUrls.nexusUrls = [];
+      for (const rawU of allLineUrls) {
+        const cleaned = rawU.replace(/[.,;:/]+$/, '');
+        if (cleaned && !cyberToolUrls.nexusUrls.includes(cleaned)) {
+          cyberToolUrls.nexusUrls.push(cleaned);
+        }
+        if (cleaned && !cyberToolUrls.nexus) cyberToolUrls.nexus = cleaned;
+      }
+    }
     const toolPatterns = [
       ['sonarqube', /sonarqube|sonar[\s_-]*url/i],
-      ['nexus', /(?:^|[^a-z])nexus[\s_-]*(?:repo|registry|url)/i],
       ['sast', /\b(?:sast|checkmarx|veracode|semgrep)[\s_-]*(?:server|url)/i],
       ['secrets', /\b(?:vault|secret[\s_-]*scanner|trufflehog|gitleaks)[\s_-]*(?:server|url)/i]
     ];
@@ -230,6 +241,7 @@ export function extractAgentDirectives(content) {
     jiraProject,
     sonatypeIqServerUrl,
     sonatypeIqStage: sonatypeIqStage || 'build',
+    nexusUrls: Array.isArray(cyberToolUrls.nexusUrls) ? cyberToolUrls.nexusUrls : cyberToolUrls.nexus ? [cyberToolUrls.nexus] : [],
     cyberToolUrls,
     secretHygieneWarnings,
     mentionsConfluenceMcp,
@@ -697,11 +709,13 @@ export async function loadSdlcContext(
 
   const allDirectives = [];
   const allConfluenceUrls = new Set();
+  const allNexusUrls = new Set();
   let mentionsConfluenceMcp = false;
 
   const agentFiles = files.map((f) => {
     const ext = extractAgentDirectives(f.content);
     for (const u of ext.confluenceUrls) allConfluenceUrls.add(u);
+    for (const nu of ext.nexusUrls || []) allNexusUrls.add(nu);
     if (ext.mentionsConfluenceMcp) mentionsConfluenceMcp = true;
     for (const d of ext.sdlcDirectives) {
       if (!allDirectives.includes(d)) allDirectives.push(d);
@@ -711,6 +725,7 @@ export async function loadSdlcContext(
       scope: f.scope,
       bytes: f.bytes,
       confluenceUrls: ext.confluenceUrls,
+      nexusUrls: ext.nexusUrls || [],
       directiveCount: ext.sdlcDirectives.length
     };
   });
@@ -771,6 +786,7 @@ export async function loadSdlcContext(
     agentFiles,
     mentionsConfluenceMcp,
     confluenceUrls: Array.from(allConfluenceUrls),
+    nexusUrls: Array.from(allNexusUrls),
     confluencePages,
     sdlcDirectives: allDirectives.slice(0, 30),
     warnings,

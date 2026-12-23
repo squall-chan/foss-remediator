@@ -1,40 +1,89 @@
-# FOSS Remediator — Standalone OpenCode Multi-Agent & Skill Kit
+# FOSS Remediator for OpenCode
 
-This is a **100% self-contained, zero-code OpenCode starter kit** (pure Markdown agents, slash commands, skills, and `opencode.json` safety permissions). You can drop it directly into any repository or your global OpenCode config and run regulated minimal-impact FOSS vulnerability remediation immediately — **no external runtime, plugin, or database required**.
+A self-contained, zero-infrastructure **OpenCode multi-agent workflow, `agentskills.io` skill, and zero-dependency Node.js CLI toolkit** for regulated, minimal-impact FOSS vulnerability remediation across 9+ programming ecosystems.
 
-## What Is Included
+Designed for banking and enterprise engineering squads (aligned with HKMA SPM **TM-G-1** / **C-RAF**, OWASP A03, and NIST SSDF) who need to remediate CVEs in legacy, low-test, naive-MVC applications with **minimal diff blast radius, context-backed LLM tests, mandatory real native builds, and PR-ready 3-tier deliverables** — with **zero database, zero plugins, zero external npm packages, and zero files committed into target application repositories**.
 
-- `opencode.json` — Sets `foss-orchestrator` as the default agent, loads `.opencode/OPENCODE_INSTRUCTIONS.md`, and enforces shell-level safety denies (`-DskipTests`, `-Dmaven.test.skip`, `--no-verify`, `git push --force`).
-- `.opencode/agents/` — Lean 5-agent roster using OpenCode's native file, search, and shell tools:
-  - `foss-orchestrator` (primary coordinator)
-  - `foss-remediation-architect` (read-only dependency, reachability & OODA build-pivot strategist)
-  - `foss-test-architect` (context-backed `P1`–`P12` LLM test synthesis + `sha256sum` baseline seal)
-  - `foss-remediator` (minimal-impact surgical implementer with `<= 5` non-test files / `<= 150` lines budget)
-  - `foss-review-summarizer` (read-only independent adversarial PR reviewer)
-- `.opencode/commands/` — Ready-to-use slash commands: `/foss-preflight`, `/foss-triage`, `/foss-gen-tests`, `/foss-remediate`, `/foss-verify`, `/foss-run`, `/foss-review-brief`.
-- `.opencode/skills/foss-remediator/` — Pure-Markdown `agentskills.io` skill (`SKILL.md` + `references/*.md`), including complete native CLI recipes in `references/standalone-manual-workflow.md`.
+---
 
-## Quick Install (2 Minutes)
+## Executive Highlights (60-Second Leadership Summary)
 
-### Option 1 — Project-Level Install (Single Repository)
-Copy `opencode.json` and `.opencode/` from this folder into the root of your target Git repository (or add `.opencode/` to `.git/info/exclude` if you do not want to commit agent files to the repo):
+> Sharing with Engineering or Security Leadership? Send them the 1-page brief: **[EXECUTIVE_HIGHLIGHTS.md](EXECUTIVE_HIGHLIGHTS.md)**.
 
-```bash
-cp -R opencode.json .opencode /path/to/your-app-repo/
-cd /path/to/your-app-repo
-opencode
+| Pillar | What Teams Get Out of the Box |
+| :--- | :--- |
+| **2-Minute Zero-Infra Rollout** | Clone once and install globally or per-repo on macOS, Linux, or Windows — **zero `npm install`, zero database, zero plugins, zero files committed to app repos** (see [INSTALLATION.md](INSTALLATION.md)). |
+| **Token-Efficient Computation-First CLI** | 4 built-in zero-dependency Node.js (`>= 20`) helpers (`lite-scan`, `lite-triage`, `lite-gate`, `lite-package`) handle manifest discovery, `±12`-line context slicing, SHA-256 sealing, test auditing, blast-radius checks, real build verification, and 3-tier packaging at `0` extra LLM tokens. |
+| **Minimal Impact & Real Build Proof** | Enforces `<= 5` non-test files / `<= 150` net lines per CVE (`GR-005`), multi-level Maven `<parent>` protection, mandatory real native builds with `testsExecuted >= 1` (`STOP-003`), and shell-blocked `-DskipTests` / `--no-verify` (`GR-003`). |
+| **High-Confidence Tests & Safe Triage** | **Zero static templates (`GR-010v2`)** — AI synthesizes `P1`–`P12` tests from exact call sites with 6-tag developer comments; queries internal Sonatype IQ (REST → `clm-maven-plugin:evaluate` fallback) + Nexus golden source; **strict Record-Only External Fix URLs** (never auto-applied); `>= 3m` EOL horizon (`GR-009`). |
+| **3-Tier PR Delivery + 60s Review Brief** | Emits isolated **Tier 1 (Quick Wins)**, **Tier 2 (`T1 + D` Major)**, and **Tier 3 (`T1` ONLY, excluding `T2` — No-Fix/EOL)** PR packages under `/workspace/{repoSlug}` with separate build logs + an independent read-only `@foss-review-summarizer` brief. |
+
+---
+
+## Repository Structure
+
+```text
+.
+├── opencode.json                         # Default agent, instructions & shell safety denies
+├── README.md                             # Project overview & quickstart
+├── EXECUTIVE_HIGHLIGHTS.md               # 1-page leadership summary & rollout guide
+├── INSTALLATION.md                       # macOS/Linux/Windows install, enterprise setup & uninstall
+├── WORKFLOW_GUIDE.md                     # End-to-end operator handbook & CLI recipes
+├── ARCHITECTURE_ALIGNMENT.md             # Complete 14-principle engineering architecture matrix
+└── .opencode/
+    ├── OPENCODE_INSTRUCTIONS.md          # Compact operating card loaded by OpenCode
+    ├── agents/                           # 5-agent specialist roster (1 primary + 4 subagents)
+    ├── commands/                         # 7 slash commands (/foss-preflight .. /foss-run)
+    └── skills/foss-remediator/
+        ├── SKILL.md                      # Portable agentskills.io skill definition (<= 4 KB)
+        ├── references/                   # 4 methodology & governance reference guides
+        └── scripts/                      # 4 zero-dependency Node.js CLI helpers + README.md
 ```
 
-### Option 2 — Global User Install (Zero Files Added to Target Repos)
-Copy `.opencode/agents`, `.opencode/commands`, and `.opencode/skills` into your OpenCode config directory (`~/.config/opencode/` on macOS/Linux, or `%USERPROFILE%\.config\opencode\` on Windows).
+---
 
-## Quick Usage
+## Documentation Hub
 
-Inside OpenCode, run any slash command:
-- `/foss-preflight` — Check build toolchain, clean branch from `main`, and `Agent.md`.
-- `/foss-run` — Execute the full 6-phase standalone workflow (Triage -> LLM Tests & Seal -> Minimal Fix -> Real Build & 5-Oracle Verify -> 3-Tier `/workspace/{repoSlug}` Delivery -> Adversarial Review Brief).
-- `/foss-triage` / `/foss-gen-tests` / `/foss-remediate` / `/foss-verify` / `/foss-review-brief` — Run any single phase on demand.
+| Guide | Audience & Purpose |
+| :--- | :--- |
+| **[EXECUTIVE_HIGHLIGHTS.md](EXECUTIVE_HIGHLIGHTS.md)** | 1-page senior leadership summary, 6 value pillars, operating model, and 3-step squad rollout plan. |
+| **[INSTALLATION.md](INSTALLATION.md)** | Step-by-step `git clone` setup for macOS/Linux/Windows (Global vs. Project-Level), `.git/info/exclude` hygiene, `Agent.md` & air-gapped `--offline` config, 2-minute smoke checks, troubleshooting, and clean uninstall. |
+| **[WORKFLOW_GUIDE.md](WORKFLOW_GUIDE.md)** | End-to-end operator handbook with Mermaid flows, CLI helper cheat sheet, multi-level Maven parent decision matrix, IQ REST→CLM fallback + Record-Only external fix flow, OODA pivot playbook, and 3-tier Git branch isolation. |
+| **[ARCHITECTURE_ALIGNMENT.md](ARCHITECTURE_ALIGNMENT.md)** | Complete **14 / 14 Architecture Principle Matrix**, design scope, and pre-merge human verification checklist. |
+| **[.opencode/skills/foss-remediator/scripts/README.md](.opencode/skills/foss-remediator/scripts/README.md)** | CLI flags and copy-paste recipes for `lite-scan.mjs`, `lite-triage.mjs`, `lite-gate.mjs`, and `lite-package.mjs`. |
 
-## Standalone Mode Characteristics
+---
 
-Because this kit contains **zero external automation engine**, all steps run directly through the LLM and your local CLI tools (`git`, `rg`/`grep`, `mvn`/`gradle`/`npm`/`pytest`/`go`/`dotnet`/`cargo`, `curl`, `sha256sum`, `tar`). It delivers the full methodology and 3-tier PR quality, while naturally operating **sequentially (one repo/pass at a time)** with higher LLM token consumption and prompt-level guardrail enforcement (backed by `opencode.json` shell denies).
+## 2-Minute Quickstart
+
+```bash
+# 1. Clone this repository
+git clone https://github.com/<your-org>/foss-remediator-opencode-kit.git
+cd foss-remediator-opencode-kit
+
+# 2. Install globally once (zero files added to target application repos — macOS/Linux)
+OPENCODE_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+mkdir -p "$OPENCODE_HOME"
+cp -R .opencode/agents .opencode/commands .opencode/skills "$OPENCODE_HOME/"
+cp .opencode/OPENCODE_INSTRUCTIONS.md "$OPENCODE_HOME/"
+```
+
+*(For Windows PowerShell global install, project-level pilot install with `.git/info/exclude`, and `opencode.json` setup, see [INSTALLATION.md](INSTALLATION.md).)*
+
+### Run Inside Any Target Application Repository
+
+Launch `opencode` in your target repository and run any slash command:
+- `/foss-preflight` — Run `lite-scan.mjs`, verify build toolchain, check clean branch from `main`, inspect multi-level Maven parent/reactor flags, read `Agent.md`, and verify supply-chain defaults.
+- `/foss-run` — Execute the full 6-phase workflow across all 5 specialist agents (`@foss-orchestrator`, `@foss-remediation-architect`, `@foss-test-architect`, `@foss-remediator`, `@foss-review-summarizer`).
+- `/foss-triage` / `/foss-gen-tests` / `/foss-remediate` / `/foss-verify` / `/foss-review-brief` — Run any individual phase on demand.
+
+---
+
+## Built-In Zero-Dependency CLI Helpers
+
+All 4 scripts live under `.opencode/skills/foss-remediator/scripts/` and require only **Node.js `>= 20`** (zero third-party dependencies):
+
+- **`lite-scan.mjs`** — Auto-detects 9 ecosystems (Maven, Gradle, Node/npm, Python, Go, .NET, Rust, Ruby, PHP), parses manifests + local Maven `<parent>`/`<modules>`, runs Layer 1–3 fail-closed reachability, and extracts `±12`-line call-site snippets (`>>>` markers) + 1 test exemplar.
+- **`lite-triage.mjs`** — Parses SCA CSV or Sonatype IQ JSON, backfills Maven `managed` versions into Tier 1, checks internal Nexus (`maven-metadata.xml`) + OSV.dev + `>= 90d` EOL (`GR-009`), assigns CISA SSVC-lite priority, and enforces **Record-Only External Fix Version + Clickable URL** when no internal fix exists.
+- **`lite-gate.mjs`** — Cross-platform SHA-256 `seal` / `verify-seal` (`GR-002`), `audit-tests` (`GR-010v2` static-template/tautology/target-mock/`6`-tag comment checks), `check-blast` (`GR-005` `<= 5` files / `<= 150` lines + corporate `<parent>` guard + zero external-only fix guard), and `verify-build` (`STOP-003` `testsExecuted >= 1`, `GR-003`, Nexus `403`/`401` detection, `20m` timeout).
+- **`lite-package.mjs`** — Exports isolated 3-tier `/workspace/{repoSlug}` bundles (`changes.patch`, `modified-files/`, tier `tests/`, outside reports & separate build logs, `{repoSlug}-cve-breakdown.md`/`.csv`, Tier 3 exclusion verification) and performs verified `tar.xz`/`tar.gz` archive cleanup.

@@ -74,6 +74,8 @@ import {
 } from './lib/nexus-quarantine.mjs';
 import { lookupReliableCveFix } from './lib/advisory-lookup.mjs';
 import {
+  discoverInternalRegistryUrls,
+  finalizeExternalFixWithAllNexusDoubleCheck,
   queryExternalPublicRegistryFix,
   queryNexusAvailableVersions,
   reconcileFixWithNexus
@@ -306,6 +308,11 @@ Usage:
     if (!cveId || !opts.pkg) throw new Error('--cve <CVE-ID> and --pkg <pkgKey> are required');
     const advisoryMap = opts['advisory-map'] ? JSON.parse(fs.readFileSync(opts['advisory-map'], 'utf8')) : {};
     const nexusVersionMap = opts['nexus-map'] ? JSON.parse(fs.readFileSync(opts['nexus-map'], 'utf8')) : {};
+    const resolvedInternalNexusUrls = discoverInternalRegistryUrls({
+      repoDir: opts.repo || opts.target || null,
+      nexusUrl: opts['nexus-url'] || null,
+      nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null
+    });
     const [advisory, nexusInfo] = await Promise.all([
       lookupReliableCveFix(cveId, {
         packageKey: opts.pkg,
@@ -316,8 +323,8 @@ Usage:
       queryNexusAvailableVersions({
         ecosystem: opts.ecosystem || null,
         packageKey: opts.pkg,
-        nexusUrl: opts['nexus-url'] || null,
-        nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null,
+        nexusUrl: null,
+        nexusUrls: resolvedInternalNexusUrls.length > 0 ? resolvedInternalNexusUrls : null,
         nexusVersionMap
       })
     ]);
@@ -333,35 +340,30 @@ Usage:
       isKev: Boolean(advisory.kev),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10)
     });
-    // Best-effort external reliable fix lookup ONLY when NO internal Nexus fix exists AND advisory confirms a fix floor (RECORD-ONLY!)
+    // Best-effort external reliable fix lookup + MANDATORY double-check across ALL configured internal Nexus servers!
     if (
       !reconciliation.selectedVersion &&
-      reconciliation.externalFixVersion &&
-      (reconciliation.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' || reconciliation.status === 'NO_FIX_AVAILABLE') &&
-      opts.live
+      (reconciliation.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' || reconciliation.status === 'NO_FIX_AVAILABLE')
     ) {
-      const extReg = await queryExternalPublicRegistryFix({
+      reconciliation = await finalizeExternalFixWithAllNexusDoubleCheck({
+        reconciliation,
         ecosystem: opts.ecosystem || null,
         packageKey: opts.pkg,
         installedVersion: opts.installed || '0.0.0',
-        minFixFloor: reconciliation.externalFixVersion || null,
-        allowNetwork: true
+        advisoryReferences: advisory.references || [],
+        nexusInfo,
+        nexusUrls: resolvedInternalNexusUrls,
+        allowExternalNetwork: Boolean(opts.live),
+        offline: !opts.live,
+        minEolMonths: Number(opts['min-eol-months'] || 3),
+        referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10)
       });
-      if (extReg?.externalFixVersion) {
-        reconciliation = {
-          ...reconciliation,
-          selectedVersion: null,
-          externalFixVersion: extReg.externalFixVersion,
-          externalFixUrl: extReg.externalFixUrl || reconciliation.externalFixUrl,
-          externalFixRecordOnly: true,
-          externalRegistrySource: extReg.source
-        };
-      }
     }
     printJson({
       advisory,
       nexusInfo,
       reconciliation,
+      internalNexusExhaustion: reconciliation.internalNexusExhaustion || null,
       externalFixVersion: !reconciliation.selectedVersion ? reconciliation.externalFixVersion || null : null,
       externalFixUrl: !reconciliation.selectedVersion ? reconciliation.externalFixUrl || null : null,
       externalFixRecordOnly: Boolean(!reconciliation.selectedVersion && reconciliation.externalFixRecordOnly),

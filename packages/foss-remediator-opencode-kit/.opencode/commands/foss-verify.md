@@ -1,12 +1,11 @@
 ---
-description: Run Phase 4/5 standalone 5-oracle verification and assemble isolated 3-tier PR-ready packages under /workspace/{repoSlug} with CVE breakdown and extreme archive cleanup.
+description: Run Phase 4/5 standalone 9-check behavioral-parity audit (CI-GATE-01..09) via lite-gate.mjs, live post-fix IQ rescan, and 3-tier PR-ready /workspace/{repoSlug} packaging + verified archive via lite-package.mjs.
 agent: foss-orchestrator
 ---
 
-Independently verify `$ARGUMENTS` across all 5 oracles and emit 3-tier PR-ready deliverables per `.opencode/skills/foss-remediator/references/standalone-manual-workflow.md`:
-1. **Oracle 1 — Real Native Build & Tests (`STOP-003`):** Confirm clean build & full test pass (exit `0`, zero skip flags) with saved `tier-{1,2,3}-build.log`.
-2. **Oracle 2 — Sealed Baseline Integrity (`GR-002`):** Run `sha256sum -c .foss-remediator/baseline-seal.sha256` confirming `0` modified/deleted sealed test files.
-3. **Oracle 3 — Dual-Mode Exploit / Removal Proof (`P10`):** Re-run with `FOSS_VERIFY_EXPLOITS=true` (or `-Dfoss.verify.exploits=true`) / `FOSS_VERIFY_REMOVED=true` passing.
-4. **Oracle 4 — Post-Fix Dependency Rescan:** Re-run dependency tree / audit / IQ scan confirming vulnerable versions are resolved or covered by OpenVEX.
-5. **Oracle 5 — Blast Radius (`GR-005`):** Check `git diff --stat` confirming `<= 5` non-test files and `<= 150` net lines per CVE.
-6. **Assemble `/workspace/{repoSlug}`:** Output `tier-1-quick-wins/` (with FQN | Type | Upgrade | Change table), `tier-2-track-d-major/` (`T1 + D`), `tier-3-track-e-nofix-eol/` (`T1` only, excluding `T2`), outside reports & separate build logs, `{repoSlug}-cve-breakdown.md`/`.csv`, compress cleanly (`tar.xz -9e` -> `tar.zst -22` -> `tar.gz -9`) and remove the uncompressed folder, then stop for HITL sign-off.
+Independently verify `$ARGUMENTS` across all **9 Behavioral-Parity & Blast-Radius Checks (`CI-GATE-01`..`CI-GATE-09`)** and emit 3-tier PR-ready deliverables using `lite-gate.mjs` and `lite-package.mjs`:
+1. **`CI-GATE-01` & `CI-GATE-09` (Seal, Blast Radius, Parent & External-Fix Guard):** Run `node .opencode/skills/foss-remediator/scripts/lite-gate.mjs check-blast --repo . --base <baselineRef> --cves <n> --triage-json .foss-remediator/triage.json` (must exit `0`: verifies `GR-002` seal, `GR-005` `<= 5` files / `<= 150` lines, zero detached corporate `<parent>`, zero external-only fixes applied).
+2. **`CI-GATE-02` & `CI-GATE-03` (Real Build & Dual-Mode Proof):** Confirm `lite-gate.mjs verify-build` passed (`exit 0`, `testsExecuted >= 1`, `STOP-003`, saved `tier-{1,2,3}-build.log`) AND `FOSS_VERIFY_EXPLOITS=true` / `FOSS_VERIFY_REMOVED=true` passed (`P10`).
+3. **`CI-GATE-04`..`CI-GATE-07` (`GR-010v2`, Confidence, `P12` Mutant & Golden Master):** Run `node .opencode/skills/foss-remediator/scripts/lite-gate.mjs audit-tests --repo . --files <csv> --forbidden-mock <targetLib>` (must exit `0`), verify `>= 80%` call-site confidence + `1:1` `CRITICAL` failure-mode guards, `P12` mutant kill/revert, and Golden Master before/after parity (`P7`).
+4. **`CI-GATE-08` (Live Post-Fix Rescan & Coverage):** Re-run dependency audit AND (when Sonatype IQ is configured) run a **live `clm-maven-plugin:evaluate` / `nexus-iq-cli` post-remediation scan** confirming CVE clearance; capture native coverage if configured.
+5. **Export `/workspace/{repoSlug}` & Verified Archive:** Run `node .opencode/skills/foss-remediator/scripts/lite-package.mjs export-tier` for Tier 1, Tier 2 (`T1+D`), and Tier 3 (`T1` ONLY, passing `--tier2-ref <tier2Branch>` to block Tier 2 leakage) — emitting outside tier reports, separate build logs, and `{repoSlug}-cve-breakdown.md`/`.csv` — then run `node .opencode/skills/foss-remediator/scripts/lite-package.mjs archive --workspace-dir /workspace/<repoSlug>` and stop for HITL sign-off.

@@ -10,9 +10,9 @@
 - **Change-Set Diff Blast Budget (`GR-005`):** `<= 5` non-test files modified, `<= 150` net non-test lines changed, `0` sealed baseline test violations.
 
 ## Guardrails (`GR-001`..`GR-010v2`, `STOP-003`)
-*(Strictly enforced by agent discipline and `opencode.json` shell deny rules in this standalone kit.)*
+*(Enforced via `scripts/lite-gate.mjs`, `opencode.json` shell deny rules, and independent `@foss-review-summarizer` review.)*
 - `GR-001`: Block manifest/source edits before `BASELINE_LOCKED` (baseline tests passing + sealed).
-- `GR-002`: Block editing/deleting sealed baseline test files (verify via `sha256sum` in Standalone Mode).
+- `GR-002`: Block editing/deleting sealed baseline test files (verify via `scripts/lite-gate.mjs verify-seal` or `sha256sum`).
 - `GR-003`: Block test-skip flags (`-DskipTests`, `--no-verify`, etc.) and destructive git commands (`git push --force`).
 - `GR-004`: Block reading/leaking secrets, keystores (`*.p12`, `*.jks`, `.env`), or credentials.
 - `GR-005`: Track and enforce minimal-impact diff blast-radius budget (`<= 5` non-test files, `<= 150` net lines per CVE).
@@ -20,5 +20,5 @@
 - `GR-007`: Block Track D major-upgrade edits until call-site impact analysis (`impactAssessed`) is documented.
 - `GR-008`: Block Track E no-fix code edits until explicit human approval (`humanApprovedPlan: true`) is granted.
 - `GR-009`: Block manifest edits targeting versions with `< 3` months remaining OSS EOL.
-- `GR-010v2`: Block static/boilerplate test templates (`STATIC_TEMPLATE_FORBIDDEN`) and require LLM-synthesized, call-site-traceable tests carrying 6-tag structured developer rationale comments (`CVE`, `Call-Site`, `Return-Contract`, `Failure-Mode`, `Principles`, `Rationale`), call-site-scoped confidence `>= 80%`, `P12` call-site mutant kill, and clean 8-check (`CI-GATE-01`..`CI-GATE-08`) behavioral parity.
-- `STOP-003`: Block marking any static-only or failed-build remediation as `prReady`; every application requires real native build + test execution evidence (`buildStatus`, `buildVerified`, saved build logs).
+- `GR-010v2`: Block static/boilerplate test templates (`STATIC_TEMPLATE_FORBIDDEN`) and require LLM-synthesized, call-site-traceable tests carrying 6-tag structured developer rationale comments (`CVE`, `Call-Site`, `Return-Contract`, `Failure-Mode`, `Principles`, `Rationale`), call-site-scoped confidence `>= 80%`, `P12` call-site mutant kill, and clean 9-check (`CI-GATE-01`..`CI-GATE-09`) behavioral parity & blast-radius compliance.
+- `STOP-003`: Block marking any static-only, zero-test (`testsExecuted === 0`), or failed-build remediation as `prReady`; every application requires real native build + test execution evidence (`buildStatus`, `buildVerified`, saved build logs).

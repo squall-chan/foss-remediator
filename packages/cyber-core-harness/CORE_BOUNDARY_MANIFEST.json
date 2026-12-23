@@ -26,6 +26,7 @@
   },
   "shareableStandaloneKits": {
     "zeroHarnessCode": true,
+    "degradedLiteScriptsOnly": true,
     "proprietaryCoreLeakageChecked": true,
     "packages": [
       "packages/foss-remediator-opencode-kit"

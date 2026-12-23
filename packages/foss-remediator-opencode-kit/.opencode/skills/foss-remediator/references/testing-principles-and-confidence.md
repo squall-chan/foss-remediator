@@ -39,11 +39,11 @@ Every synthesized test file and test case MUST include an idiomatic docblock/hea
 11. **`P11` FIRST / xUnit Test Hygiene** — Fast, isolated, repeatable, self-verifying tests matching the repo's own conventions.
 12. **`P12` Fail-Closed Call-Site Mutation Sensitivity** (*Meta TestGen-LLM / ACH*) — Inject targeted call-site mutants in a byte-exact rollback sandbox; generated tests MUST kill `>= 1` mutant (or hold `100%` native line coverage when mutants are stillborn) to prove tests genuinely exercise the vulnerable call site.
 
-## Call-Site-Scoped Confidence Score (`threshold >= 80%`) & 8-Check CI Gate
+## Call-Site-Scoped Confidence Score (`threshold >= 80%`) & 9-Check CI Gate
 
 All 5 CVE-specific dimensions (`BOUNDARY_HAPPY_PATH`, `EDGE_AND_ERROR_CONTRACT`, `BREAKING_API_DELTA` / `WIRE_CONTRACT_SEAM`, `EXPLOIT_OR_REMOVAL_PROOF`) are scored **strictly against tests exercising the target CVE/call-site** (never inflated by unrelated smoke tests), paired with app-wide `FRAMEWORK_BOOTSTRAP`, 1:1 `CRITICAL` major-upgrade failure-mode coverage, and native line/branch coverage reports (JaCoCo, LCOV, Istanbul, Coverage.py, Cobertura).
 
-At merge time, enforce **8 blocking behavioral-parity checks (`CI-GATE-01`..`CI-GATE-08`)** — verified manually before merge per [standalone-manual-workflow.md](standalone-manual-workflow.md): sealed baseline integrity (`sha256sum`), real build/test execution, dual-mode exploit proof, `GR-010v2` zero-static-template + structured-comment audit, call-site-scoped confidence + failure-mode coverage, fail-closed `P12` mutation sensitivity, Golden Master behavioral parity, and native call-site coverage proof.
+At merge time, enforce **9 blocking behavioral-parity & blast-radius checks (`CI-GATE-01`..`CI-GATE-09`)** — verified via `scripts/lite-gate.mjs` and the checklist in [standalone-manual-workflow.md](standalone-manual-workflow.md): sealed baseline integrity (`sha256sum`), real build/test execution (`testsExecuted >= 1`), dual-mode exploit proof, `GR-010v2` zero-static-template + structured-comment audit, call-site-scoped confidence + failure-mode coverage, fail-closed `P12` mutation sensitivity, Golden Master behavioral parity, native call-site coverage proof, and `GR-005` diff blast-radius budget (`<= 5` non-test files, `<= 150` net lines).
 
 ## Honest Residual Blind Spots (Verify in UAT/Staging)
 - Live TLS/mTLS PKI trust stores and SNI validation

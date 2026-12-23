@@ -650,7 +650,25 @@ export function writeHumanReviewReport(
               : []),
             ...(standaloneExtVer || standaloneExtUrl
               ? [
-                  `- **Best-Effort External Fix (Record-Only — NOT Applied; No Internal Fix Available):** \`${standaloneExtVer || 'See reference'}\`${standaloneExtUrl ? ` — ${standaloneExtUrl}` : ''} *(Recorded for internal Nexus mirroring / quarantine review only; NOT applied to manifests or source code)*`
+                  `- **Best-Effort External Fix (Record-Only — NOT Applied; No Internal Fix Available):** \`${standaloneExtVer || 'See reference'}\`${standaloneExtUrl ? ` — ${standaloneExtUrl}` : ''} *(Recorded for internal Nexus mirroring / quarantine review only; NOT applied to manifests or source code)*`,
+                  ...(nexusRecon?.internalNexusExhaustion || cve.internalNexusExhaustion
+                    ? (() => {
+                        const exh = nexusRecon?.internalNexusExhaustion || cve.internalNexusExhaustion;
+                        const checked = exh.checkedRegistries?.length || 0;
+                        const total = exh.totalConfiguredRegistries || 0;
+                        if (exh.unreachableRegistries?.length > 0) {
+                          return [
+                            `- **Internal Nexus Exhaustion Check:** **PARTIAL / UNVERIFIED** (${checked}/${total} internal Nexus server(s) checked; **unreachable:** ${exh.unreachableRegistries.map((u) => `\`${u}\``).join(', ')}) — cannot confirm absence across all internal Nexus servers until unreachable registries are checked.`
+                          ];
+                        }
+                        if (exh.confirmedAbsentInAllInternal) {
+                          return [
+                            `- **Internal Nexus Exhaustion Check:** **CONFIRMED ABSENT / QUARANTINED ACROSS ALL ${total} INTERNAL NEXUS SERVER(S)** (${(exh.checkedRegistries || []).map((u) => `\`${u}\``).join(', ')})`
+                          ];
+                        }
+                        return [];
+                      })()
+                    : [])
                 ]
               : []),
             ''

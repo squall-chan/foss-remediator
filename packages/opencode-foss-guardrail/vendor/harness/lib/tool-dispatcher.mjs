@@ -41,6 +41,8 @@ import {
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
 import { lookupReliableCveFix } from './advisory-lookup.mjs';
 import {
+  discoverInternalRegistryUrls,
+  finalizeExternalFixWithAllNexusDoubleCheck,
   queryExternalPublicRegistryFix,
   queryNexusAvailableVersions,
   reconcileFixWithNexus
@@ -1109,6 +1111,11 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       const nexusVersionMap = input.nexusMapPath
         ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.nexusMapPath), 'utf8'))
         : {};
+      const resolvedInternalNexusUrls = discoverInternalRegistryUrls({
+        repoDir: input.targetDir ? path.resolve(workspaceDir, input.targetDir) : workspaceDir,
+        nexusUrl: input.nexusUrl || null,
+        nexusUrls: input.nexusUrls || process.env.NEXUS_URLS || null
+      });
       const [advisory, nexusInfo] = await Promise.all([
         lookupReliableCveFix(input.cveId, {
           packageKey: input.packageKey,
@@ -1119,8 +1126,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         queryNexusAvailableVersions({
           ecosystem: input.ecosystem || null,
           packageKey: input.packageKey,
-          nexusUrl: input.nexusUrl || null,
-          nexusUrls: input.nexusUrls || process.env.NEXUS_URLS || null,
+          nexusUrl: null,
+          nexusUrls: resolvedInternalNexusUrls.length > 0 ? resolvedInternalNexusUrls : null,
           nexusVersionMap
         })
       ]);
@@ -1137,31 +1144,26 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       });
       if (
         !reconciliation.selectedVersion &&
-        reconciliation.externalFixVersion &&
-        Boolean(input.allowLiveAdvisory)
+        (reconciliation.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' || reconciliation.status === 'NO_FIX_AVAILABLE')
       ) {
-        const extReg = await queryExternalPublicRegistryFix({
+        reconciliation = await finalizeExternalFixWithAllNexusDoubleCheck({
+          reconciliation,
           ecosystem: input.ecosystem || null,
           packageKey: input.packageKey,
           installedVersion: input.installedVersion || '0.0.0',
-          minFixFloor: reconciliation.minSameMajorFixFloor || reconciliation.externalFixVersion,
-          allowNetwork: true
+          advisoryReferences: advisory.references || [],
+          nexusInfo,
+          nexusUrls: resolvedInternalNexusUrls,
+          allowExternalNetwork: Boolean(input.allowLiveAdvisory),
+          offline: !input.allowLiveAdvisory,
+          minEolMonths: Number(input.minEolMonths ?? 3)
         });
-        if (extReg?.externalFixVersion) {
-          reconciliation = {
-            ...reconciliation,
-            selectedVersion: null,
-            externalFixVersion: extReg.externalFixVersion,
-            externalFixUrl: extReg.externalFixUrl || reconciliation.externalFixUrl,
-            externalFixRecordOnly: true,
-            externalRegistrySource: extReg.source
-          };
-        }
       }
       return {
         advisory,
         nexusInfo,
         reconciliation,
+        internalNexusExhaustion: reconciliation.internalNexusExhaustion || null,
         externalFixVersion: !reconciliation.selectedVersion ? reconciliation.externalFixVersion || null : null,
         externalFixUrl: !reconciliation.selectedVersion ? reconciliation.externalFixUrl || null : null,
         externalFixRecordOnly: Boolean(!reconciliation.selectedVersion && reconciliation.externalFixRecordOnly),

@@ -6,9 +6,14 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 
 import {
+  discoverInternalRegistryUrls,
+  finalizeExternalFixWithAllNexusDoubleCheck,
   queryExternalPublicRegistryFix,
-  reconcileFixWithNexus
+  queryNexusAvailableVersions,
+  reconcileFixWithNexus,
+  verifyVersionAcrossAllInternalNexus
 } from '../lib/nexus-registry.mjs';
+import { loadSdlcContext } from '../lib/sdlc-context.mjs';
 import { evaluateBeforeTool } from '../lib/policy-engine.mjs';
 import { validateRecoveryHypothesis } from '../lib/build-failure-recovery.mjs';
 import { validateStrategyPivotDirective } from '../lib/dynamic-remediation-loop.mjs';
@@ -469,4 +474,193 @@ test('p0-6: daily-run FALLBACK_OSV_DEGRADED backfills parent-managed Maven versi
 
   assert.equal(osvBatchCalled, true, 'Online FALLBACK_OSV_DEGRADED must call live OSV querybatch');
   assert.ok(res.apps[0].cves.some((c) => c.cveId === 'CVE-2026-99999'), 'Managed Maven dep version must backfill & discover live OSV CVE');
+});
+
+test('p0-7: All-Internal-Nexus exhaustion auto-discovers Agent.md/pom.xml registries, avoids REST truncation, promotes direct-probe internal hits, respects cross-server quarantine & flags unreachable servers', async () => {
+  // 1. Auto-discovery merges CLI + Agent.md multi-URL + pom.xml <repositories> + .npmrc while excluding public registries
+  const repoDir = makeTmpDir('foss-p0-all-nexus-');
+  fs.writeFileSync(
+    path.join(repoDir, 'Agent.md'),
+    `# Repo Config\n- nexus_urls: https://nexus-hk.internal/repository/maven-public, https://nexus-uk.internal/repository/maven-public\n`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(repoDir, 'pom.xml'),
+    `<project><modelVersion>4.0.0</modelVersion><artifactId>svc</artifactId>
+      <repositories>
+        <repository><id>central</id><url>https://repo1.maven.org/maven2</url></repository>
+        <repository><id>corp-artifactory</id><url>https://artifactory-sg.internal/artifactory/libs-release</url></repository>
+      </repositories>
+    </project>`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(repoDir, '.npmrc'),
+    `registry=https://registry.npmjs.org/\n@corp:registry=https://nexus-npm.internal/repository/npm-group/\n`,
+    'utf8'
+  );
+  const sdlcCtx = await loadSdlcContext(repoDir, { persist: false });
+  assert.deepEqual(sdlcCtx.nexusUrls.sort(), [
+    'https://nexus-hk.internal/repository/maven-public',
+    'https://nexus-uk.internal/repository/maven-public'
+  ]);
+  const allInternal = discoverInternalRegistryUrls({
+    repoDir,
+    sdlcContext: sdlcCtx,
+    nexusUrls: ['https://nexus-us.internal/repository/maven-public']
+  });
+  assert.ok(allInternal.includes('https://nexus-us.internal/repository/maven-public'));
+  assert.ok(allInternal.includes('https://nexus-hk.internal/repository/maven-public'));
+  assert.ok(allInternal.includes('https://nexus-uk.internal/repository/maven-public'));
+  assert.ok(allInternal.includes('https://artifactory-sg.internal/artifactory/libs-release'));
+  assert.ok(allInternal.includes('https://nexus-npm.internal/repository/npm-group'));
+  assert.ok(!allInternal.some((u) => /repo1\.maven\.org|registry\.npmjs\.org/.test(u)), 'Public hosts MUST be excluded from internal Nexus list');
+
+  // 2. Truncated Nexus REST pagination (>5 pages) MUST merge maven-metadata.xml so latest fix 2.18.2 is NOT lost!
+  const truncInfo = await queryNexusAvailableVersions({
+    ecosystem: 'java-maven',
+    packageKey: 'com.fasterxml.jackson.core:jackson-databind',
+    nexusUrls: ['https://nexus-trunc.internal/repository/maven-public'],
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('/service/rest/v1/search')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              items: [{ version: '2.10.0' }, { version: '2.11.0' }],
+              continuationToken: 'page-next'
+            })
+        };
+      }
+      if (u.includes('maven-metadata.xml')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            '<metadata><versioning><versions><version>2.10.0</version><version>2.18.2</version></versions></versioning></metadata>'
+        };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }
+  });
+  assert.ok(truncInfo.availableVersions.includes('2.18.2'), 'Truncated REST pagination MUST merge maven-metadata.xml versions');
+  assert.equal(truncInfo.allInternalRegistriesVerified, true);
+
+  // 3. Direct exact-version double-check promotes candidate back to INTERNAL when Server #2 actually hosts it!
+  const missingRecon = reconcileFixWithNexus({
+    ecosystem: 'java-maven',
+    packageKey: 'com.vendor:shared-lib',
+    installedVersion: '2.1.0',
+    externalFixedVersions: ['2.1.5'],
+    strictInternalOnly: true,
+    nexusInfo: {
+      queried: true,
+      availableVersions: [],
+      quarantinedVersions: [],
+      configuredRegistries: ['https://nexus-hk.internal/repo', 'https://nexus-uk.internal/repo'],
+      checkedRegistries: ['https://nexus-hk.internal/repo'],
+      unreachableRegistries: ['https://nexus-uk.internal/repo'],
+      allInternalRegistriesVerified: false
+    }
+  });
+  assert.equal(missingRecon.selectedVersion, null);
+  const promoted = await finalizeExternalFixWithAllNexusDoubleCheck({
+    reconciliation: missingRecon,
+    ecosystem: 'java-maven',
+    packageKey: 'com.vendor:shared-lib',
+    installedVersion: '2.1.0',
+    nexusUrls: ['https://nexus-hk.internal/repo', 'https://nexus-uk.internal/repo'],
+    allowExternalNetwork: true,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('nexus-hk.internal')) return { ok: false, status: 404, text: async () => '' };
+      if (u.includes('nexus-uk.internal') && u.includes('shared-lib-2.1.5.pom')) {
+        return { ok: true, status: 200, text: async () => '<project/>' };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }
+  });
+  assert.equal(promoted.status, 'CONFIRMED_IN_INTERNAL_NEXUS_DIRECT_PROBE');
+  assert.equal(promoted.selectedVersion, '2.1.5');
+  assert.equal(promoted.externalFixRecordOnly, false);
+  assert.equal(promoted.externalFixVersion, null);
+  assert.equal(promoted.foundInternalRegistryUrl, 'https://nexus-uk.internal/repo');
+
+  // 4. Cross-server fail-safe quarantine: Server #1 has 2.1.5 (200) while Server #2 quarantines it (403) -> MUST NOT promote!
+  const quarProbe = await verifyVersionAcrossAllInternalNexus({
+    ecosystem: 'java-maven',
+    packageKey: 'com.vendor:shared-lib',
+    version: '2.1.5',
+    nexusUrls: ['https://nexus-a.internal/repo', 'https://nexus-b.internal/repo'],
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('nexus-a.internal') && u.includes('shared-lib-2.1.5.pom')) return { ok: true, status: 200, text: async () => '<project/>' };
+      if (u.includes('nexus-b.internal')) return { ok: false, status: 403, text: async () => 'quarantined' };
+      return { ok: false, status: 404, text: async () => '' };
+    }
+  });
+  assert.equal(quarProbe.foundInInternal, false, 'Quarantine on ANY internal Nexus server MUST block promotion');
+  assert.equal(quarProbe.quarantinedInInternal, true);
+  assert.equal(quarProbe.confirmedAbsentInAllInternal, true);
+
+  // 5. Partial internal outage (Server #1 404, Server #2 503) MUST mark confirmedAbsentInAllInternal = false & warn!
+  const partialFinal = await finalizeExternalFixWithAllNexusDoubleCheck({
+    reconciliation: missingRecon,
+    ecosystem: 'java-maven',
+    packageKey: 'com.vendor:shared-lib',
+    installedVersion: '2.1.0',
+    nexusUrls: ['https://nexus-a.internal/repo', 'https://nexus-down.internal/repo'],
+    allowExternalNetwork: false,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('nexus-a.internal')) return { ok: false, status: 404, text: async () => '' };
+      return { ok: false, status: 503, text: async () => 'service unavailable' };
+    }
+  });
+  assert.equal(partialFinal.selectedVersion, null);
+  assert.equal(partialFinal.externalFixRecordOnly, true);
+  assert.equal(partialFinal.internalNexusExhaustion.confirmedAbsentInAllInternal, false);
+  assert.deepEqual(partialFinal.internalNexusExhaustion.unreachableRegistries, ['https://nexus-down.internal/repo']);
+  assert.match(partialFinal.note, /unreachable/i);
+
+  // 6. OpenCode kit lite-triage.mjs auto-discovers Agent.md multi-Nexus URLs & promotes direct-probe internal hit!
+  const liteTriageMod = await import(
+    `file:///${path
+      .resolve('packages/foss-remediator-opencode-kit/.opencode/skills/foss-remediator/scripts/lite-triage.mjs')
+      .replace(/\\/g, '/')}`
+  );
+  const liteRes = await liteTriageMod.runLiteTriage({
+    repoDir,
+    ecosystem: 'java-maven',
+    rows: [
+      { cveId: 'CVE-2025-8881', packageKey: 'com.vendor:in-uk-only', installedVersion: '1.0.0', internalFixedVersions: [] },
+      { cveId: 'CVE-2025-8882', packageKey: 'com.vendor:truly-external', installedVersion: '1.0.0', internalFixedVersions: [] }
+    ],
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('api.osv.dev/v1/vulns/CVE-2025-8881')) {
+        return { ok: true, status: 200, json: async () => ({ affected: [{ package: { ecosystem: 'Maven', name: 'com.vendor:in-uk-only' }, ranges: [{ events: [{ fixed: '1.2.0' }] }] }] }) };
+      }
+      if (u.includes('api.osv.dev/v1/vulns/CVE-2025-8882')) {
+        return { ok: true, status: 200, json: async () => ({ affected: [{ package: { ecosystem: 'Maven', name: 'com.vendor:truly-external' }, ranges: [{ events: [{ fixed: '1.5.0' }] }] }] }) };
+      }
+      if (u.includes('nexus-uk.internal') && u.includes('in-uk-only-1.2.0.pom')) {
+        return { ok: true, status: 200, text: async () => '<project/>' };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }
+  });
+  assert.ok(liteRes.configuredInternalNexusUrls.length >= 3, 'lite-triage must auto-discover all internal Nexus URLs from Agent.md & pom.xml');
+  const ukHit = liteRes.findings.find((f) => f.cveId === 'CVE-2025-8881');
+  const extMiss = liteRes.findings.find((f) => f.cveId === 'CVE-2025-8882');
+  assert.equal(ukHit.tier, 'TIER_1', 'Version found via exact probe on Server #2 MUST promote back to internal Tier 1 fix');
+  assert.equal(ukHit.selectedVersion, '1.2.0');
+  assert.equal(ukHit.externalFixRecordOnly, false);
+  assert.equal(extMiss.tier, 'TIER_3');
+  assert.equal(extMiss.selectedVersion, null);
+  assert.equal(extMiss.externalFixRecordOnly, true);
+  assert.equal(extMiss.externalFixVersion, '1.5.0');
+  assert.equal(extMiss.internalNexusExhaustion.confirmedAbsentInAllInternal, true);
 });

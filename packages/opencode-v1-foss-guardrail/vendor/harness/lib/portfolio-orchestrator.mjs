@@ -53,6 +53,8 @@ import { resolveContextAwarePaths } from './runtime-context.mjs';
 import { lookupReliableCveFix, lookupReliableCveFixesBatch } from './advisory-lookup.mjs';
 import {
   buildExternalPackageUrl,
+  discoverInternalRegistryUrls,
+  finalizeExternalFixWithAllNexusDoubleCheck,
   queryExternalPublicRegistryFix,
   queryNexusAvailableVersions,
   queryNexusAvailableVersionsBatch,
@@ -602,12 +604,22 @@ export async function runAppBuildAndPatchPhase({
       }
     }
 
-    // Step 1B: Parallel multi-Nexus triage across all configured internal/multiple registries
+    // Step 1B: Discover ALL configured internal Nexus / Artifactory registries (CLI flags + NEXUS_URLS + Agent.md + pom.xml/.npmrc/pip.conf)
+    // and run parallel multi-Nexus triage across every single one!
+    const discoveredInternalNexusUrls = offline
+      ? []
+      : discoverInternalRegistryUrls({
+          repoDir,
+          sdlcContext,
+          nexusUrl,
+          nexusUrls
+        });
+
     const { resultsByKey: nexusResults } = await queryNexusAvailableVersionsBatch(findings, {
       concurrency: 16,
       ecosystem: det.ecosystem,
-      nexusUrl: offline ? null : nexusUrl,
-      nexusUrls: offline ? null : nexusUrls,
+      nexusUrl: null,
+      nexusUrls: discoveredInternalNexusUrls.length > 0 ? discoveredInternalNexusUrls : null,
       nexusVersionMap,
       cacheDir: nexusCacheDir || process.env.NEXUS_VERSION_CACHE_DIR,
       baseDir: iqBaseDir,
@@ -628,6 +640,7 @@ export async function runAppBuildAndPatchPhase({
       internalIqFixVersionsByCvePkg,
       advisoryResults,
       nexusResults,
+      discoveredInternalNexusUrls,
       effectiveAllowLiveAdvisory,
       durationMs: Date.now() - t0
     };
@@ -646,6 +659,7 @@ export async function runAppBuildAndPatchPhase({
     internalIqFixVersionsByCvePkg,
     advisoryResults,
     nexusResults,
+    discoveredInternalNexusUrls,
     effectiveAllowLiveAdvisory
   } = intelOut;
 
@@ -716,8 +730,8 @@ export async function runAppBuildAndPatchPhase({
       (await queryNexusAvailableVersions({
         ecosystem: det.ecosystem,
         packageKey: finding.packageKey,
-        nexusUrl: offline ? null : nexusUrl,
-        nexusUrls: offline ? null : nexusUrls,
+        nexusUrl: null,
+        nexusUrls: discoveredInternalNexusUrls.length > 0 ? discoveredInternalNexusUrls : null,
         nexusVersionMap,
         baseDir: iqBaseDir,
         circuitBreaker: networkCircuitBreaker,
@@ -740,7 +754,7 @@ export async function runAppBuildAndPatchPhase({
     const internalIqVersions =
       internalIqFixVersionsByCvePkg.get(`${finding.cveId}::${String(finding.packageKey || '').toLowerCase()}`) || [];
     const nexusConfiguredForRun = Boolean(
-      (!offline && (nexusUrl || nexusUrls)) ||
+      discoveredInternalNexusUrls.length > 0 ||
         (nexusVersionMap && Object.keys(nexusVersionMap).length > 0)
     );
     const strictExternalRecordOnly =
@@ -766,46 +780,31 @@ export async function runAppBuildAndPatchPhase({
       referenceDate
     });
 
-    // Best-effort external reliable fix & URL discovery ONLY when NO internal fix version exists
-    // AND an advisory actually confirms a fix floor (NEVER fabricate a version for unpatched/EOL CVEs!).
-    // Strict Principle #2 rule: external fix versions are RECORD-ONLY (NEVER applied to target manifests/code!).
+    // Principle #2 Mandatory Double-Check: ONLY when NO internal fix was selected, best-effort lookup external
+    // reliable fix version + URL AND directly probe EVERY configured internal Nexus server for that exact version!
+    // If ANY internal Nexus server already hosts it (non-quarantined & EOL-safe), promote it back to an internal fix!
     if (
       !nexusReconciliation.selectedVersion &&
       (nexusReconciliation.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' || nexusReconciliation.status === 'NO_FIX_AVAILABLE') &&
       finding.packageKey
     ) {
-      let extFixVer = nexusReconciliation.externalFixVersion || null;
-      let extFixUrl = nexusReconciliation.externalFixUrl || null;
-      const confirmedFixFloor = nexusReconciliation.minSameMajorFixFloor || extFixVer || null;
-      if (!offline && confirmedFixFloor && (effectiveAllowLiveAdvisory || Boolean(nexusFetchImpl)) && (!extFixVer || !extFixUrl)) {
-        try {
-          const pubLookup = await queryExternalPublicRegistryFix({
-            ecosystem: det.ecosystem,
-            packageKey: finding.packageKey,
-            installedVersion: finding.installedVersion,
-            minFixFloor: confirmedFixFloor,
-            allowNetwork: true,
-            fetchImpl: nexusFetchImpl || advisoryFetchImpl || globalThis.fetch,
-            circuitBreaker: networkCircuitBreaker,
-            signal
-          });
-          if (pubLookup?.externalFixVersion) extFixVer = extFixVer || pubLookup.externalFixVersion;
-          if (pubLookup?.externalFixUrl) extFixUrl = extFixUrl || pubLookup.externalFixUrl;
-        } catch {
-          // best-effort; never abort triage
-        }
-      }
-      if (!extFixUrl && extFixVer) {
-        extFixUrl = buildExternalPackageUrl(det.ecosystem, finding.packageKey, extFixVer);
-      }
-      const resolvedExtUrl = extFixUrl || (extFixVer ? (advisoryInfo.references || [])[0] || null : null);
-      nexusReconciliation = {
-        ...nexusReconciliation,
-        selectedVersion: null,
-        externalFixVersion: extFixVer,
-        externalFixUrl: resolvedExtUrl,
-        externalFixRecordOnly: Boolean(extFixVer || resolvedExtUrl)
-      };
+      nexusReconciliation = await finalizeExternalFixWithAllNexusDoubleCheck({
+        reconciliation: nexusReconciliation,
+        ecosystem: det.ecosystem,
+        packageKey: finding.packageKey,
+        installedVersion: finding.installedVersion,
+        advisoryReferences: advisoryInfo.references || [],
+        nexusInfo,
+        nexusUrls: discoveredInternalNexusUrls,
+        quarantinedVersions: sharedQVers,
+        allowExternalNetwork: Boolean(effectiveAllowLiveAdvisory || nexusFetchImpl),
+        offline,
+        minEolMonths,
+        referenceDate,
+        fetchImpl: nexusFetchImpl || advisoryFetchImpl || globalThis.fetch,
+        circuitBreaker: networkCircuitBreaker,
+        signal
+      });
     }
 
     let effectiveFinding = finding;
@@ -825,6 +824,11 @@ export async function runAppBuildAndPatchPhase({
       effectiveFinding = {
         ...finding,
         fixedVersions: Array.from(new Set([...(finding.fixedVersions || []), upstreamOutcome.plannedReleaseVersion]))
+      };
+    } else if (nexusReconciliation.status === 'CONFIRMED_IN_INTERNAL_NEXUS_DIRECT_PROBE' && nexusReconciliation.selectedVersion) {
+      effectiveFinding = {
+        ...finding,
+        fixedVersions: [nexusReconciliation.selectedVersion]
       };
     } else if (blockedExternalRecordOnly) {
       // NEVER apply an external-only fix version to target repo manifests — record only & route to Track E!
@@ -2829,6 +2833,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         externalFixVersion: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalFixVersion || null : null,
         externalFixUrl: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalFixUrl || null : null,
         externalFixRecordOnly: Boolean(!nexusReconciliation?.selectedVersion && nexusReconciliation?.externalFixRecordOnly),
+        internalNexusExhaustion: nexusReconciliation?.internalNexusExhaustion || null,
         externalAdvisoryUrl: !nexusReconciliation?.selectedVersion ? (advisoryInfo?.references || [])[0] || null : null,
         bomRole: bomRole?.role || null,
         parentOwnership: bomRole?.ownership || null,
@@ -2891,6 +2896,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
                 externalFixVersion: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalFixVersion || null : null,
                 externalFixUrl: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalFixUrl || null : null,
                 externalFixRecordOnly: Boolean(!nexusReconciliation.selectedVersion && nexusReconciliation.externalFixRecordOnly),
+                internalNexusExhaustion: nexusReconciliation.internalNexusExhaustion || null,
                 note: nexusReconciliation.note
               }
             : null,

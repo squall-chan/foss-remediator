@@ -88,6 +88,107 @@ export function parsePypiRegistryMetadata(textOrJson) {
   return { versions: Array.from(versions).sort(compareVersions), versionTimestamps };
 }
 
+const PUBLIC_REGISTRY_HOST_RE =
+  /(?:^|\.)(?:repo1?\.maven\.org|repo\.maven\.apache\.org|central\.sonatype\.(?:com|org)|search\.maven\.org|registry\.npmjs\.org|registry\.yarnpkg\.com|pypi\.org|files\.pythonhosted\.org|proxy\.golang\.org|pkg\.go\.dev|api\.nuget\.org|nuget\.org|crates\.io|index\.crates\.io|rubygems\.org|repo\.packagist\.org|packagist\.org)$/i;
+
+export function isPublicRegistryUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    return PUBLIC_REGISTRY_HOST_RE.test(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Discovers ALL configured internal Nexus / Artifactory / corporate mirror registry URLs by merging:
+ *   1. Explicit CLI/API `--nexus-urls` / `--nexus-url`
+ *   2. Environment `NEXUS_URLS` / `NEXUS_URL`
+ *   3. `Agent.md` / `sdlcContext.nexusUrls`
+ *   4. Repo-local build configs (`pom.xml` `<repositories>`/`<pluginRepositories>`, `.npmrc`, `pip.conf`)
+ *   5. Optional Maven `settings.xml` (`m2SettingsPath` or `FOSS_M2_SETTINGS_XML`) — URL tags ONLY (zero credentials, GR-004)
+ * Filters out public upstream internet hosts so ONLY internal corporate registries are returned.
+ */
+export function discoverInternalRegistryUrls({
+  repoDir = null,
+  sdlcContext = null,
+  nexusUrl = null,
+  nexusUrls = null,
+  m2SettingsPath = process.env.FOSS_M2_SETTINGS_XML || null,
+  env = process.env
+} = {}) {
+  const discovered = new Set(parseNexusUrls({ nexusUrl, nexusUrls, env }));
+
+  const addIfInternal = (raw) => {
+    const cleaned = String(raw || '').trim().replace(/\/+$/, '');
+    if (!cleaned || !/^https?:\/\//i.test(cleaned)) return;
+    if (cleaned.includes('${')) return;
+    if (isPublicRegistryUrl(cleaned)) return;
+    discovered.add(cleaned);
+  };
+
+  for (const u of sdlcContext?.nexusUrls || []) addIfInternal(u);
+  if (sdlcContext?.cyberToolUrls?.nexus) addIfInternal(sdlcContext.cyberToolUrls.nexus);
+
+  const extractXmlRepoUrls = (xml) => {
+    const stripped = String(xml || '').replace(/<!--[\s\S]*?-->/g, '');
+    for (const blockRe of [
+      /<repositories>([\s\S]*?)<\/repositories>/gi,
+      /<pluginRepositories>([\s\S]*?)<\/pluginRepositories>/gi,
+      /<mirrors>([\s\S]*?)<\/mirrors>/gi
+    ]) {
+      for (const bm of stripped.matchAll(blockRe)) {
+        for (const um of bm[1].matchAll(/<url>\s*(https?:\/\/[^<\s]+)\s*<\/url>/gi)) {
+          addIfInternal(um[1]);
+        }
+      }
+    }
+  };
+
+  if (repoDir && fs.existsSync(repoDir)) {
+    const pomPath = path.join(repoDir, 'pom.xml');
+    if (fs.existsSync(pomPath)) {
+      try {
+        extractXmlRepoUrls(fs.readFileSync(pomPath, 'utf8'));
+      } catch {
+        // ignore unreadable pom
+      }
+    }
+    const npmrcPath = path.join(repoDir, '.npmrc');
+    if (fs.existsSync(npmrcPath)) {
+      try {
+        for (const line of fs.readFileSync(npmrcPath, 'utf8').split(/\r?\n/)) {
+          const m = line.match(/^\s*(?:@[a-z0-9._-]+:)?registry\s*=\s*(https?:\/\/\S+)/i);
+          if (m) addIfInternal(m[1]);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    const pipConfPath = path.join(repoDir, 'pip.conf');
+    if (fs.existsSync(pipConfPath)) {
+      try {
+        for (const line of fs.readFileSync(pipConfPath, 'utf8').split(/\r?\n/)) {
+          const m = line.match(/^\s*(?:extra-)?index-url\s*=\s*(https?:\/\/\S+)/i);
+          if (m) addIfInternal(m[1]);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (m2SettingsPath && fs.existsSync(m2SettingsPath)) {
+    try {
+      extractXmlRepoUrls(fs.readFileSync(m2SettingsPath, 'utf8'));
+    } catch {
+      // ignore
+    }
+  }
+
+  return Array.from(discovered);
+}
+
 /**
  * Parses one or more internal/external Nexus/Artifactory registry URLs from CLI flags or env vars
  * (`--nexus-urls`, comma/semicolon-separated `--nexus-url`, `NEXUS_URLS`, `NEXUS_URL`).
@@ -129,6 +230,8 @@ async function querySingleRegistryUrl({
 
   // 1. Nexus Repository REST API v1 search (with &sort=version + assets[].lastModified extraction + pagination up to 5 pages)
   const versionTimestamps = {};
+  let restSucceeded = false;
+  let restTruncated = false;
   let searchUrl;
   if ((ecosystem === 'java-maven' || ecosystem === 'java-gradle') && pkg.includes(':')) {
     const [groupId, artifactId] = pkg.split(':');
@@ -190,7 +293,12 @@ async function querySingleRegistryUrl({
           break;
         }
       }
-      if (restOk && (availSet.size > 0 || quarSet.size > 0)) {
+      restSucceeded = restOk;
+      restTruncated = Boolean(restOk && pageUrl);
+      // Fast return ONLY when REST completed without pagination truncation; if truncated (e.g. >250 versions),
+      // continue to protocol fallback (maven-metadata.xml / npm JSON / PyPI JSON) and MERGE so newest versions
+      // past page 5 are NEVER missed!
+      if (restOk && !restTruncated && (availSet.size > 0 || quarSet.size > 0)) {
         return {
           queried: true,
           registryUrl: resolvedNexusUrl,
@@ -264,32 +372,35 @@ async function querySingleRegistryUrl({
         continue;
       }
       const text = await resp.text();
+      const mergeProtocolResult = (protocolSource, protoVersions, protoTs = {}) => {
+        for (const v of protoVersions || []) availSet.add(String(v));
+        Object.assign(versionTimestamps, protoTs || {});
+        return {
+          queried: true,
+          registryUrl: resolvedNexusUrl,
+          source: restTruncated ? `nexus-rest-v1+${protocolSource}` : protocolSource,
+          availableVersions: Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions),
+          quarantinedVersions: Array.from(quarSet).sort(compareVersions),
+          versionTimestamps,
+          errors
+        };
+      };
       if (target.kind === 'maven-xml') {
         const versions = parseMavenMetadataXml(text);
-        if (versions.length > 0) {
-          return { queried: true, registryUrl: resolvedNexusUrl, source: 'maven-metadata-xml', availableVersions: versions, quarantinedVersions: [], versionTimestamps: {}, errors };
-        }
+        if (versions.length > 0) return mergeProtocolResult('maven-metadata-xml', versions);
       } else if (target.kind === 'npm-json') {
         const parsed = parseNpmRegistryMetadata(JSON.parse(text));
-        if (parsed.versions.length > 0) {
-          return { queried: true, registryUrl: resolvedNexusUrl, source: 'npm-registry-json', availableVersions: parsed.versions, quarantinedVersions: [], versionTimestamps: parsed.versionTimestamps, errors };
-        }
+        if (parsed.versions.length > 0) return mergeProtocolResult('npm-registry-json', parsed.versions, parsed.versionTimestamps);
       } else if (target.kind === 'pypi-json' || target.kind === 'pypi-simple') {
         const parsed = parsePypiRegistryMetadata(target.kind === 'pypi-json' ? JSON.parse(text) : text);
-        if (parsed.versions.length > 0) {
-          return { queried: true, registryUrl: resolvedNexusUrl, source: target.kind, availableVersions: parsed.versions, quarantinedVersions: [], versionTimestamps: parsed.versionTimestamps, errors };
-        }
+        if (parsed.versions.length > 0) return mergeProtocolResult(target.kind, parsed.versions, parsed.versionTimestamps);
       } else if (target.kind === 'go-proxy-list') {
         const versions = Array.from(new Set(text.split(/\r?\n/).map((s) => s.trim().replace(/^v/, '')).filter(Boolean))).sort(compareVersions);
-        if (versions.length > 0) {
-          return { queried: true, registryUrl: resolvedNexusUrl, source: 'go-proxy-list', availableVersions: versions, quarantinedVersions: [], versionTimestamps: {}, errors };
-        }
+        if (versions.length > 0) return mergeProtocolResult('go-proxy-list', versions);
       } else if (target.kind === 'nuget-flat') {
         const json = JSON.parse(text);
         const versions = Array.from(new Set((json.versions || []).map(String))).sort(compareVersions);
-        if (versions.length > 0) {
-          return { queried: true, registryUrl: resolvedNexusUrl, source: 'nuget-flatcontainer', availableVersions: versions, quarantinedVersions: [], versionTimestamps: {}, errors };
-        }
+        if (versions.length > 0) return mergeProtocolResult('nuget-flatcontainer', versions);
       } else if (target.kind === 'crates-api') {
         const json = JSON.parse(text);
         const tsMap = {};
@@ -299,9 +410,7 @@ async function querySingleRegistryUrl({
           versions.push(String(v.num));
           if (v.created_at) tsMap[String(v.num)] = String(v.created_at);
         }
-        if (versions.length > 0) {
-          return { queried: true, registryUrl: resolvedNexusUrl, source: 'crates-api', availableVersions: Array.from(new Set(versions)).sort(compareVersions), quarantinedVersions: [], versionTimestamps: tsMap, errors };
-        }
+        if (versions.length > 0) return mergeProtocolResult('crates-api', versions, tsMap);
       } else if (target.kind === 'rubygems-api') {
         const arr = JSON.parse(text);
         const tsMap = {};
@@ -311,9 +420,7 @@ async function querySingleRegistryUrl({
           versions.push(String(v.number));
           if (v.created_at) tsMap[String(v.number)] = String(v.created_at);
         }
-        if (versions.length > 0) {
-          return { queried: true, registryUrl: resolvedNexusUrl, source: 'rubygems-api', availableVersions: Array.from(new Set(versions)).sort(compareVersions), quarantinedVersions: [], versionTimestamps: tsMap, errors };
-        }
+        if (versions.length > 0) return mergeProtocolResult('rubygems-api', versions, tsMap);
       } else if (target.kind === 'composer-p2') {
         const json = JSON.parse(text);
         const entries = json?.packages?.[pkg.toLowerCase()] || json?.packages?.[pkg] || [];
@@ -325,14 +432,25 @@ async function querySingleRegistryUrl({
           versions.push(num);
           if (v.time) tsMap[num] = String(v.time);
         }
-        if (versions.length > 0) {
-          return { queried: true, registryUrl: resolvedNexusUrl, source: 'composer-p2', availableVersions: Array.from(new Set(versions)).sort(compareVersions), quarantinedVersions: [], versionTimestamps: tsMap, errors };
-        }
+        if (versions.length > 0) return mergeProtocolResult('composer-p2', versions, tsMap);
       }
     } catch (err) {
       errors.push(`${resolvedNexusUrl} (${target.kind}): ${err.name === 'AbortError' ? 'timeout' : err.message}`);
       if (err?.circuitOpen || err?.code === 'CIRCUIT_OPEN') break;
     }
+  }
+
+  // If truncated REST search succeeded with items even though protocol fallback failed, return merged REST data
+  if (restSucceeded && (availSet.size > 0 || quarSet.size > 0)) {
+    return {
+      queried: true,
+      registryUrl: resolvedNexusUrl,
+      source: restTruncated ? 'nexus-rest-v1-truncated' : 'nexus-rest-v1',
+      availableVersions: Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions),
+      quarantinedVersions: Array.from(quarSet).sort(compareVersions),
+      versionTimestamps,
+      errors
+    };
   }
 
   const allNotFound404 =
@@ -389,6 +507,11 @@ export async function queryNexusAvailableVersions({
         availableVersions: avail,
         quarantinedVersions: Array.from(qSet).sort(compareVersions),
         versionTimestamps: offline.versionTimestamps || {},
+        configuredRegistries: ['offline-map'],
+        checkedRegistries: ['offline-map'],
+        unreachableRegistries: [],
+        allInternalRegistriesVerified: true,
+        packageNotFoundInNexus: false,
         registrySources: [{ url: 'offline-map', source: offline.source, availableCount: avail.length, quarantinedCount: qSet.size }],
         warning: null
       };
@@ -402,6 +525,11 @@ export async function queryNexusAvailableVersions({
         availableVersions: [],
         quarantinedVersions: [],
         versionTimestamps: {},
+        configuredRegistries: resolvedUrls,
+        checkedRegistries: [],
+        unreachableRegistries: resolvedUrls,
+        allInternalRegistriesVerified: false,
+        packageNotFoundInNexus: false,
         registrySources: [],
         warning: resolvedUrls.length > 0 ? 'HTTP fetch unavailable' : 'NEXUS_URL / NEXUS_URLS not configured (using reliable advisory source directly)'
       };
@@ -419,6 +547,7 @@ export async function queryNexusAvailableVersions({
     );
 
     const succeeded = perRegistry.filter((r) => r.queried);
+    const failed = perRegistry.filter((r) => !r.queried);
     const allErrors = perRegistry.flatMap((r) => r.errors || []);
     const quarSet = new Set();
     const availSet = new Set();
@@ -433,9 +562,16 @@ export async function queryNexusAvailableVersions({
         url: r.registryUrl,
         source: r.source,
         availableCount: (r.availableVersions || []).length,
-        quarantinedCount: (r.quarantinedVersions || []).length
+        quarantinedCount: (r.quarantinedVersions || []).length,
+        notFound: Boolean(r.packageNotFoundInNexus)
       });
     }
+
+    const checkedRegistries = succeeded.map((r) => r.registryUrl);
+    const unreachableRegistries = failed.map((r) => r.registryUrl);
+    const allInternalRegistriesVerified = resolvedUrls.length > 0 && unreachableRegistries.length === 0;
+    const allConfirmedNotFound =
+      allInternalRegistriesVerified && perRegistry.every((r) => Boolean(r.packageNotFoundInNexus));
 
     if (succeeded.length > 0) {
       // Fail-safe across multiple corporate Nexus registries: if ANY internal Nexus Firewall quarantined a version, exclude it!
@@ -447,10 +583,18 @@ export async function queryNexusAvailableVersions({
         availableVersions,
         quarantinedVersions: Array.from(quarSet).sort(compareVersions),
         versionTimestamps: mergedTimestamps,
+        configuredRegistries: resolvedUrls,
+        checkedRegistries,
+        unreachableRegistries,
+        allInternalRegistriesVerified,
+        packageNotFoundInNexus: allConfirmedNotFound,
         registrySources,
-        warning: allErrors.length > 0 && succeeded.length < resolvedUrls.length ? `Partial registry reachability: ${allErrors.join('; ')}` : null
+        warning:
+          unreachableRegistries.length > 0
+            ? `Partial internal Nexus verification (${checkedRegistries.length}/${resolvedUrls.length} reached; unreachable: ${unreachableRegistries.join(', ')}): ${allErrors.join('; ')}`
+            : null
       };
-      if (cacheDir) writeTtlDiskCache(cacheDir, 'nexus', cacheKey, res, { ttlMs: NEXUS_TTL_MS });
+      if (cacheDir && allInternalRegistriesVerified) writeTtlDiskCache(cacheDir, 'nexus', cacheKey, res, { ttlMs: NEXUS_TTL_MS });
       return res;
     }
 
@@ -461,8 +605,13 @@ export async function queryNexusAvailableVersions({
       availableVersions: [],
       quarantinedVersions: [],
       versionTimestamps: {},
+      configuredRegistries: resolvedUrls,
+      checkedRegistries: [],
+      unreachableRegistries: resolvedUrls,
+      allInternalRegistriesVerified: false,
+      packageNotFoundInNexus: false,
       registrySources: [],
-      warning: `Best-effort registry query failed across ${resolvedUrls.length} registry(ies) for ${pkg}: ${allErrors.join('; ')}`
+      warning: `Best-effort registry query failed across all ${resolvedUrls.length} internal registry(ies) for ${pkg}: ${allErrors.join('; ')}`
     };
   });
 }
@@ -746,6 +895,380 @@ export async function queryExternalPublicRegistryFix({
     externalFixVersion: chosen,
     externalFixUrl: chosen ? buildExternalPackageUrl(eco, pkg, chosen) : null,
     availableVersions: avail
+  };
+}
+
+/**
+ * Directly probes EVERY configured internal Nexus / Artifactory server for an exact
+ * `(packageKey, version)` before allowing that version to be labeled "external-only (record-only)".
+ * Prevents false "missing in internal Nexus" verdicts caused by REST pagination limits,
+ * unindexed proxy repositories, qualifier suffixes (`.Final`), or multi-server splits.
+ */
+export async function verifyVersionAcrossAllInternalNexus({
+  ecosystem = null,
+  packageKey,
+  version,
+  nexusUrl = null,
+  nexusUrls = null,
+  nexusInfo = null,
+  quarantinedVersions = [],
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 6000,
+  circuitBreaker = null,
+  signal = null,
+  env = process.env
+} = {}) {
+  const pkg = String(packageKey || '').trim();
+  const ver = String(version || '').trim();
+  const eco = String(ecosystem || '').toLowerCase() || (pkg.includes(':') ? 'java-maven' : '');
+  const resolvedUrls = parseNexusUrls({ nexusUrl, nexusUrls, env }).filter((u) => !isPublicRegistryUrl(u));
+  const mergedConfigured = Array.from(
+    new Set([
+      ...resolvedUrls,
+      ...((nexusInfo?.configuredRegistries || []).filter((u) => u && u !== 'offline-map' && !isPublicRegistryUrl(u)))
+    ])
+  );
+
+  const quarSet = new Set([
+    ...(nexusInfo?.quarantinedVersions || []).map(String),
+    ...(quarantinedVersions || []).map(String)
+  ]);
+
+  // 1. Check already-fetched internal Nexus inventory first (including qualifier equivalence e.g. 4.1.115 <-> 4.1.115.Final)
+  let foundInInventory = null;
+  let quarantinedInInternal = false;
+  for (const qv of quarSet) {
+    if (qv === ver || (ver && compareVersions(qv, ver) === 0)) {
+      quarantinedInInternal = true;
+    }
+  }
+  if (!quarantinedInInternal && ver) {
+    for (const av of nexusInfo?.availableVersions || []) {
+      if (av === ver || compareVersions(av, ver) === 0) {
+        if (!quarSet.has(av)) {
+          foundInInventory = av;
+          break;
+        }
+      }
+    }
+  }
+
+  // Offline-map-only mode (no live internal URLs configured)
+  if (mergedConfigured.length === 0 || typeof fetchImpl !== 'function') {
+    const offlineConfigured = (nexusInfo?.configuredRegistries || []).includes('offline-map');
+    const allVerified = offlineConfigured ? Boolean(nexusInfo?.allInternalRegistriesVerified) : false;
+    return {
+      directProbeExecuted: false,
+      packageKey: pkg,
+      version: ver,
+      foundInInternal: Boolean(foundInInventory && !quarantinedInInternal),
+      quarantinedInInternal,
+      foundVersion: foundInInventory && !quarantinedInInternal ? foundInInventory : null,
+      foundRegistryUrl: foundInInventory ? nexusInfo?.registrySources?.[0]?.url || 'offline-map' : null,
+      totalConfiguredRegistries: offlineConfigured ? 1 : mergedConfigured.length,
+      configuredRegistries: offlineConfigured ? ['offline-map'] : mergedConfigured,
+      checkedRegistries: offlineConfigured ? ['offline-map'] : [],
+      unreachableRegistries: offlineConfigured ? [] : mergedConfigured,
+      allInternalRegistriesVerified: allVerified,
+      confirmedAbsentInAllInternal: !foundInInventory && allVerified
+    };
+  }
+
+  const headers = buildNexusAuthHeaders(env);
+  const probeOneRegistry = async (regUrl) => {
+    const base = String(regUrl).replace(/\/+$/, '');
+    let sawReachableResponse = false;
+    let foundVer = null;
+    let quarantined = false;
+    const errors = [];
+
+    // Probe A: Exact-version Nexus REST v1 search (bypasses multi-page truncation on popular artifacts!)
+    if (!_originRestUnsupported.has(base)) {
+      let exactSearchUrl;
+      if ((eco === 'java-maven' || eco === 'java-gradle') && pkg.includes(':')) {
+        const [g, a] = pkg.split(':');
+        exactSearchUrl = `${base}/service/rest/v1/search?maven.groupId=${encodeURIComponent(g)}&maven.artifactId=${encodeURIComponent(a)}&version=${encodeURIComponent(ver)}`;
+      } else {
+        exactSearchUrl = `${base}/service/rest/v1/search?name=${encodeURIComponent(pkg)}&version=${encodeURIComponent(ver)}`;
+      }
+      try {
+        const resp = await fetchWithResilience(
+          exactSearchUrl,
+          { method: 'GET', headers },
+          { fetchImpl, timeoutMs, maxAttempts: 2, baseDelayMs: 150, maxDelayMs: 1000, circuitBreaker, signal }
+        );
+        if (resp.ok) {
+          sawReachableResponse = true;
+          const json = JSON.parse(await resp.text());
+          for (const item of json.items || []) {
+            const iv = item?.version ? String(item.version) : null;
+            if (!iv || (iv !== ver && compareVersions(iv, ver) !== 0)) continue;
+            const isQ = Boolean(
+              item.quarantined ||
+                String(item.repository || '').toLowerCase().includes('quarantine') ||
+                (item.assets || []).some((a) => a.quarantined || String(a.path || '').includes('-quarantine'))
+            );
+            if (isQ) quarantined = true;
+            else if (!foundVer) foundVer = iv;
+          }
+          if (quarantined || foundVer) {
+            return { regUrl: base, reachable: true, foundVer, quarantined, errors };
+          }
+        } else if (resp.status === 404 || resp.status === 405) {
+          _originRestUnsupported.add(base);
+        } else if (resp.status === 403) {
+          sawReachableResponse = true;
+          quarantined = true;
+          return { regUrl: base, reachable: true, foundVer: null, quarantined: true, errors };
+        } else {
+          errors.push(`HTTP ${resp.status} from ${exactSearchUrl}`);
+        }
+      } catch (err) {
+        errors.push(`${base} exact-rest: ${err.name === 'AbortError' ? 'timeout' : err.message}`);
+      }
+    }
+
+    // Probe B: Direct artifact/version endpoint on standard registry protocols (catches unindexed proxy/hosted repos!)
+    const directUrls = [];
+    if ((eco === 'java-maven' || eco === 'java-gradle') && pkg.includes(':')) {
+      const [g, a] = pkg.split(':');
+      directUrls.push({
+        kind: 'maven-pom',
+        url: `${base}/${g.replace(/\./g, '/')}/${encodeURIComponent(a)}/${encodeURIComponent(ver)}/${encodeURIComponent(a)}-${encodeURIComponent(ver)}.pom`
+      });
+    } else if (eco === 'node-npm') {
+      const encPkg = pkg.startsWith('@') ? `@${pkg.slice(1).split('/').map(encodeURIComponent).join('/')}` : encodeURIComponent(pkg);
+      directUrls.push({ kind: 'npm-ver', url: `${base}/${encPkg}/${encodeURIComponent(ver)}` });
+    } else if (eco === 'python-pip') {
+      directUrls.push({ kind: 'pypi-ver', url: `${base}/pypi/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}/json` });
+    } else if (eco === 'dotnet-nuget') {
+      directUrls.push({ kind: 'nuget-flat', url: `${base}/v3-flatcontainer/${encodeURIComponent(pkg.toLowerCase())}/index.json` });
+    } else if (eco === 'go-mod') {
+      const escapedGo = pkg.replace(/[A-Z]/g, (c) => `!${c.toLowerCase()}`);
+      const vTag = ver.startsWith('v') ? ver : `v${ver}`;
+      directUrls.push({ kind: 'go-info', url: `${base}/${escapedGo}/@v/${encodeURIComponent(vTag)}.info` });
+    }
+
+    for (const target of directUrls) {
+      try {
+        const resp = await fetchWithResilience(
+          target.url,
+          { method: 'GET', headers },
+          { fetchImpl, timeoutMs, maxAttempts: 2, baseDelayMs: 150, maxDelayMs: 1000, circuitBreaker, signal }
+        );
+        if (resp.status === 404) {
+          sawReachableResponse = true;
+          continue;
+        }
+        if (resp.status === 403) {
+          sawReachableResponse = true;
+          quarantined = true;
+          return { regUrl: base, reachable: true, foundVer: null, quarantined: true, errors };
+        }
+        if (resp.ok) {
+          sawReachableResponse = true;
+          if (target.kind === 'nuget-flat') {
+            const json = JSON.parse(await resp.text());
+            const hit = (json.versions || []).find((v) => String(v) === ver || compareVersions(String(v), ver) === 0);
+            if (hit) foundVer = String(hit);
+          } else {
+            foundVer = ver;
+          }
+          if (foundVer) return { regUrl: base, reachable: true, foundVer, quarantined: false, errors };
+        } else {
+          errors.push(`HTTP ${resp.status} from ${target.url}`);
+        }
+      } catch (err) {
+        errors.push(`${base} ${target.kind}: ${err.name === 'AbortError' ? 'timeout' : err.message}`);
+      }
+    }
+
+    return { regUrl: base, reachable: sawReachableResponse, foundVer, quarantined, errors };
+  };
+
+  const probes = await Promise.all(mergedConfigured.map(probeOneRegistry));
+  const checkedRegistries = [];
+  const unreachableRegistries = [];
+  let foundVersion = foundInInventory || null;
+  let foundRegistryUrl = foundInInventory ? nexusInfo?.registrySources?.[0]?.url || null : null;
+
+  for (const p of probes) {
+    if (p.reachable) checkedRegistries.push(p.regUrl);
+    else unreachableRegistries.push(p.regUrl);
+    if (p.quarantined) quarantinedInInternal = true;
+    if (p.foundVer && !foundVersion) {
+      foundVersion = p.foundVer;
+      foundRegistryUrl = p.regUrl;
+    }
+  }
+
+  // Fail-safe across all internal Nexus servers: if ANY internal Nexus server quarantined it, never promote!
+  const foundInInternal = Boolean(foundVersion && !quarantinedInInternal);
+  const allInternalRegistriesVerified = mergedConfigured.length > 0 && unreachableRegistries.length === 0;
+  const confirmedAbsentInAllInternal = !foundInInternal && allInternalRegistriesVerified;
+
+  return {
+    directProbeExecuted: true,
+    packageKey: pkg,
+    version: ver,
+    foundInInternal,
+    quarantinedInInternal,
+    foundVersion: foundInInternal ? foundVersion : null,
+    foundRegistryUrl: foundInInternal ? foundRegistryUrl : null,
+    totalConfiguredRegistries: mergedConfigured.length,
+    configuredRegistries: mergedConfigured,
+    checkedRegistries,
+    unreachableRegistries,
+    allInternalRegistriesVerified,
+    confirmedAbsentInAllInternal
+  };
+}
+
+/**
+ * Shared finalization step for Principle #2:
+ *   1. If an internal fix was already selected, skips external lookup entirely.
+ *   2. Otherwise (ONLY when no internal fix exists AND a confirmed fix floor exists), performs best-effort
+ *      external public registry lookup AND runs `verifyVersionAcrossAllInternalNexus()` across EVERY
+ *      configured internal Nexus server!
+ *   3. If ANY internal Nexus server actually hosts that exact non-quarantined EOL-safe version,
+ *      PROMOTES it back to an internal fix (`externalFixRecordOnly: false`).
+ *   4. Otherwise records `externalFixVersion` + clickable `externalFixUrl` (`externalFixRecordOnly: true`,
+ *      `selectedVersion: null`) alongside `internalNexusExhaustion` audit proof (`confirmedAbsentInAllInternal`,
+ *      `checkedRegistries`, `unreachableRegistries`).
+ */
+export async function finalizeExternalFixWithAllNexusDoubleCheck({
+  reconciliation,
+  ecosystem = null,
+  packageKey,
+  installedVersion = null,
+  advisoryReferences = [],
+  nexusInfo = null,
+  nexusUrl = null,
+  nexusUrls = null,
+  quarantinedVersions = [],
+  allowExternalNetwork = false,
+  offline = false,
+  minEolMonths = 3,
+  referenceDate = null,
+  eolCatalog = null,
+  fetchImpl = globalThis.fetch,
+  circuitBreaker = null,
+  signal = null,
+  env = process.env
+} = {}) {
+  if (!reconciliation || reconciliation.selectedVersion || !packageKey) {
+    return reconciliation;
+  }
+  if (reconciliation.status !== 'RELIABLE_FIX_MISSING_IN_NEXUS' && reconciliation.status !== 'NO_FIX_AVAILABLE') {
+    return reconciliation;
+  }
+
+  let extFixVer = reconciliation.externalFixVersion || null;
+  let extFixUrl = reconciliation.externalFixUrl || null;
+  let externalRegistrySource = reconciliation.externalRegistrySource || null;
+  const confirmedFixFloor = reconciliation.minSameMajorFixFloor || extFixVer || null;
+
+  if (!offline && confirmedFixFloor && allowExternalNetwork && (!extFixVer || !extFixUrl)) {
+    try {
+      const pubLookup = await queryExternalPublicRegistryFix({
+        ecosystem,
+        packageKey,
+        installedVersion,
+        minFixFloor: confirmedFixFloor,
+        allowNetwork: true,
+        fetchImpl,
+        circuitBreaker,
+        signal
+      });
+      if (pubLookup?.externalFixVersion) extFixVer = extFixVer || pubLookup.externalFixVersion;
+      if (pubLookup?.externalFixUrl) extFixUrl = extFixUrl || pubLookup.externalFixUrl;
+      if (pubLookup?.source) externalRegistrySource = pubLookup.source;
+    } catch {
+      // best-effort; never abort triage
+    }
+  }
+
+  // Mandatory double-check across ALL configured internal Nexus servers before marking External Record-Only!
+  let exhaustion = null;
+  if (extFixVer && !offline) {
+    exhaustion = await verifyVersionAcrossAllInternalNexus({
+      ecosystem,
+      packageKey,
+      version: extFixVer,
+      nexusUrl,
+      nexusUrls,
+      nexusInfo,
+      quarantinedVersions,
+      fetchImpl,
+      circuitBreaker,
+      signal,
+      env
+    });
+
+    if (exhaustion.foundInInternal && !exhaustion.quarantinedInInternal && exhaustion.foundVersion) {
+      const eol = evaluateEolHorizon(packageKey, exhaustion.foundVersion, { referenceDate, minEolMonths, eolCatalog });
+      if (eol.safe) {
+        const instMajor = installedVersion ? parseVersion(installedVersion).major : null;
+        const foundMajor = parseVersion(exhaustion.foundVersion).major;
+        return {
+          ...reconciliation,
+          status: 'CONFIRMED_IN_INTERNAL_NEXUS_DIRECT_PROBE',
+          selectedVersion: exhaustion.foundVersion,
+          upgradeKind: instMajor !== null && foundMajor === instMajor ? 'SAME_MAJOR' : 'MAJOR',
+          selectedEolDate: eol.eolDate,
+          externalFixVersion: null,
+          externalFixUpgradeKind: 'NONE',
+          externalFixUrl: null,
+          externalRegistryUrl: null,
+          externalAdvisoryUrls: [],
+          externalFixRecordOnly: false,
+          foundInternalRegistryUrl: exhaustion.foundRegistryUrl,
+          internalNexusExhaustion: exhaustion,
+          note: `Direct exact-version double-check confirmed ${packageKey}@${exhaustion.foundVersion} IS available (non-quarantined) in internal Nexus ${exhaustion.foundRegistryUrl}; promoted from external candidate back to internal fix.`
+        };
+      }
+    }
+  } else if (nexusInfo) {
+    const cfg = nexusInfo.configuredRegistries || [];
+    const chk = nexusInfo.checkedRegistries || [];
+    const unr = nexusInfo.unreachableRegistries || [];
+    exhaustion = {
+      directProbeExecuted: false,
+      packageKey,
+      version: extFixVer,
+      foundInInternal: false,
+      quarantinedInInternal: (nexusInfo.quarantinedVersions || []).length > 0,
+      foundVersion: null,
+      foundRegistryUrl: null,
+      totalConfiguredRegistries: cfg.length,
+      configuredRegistries: cfg,
+      checkedRegistries: chk,
+      unreachableRegistries: unr,
+      allInternalRegistriesVerified: Boolean(nexusInfo.allInternalRegistriesVerified),
+      confirmedAbsentInAllInternal: Boolean(nexusInfo.allInternalRegistriesVerified)
+    };
+  }
+
+  if (!extFixUrl && extFixVer) {
+    extFixUrl = buildExternalPackageUrl(ecosystem, packageKey, extFixVer);
+  }
+  const resolvedExtUrl = extFixUrl || (extFixVer ? (advisoryReferences || [])[0] || null : null);
+  const partialWarn =
+    exhaustion && exhaustion.unreachableRegistries?.length > 0
+      ? ` WARNING: ${exhaustion.unreachableRegistries.length}/${exhaustion.totalConfiguredRegistries} internal Nexus server(s) unreachable (${exhaustion.unreachableRegistries.join(', ')}) — cannot confirm absence across all internal registries.`
+      : exhaustion?.confirmedAbsentInAllInternal
+        ? ` Confirmed absent/quarantined across all ${exhaustion.totalConfiguredRegistries} configured internal Nexus server(s).`
+        : '';
+
+  return {
+    ...reconciliation,
+    selectedVersion: null,
+    externalFixVersion: extFixVer,
+    externalFixUrl: resolvedExtUrl,
+    externalFixRecordOnly: Boolean(extFixVer || resolvedExtUrl),
+    externalRegistrySource,
+    internalNexusExhaustion: exhaustion,
+    note: `${reconciliation.note || ''}${partialWarn}`.trim()
   };
 }
 

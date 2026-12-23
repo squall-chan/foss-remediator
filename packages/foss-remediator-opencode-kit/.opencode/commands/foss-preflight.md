@@ -1,10 +1,11 @@
 ---
-description: Run Phase 0 standalone pre-flight check (Git branch from main, runtime & build toolchain, Agent.md IQ/Nexus config, clean status).
+description: Run Phase 0 standalone pre-flight check using lite-scan.mjs + native tools (Git branch from main, runtime & build toolchain, multi-level Maven parent/reactor detection, Agent.md IQ/Nexus config, supply-chain hygiene).
 agent: foss-orchestrator
 ---
 
-Run Phase 0 pre-flight on `$ARGUMENTS` (default `.`) using native tools per `.opencode/skills/foss-remediator/references/standalone-manual-workflow.md`:
-1. Check `git status --short` and active branch (confirm ability to branch cleanly from `main`, or `master` if legacy).
-2. Detect the repository ecosystem (`pom.xml`, `build.gradle`, `package.json`, `pyproject.toml`/`requirements.txt`, `go.mod`, `*.csproj`, `Cargo.toml`) and verify native runtime & build tools (`java`/`mvnw`, `node`/`npm`, `python`/`pytest`, `go`, `dotnet`, `cargo`).
-3. Inspect `Agent.md` (if present) for internal Sonatype IQ URL, internal Nexus URLs, and build instructions (never read secrets or `.env` files — `GR-004`).
-4. Present a concise Pre-Flight Readiness Matrix and exact commands to fix any missing prerequisites before Phase 1.
+Run Phase 0 pre-flight on `$ARGUMENTS` (default `.`) using the built-in CLI helpers and native tools:
+1. Check `git status --short` and active branch (confirm ability to branch cleanly from `main`, or `master` if legacy, into `foss-remediate/<timestamp>`).
+2. Run `node .opencode/skills/foss-remediator/scripts/lite-scan.mjs --repo . --out .foss-remediator/scan.json` to detect ecosystem, direct dependencies, local 1–2 level Maven `<parent>`/`<modules>`, external-parent flags (`needsEffectivePom`), and `zeroTestRepoWarning` (`STOP-003`), then verify native runtime & build tools exist.
+3. Inspect `Agent.md` / `AGENTS.md` (if present) for internal Sonatype IQ Server URL, internal Nexus/Artifactory URLs, Confluence architecture links, and build notes (**never read secrets, `.env`, keystores, or plaintext tokens — `GR-004`**).
+4. Verify supply-chain defaults (`npm install --ignore-scripts`, 72h release-age cooldown except active CISA KEV).
+5. Present a concise Pre-Flight Readiness Matrix and exact commands to fix any missing prerequisites before Phase 1.

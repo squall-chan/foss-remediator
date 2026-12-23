@@ -249,10 +249,16 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
 export async function characterize(repoDir, { signal = null, timeoutMs = null } = {}) {
   const testsDir = path.join(repoDir, 'tests');
   if (!fs.existsSync(testsDir)) {
-    return { passed: true, blueprint: true, message: 'No tests/ directory found; add pytest characterization tests.' };
+    return {
+      passed: false,
+      blueprint: true,
+      realBuildExecuted: false,
+      noTestsFound: true,
+      message: 'No tests/ directory found; add pytest characterization tests before sealing baseline (STOP-003).'
+    };
   }
   const run = await runPytest(repoDir, ['-q'], { phase: 'characterize', signal, timeoutMs });
-  return { passed: run.exitCode === 0, exitCode: run.exitCode, logPath: run.digest.logPath, digest: run.compactText };
+  return { passed: run.exitCode === 0, exitCode: run.exitCode, realBuildExecuted: true, logPath: run.digest.logPath, digest: run.compactText };
 }
 
 export async function remediate(repoDir, plan) {
@@ -298,6 +304,7 @@ export async function verify(repoDir, { verifyExploits = true, failFast = false,
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
   if (!fs.existsSync(testsDir)) {
     // Best-effort compile check excluding .venv/venv/.git/node_modules so compileall finishes in <0.5s!
+    const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'python-pip', phase: 'build', requestedTimeoutMs: timeoutMs });
     const py = resolvePythonExecutable(repoDir);
     const compileRes = await spawnAsync(
       py,
@@ -307,7 +314,9 @@ export async function verify(repoDir, { verifyExploits = true, failFast = false,
         env: { ...process.env, ...env },
         maxBuffer: 15 * 1024 * 1024,
         signal,
-        timeoutMs
+        timeoutMs: adaptive.timeoutMs,
+        idleTimeoutMs: adaptive.idleTimeoutMs,
+        maxTimeoutMs: adaptive.maxTimeoutMs
       }
     );
     const digest = compactToolOutput({
@@ -320,11 +329,14 @@ export async function verify(repoDir, { verifyExploits = true, failFast = false,
     const ok = (compileRes.status ?? 1) === 0;
     return {
       compiled: ok,
-      testsPassed: ok,
+      // STOP-003 (Principle #8): syntax-only compileall without real pytest execution NEVER marks testsPassed=true!
+      testsPassed: false,
+      testsExecuted: 0,
+      noTestsFound: true,
       exploitBlocked: false,
-      exitCode: compileRes.status ?? 1,
+      exitCode: ok ? 1 : (compileRes.status ?? 1),
       logPath: digest.logPath,
-      digest: formatDigestText(digest)
+      digest: `${formatDigestText(digest)}\nNo tests/ directory found — syntax-only compileall cannot verify behavior (STOP-003).`
     };
   }
   const pytestArgs = failFast ? ['-q', '-x'] : ['-q'];

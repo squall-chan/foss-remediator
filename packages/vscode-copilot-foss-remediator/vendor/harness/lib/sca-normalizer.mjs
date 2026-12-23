@@ -55,6 +55,31 @@ export function loadCatalogData(overlayDir = null) {
   return { cveCatalog, eolLifecycle, vulnerableSymbols };
 }
 
+export function isConcreteVersion(v) {
+  if (v == null) return false;
+  const s = String(v).trim();
+  if (!s) return false;
+  if (/^(?:managed|unknown|unspecified|n\/a|\*|\$\{.+\})$/i.test(s)) return false;
+  return /\d/.test(s);
+}
+
+function collectIqRecommendedVersions(iq) {
+  const rec = iq?.recommendedVersions;
+  if (!rec || typeof rec !== 'object') return [];
+  return Array.from(
+    new Set(
+      [
+        ...(Array.isArray(rec.allCandidates) ? rec.allCandidates : []),
+        rec.nextNonFailing,
+        rec.nextNonFailingWithDependencies,
+        rec.nextNoViolations,
+        rec.nextNoViolationsWithDependencies
+      ]
+        .filter((v) => isConcreteVersion(v))
+        .map((v) => String(v).trim())
+    )
+  );
+}
 const PRERELEASE_QUALIFIER_RE = /(?:^|[.-])(snapshot|alpha|a|beta|b|m|milestone|rc|cr|pre|preview)\.?(\d*)$/i;
 const FINAL_QUALIFIER_RE = /(?:^|[.-])(final|release|ga|sp\d*)$/i;
 
@@ -520,12 +545,21 @@ export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = n
               .filter(Boolean)
           : cat.fixedVersions || [];
     const fixedVersions = Array.from(
-      new Set([...baseFixed, ...(iq?.recommendedVersions?.allCandidates || [])].filter(Boolean))
+      new Set([...baseFixed, ...collectIqRecommendedVersions(iq)].filter((v) => isConcreteVersion(v)))
     );
 
     const cvss = item.cvss ?? iq?.cvss ?? cat.cvss ?? 0;
     const kev = item.kev ?? cat.kev ?? false;
     const epss = item.epss ?? cat.epss ?? 0;
+
+    // Never allow placeholder 'managed'/'unknown' to mask a concrete version (would make parseVersion().major === 0
+    // and misclassify every same-major minor fix as a Track D / Tier 2 MAJOR jump!).
+    const resolvedInstalledVersion =
+      [item.installedVersion, iq?.installedVersion, inv?.version].find((v) => isConcreteVersion(v)) ||
+      item.installedVersion ||
+      iq?.installedVersion ||
+      inv?.version ||
+      null;
 
     return {
       cveId,
@@ -535,10 +569,10 @@ export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = n
       purl:
         inv?.purl ||
         iq?.purl ||
-        (cat.purlPrefix && (item.installedVersion || inv?.version)
-          ? `${cat.purlPrefix}@${item.installedVersion || inv?.version}`
+        (cat.purlPrefix && isConcreteVersion(resolvedInstalledVersion)
+          ? `${cat.purlPrefix}@${resolvedInstalledVersion}`
           : cat.purlPrefix || null),
-      installedVersion: item.installedVersion || iq?.installedVersion || inv?.version || null,
+      installedVersion: resolvedInstalledVersion,
       fixedVersions,
       latestOverallVersion: cat.latestOverallVersion || null,
       eol: cat.eol ?? false,

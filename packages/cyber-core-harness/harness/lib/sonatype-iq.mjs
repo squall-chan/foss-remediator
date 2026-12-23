@@ -534,25 +534,105 @@ function mapCvssOrThreatToSeverity(cvss, threatCategory) {
   return null;
 }
 
-function extractRemediationVersions(comp) {
-  const versionChanges = comp?.remediation?.versionChanges || comp?.versionChanges || [];
+function parseVersionFromRangeExpr(expr) {
+  const out = [];
+  const raw = String(expr || '').trim();
+  if (!raw) return out;
+  // Maven/IQ interval notation e.g. "[1.0,2.15.4)" or "(,1.10.0)" -> exclusive upper bound is the fixed version!
+  for (const m of raw.matchAll(/,\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)\s*\)/g)) {
+    out.push(m[1].trim());
+  }
+  // Inequality notation e.g. "< 2.15.4" or "<2.15.4"
+  for (const m of raw.matchAll(/(?:^|[\s,&|])<\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)/g)) {
+    out.push(m[1].trim());
+  }
+  return out;
+}
+
+function extractFixedVersionsFromSecurityIssue(issue) {
+  if (!issue || typeof issue !== 'object') return [];
+  const versions = [];
+  const pushVal = (v) => {
+    if (!v) return;
+    if (Array.isArray(v)) {
+      for (const item of v) pushVal(item);
+      return;
+    }
+    const s = String(v).trim();
+    if (!s) return;
+    if (/[<\[,()]/.test(s)) {
+      versions.push(...parseVersionFromRangeExpr(s));
+    } else if (/^[0-9]+\.[0-9]/.test(s)) {
+      versions.push(s);
+    }
+  };
+  pushVal(issue.fixedVersion);
+  pushVal(issue.fixedVersions);
+  pushVal(issue.patchedVersion);
+  pushVal(issue.patchedVersions);
+  pushVal(issue.vulnerableVersionRange);
+  pushVal(issue.versionRange);
+  pushVal(issue.versionRanges);
+  if (issue.remediation) {
+    for (const vc of issue.remediation.versionChanges || issue.remediation.suggestedVersionChanges || []) {
+      const targetComp = vc?.data?.component || vc?.component || {};
+      const { version } = componentKeyAndVersion(targetComp);
+      pushVal(version || vc?.version || vc?.targetVersion || vc?.data?.version);
+    }
+  }
+  return Array.from(new Set(versions));
+}
+
+function extractRemediationVersions(comp, matchedIssue = null) {
+  const remRoot = comp?.remediation?.remediation || comp?.remediation || {};
+  const versionChanges = [
+    ...(Array.isArray(remRoot?.versionChanges) ? remRoot.versionChanges : []),
+    ...(Array.isArray(remRoot?.suggestedVersionChanges) ? remRoot.suggestedVersionChanges : []),
+    ...(Array.isArray(comp?.versionChanges) ? comp.versionChanges : [])
+  ];
   let nextNoViolations = null;
   let nextNonFailing = null;
+  let nextNoViolationsWithDependencies = null;
+  let nextNonFailingWithDependencies = null;
   const allCandidates = [];
 
   for (const vc of versionChanges) {
     const targetComp = vc?.data?.component || vc?.component || {};
-    const { version } = componentKeyAndVersion(targetComp);
+    const parsed = componentKeyAndVersion(targetComp);
+    const version =
+      parsed.version ||
+      vc?.version ||
+      vc?.targetVersion ||
+      vc?.data?.version ||
+      (typeof vc?.data?.packageUrl === 'string' && vc.data.packageUrl.includes('@')
+        ? vc.data.packageUrl.split('@')[1].split(/[?#]/)[0]
+        : null);
     if (!version) continue;
-    allCandidates.push(version);
+    const cleanVer = String(version).trim();
+    allCandidates.push(cleanVer);
     const type = String(vc.type || '').toLowerCase();
-    if (type.includes('no-violations') && !nextNoViolations) nextNoViolations = version;
-    if (type.includes('non-failing') && !nextNonFailing) nextNonFailing = version;
+    if (type === 'next-no-violations' && !nextNoViolations) nextNoViolations = cleanVer;
+    else if (type === 'next-non-failing' && !nextNonFailing) nextNonFailing = cleanVer;
+    else if (type === 'next-no-violations-with-dependencies' && !nextNoViolationsWithDependencies) {
+      nextNoViolationsWithDependencies = cleanVer;
+    } else if (type === 'next-non-failing-with-dependencies' && !nextNonFailingWithDependencies) {
+      nextNonFailingWithDependencies = cleanVer;
+    } else if (type.includes('no-violations') && !nextNoViolations) {
+      nextNoViolations = cleanVer;
+    } else if (type.includes('non-failing') && !nextNonFailing) {
+      nextNonFailing = cleanVer;
+    }
+  }
+
+  for (const iv of extractFixedVersionsFromSecurityIssue(matchedIssue)) {
+    allCandidates.push(iv);
   }
 
   return {
     nextNoViolations,
     nextNonFailing,
+    nextNoViolationsWithDependencies,
+    nextNonFailingWithDependencies,
     allCandidates: Array.from(new Set(allCandidates))
   };
 }
@@ -596,6 +676,7 @@ export function extractCveDetailsFromIqReport(iqJson, { cveId, packageKey = null
       ? iqJson.matchSummary.components
       : [];
 
+  let fallbackMatch = null;
   for (const comp of components) {
     const { packageKey: compPkg, version, purl } = componentKeyAndVersion(comp);
     const issues = comp?.securityData?.securityIssues || [];
@@ -612,14 +693,14 @@ export function extractCveDetailsFromIqReport(iqJson, { cveId, packageKey = null
     const pkgMatches = targetPkg && compPkg && compPkg.toLowerCase() === targetPkg;
 
     if (matchedIssue || violationMentionsCve || (!targetCve && pkgMatches)) {
-      const remediation = extractRemediationVersions(comp);
+      const remediation = extractRemediationVersions(comp, matchedIssue);
       const cvss = matchedIssue?.severity != null ? Number(matchedIssue.severity) : null;
       const severity = mapCvssOrThreatToSeverity(cvss, matchedIssue?.threatCategory);
       const depData = comp?.dependencyData || {};
       const directDependency =
         typeof depData.directDependency === 'boolean' ? depData.directDependency : null;
 
-      return {
+      const detail = {
         found: true,
         cveId: targetCve || matchedIssue?.reference || null,
         source: matchedIssue?.source || 'sonatype-iq',
@@ -639,8 +720,13 @@ export function extractCveDetailsFromIqReport(iqJson, { cveId, packageKey = null
         recommendedVersions: remediation,
         reportUrl: reportUrl || iqJson?.reportHtmlUrl || null
       };
+      // When caller specifies packageKey and multiple components share the same CVE ID,
+      // prefer the exact package match instead of returning the first component's remediation!
+      if (!targetPkg || pkgMatches) return detail;
+      if (!fallbackMatch) fallbackMatch = detail;
     }
   }
+  if (fallbackMatch) return fallbackMatch;
 
   return {
     found: false,
@@ -754,8 +840,12 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
     return {
       ...row,
       packageKey: row.packageKey || detail.packageKey,
-      installedVersion: row.installedVersion || detail.installedVersion,
+      installedVersion:
+        row.installedVersion && !['managed', 'unknown', '*'].includes(String(row.installedVersion).toLowerCase())
+          ? row.installedVersion
+          : detail.installedVersion || row.installedVersion,
       fixedVersions: mergedFixed.length > 0 ? mergedFixed : row.fixedVersions,
+      ...(mergedFixed.length > 0 && !row.triageSource ? { triageSource: 'INTERNAL_SONATYPE_IQ' } : {}),
       severity: row.severity || detail.severity,
       cvss: row.cvss ?? detail.cvss,
       iqDetail: detail,

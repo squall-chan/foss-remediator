@@ -37,7 +37,7 @@ import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { executeDeterministicCodemod, findDeterministicCodemodRecipe } from './codemod-executor.mjs';
 import { runFastLocalSyntaxPrecheck } from './flaky-test-quarantine.mjs';
-import { spawnAsync } from './exec-async.mjs';
+import { buildSanitizedSubprocessEnv, spawnAsync } from './exec-async.mjs';
 import {
   classifyRemediationTier,
   exportRepoCveBreakdownExcel,
@@ -48,7 +48,7 @@ import { buildTrackDRemediationPacket, generateTrackEVirtualPatchShims } from '.
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { canonicalGitRepoSlug } from './repo-evidence-packager.mjs';
 import { TRACKS, normalizeRelPath } from './state-machine.mjs';
-import { auditStructuredTestComments } from './test-generator.mjs';
+import { auditStructuredTestComments, auditTestSuiteQuality } from './test-generator.mjs';
 import { buildTrackEElicitationRequest } from './tool-dispatcher.mjs';
 
 const gzipAsync = util.promisify(zlib.gzip);
@@ -240,15 +240,17 @@ export function compressRepoBundleExtreme(
   let archivePath = null;
   let compressionMethod = null;
 
+  const safeEnv = buildSanitizedSubprocessEnv(process.env);
   // Priority 1: Native `tar` + `xz -9e` (LZMA2 extreme compression!)
   if (preferNative) {
     const xzCandidate = path.join(parentDir, `${slug}.tar.xz`);
     try {
-      const xzCheck = spawnSync('xz', ['--version'], { stdio: 'ignore', timeout: 3000 });
-      const tarCheck = spawnSync('tar', ['--version'], { stdio: 'ignore', timeout: 3000 });
+      const xzCheck = spawnSync('xz', ['--version'], { stdio: 'ignore', env: safeEnv, timeout: 3000 });
+      const tarCheck = spawnSync('tar', ['--version'], { stdio: 'ignore', env: safeEnv, timeout: 3000 });
       if (xzCheck.status === 0 && tarCheck.status === 0) {
         const res = spawnSync('tar', ['-cf', xzCandidate, '-I', 'xz -9e -T0', '-C', parentDir, slug], {
           stdio: 'pipe',
+          env: safeEnv,
           timeout: 300_000
         });
         if (res.status === 0 && fs.existsSync(xzCandidate) && fs.statSync(xzCandidate).size > 32) {
@@ -265,11 +267,12 @@ export function compressRepoBundleExtreme(
   if (!archivePath && preferNative) {
     const zstCandidate = path.join(parentDir, `${slug}.tar.zst`);
     try {
-      const zstCheck = spawnSync('zstd', ['--version'], { stdio: 'ignore', timeout: 3000 });
-      const tarCheck = spawnSync('tar', ['--version'], { stdio: 'ignore', timeout: 3000 });
+      const zstCheck = spawnSync('zstd', ['--version'], { stdio: 'ignore', env: safeEnv, timeout: 3000 });
+      const tarCheck = spawnSync('tar', ['--version'], { stdio: 'ignore', env: safeEnv, timeout: 3000 });
       if (zstCheck.status === 0 && tarCheck.status === 0) {
         const res = spawnSync('tar', ['-cf', zstCandidate, '-I', 'zstd --ultra -22 -T0', '-C', parentDir, slug], {
           stdio: 'pipe',
+          env: safeEnv,
           timeout: 300_000
         });
         if (res.status === 0 && fs.existsSync(zstCandidate) && fs.statSync(zstCandidate).size > 32) {
@@ -737,6 +740,9 @@ function renderTier3ReportMd({
   } else {
     for (const st of tier3Strategies) {
       lines.push(`### \`${st.cveId}\` — \`${st.packageKey}@${st.installedVersion || '?'}\``, '');
+      if (st.externalFixVersion || st.externalFixUrl) {
+        lines.push(`- **External Reliable Fix (Record-Only — NOT Applied; No Internal Fix Available):** \`${st.externalFixVersion || 'See URL'}\`${st.externalFixUrl ? ` — ${st.externalFixUrl}` : ''} *(Recorded for internal Nexus mirror sync / quarantine unblock only; NOT applied to manifests or source code)*`);
+      }
       lines.push(`- **Remove vs. Replace Assessment:** ${st.removeVsReplaceAnalysis}`);
       lines.push(`- **Recommended Path:** ${st.recommendedStrategy}`);
       if ((st.callSites || []).length > 0) {
@@ -1144,9 +1150,20 @@ export async function buildTieredPrPackagesForRepo({
         );
       } else {
         for (const [rel, content] of Object.entries(proposedFiles)) {
-          const clean = normalizeRelPath(rel);
-          if (!clean || clean.startsWith('..') || /(?:^|\/)(?:src\/test|tests?|__tests__)\//i.test(clean)) {
-            tier2AutomationSummary.policyFenceRejections.push(`GR-002 blocked test/unsafe path mutation: ${rel}`);
+          const rawStr = String(rel || '').trim();
+          const clean = normalizeRelPath(rawStr);
+          if (
+            !clean ||
+            path.isAbsolute(rawStr) ||
+            /(?:^|\/)\.\.(?:\/|$)/.test(clean) ||
+            /^\.foss-remediator\//i.test(clean) ||
+            /(?:^|\/)\.env(?:\.|$)|\.(?:pem|key|jks|p12|pfx|keystore)$|credentials|application-prod\.(?:properties|ya?ml)|secrets?\./i.test(clean) ||
+            /(?:^|\/)(?:src\/test|tests?|__tests__|specs?)\//i.test(clean) ||
+            /(?:test|tests|spec)\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|py|cs|go|rb|php|rs)$/i.test(clean) ||
+            /(?:^|\/)test_[^/]+\.py$/i.test(clean) ||
+            /(?:^|\/)[^/]+_test\.(?:go|rb|py|rs)$/i.test(clean)
+          ) {
+            tier2AutomationSummary.policyFenceRejections.push(`GR-002/004/005/006 blocked unsafe path mutation: ${rel}`);
             continue;
           }
           computedTier2Files[clean] = String(content);
@@ -1180,36 +1197,63 @@ export async function buildTieredPrPackagesForRepo({
       ? runFastLocalSyntaxPrecheck({ repoDir: path.join(t2PkgDir, 'modified-files'), changedFiles: t2WrittenFiles })
       : { passed: true, errors: [], durationMs: 0 };
 
+  const HARD_GR010V2_CODES = new Set(['STATIC_TEMPLATE_FORBIDDEN', 'TAUTOLOGICAL_ASSERTION', 'TARGET_LIBRARY_MOCKED']);
   const t2TestWritten = [];
   const t2CommentAudits = [];
+  const t2TestRoot = path.join(t2PkgDir, 'tests', 'tier-2-track-d-major');
   for (const [rel, code] of Object.entries(computedTier2Tests || {})) {
     const matchedCve = tier2Findings.find((f) => rel.toLowerCase().includes(String(f.cveId || '').toLowerCase().replace(/[^a-z0-9]/g, ''))) || tier2Findings[0] || {};
     const pkt = tier2Packets.find((p) => p.cveId === matchedCve.cveId);
-    const commented = ensureStructuredTierTestComment(code, {
-      tierLabel: 'Tier 2 — Track D Major Upgrade (Includes Tier 1)',
-      cveId: matchedCve.cveId || 'TIER-2',
-      packageKey: matchedCve.packageKey || 'major-upgrade-package',
-      callSite: pkt?.callSites?.[0] ? `${pkt.callSites[0].file}:${pkt.callSites[0].line}` : rel,
-      failureMode: pkt?.failureModes?.[0]?.code || 'Major version breaking API / retired method / default shift',
-      rationale: `Guards major upgrade ${matchedCve.packageKey || ''} (${matchedCve.installedVersion || '?'} -> ${matchedCve.targetVersion || '?'}) including retired method adaptations and before==after behavioral parity.`,
-      fileName: rel
-    });
-    const audit = auditStructuredTestComments(commented, { file: rel });
-    t2CommentAudits.push({ file: rel, passed: audit.passed, missingTags: audit.missingTags || [] });
     const outRel = normalizeRelPath(rel);
-    const dst = path.join(t2PkgDir, 'tests', 'tier-2-track-d-major', outRel);
+    const dst = path.join(t2TestRoot, outRel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.writeFileSync(dst, commented, 'utf8');
-    t2TestWritten.push(outRel);
+    // P0-6 (Principle #10 / GR-010v2): Audit RAW LLM-authored code FIRST (never fake authoredCommentsPassed via auto-stamping!).
+    const rawAudit = auditStructuredTestComments(code, { file: rel });
+    fs.writeFileSync(dst, String(code), 'utf8');
+    const qAudit = auditTestSuiteQuality({
+      repoDir: t2TestRoot,
+      testFiles: [outRel],
+      forbidStaticTemplates: true,
+      requireStructuredComments: false
+    });
+    const hardViolations = (qAudit.violations || []).filter((v) => HARD_GR010V2_CODES.has(v.code));
+    if (hardViolations.length > 0) {
+      fs.rmSync(dst, { force: true });
+      tier2AutomationSummary.policyFenceRejections.push(
+        `GR-010v2 rejected Tier 2 test ${rel}: ${hardViolations.map((v) => v.code).join(', ')}`
+      );
+    } else {
+      const commented = ensureStructuredTierTestComment(code, {
+        tierLabel: 'Tier 2 — Track D Major Upgrade (Includes Tier 1)',
+        cveId: matchedCve.cveId || 'TIER-2',
+        packageKey: matchedCve.packageKey || 'major-upgrade-package',
+        callSite: pkt?.callSites?.[0] ? `${pkt.callSites[0].file}:${pkt.callSites[0].line}` : rel,
+        failureMode: pkt?.failureModes?.[0]?.code || 'Major version breaking API / retired method / default shift',
+        rationale: `Guards major upgrade ${matchedCve.packageKey || ''} (${matchedCve.installedVersion || '?'} -> ${matchedCve.targetVersion || '?'}) including retired method adaptations and before==after behavioral parity.`,
+        fileName: rel
+      });
+      fs.writeFileSync(dst, commented, 'utf8');
+      t2TestWritten.push(outRel);
+    }
+    t2CommentAudits.push({
+      file: rel,
+      passed: rawAudit.passed && hardViolations.length === 0,
+      authoredCommentsPassed: rawAudit.passed,
+      qualityPassed: hardViolations.length === 0,
+      qualityViolations: qAudit.violations || [],
+      missingTags: rawAudit.missingTags || []
+    });
   }
   const t2TestSynthesisStatus =
     tier2Findings.length === 0
       ? 'NOT_REQUIRED'
-      : t2TestWritten.length > 0
-        ? t2CommentAudits.every((a) => a.passed)
-          ? 'VERIFIED_LLM_TESTS_WITH_6TAG_COMMENTS'
-          : 'LLM_TESTS_COMMENT_AUDIT_WARNINGS'
-        : 'TEST_SYNTHESIS_PENDING_LLM';
+      : t2CommentAudits.some((a) => !a.qualityPassed)
+        ? 'FAILED_GR010V2_STATIC_OR_TAUTOLOGY'
+        : t2TestWritten.length > 0
+          ? t2CommentAudits.every((a) => a.authoredCommentsPassed)
+            ? 'VERIFIED_LLM_TESTS_WITH_6TAG_COMMENTS'
+            : 'LLM_TESTS_COMMENT_AUDIT_WARNINGS'
+          : 'TEST_SYNTHESIS_PENDING_LLM';
 
   const t2Build = await runOrFormatBuild('TIER-2-TRACK-D-MAJOR', tier2BuildProbe, tier2BuildLog, tier2BuildStatus, tier2Findings.length);
   fs.writeFileSync(path.join(t2Dir, 'tier-2-build.log'), t2Build.logText, 'utf8');
@@ -1279,6 +1323,12 @@ export async function buildTieredPrPackagesForRepo({
       cveId: cid,
       packageKey: f.packageKey,
       installedVersion: f.installedVersion,
+      externalFixVersion: !f.targetVersion
+        ? f.externalFixVersion || f.detail?.nexusReconciliation?.externalFixVersion || f.nexusReconciliation?.externalFixVersion || null
+        : null,
+      externalFixUrl: !f.targetVersion
+        ? f.externalFixUrl || f.detail?.nexusReconciliation?.externalFixUrl || f.nexusReconciliation?.externalFixUrl || null
+        : null,
       callSites,
       removeVsReplaceAnalysis: removeRecommended
         ? '0 direct call sites detected; evaluate clean dependency removal (Option 4) after verifying transitive/framework usage.'
@@ -1328,33 +1378,56 @@ export async function buildTieredPrPackagesForRepo({
 
   const t3TestWritten = [];
   const t3CommentAudits = [];
+  const t3TestRoot = path.join(t3PkgDir, 'tests', 'tier-3-track-e-nofix-eol');
   for (const [rel, code] of Object.entries(computedTier3Tests || {})) {
     const matchedCve = tier3Findings.find((f) => rel.toLowerCase().includes(String(f.cveId || '').toLowerCase().replace(/[^a-z0-9]/g, ''))) || tier3Findings[0] || {};
-    const commented = ensureStructuredTierTestComment(code, {
-      tierLabel: 'Tier 3 — Track E No-Fix / EOL (Includes Tier 1 ONLY; Excludes Tier 2)',
-      cveId: matchedCve.cveId || 'TIER-3',
-      packageKey: matchedCve.packageKey || 'eol-package',
-      callSite: rel,
-      failureMode: 'EOL library removal / micro-seam replacement wire-contract parity',
-      rationale: `Locks wire-contract behavior before removing or swapping unpatched EOL dependency ${matchedCve.packageKey || ''} (GR-008).`,
-      fileName: rel
-    });
-    const audit = auditStructuredTestComments(commented, { file: rel });
-    t3CommentAudits.push({ file: rel, passed: audit.passed, missingTags: audit.missingTags || [] });
     const outRel = normalizeRelPath(rel);
-    const dst = path.join(t3PkgDir, 'tests', 'tier-3-track-e-nofix-eol', outRel);
+    const dst = path.join(t3TestRoot, outRel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.writeFileSync(dst, commented, 'utf8');
-    t3TestWritten.push(outRel);
+    // P0-6 (Principle #10 / GR-010v2): Audit RAW LLM-authored code FIRST (never fake authoredCommentsPassed via auto-stamping!).
+    const rawAudit = auditStructuredTestComments(code, { file: rel });
+    fs.writeFileSync(dst, String(code), 'utf8');
+    const qAudit = auditTestSuiteQuality({
+      repoDir: t3TestRoot,
+      testFiles: [outRel],
+      forbidStaticTemplates: true,
+      requireStructuredComments: false
+    });
+    const hardViolations = (qAudit.violations || []).filter((v) => HARD_GR010V2_CODES.has(v.code));
+    if (hardViolations.length > 0) {
+      fs.rmSync(dst, { force: true });
+    } else {
+      const commented = ensureStructuredTierTestComment(code, {
+        tierLabel: 'Tier 3 — Track E No-Fix / EOL (Includes Tier 1 ONLY; Excludes Tier 2)',
+        cveId: matchedCve.cveId || 'TIER-3',
+        packageKey: matchedCve.packageKey || 'eol-package',
+        callSite: rel,
+        failureMode: 'EOL library removal / micro-seam replacement wire-contract parity',
+        rationale: `Locks wire-contract behavior before removing or swapping unpatched EOL dependency ${matchedCve.packageKey || ''} (GR-008).`,
+        fileName: rel
+      });
+      fs.writeFileSync(dst, commented, 'utf8');
+      t3TestWritten.push(outRel);
+    }
+    t3CommentAudits.push({
+      file: rel,
+      passed: rawAudit.passed && hardViolations.length === 0,
+      authoredCommentsPassed: rawAudit.passed,
+      qualityPassed: hardViolations.length === 0,
+      qualityViolations: qAudit.violations || [],
+      missingTags: rawAudit.missingTags || []
+    });
   }
   const t3TestSynthesisStatus =
     tier3Findings.length === 0
       ? 'NOT_REQUIRED'
-      : t3TestWritten.length > 0
-        ? t3CommentAudits.every((a) => a.passed)
-          ? 'VERIFIED_LLM_TESTS_WITH_6TAG_COMMENTS'
-          : 'LLM_TESTS_COMMENT_AUDIT_WARNINGS'
-        : 'TEST_SYNTHESIS_PENDING_LLM';
+      : t3CommentAudits.some((a) => !a.qualityPassed)
+        ? 'FAILED_GR010V2_STATIC_OR_TAUTOLOGY'
+        : t3TestWritten.length > 0
+          ? t3CommentAudits.every((a) => a.authoredCommentsPassed)
+            ? 'VERIFIED_LLM_TESTS_WITH_6TAG_COMMENTS'
+            : 'LLM_TESTS_COMMENT_AUDIT_WARNINGS'
+          : 'TEST_SYNTHESIS_PENDING_LLM';
 
   const t3Build = await runOrFormatBuild('TIER-3-TRACK-E-NOFIX-EOL', tier3BuildProbe, tier3BuildLog, tier3BuildStatus, tier3Findings.length);
   fs.writeFileSync(path.join(t3Dir, 'tier-3-build.log'), t3Build.logText, 'utf8');

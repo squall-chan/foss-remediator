@@ -12,6 +12,7 @@ import {
   sha256File
 } from './state-machine.mjs';
 import { evaluateEolHorizon } from './sca-normalizer.mjs';
+import { measureBlastRadius } from './blast-radius.mjs';
 
 const MANIFEST_BASENAMES = new Set([
   'pom.xml',
@@ -50,7 +51,7 @@ const WRITE_TOOLS = new Set([
 const FORBIDDEN_CMD_PATTERNS = [
   { pattern: /-DskipTests\b/i, reason: 'Skipping tests via -DskipTests is prohibited by banking verification policy' },
   { pattern: /-DskipITs\b/i, reason: 'Skipping integration tests via -DskipITs is prohibited by banking verification policy' },
-  { pattern: /-Dmaven\.test\.skip\s*=\s*true/i, reason: 'Skipping test compilation via -Dmaven.test.skip=true is prohibited' },
+  { pattern: /-Dmaven\.test\.skip(?:\s*=\s*true|\b(?!\s*=\s*false))/i, reason: 'Skipping test compilation via -Dmaven.test.skip is prohibited' },
   { pattern: /-DfailIfNoTests\s*=\s*false/i, reason: 'Masking empty test runs via -DfailIfNoTests=false is prohibited' },
   { pattern: /\b(?:gradle|gradlew(?:\.bat)?)\b[^|;&]*\s-x\s+(?:test|check)\b/i, reason: 'Skipping Gradle tests via -x test/-x check is prohibited' },
   { pattern: /--passWithNoTests\b/i, reason: 'Bypassing test execution via --passWithNoTests is prohibited' },
@@ -79,18 +80,59 @@ const SHELL_SECRET_PATTERNS = [
 
 function collectEditedText(args = {}) {
   const chunks = [];
-  for (const key of ['newString', 'content', 'Replacement', 'replacement']) {
+  for (const key of ['newString', 'content', 'Content', 'Replacement', 'replacement', 'ReplacementContent', 'CodeContent', 'patchText', 'patch', 'diff']) {
     if (typeof args[key] === 'string' && args[key].length > 0) chunks.push(args[key]);
   }
-  const editsList = args.edits || args.Edits;
+  const editsList = args.edits || args.Edits || args.ReplacementChunks;
   if (Array.isArray(editsList)) {
     for (const e of editsList) {
       if (typeof e?.newString === 'string') chunks.push(e.newString);
       if (typeof e?.Replacement === 'string') chunks.push(e.Replacement);
       if (typeof e?.replacement === 'string') chunks.push(e.replacement);
+      if (typeof e?.ReplacementContent === 'string') chunks.push(e.ReplacementContent);
     }
   }
   return chunks.join('\n');
+}
+
+function estimateEditedNetLines(args = {}) {
+  let total = 0;
+  const countLines = (s) => (typeof s === 'string' && s.length > 0 ? s.split(/\r?\n/).length : 0);
+  const directPairs = [
+    [args.oldString, args.newString],
+    [args.Target, args.Replacement],
+    [args.target, args.replacement],
+    [args.TargetContent, args.ReplacementContent]
+  ];
+  for (const [oldS, newS] of directPairs) {
+    if (typeof newS === 'string' || typeof oldS === 'string') {
+      total += Math.max(countLines(oldS), countLines(newS));
+    }
+  }
+  if (typeof args.content === 'string' || typeof args.Content === 'string' || typeof args.CodeContent === 'string') {
+    total += countLines(args.content || args.Content || args.CodeContent);
+  }
+  const editsList = args.edits || args.Edits || args.ReplacementChunks;
+  if (Array.isArray(editsList)) {
+    for (const e of editsList) {
+      total += Math.max(
+        countLines(e?.oldString || e?.Target || e?.target || e?.TargetContent),
+        countLines(e?.newString || e?.Replacement || e?.replacement || e?.ReplacementContent)
+      );
+    }
+  }
+  const patchText = args.patchText || args.patch || args.diff;
+  if (typeof patchText === 'string' && patchText.length > 0) {
+    let added = 0;
+    let removed = 0;
+    for (const line of patchText.split(/\r?\n/)) {
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('***')) continue;
+      if (line.startsWith('+')) added += 1;
+      else if (line.startsWith('-')) removed += 1;
+    }
+    total += Math.max(added, removed);
+  }
+  return total;
 }
 
 function escapeRegExp(s) {
@@ -180,10 +222,58 @@ function isSecretPath(filePath) {
   return SECRET_FILE_PATTERNS.some((re) => re.test(norm));
 }
 
+function extractTargetPaths(args = {}, cwd = process.cwd()) {
+  const rawPaths = [];
+  const pushIfStr = (v) => {
+    if (typeof v === 'string' && v.trim()) rawPaths.push(v.trim());
+  };
+  pushIfStr(args.filePath);
+  pushIfStr(args.path);
+  pushIfStr(args.file);
+  pushIfStr(args.targetPath);
+  pushIfStr(args.TargetFile);
+  pushIfStr(args.Path);
+  if (Array.isArray(args.files)) {
+    for (const f of args.files) {
+      if (typeof f === 'string') pushIfStr(f);
+      else if (f && typeof f === 'object') {
+        pushIfStr(f.filePath || f.path || f.file || f.targetPath || f.TargetFile);
+      }
+    }
+  }
+  const editsList = args.edits || args.Edits;
+  if (Array.isArray(editsList)) {
+    for (const e of editsList) {
+      if (e && typeof e === 'object') {
+        pushIfStr(e.filePath || e.path || e.file || e.targetPath || e.TargetFile);
+      }
+    }
+  }
+  const patchText = args.patchText || args.patch || args.diff || args.input;
+  if (typeof patchText === 'string' && patchText.length > 0) {
+    for (const m of patchText.matchAll(/^\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:\s*(.+)$/gm)) {
+      pushIfStr(m[1]);
+    }
+    for (const m of patchText.matchAll(/^\+\+\+\s+(?:b\/)?([^\t\r\n]+)$/gm)) {
+      const p = m[1].trim();
+      if (p && p !== '/dev/null') pushIfStr(p);
+    }
+    for (const m of patchText.matchAll(/^---\s+(?:a\/)?([^\t\r\n]+)$/gm)) {
+      const p = m[1].trim();
+      if (p && p !== '/dev/null') pushIfStr(p);
+    }
+  }
+  const dedup = new Set();
+  for (const candidate of rawPaths) {
+    const abs = path.isAbsolute(candidate) ? path.resolve(candidate) : path.resolve(cwd, candidate);
+    dedup.add(abs);
+  }
+  return Array.from(dedup);
+}
+
 function extractTargetPath(args = {}, cwd = process.cwd()) {
-  const candidate = args.filePath || args.path || args.file || args.targetPath || null;
-  if (!candidate) return null;
-  return path.isAbsolute(candidate) ? path.resolve(candidate) : path.resolve(cwd, candidate);
+  const list = extractTargetPaths(args, cwd);
+  return list[0] || null;
 }
 
 const _stateRootCache = new Map(); // dir -> { root, expiresAt }
@@ -247,127 +337,153 @@ export function evaluateBeforeTool({ tool, args = {}, cwd = process.cwd(), refer
     return { allow: true };
   }
 
-  // GR-004: Globally block secret / keystore / prod-config file access
-  const absTarget = extractTargetPath(args, cwd);
-  if (absTarget && isSecretPath(absTarget)) {
-    return {
-      allow: false,
-      ruleId: 'GR-004',
-      reason: `Access denied by banking secret guard: ${path.basename(absTarget)}`
-    };
+  // GR-004: Globally block secret / keystore / prod-config file access across ALL extracted paths (including apply_patch & multi-edit!)
+  const absTargets = extractTargetPaths(args, cwd);
+  for (const absT of absTargets) {
+    if (isSecretPath(absT)) {
+      return {
+        allow: false,
+        ruleId: 'GR-004',
+        reason: `Access denied by banking secret guard: ${path.basename(absT)}`
+      };
+    }
   }
 
   // Only write/edit tools need active session phase/blast-radius checks
-  if (!WRITE_TOOLS.has(toolLower) || !absTarget) {
+  if (!WRITE_TOOLS.has(toolLower)) {
     return { allow: true };
   }
 
-  // Resolve target remediation session (session-scoped fail-closed)
-  const targetRoot = findTargetStateRoot(absTarget);
-  if (!targetRoot) {
-    return { allow: true };
-  }
-
-  const state = loadState(targetRoot);
-  if (!state) return { allow: true };
-  const relPath = normalizeRelPath(path.relative(targetRoot, absTarget));
-  if (relPath.startsWith('.foss-remediator/')) {
-    if (/^\.foss-remediator\/(?:state\.json(?:\.tmp)?|audit-log\.jsonl|checkpoints\/)/i.test(relPath)) {
-      return {
-        allow: false,
-        ruleId: 'GR-006',
-        reason: `Immutable harness control file '${relPath}' cannot be modified directly by agent write tools. Use foss_state / foss_audit tools.`
-      };
-    }
-    return { allow: true };
-  }
-
-  const activeCve = state.activeCveId ? state.cves?.[state.activeCveId] : null;
-  if (!activeCve) return { allow: true };
-
-  // GR-002: Persistent Test-Integrity Lock — sealed baseline files cannot be edited across any CVE phase
-  const sealedSet = new Set((state.sealedBaselineFiles || []).map(normalizeRelPath));
-  if (sealedSet.has(relPath)) {
-    return {
-      allow: false,
-      ruleId: 'GR-002',
-      reason: `Test-Integrity Lock: cannot modify sealed baseline file '${relPath}'. Fix the code regression instead of weakening baseline assertions.`
-    };
-  }
-
-  // GR-008: NO_FIX CVE cannot modify manifest or production code without explicit human approval
-  if (
-    activeCve.track === TRACKS.NO_FIX_REMEDIATION_PLAN &&
-    !activeCve.humanApprovedPlan &&
-    !isTestFile(relPath)
-  ) {
-    return {
-      allow: false,
-      ruleId: 'GR-008',
-      reason: `${activeCve.cveId} is classified as NO_FIX_REMEDIATION_PLAN. Output REMEDIATION_PLAN_PROPOSAL.md and wait for Architect/AppSec humanApprovedPlan before modifying '${relPath}'.`
-    };
-  }
-
-  // GR-007: Major upgrade requires impactAssessed + BASELINE_LOCKED before manifest/production edits
-  if (
-    activeCve.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE &&
-    !isTestFile(relPath) &&
-    (!activeCve.impactAssessed || ![PHASES.BASELINE_LOCKED, PHASES.REMEDIATED].includes(activeCve.phase))
-  ) {
-    return {
-      allow: false,
-      ruleId: 'GR-007',
-      reason: `${activeCve.cveId} is a MAJOR_UPGRADE_DEEP_DIVE. Complete Phase 1.5 coverage/impact analysis (COVERAGE_IMPACT_AND_TEST_PROPOSAL.md) and seal supplemented tests (BASELINE_LOCKED) before editing '${relPath}'.`
-    };
-  }
-
-  // Track A zero-edit guarantee + GR-001: Block manifest and production source edits before BASELINE_LOCKED
-  if (
-    !isTestFile(relPath) &&
-    (activeCve.track === TRACKS.OPENVEX_NOT_AFFECTED ||
-      ![PHASES.BASELINE_LOCKED, PHASES.REMEDIATED].includes(activeCve.phase))
-  ) {
-    return {
-      allow: false,
-      ruleId: 'GR-001',
-      reason:
-        activeCve.track === TRACKS.OPENVEX_NOT_AFFECTED
-          ? `${activeCve.cveId} is Track A (OPENVEX_NOT_AFFECTED) — zero production/manifest edits are permitted.`
-          : `Cannot edit '${relPath}' while ${activeCve.cveId} is in phase ${activeCve.phase}. Lock behavior with characterization tests first (BASELINE_LOCKED).`
-    };
-  }
-
-  // GR-009: Imminent-EOL Target Block (< minEolMonths remaining support) scoped strictly to activeCve.packageKey
-  if (isManifestFile(relPath) && activeCve.packageKey) {
-    const editedText = collectEditedText(args);
-    const candidateVersions = extractScopedCandidateVersions(editedText, activeCve.packageKey, activeCve.targetVersion);
-
-    for (const candidateVersion of candidateVersions) {
-      const eolCheck = evaluateEolHorizon(activeCve.packageKey, candidateVersion, {
-        referenceDate,
-        minEolMonths: state.policy?.minEolMonths ?? 3,
-        eolCatalog
-      });
-      if (eolCheck.known && !eolCheck.safe) {
-        return {
-          allow: false,
-          ruleId: 'GR-009',
-          reason: `Imminent-EOL target blocked: ${activeCve.packageKey}@${candidateVersion} reaches EOL on ${eolCheck.eolDate} (${eolCheck.remainingDays}d remaining < ${(state.policy?.minEolMonths ?? 3) * 30}d policy). Select a version with >= 3+ months remaining OSS support.`
-        };
-      }
-    }
-  }
-
-  // GR-005 Pre-check: Prevent exceeding non-test blast radius
-  if (!isTestFile(relPath) && [PHASES.BASELINE_LOCKED, PHASES.REMEDIATED].includes(activeCve.phase)) {
-    const existing = new Set((activeCve.modifiedNonTestFiles || []).map(normalizeRelPath));
-    const maxFiles = state.policy?.maxNonTestFiles ?? 5;
-    if (!existing.has(relPath) && existing.size >= maxFiles) {
+  // Fail closed when a write/patch tool inside an active session has 0 inspectable file paths (prevents apply_patch bypass!)
+  if (absTargets.length === 0) {
+    const cwdRoot = findTargetStateRoot(cwd);
+    if (cwdRoot && loadState(cwdRoot)?.activeCveId) {
       return {
         allow: false,
         ruleId: 'GR-005',
-        reason: `Blast-radius budget exceeded for ${activeCve.cveId}: already modified ${existing.size}/${maxFiles} non-test files. Avoid refactoring unrelated MVC files.`
+        reason: `Write tool '${toolLower}' invoked without an inspectable target file path inside active remediation session.`
       };
+    }
+    return { allow: true };
+  }
+
+  const editedNetLines = estimateEditedNetLines(args);
+  const editedText = collectEditedText(args);
+
+  for (const absTarget of absTargets) {
+    // Resolve target remediation session (session-scoped fail-closed)
+    const targetRoot = findTargetStateRoot(absTarget);
+    if (!targetRoot) continue;
+
+    const state = loadState(targetRoot);
+    if (!state) continue;
+    const relPath = normalizeRelPath(path.relative(targetRoot, absTarget));
+    if (relPath.startsWith('.foss-remediator/')) {
+      if (/^\.foss-remediator\/(?:state\.json(?:\.tmp)?|audit-log\.jsonl|checkpoints\/)/i.test(relPath)) {
+        return {
+          allow: false,
+          ruleId: 'GR-006',
+          reason: `Immutable harness control file '${relPath}' cannot be modified directly by agent write tools. Use foss_state / foss_audit tools.`
+        };
+      }
+      continue;
+    }
+
+    const activeCve = state.activeCveId ? state.cves?.[state.activeCveId] : null;
+    if (!activeCve) continue;
+
+    // GR-002: Persistent Test-Integrity Lock — sealed baseline files cannot be edited across any CVE phase
+    const sealedSet = new Set((state.sealedBaselineFiles || []).map(normalizeRelPath));
+    if (sealedSet.has(relPath)) {
+      return {
+        allow: false,
+        ruleId: 'GR-002',
+        reason: `Test-Integrity Lock: cannot modify sealed baseline file '${relPath}'. Fix the code regression instead of weakening baseline assertions.`
+      };
+    }
+
+    // GR-008: NO_FIX CVE cannot modify manifest or production code without explicit human approval
+    if (
+      activeCve.track === TRACKS.NO_FIX_REMEDIATION_PLAN &&
+      !activeCve.humanApprovedPlan &&
+      !isTestFile(relPath)
+    ) {
+      return {
+        allow: false,
+        ruleId: 'GR-008',
+        reason: `${activeCve.cveId} is classified as NO_FIX_REMEDIATION_PLAN. Output REMEDIATION_PLAN_PROPOSAL.md and wait for Architect/AppSec humanApprovedPlan before modifying '${relPath}'.`
+      };
+    }
+
+    // GR-007: Major upgrade requires impactAssessed + BASELINE_LOCKED before manifest/production edits
+    if (
+      activeCve.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE &&
+      !isTestFile(relPath) &&
+      (!activeCve.impactAssessed || ![PHASES.BASELINE_LOCKED, PHASES.REMEDIATED].includes(activeCve.phase))
+    ) {
+      return {
+        allow: false,
+        ruleId: 'GR-007',
+        reason: `${activeCve.cveId} is a MAJOR_UPGRADE_DEEP_DIVE. Complete Phase 1.5 coverage/impact analysis (COVERAGE_IMPACT_AND_TEST_PROPOSAL.md) and seal supplemented tests (BASELINE_LOCKED) before editing '${relPath}'.`
+      };
+    }
+
+    // Track A zero-edit guarantee + GR-001: Block manifest and production source edits before BASELINE_LOCKED
+    if (
+      !isTestFile(relPath) &&
+      (activeCve.track === TRACKS.OPENVEX_NOT_AFFECTED ||
+        ![PHASES.BASELINE_LOCKED, PHASES.REMEDIATED].includes(activeCve.phase))
+    ) {
+      return {
+        allow: false,
+        ruleId: 'GR-001',
+        reason:
+          activeCve.track === TRACKS.OPENVEX_NOT_AFFECTED
+            ? `${activeCve.cveId} is Track A (OPENVEX_NOT_AFFECTED) — zero production/manifest edits are permitted.`
+            : `Cannot edit '${relPath}' while ${activeCve.cveId} is in phase ${activeCve.phase}. Lock behavior with characterization tests first (BASELINE_LOCKED).`
+      };
+    }
+
+    // GR-009: Imminent-EOL Target Block (< minEolMonths remaining support) scoped strictly to activeCve.packageKey
+    if (isManifestFile(relPath) && activeCve.packageKey) {
+      const candidateVersions = extractScopedCandidateVersions(editedText, activeCve.packageKey, activeCve.targetVersion);
+
+      for (const candidateVersion of candidateVersions) {
+        const eolCheck = evaluateEolHorizon(activeCve.packageKey, candidateVersion, {
+          referenceDate,
+          minEolMonths: state.policy?.minEolMonths ?? 3,
+          eolCatalog
+        });
+        if (eolCheck.known && !eolCheck.safe) {
+          return {
+            allow: false,
+            ruleId: 'GR-009',
+            reason: `Imminent-EOL target blocked: ${activeCve.packageKey}@${candidateVersion} reaches EOL on ${eolCheck.eolDate} (${eolCheck.remainingDays}d remaining < ${(state.policy?.minEolMonths ?? 3) * 30}d policy). Select a version with >= 3+ months remaining OSS support.`
+          };
+        }
+      }
+    }
+
+    // GR-005 Pre-check: Prevent exceeding non-test blast radius (<= 5 files AND <= 150 net changed lines!)
+    if (!isTestFile(relPath) && [PHASES.BASELINE_LOCKED, PHASES.REMEDIATED].includes(activeCve.phase)) {
+      const existing = new Set((activeCve.modifiedNonTestFiles || []).map(normalizeRelPath));
+      const maxFiles = state.policy?.maxNonTestFiles ?? 5;
+      if (!existing.has(relPath) && existing.size >= maxFiles) {
+        return {
+          allow: false,
+          ruleId: 'GR-005',
+          reason: `Blast-radius budget exceeded for ${activeCve.cveId}: already modified ${existing.size}/${maxFiles} non-test files. Avoid refactoring unrelated MVC files.`
+        };
+      }
+      const maxNetLines = state.policy?.maxNetLines ?? 150;
+      const priorNetLines = Number(activeCve.modifiedNonTestLines || 0);
+      if (editedNetLines > 0 && priorNetLines + editedNetLines > maxNetLines) {
+        return {
+          allow: false,
+          ruleId: 'GR-005',
+          reason: `Blast-radius line budget exceeded for ${activeCve.cveId}: edit adds ~${editedNetLines} line(s) (projected ${priorNetLines + editedNetLines}/${maxNetLines} net lines). Keep patch minimal.`
+        };
+      }
     }
   }
 
@@ -375,11 +491,12 @@ export function evaluateBeforeTool({ tool, args = {}, cwd = process.cwd(), refer
 }
 
 /**
- * Post-execution hook: updates blast-radius counter (GR-005) and writes immutable audit log (GR-006).
+ * Post-execution hook: updates blast-radius counters (GR-005 files + net lines) and writes immutable audit log (GR-006).
  */
 export function evaluateAfterTool({ tool, args = {}, cwd = process.cwd(), agent = 'opencode', sessionID = null }) {
   const toolLower = String(tool || '').toLowerCase();
-  const absTarget = extractTargetPath(args, cwd);
+  const absTargets = extractTargetPaths(args, cwd);
+  const absTarget = absTargets[0] || null;
   const targetRoot = absTarget ? findTargetStateRoot(absTarget) : findTargetStateRoot(cwd);
 
   const auditEntry = {
@@ -387,6 +504,7 @@ export function evaluateAfterTool({ tool, args = {}, cwd = process.cwd(), agent 
     agent,
     tool: toolLower,
     target: absTarget ? normalizeRelPath(path.relative(targetRoot || cwd, absTarget)) : null,
+    targets: absTargets.length > 1 ? absTargets.map((t) => normalizeRelPath(path.relative(targetRoot || cwd, t))) : undefined,
     decision: 'EXECUTED'
   };
 
@@ -400,23 +518,39 @@ export function evaluateAfterTool({ tool, args = {}, cwd = process.cwd(), agent 
   const activeCve = state.activeCveId ? state.cves?.[state.activeCveId] : null;
   let result = { allow: true, auditEntry };
 
-  if (WRITE_TOOLS.has(toolLower) && absTarget && activeCve) {
-    const relPath = normalizeRelPath(path.relative(targetRoot, absTarget));
-    if (!relPath.startsWith('.foss-remediator/') && !isTestFile(relPath)) {
-      const files = new Set((activeCve.modifiedNonTestFiles || []).map(normalizeRelPath));
-      if (!files.has(relPath)) {
-        files.add(relPath);
+  if (WRITE_TOOLS.has(toolLower) && absTargets.length > 0 && activeCve) {
+    const files = new Set((activeCve.modifiedNonTestFiles || []).map(normalizeRelPath));
+    let nonTestTouched = false;
+    let stateChanged = false;
+    for (const t of absTargets) {
+      const relPath = normalizeRelPath(path.relative(targetRoot, t));
+      if (!relPath.startsWith('.foss-remediator/') && !isTestFile(relPath)) {
+        nonTestTouched = true;
+        if (!files.has(relPath)) {
+          files.add(relPath);
+          stateChanged = true;
+        }
+      }
+    }
+    if (nonTestTouched) {
+      const deltaLines = estimateEditedNetLines(args);
+      if (deltaLines > 0) {
+        activeCve.modifiedNonTestLines = Number(activeCve.modifiedNonTestLines || 0) + deltaLines;
+        stateChanged = true;
+      }
+      if (stateChanged) {
         activeCve.modifiedNonTestFiles = Array.from(files);
         saveState(targetRoot, state);
       }
 
       const maxFiles = state.policy?.maxNonTestFiles ?? 5;
-      if (files.size > maxFiles) {
+      const maxNetLines = state.policy?.maxNetLines ?? 150;
+      if (files.size > maxFiles || Number(activeCve.modifiedNonTestLines || 0) > maxNetLines) {
         auditEntry.decision = 'BLAST_RADIUS_EXCEEDED';
         result = {
           allow: false,
           ruleId: 'GR-005',
-          warning: `Blast-radius budget exceeded (${files.size}/${maxFiles} non-test files). Trigger rollback or narrow patch.`,
+          warning: `Blast-radius budget exceeded (${files.size}/${maxFiles} non-test files, ${activeCve.modifiedNonTestLines || 0}/${maxNetLines} net lines). Trigger rollback or narrow patch.`,
           auditEntry
         };
       }
@@ -485,7 +619,10 @@ export function evaluateSessionCompletion(repoDir) {
 
   // STOP-003: Principle — NEVER just do static verification; remediated apps must have real build attempt evidence
   const hasCodeOrManifestRemediation = cves.some((c) =>
-    [TRACKS.DEAD_DEPENDENCY_REMOVAL, TRACKS.MINOR_OR_PATCH_UPGRADE, TRACKS.MAJOR_UPGRADE_DEEP_DIVE].includes(c.track) &&
+    (
+      [TRACKS.DEAD_DEPENDENCY_REMOVAL, TRACKS.MINOR_OR_PATCH_UPGRADE, TRACKS.MAJOR_UPGRADE_DEEP_DIVE].includes(c.track) ||
+      (c.track === TRACKS.NO_FIX_REMEDIATION_PLAN && Boolean(c.humanApprovedPlan))
+    ) &&
     [PHASES.REMEDIATED, PHASES.VERIFIED, PHASES.EVIDENCE_READY].includes(c.phase)
   );
   const bv = state.buildVerification || null;
@@ -496,6 +633,25 @@ export function evaluateSessionCompletion(repoDir) {
       message:
         'Missing real native build verification evidence (static verification alone is NOT allowed). Run native build/tests (e.g., mvnw clean test / npm test && npm run build / pytest) and record build evidence before merging.'
     });
+  }
+
+  // GR-005: Check blast-radius limits (<= 5 non-test files & <= 150 net lines)
+  try {
+    if (hasCodeOrManifestRemediation && fs.existsSync(path.join(absRoot, '.git'))) {
+      const br = measureBlastRadius(absRoot, {
+        policy: state.policy || { maxNonTestFiles: 5, maxNetLines: 150 },
+        sealedBaselineFiles: state.sealedBaselineFiles || []
+      });
+      if (br && br.passed === false) {
+        issues.push({
+          ruleId: 'GR-005',
+          severity: 'BLOCK',
+          message: `Blast-radius limit exceeded: ${(br.violations || []).join('; ') || `${br.nonTestFileCount} non-test files, ${br.netNonTestLines} net lines`}`
+        });
+      }
+    }
+  } catch {
+    // non-fatal if git diff unavailable
   }
 
   const blockers = issues.filter((i) => i.severity === 'BLOCK');

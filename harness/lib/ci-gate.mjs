@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { detectAdapter } from './adapter-loader.mjs';
+import { measureBlastRadius } from './blast-radius.mjs';
 import { inspectCallSiteCoverage } from './coverage-parser.mjs';
 import { classifyDeterministicHardBlockDiff, diffGoldenMaster } from './golden-master.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
@@ -571,6 +572,34 @@ export async function evaluateCiBehavioralGate({
         ? 'Your tests ran, but coverage shows 0 executions on the vulnerable call-site line(s). Add tests exercising the exact enclosing method shown in the Call-Site Coverage Table below.'
         : null
   });
+
+  // =========================================================================
+  // CI-GATE-09: GR-005 Minimal-Impact Diff Blast-Radius Cap (<=5 files, <=150 net lines)
+  // =========================================================================
+  let blastRadiusGate = null;
+  if (fs.existsSync(path.join(absRoot, '.git'))) {
+    try {
+      blastRadiusGate = measureBlastRadius(absRoot, {
+        policy: state?.policy || { maxNonTestFiles: 5, maxNetLines: 150 },
+        sealedBaselineFiles: state?.sealedBaselineFiles || []
+      });
+    } catch {
+      blastRadiusGate = null;
+    }
+  }
+  if (blastRadiusGate) {
+    const brOk = Boolean(blastRadiusGate.passed);
+    pushCheck({
+      gateId: 'CI-GATE-09',
+      name: 'Minimal-Impact Diff Blast-Radius Cap (GR-005: <= 5 Non-Test Files & <= 150 Net Lines)',
+      status: brOk ? 'PASS' : 'BLOCK',
+      summary: brOk
+        ? `Diff within minimal-impact budget (${blastRadiusGate.nonTestFiles.length}/${state?.policy?.maxNonTestFiles ?? 5} non-test files, ${blastRadiusGate.netChangedLines}/${state?.policy?.maxNetLines ?? 150} net lines).`
+        : `GR-005 blast-radius exceeded: ${(blastRadiusGate.violations || []).join('; ') || `${blastRadiusGate.nonTestFiles.length} non-test files, ${blastRadiusGate.netChangedLines} net lines`}.`,
+      evidence: blastRadiusGate,
+      developerAction: brOk ? null : 'Narrow changes to the dependency manifest and affected local call sites (<= 5 non-test files, <= 150 net lines per CVE).'
+    });
+  }
 
   const passed = blockers.length === 0;
   const gateResult = {

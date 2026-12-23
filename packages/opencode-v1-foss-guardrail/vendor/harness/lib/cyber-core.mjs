@@ -8,6 +8,10 @@ import { execFileAsync } from './exec-async.mjs';
 import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import { openCyberLedger, resolveLedgerPaths } from './ledger-store.mjs';
 import { buildExecutiveDashboardData, exportExecutiveDashboardHtml } from './executive-dashboard.mjs';
+import { exportExecutivePortfolioExcel } from './excel-exporter.mjs';
+import { resolveEffectivePomChain } from './maven-bom-resolver.mjs';
+import { compareVersions, loadCatalogData } from './sca-normalizer.mjs';
+import { parseOsvAdvisory, queryOsvPackageBatch } from './advisory-lookup.mjs';
 import { seedSchedulerFromGraph } from '../core/intelligence/graph-advisor.mjs';
 import { SharedQuarantineRegistry } from './nexus-quarantine.mjs';
 import { createRunNotifier } from './notifier.mjs';
@@ -260,7 +264,14 @@ function decorateFossAppResult(workerRes, { appEntry, iqResolved, discovery, com
     discoveryWarnings: discovery.warnings || [],
     durationMs: Date.now() - startedAt,
     findings: (workerRes.cves || []).map((c) => {
-      const matchedRow = (discoveredRows || []).find((r) => r.cveId === c.cveId);
+      const matchedRow =
+        (discoveredRows || []).find(
+          (r) =>
+            r.cveId === c.cveId &&
+            r.packageKey &&
+            c.packageKey &&
+            String(r.packageKey).toLowerCase() === String(c.packageKey).toLowerCase()
+        ) || (discoveredRows || []).find((r) => r.cveId === c.cveId);
       return {
         ...c,
         findingId: c.cveId,
@@ -270,6 +281,129 @@ function decorateFossAppResult(workerRes, { appEntry, iqResolved, discovery, com
       };
     })
   };
+}
+
+async function discoverDegradedFallbackRows(
+  inv,
+  {
+    repoDir = null,
+    ecosystem = null,
+    repoUrl,
+    applicationId,
+    appName,
+    overlayDir = null,
+    offline = true,
+    pomMap = null,
+    m2RepoDir = null,
+    fetchImpl = undefined,
+    signal = null
+  } = {}
+) {
+  const { cveCatalog } = loadCatalogData(overlayDir);
+  const cves = cveCatalog?.cves || {};
+  const rows = [];
+  const seen = new Set();
+
+  // Backfill parent-managed Maven versions (`installedVersion: 'managed'`) before catalog/OSV lookup!
+  const managedVersionsLower = new Map();
+  if (repoDir && fs.existsSync(path.join(repoDir, 'pom.xml'))) {
+    try {
+      const eff = resolveEffectivePomChain(fs.readFileSync(path.join(repoDir, 'pom.xml'), 'utf8'), {
+        repoDir,
+        pomPath: 'pom.xml',
+        pomMap: pomMap || {},
+        ...(m2RepoDir ? { m2RepoDir } : {})
+      });
+      for (const [k, v] of Object.entries(eff?.effectiveManagedVersions || {})) {
+        if (v && v !== 'managed' && v !== 'unknown') {
+          managedVersionsLower.set(String(k).toLowerCase(), String(v).trim());
+        }
+      }
+    } catch {
+      // ignore malformed pom
+    }
+  }
+
+  const resolvedComponents = [];
+  for (const comp of inv?.components || []) {
+    const pkgKey = comp.group ? `${comp.group}:${comp.name}` : comp.name;
+    let ver = comp.version;
+    if ((!ver || ver === 'managed' || ver === 'unknown') && pkgKey) {
+      ver = managedVersionsLower.get(String(pkgKey).toLowerCase()) || ver;
+    }
+    if (!pkgKey || !ver || ver === 'managed' || ver === 'unknown') continue;
+    resolvedComponents.push({ packageKey: pkgKey, version: ver, ecosystem });
+    for (const [cveId, entry] of Object.entries(cves)) {
+      if (!entry?.packageKey || String(entry.packageKey).toLowerCase() !== pkgKey.toLowerCase()) continue;
+      const fixes = Array.isArray(entry.fixedVersions) ? entry.fixedVersions : [];
+      const minFix = fixes.length > 0 ? [...fixes].sort(compareVersions)[0] : null;
+      const affected = minFix ? compareVersions(ver, minFix) < 0 : Boolean(entry.eol);
+      if (!affected) continue;
+      const key = `${cveId}::${pkgKey.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push({
+        repoUrl,
+        applicationId,
+        appName: appName || applicationId,
+        cveId,
+        packageKey: pkgKey,
+        installedVersion: ver,
+        fixedVersions: fixes,
+        severity: entry.severity || 'HIGH',
+        cvss: entry.cvss ?? null,
+        kev: Boolean(entry.kev),
+        epss: entry.epss ?? null,
+        scanner: 'FALLBACK_CATALOG_DEGRADED',
+        triageSource: 'FALLBACK_CATALOG_DEGRADED'
+      });
+    }
+  }
+
+  // When online (`!offline`), ALSO query live OSV.dev batch API so CVEs beyond the static catalog are discovered!
+  if (!offline && resolvedComponents.length > 0) {
+    try {
+      const osvResults = await queryOsvPackageBatch(resolvedComponents, {
+        ...(fetchImpl ? { fetchImpl } : {}),
+        signal
+      });
+      for (let i = 0; i < resolvedComponents.length; i++) {
+        const comp = resolvedComponents[i];
+        const osvHits = Array.isArray(osvResults) ? osvResults[i]?.vulns || [] : [];
+        for (const v of osvHits) {
+          const parsed = parseOsvAdvisory(v, { packageKey: comp.packageKey, ecosystem: comp.ecosystem });
+          const cveAlias = (v.aliases || []).find((a) => /^CVE-\d{4}-\d+$/i.test(String(a || '')));
+          const cveId = String(cveAlias || v.cveId || v.id || '').toUpperCase();
+          if (!cveId) continue;
+          const key = `${cveId}::${comp.packageKey.toLowerCase()}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const fixedVersions =
+            Array.isArray(v.fixedVersions) && v.fixedVersions.length > 0
+              ? v.fixedVersions
+              : parsed?.fixedVersions || [];
+          rows.push({
+            repoUrl,
+            applicationId,
+            appName: appName || applicationId,
+            cveId,
+            packageKey: comp.packageKey,
+            installedVersion: comp.version,
+            fixedVersions,
+            severity: v.severity && typeof v.severity === 'string' ? v.severity : 'HIGH',
+            cvss: v.cvss ?? null,
+            kev: false,
+            epss: null,
+            scanner: 'FALLBACK_OSV_DEGRADED',
+            triageSource: 'FALLBACK_OSV_DEGRADED'
+          });
+        }
+      }
+    } catch {
+      // non-fatal degraded lookup
+    }
+  }
+  return rows;
 }
 
 registerCyberTask('foss-remediation', {
@@ -324,7 +458,27 @@ registerCyberTask('foss-remediation', {
       offline: Boolean(options.offline)
     });
 
-    const discoveredRows = discovery.discoveredRows || [];
+    let discoveredRows = discovery.discoveredRows || [];
+    if (discovery.discoverySource === 'FALLBACK_OSV_DEGRADED' && discoveredRows.length === 0) {
+      try {
+        const fallbackInv = await det.adapter.inventory(workDir, { skipMavenExec: true });
+        const fallbackRows = await discoverDegradedFallbackRows(fallbackInv, {
+          repoDir: workDir,
+          ecosystem: det.ecosystem,
+          repoUrl: appEntry.repoUrl,
+          applicationId: appEntry.applicationId,
+          appName: appEntry.appName,
+          offline: Boolean(options.offline),
+          pomMap: options.pomMap || null,
+          m2RepoDir: options.m2RepoDir || null,
+          fetchImpl: options.advisoryFetchImpl,
+          signal
+        });
+        if (fallbackRows.length > 0) discoveredRows = fallbackRows;
+      } catch {
+        // best-effort fallback
+      }
+    }
 
     // Lane 3 (`CPU_BUILD_PATCH`): Stage A overlap + Stage B parallel reachability + minimal patches + single post-build
     const coreRes = await runAppBuildAndPatchPhase({
@@ -339,7 +493,7 @@ registerCyberTask('foss-remediation', {
       skipBuildExec: options.skipBuildExec !== false,
       iqBaseUrl: iqResolved.url,
       iqFetchImpl: options.iqFetchImpl,
-      iqUnreachableOrigins: iqCoordinator?.unreachableOrigins || null,
+      iqUnreachableOrigins: iqCoordinator?.restCircuitBreaker || null,
       confluenceMap: options.confluenceMap || {},
       advisoryMap: options.advisoryMap || {},
       allowLiveAdvisory: Boolean(!options.offline && options.allowLiveAdvisory),
@@ -348,6 +502,18 @@ registerCyberTask('foss-remediation', {
       nexusUrls: options.offline ? null : options.nexusUrls || null,
       nexusVersionMap: options.nexusVersionMap || {},
       nexusFetchImpl: options.nexusFetchImpl,
+      pomMap: options.pomMap || null,
+      m2RepoDir: options.m2RepoDir,
+      parentOnlyStrict: Boolean(options.parentOnlyStrict),
+      enforceCooldown: options.enforceCooldown !== false,
+      enableNativeReachability: Boolean(options.enableNativeReachability),
+      runtimeTrace: options.runtimeTrace || null,
+      externalReachabilityByCve: options.externalReachabilityByCve || {},
+      preferMinorOverVex: Boolean(options.preferMinorOverVex),
+      workspaceOutputRoot: options.workspaceOutputRoot || null,
+      emitTieredPrPackages: Boolean(options.emitTieredPrPackages),
+      compressTieredPackages: options.compressTieredPackages !== false,
+      removeOriginalAfterCompress: options.removeOriginalAfterCompress !== false,
       sharedAdvisoryCache: options.sharedAdvisoryCache,
       sharedNexusCache: options.sharedNexusCache,
       sharedIqCache: options.sharedIqCache,
@@ -355,6 +521,11 @@ registerCyberTask('foss-remediation', {
       quarantineRegistry: options.quarantineRegistry || iqCoordinator?.quarantineRegistry || null,
       networkCircuitBreaker: options.networkCircuitBreaker || null,
       verifyBuild: options.verifyBuild !== false,
+      buildTimeoutMs: options.buildTimeoutMs ?? null,
+      allowAutoCodemod: Boolean(options.allowAutoCodemod),
+      enableDynamicOodaLoop: Boolean(options.enableDynamicOodaLoop),
+      architectCallback: options.architectCallback || null,
+      remediatorCallback: options.remediatorCallback || null,
       baselineProbe: options.baselineProbe || null,
       postBuildProbe: options.postBuildProbe || null,
       postRemediationScanFn: options.postRemediationScanFn || null,
@@ -692,6 +863,23 @@ export async function runDailyCyberOrgScan({
   nexusUrls = null,
   nexusVersionMap = {},
   nexusFetchImpl = undefined,
+  pomMap = null,
+  m2RepoDir = undefined,
+  enforceCooldown = true,
+  parentOnlyStrict = false,
+  enableNativeReachability = false,
+  runtimeTrace = null,
+  externalReachabilityByCve = {},
+  preferMinorOverVex = false,
+  buildTimeoutMs = null,
+  allowAutoCodemod = false,
+  enableDynamicOodaLoop = false,
+  architectCallback = null,
+  remediatorCallback = null,
+  workspaceOutputRoot = null,
+  emitTieredPrPackages = false,
+  compressTieredPackages = true,
+  removeOriginalAfterCompress = true,
   confluenceMap = {},
   verifyBuild = true,
   baselineProbe = null,
@@ -876,10 +1064,30 @@ export async function runDailyCyberOrgScan({
       }
     }
 
+    // Pre-resolve N-level local Maven parent chains so multi-level MAVEN_GRANDPARENT_POM DAG edges
+    // wire cleanly even when intermediate corporate parents are external to the catalog!
+    const preResolvedParentModels = {};
+    for (const entry of activePlanEntries) {
+      if (entry.repoDir && fs.existsSync(path.join(entry.repoDir, 'pom.xml'))) {
+        try {
+          const pomXml = fs.readFileSync(path.join(entry.repoDir, 'pom.xml'), 'utf8');
+          preResolvedParentModels[entry.repoUrl] = resolveEffectivePomChain(pomXml, {
+            repoDir: entry.repoDir,
+            pomPath: 'pom.xml',
+            pomMap: pomMap || {},
+            ...(m2RepoDir ? { m2RepoDir } : {})
+          });
+        } catch {
+          // ignore malformed pom during pre-scan
+        }
+      }
+    }
+
     // Closed-Loop Graph Opportunity #4: seed DAG & Tier-1/Toxic-Combo priority from persisted SQLite graph BEFORE cloning!
     graphSeed = seedSchedulerFromGraph(ledger, activePlanEntries, { snapshotDate });
     executionPlan = buildPortfolioExecutionPlan(activePlanEntries, {
       repoMap: {},
+      effectiveParentModels: preResolvedParentModels,
       maxConcurrency: concurrency,
       verifyBuild,
       reserveRatio,
@@ -1102,6 +1310,23 @@ export async function runDailyCyberOrgScan({
               nexusUrls,
               nexusVersionMap,
               nexusFetchImpl,
+              pomMap,
+              m2RepoDir,
+              enforceCooldown,
+              parentOnlyStrict,
+              enableNativeReachability,
+              runtimeTrace,
+              externalReachabilityByCve,
+              preferMinorOverVex,
+              buildTimeoutMs,
+              allowAutoCodemod,
+              enableDynamicOodaLoop,
+              architectCallback,
+              remediatorCallback,
+              workspaceOutputRoot,
+              emitTieredPrPackages,
+              compressTieredPackages,
+              removeOriginalAfterCompress,
               confluenceMap,
               sharedAdvisoryCache,
               sharedNexusCache,
@@ -1346,9 +1571,11 @@ export async function runDailyCyberOrgScan({
       }
     });
 
-    // Auto-export self-contained offline Executive Dashboard HTML alongside snapshot & latest/
+    // Auto-export self-contained offline Executive Dashboard HTML + EXECUTIVE_CVE_BREAKDOWN.xlsx alongside snapshot & latest/
     let executiveDashboardPath = null;
     let latestExecutiveDashboardPath = null;
+    let executiveExcelPath = null;
+    let latestExecutiveExcelPath = null;
     try {
       const dashData = await buildExecutiveDashboardData(resolvedDbPath, {
         snapshotDate,
@@ -1359,6 +1586,29 @@ export async function runDailyCyberOrgScan({
       latestExecutiveDashboardPath = path.join(resolvedDataDir, 'latest', 'EXECUTIVE_DASHBOARD.html');
       exportExecutiveDashboardHtml(executiveDashboardPath, dashData);
       exportExecutiveDashboardHtml(latestExecutiveDashboardPath, dashData);
+
+      const excelMetrics = {
+        runId: resolvedRunId,
+        timestamp: new Date().toISOString(),
+        totalApps: (dagExec.results || []).length,
+        succeededApps: completedCleanCount,
+        failedApps: Math.max(0, (dagExec.results || []).length - completedCleanCount),
+        totalCves: finalized.snapshotDoc.summary.totalFindings,
+        clearedTotal: finalized.snapshotDoc.summary.clearedFindings,
+        remainingTotal: finalized.snapshotDoc.summary.openFindings,
+        clearanceRatePct:
+          finalized.snapshotDoc.summary.totalFindings > 0
+            ? Math.round((finalized.snapshotDoc.summary.clearedFindings / finalized.snapshotDoc.summary.totalFindings) * 100)
+            : 100,
+        apps: (dagExec.results || []).map((a) => ({
+          ...a,
+          cves: a.cves || a.findings || []
+        }))
+      };
+      executiveExcelPath = path.join(snapDir, 'EXECUTIVE_CVE_BREAKDOWN.xlsx');
+      latestExecutiveExcelPath = path.join(resolvedDataDir, 'latest', 'EXECUTIVE_CVE_BREAKDOWN.xlsx');
+      exportExecutivePortfolioExcel(executiveExcelPath, excelMetrics);
+      exportExecutivePortfolioExcel(latestExecutiveExcelPath, excelMetrics);
     } catch {
       // non-fatal
     }
@@ -1367,6 +1617,8 @@ export async function runDailyCyberOrgScan({
       ...finalized.paths,
       executiveDashboardPath,
       latestExecutiveDashboardPath,
+      executiveExcelPath,
+      latestExecutiveExcelPath,
       evidenceBundlesDir: evidenceBundlesRoot,
       latestEvidenceBundlesDir: latestEvidenceBundlesRoot,
       runStatusPath: notifier.paths.statusJsonPath,

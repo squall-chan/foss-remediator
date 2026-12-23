@@ -308,13 +308,17 @@ export function validateStrategyPivotDirective({
     }
   }
 
-  // Block touching sealed/test/secret/control/traversal files in any surgical edit (GR-002, GR-004, GR-005, GR-006)
+  // Block touching sealed/test/secret/control/traversal files and enforce GR-005 <= 5 files & <= 150 net lines
   const sealedSet = new Set((sealedBaselineFiles || []).map(normalizeRelPath));
   if (Array.isArray(directive.fileEdits)) {
     if (directive.fileEdits.length > 5) {
       violations.push(`GR-005 blast-radius violation: fileEdits (${directive.fileEdits.length}) exceeds max 5 files.`);
     }
+    let totalNetLines = 0;
     for (const fe of directive.fileEdits) {
+      const targetLines = typeof fe?.target === 'string' ? fe.target.split(/\r?\n/).length : 0;
+      const replLines = typeof fe?.replacement === 'string' ? fe.replacement.split(/\r?\n/).length : 0;
+      totalNetLines += Math.max(targetLines, replLines);
       const rawPath = String(fe?.path || '').trim();
       const norm = normalizeRelPath(rawPath);
       if (!norm || path.isAbsolute(rawPath) || /(?:^|\/)\.\.(?:\/|$)/.test(norm)) {
@@ -336,6 +340,9 @@ export function validateStrategyPivotDirective({
       if (/(?:^|\/)\.env(?:\.|$)|\.(?:pem|key|jks|p12|pfx|keystore)$|credentials|application-prod\.(?:properties|ya?ml)|secrets?\./i.test(norm)) {
         violations.push(`GR-004 violation: Pivot attempted to edit restricted secret/prod-config file "${norm}".`);
       }
+    }
+    if (totalNetLines > 150) {
+      violations.push(`GR-005 blast-radius violation: fileEdits net changed lines (${totalNetLines}) exceeds max 150 lines.`);
     }
   }
 
@@ -1041,7 +1048,8 @@ export async function runDynamicRemediationLoop({
             ecosystem,
             packageKey: directive.codemodPackage,
             installedVersion: directive.fromVersion,
-            targetVersion: directive.toVersion
+            targetVersion: directive.toVersion,
+            ledger
           });
         }
         if (Array.isArray(directive.fileEdits)) {

@@ -605,8 +605,10 @@ export function writeHumanReviewReport(
 
     const advisoryInfo = cve.advisoryInfo || bundle?.advisoryInfo || null;
     const nexusRecon = cve.nexusReconciliation || bundle?.nexusReconciliation || null;
+    const standaloneExtVer = !cve.targetVersion && !nexusRecon?.selectedVersion ? (cve.externalFixVersion || nexusRecon?.externalFixVersion || null) : null;
+    const standaloneExtUrl = !cve.targetVersion && !nexusRecon?.selectedVersion ? (cve.externalFixUrl || nexusRecon?.externalFixUrl || null) : null;
     const advisoryNexusSection =
-      advisoryInfo || nexusRecon
+      advisoryInfo || nexusRecon || standaloneExtVer || standaloneExtUrl
         ? [
             '## External Reliable Source vs. Internal Nexus Reconciliation',
             ...(advisoryInfo
@@ -644,6 +646,11 @@ export function writeHumanReviewReport(
                           .join(' | ')}`
                       ]
                     : [])
+                ]
+              : []),
+            ...(standaloneExtVer || standaloneExtUrl
+              ? [
+                  `- **Best-Effort External Fix (Record-Only — NOT Applied; No Internal Fix Available):** \`${standaloneExtVer || 'See reference'}\`${standaloneExtUrl ? ` — ${standaloneExtUrl}` : ''} *(Recorded for internal Nexus mirroring / quarantine review only; NOT applied to manifests or source code)*`
                 ]
               : []),
             ''
@@ -838,7 +845,7 @@ export function writeHumanReviewReport(
     ...(testVerificationSummary ? [`- **Build & Test Verification:** ${testVerificationSummary}`] : []),
     ...(goldenMasterParity?.checked
       ? [
-          `- **Before-vs-After Golden Master Parity:** **${goldenMasterParity.matched ? 'EXACT PARITY (0 diffs)' : goldenMasterParity.hardBlockedCount > 0 ? `BLOCKED (${goldenMasterParity.hardBlockedCount} hard regression(s): ${goldenMasterParity.hardBlockedSummary.join('; ')})` : `${goldenMasterParity.diffCount} wording/ambiguous diff(s) pending triage`}**`
+          `- **Before-vs-After Golden Master Parity:** **${goldenMasterParity.matched ? 'EXACT PARITY (0 diffs)' : goldenMasterParity.hardBlockedCount > 0 ? `BLOCKED (${goldenMasterParity.hardBlockedCount} hard regression(s): ${(goldenMasterParity.hardBlockedSummary || []).join('; ') || 'regression detected'})` : `${goldenMasterParity.diffCount} wording/ambiguous diff(s) pending triage`}**`
         ]
       : []),
     ...(resolvedCiGate
@@ -957,12 +964,22 @@ export function writeHumanReviewReport(
     '',
     ...(cveEntries.length > 0
       ? [
-          '| CVE ID | Tier | Fully Qualified Package Name | Type | Upgrade | Change (From -> To) | Severity | Status |',
-          '| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: |',
+          '| CVE ID | Tier | Fully Qualified Package Name | Type | Upgrade | Change (From -> To) | External Fix (Record-Only — NOT Applied) | Severity | Status |',
+          '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: |',
           ...cveEntries.map((c) => {
             const tier = classifyRemediationTier(c);
             const fromV = c.installedVersion || '-';
             const toV = c.track === 'DEAD_DEPENDENCY_REMOVAL' ? 'REMOVED' : c.targetVersion || 'N/A';
+            const noInternalFix = c.track === 'NO_FIX_REMEDIATION_PLAN' || Boolean(c.nexusReconciliation?.externalFixRecordOnly);
+            const extVer = noInternalFix ? (c.externalFixVersion || c.nexusReconciliation?.externalFixVersion || null) : null;
+            const extUrl = noInternalFix ? (c.externalFixUrl || c.nexusReconciliation?.externalFixUrl || null) : null;
+            const extCell = extVer
+              ? extUrl
+                ? `[\`${extVer}\`](${extUrl})`
+                : `\`${extVer}\``
+              : extUrl
+                ? `[Ref](${extUrl})`
+                : '-';
             return mdTableRow([
               `\`${c.cveId}\``,
               tier.tierLabel,
@@ -970,6 +987,7 @@ export function writeHumanReviewReport(
               inferDependencyTypeLabel(c),
               inferUpgradeTypeLabel(c),
               `\`${fromV} -> ${toV}\``,
+              extCell,
               `**${c.severity || 'UNKNOWN'}**${c.kev || c.advisoryInfo?.kev ? ' (KEV)' : ''}`,
               `**${c.phase || c.status || '-'}**`
             ]);

@@ -421,7 +421,8 @@ public class App { ObjectMapper m = new ObjectMapper(); RestTemplate rt = new Re
 
   const consumerPom = fs.readFileSync(path.join(consumerApp.repoDir, 'pom.xml'), 'utf8');
   assert.match(consumerPom, /<parent>[\s\S]*?<version>2\.7\.1<\/version>[\s\S]*?<\/parent>/);
-  assert.match(consumerPom, /<jackson-bom\.version>2\.15\.4<\/jackson-bom\.version>/);
+  // Principle #4 fail-closed unresolved corporate parent -> Rank-1 child <dependencyManagement> cohesive jackson-bom import!
+  assert.match(consumerPom, /<artifactId>jackson-bom<\/artifactId>[\s\S]*?<version>2\.15\.4<\/version>/);
   assert.ok(!consumerPom.includes('6.1.6'));
 });
 

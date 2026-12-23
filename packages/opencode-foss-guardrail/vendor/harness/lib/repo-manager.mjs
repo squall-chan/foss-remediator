@@ -2,11 +2,22 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { createAsyncSemaphore, createKeyedMutex, execFileAsync } from './exec-async.mjs';
+import {
+  buildSanitizedSubprocessEnv,
+  createAsyncSemaphore,
+  createKeyedMutex,
+  execFileAsync
+} from './exec-async.mjs';
 import { computeJitterBackoffMs, defaultSleep, TRANSIENT_SUBPROCESS_RE } from './resilience.mjs';
 import { isFicloneSupportedForPair, markFicloneUnsupportedForPair } from './runtime-context.mjs';
 
-const GIT_NON_INTERACTIVE_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+const GIT_ALLOW_ENV_KEYS = ['GITHUB_TOKEN', 'GH_TOKEN', 'GITLAB_TOKEN', 'BITBUCKET_TOKEN', 'GIT_ASKPASS', 'SSH_AUTH_SOCK'];
+function getGitSubprocessEnv(extraEnv = null) {
+  return buildSanitizedSubprocessEnv(process.env, {
+    allowEnvKeys: GIT_ALLOW_ENV_KEYS,
+    extraEnv: { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', ...(extraEnv || {}) }
+  });
+}
 const copyConcurrencySem = createAsyncSemaphore(24);
 const mirrorLastFetched = new Map();
 const MIRROR_FETCH_TTL_MS = 5 * 60 * 1000;
@@ -14,7 +25,7 @@ const MIRROR_FETCH_TTL_MS = 5 * 60 * 1000;
 async function execGitWithTransientRetry(args, options = {}, { maxRetries = 2, baseDelayMs = 400 } = {}) {
   const attempts = Math.max(1, maxRetries + 1);
   let lastErr = null;
-  const gitOpts = { ...options, env: { ...GIT_NON_INTERACTIVE_ENV, ...(options.env || {}) } };
+  const gitOpts = { ...options, env: getGitSubprocessEnv(options.env) };
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
       return await execFileAsync('git', args, gitOpts);
@@ -136,7 +147,11 @@ function resolveGitBaseRef(repoDir, preferredBranch = 'main') {
   );
   for (const ref of candidates) {
     try {
-      execFileSync('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: repoDir, stdio: 'pipe' });
+      execFileSync('git', ['rev-parse', '--verify', '--quiet', ref], {
+        cwd: repoDir,
+        stdio: 'pipe',
+        env: getGitSubprocessEnv()
+      });
       return ref;
     } catch {
       // Try next candidate
@@ -154,7 +169,7 @@ async function resolveGitBaseRefAsync(repoDir, preferredBranch = 'main') {
     const { stdout } = await execFileAsync(
       'git',
       ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes/origin'],
-      { cwd: repoDir, env: GIT_NON_INTERACTIVE_ENV }
+      { cwd: repoDir, env: getGitSubprocessEnv() }
     );
     const available = new Set(
       String(stdout || '')
@@ -169,7 +184,7 @@ async function resolveGitBaseRefAsync(repoDir, preferredBranch = 'main') {
     // Fall back to direct rev-parse
     for (const ref of [...candidates, 'HEAD']) {
       try {
-        await execFileAsync('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: repoDir, env: GIT_NON_INTERACTIVE_ENV });
+        await execFileAsync('git', ['rev-parse', '--verify', '--quiet', ref], { cwd: repoDir, env: getGitSubprocessEnv() });
         return ref;
       } catch {
         // Try next candidate
@@ -254,7 +269,7 @@ export async function cleanupWorkspaceAsync(repoDir, { mirrorPath = null } = {})
   if (mirrorPath && fs.existsSync(mirrorPath)) {
     await mirrorMutex.withLock(mirrorPath, async () => {
       try {
-        await execFileAsync('git', ['worktree', 'prune'], { cwd: mirrorPath, env: GIT_NON_INTERACTIVE_ENV });
+        await execFileAsync('git', ['worktree', 'prune'], { cwd: mirrorPath, env: getGitSubprocessEnv() });
       } catch {
         // ignore cleanup errors
       }
@@ -297,9 +312,11 @@ export function acquireRepo(
         fs.mkdirSync(path.dirname(repoDir), { recursive: true });
         const baseRef = resolveGitBaseRef(absMapped, effectiveBaseBranch);
         const wtBranch = `${branch}-${Math.random().toString(36).slice(2, 6)}`;
+        const gitEnv = getGitSubprocessEnv();
         execFileSync('git', ['worktree', 'add', '-b', wtBranch, repoDir, baseRef], {
           cwd: absMapped,
-          stdio: 'pipe'
+          stdio: 'pipe',
+          env: gitEnv
         });
         return {
           repoUrl,
@@ -316,12 +333,13 @@ export function acquireRepo(
 
     copyDirRecursive(absMapped, repoDir);
     if (initGitForCopy) {
-      execFileSync('git', ['init', '-b', effectiveBaseBranch], { cwd: repoDir, stdio: 'pipe' });
-      execFileSync('git', ['config', 'user.name', 'FOSS Remediator'], { cwd: repoDir, stdio: 'pipe' });
-      execFileSync('git', ['config', 'user.email', 'foss-remediator@hkbank.internal'], { cwd: repoDir, stdio: 'pipe' });
-      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
-      execFileSync('git', ['commit', '-m', 'chore: baseline snapshot'], { cwd: repoDir, stdio: 'pipe' });
-      execFileSync('git', ['checkout', '-b', branch], { cwd: repoDir, stdio: 'pipe' });
+      const gitEnv = getGitSubprocessEnv();
+      execFileSync('git', ['init', '-b', effectiveBaseBranch], { cwd: repoDir, stdio: 'pipe', env: gitEnv });
+      execFileSync('git', ['config', 'user.name', 'FOSS Remediator'], { cwd: repoDir, stdio: 'pipe', env: gitEnv });
+      execFileSync('git', ['config', 'user.email', 'foss-remediator@hkbank.internal'], { cwd: repoDir, stdio: 'pipe', env: gitEnv });
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe', env: gitEnv });
+      execFileSync('git', ['commit', '-m', 'chore: baseline snapshot'], { cwd: repoDir, stdio: 'pipe', env: gitEnv });
+      execFileSync('git', ['checkout', '-b', branch], { cwd: repoDir, stdio: 'pipe', env: gitEnv });
     }
     return {
       repoUrl,
@@ -334,26 +352,29 @@ export function acquireRepo(
 
   fs.mkdirSync(path.dirname(repoDir), { recursive: true });
   let clonedBaseBranch = effectiveBaseBranch;
+  const gitEnv = getGitSubprocessEnv();
   try {
     // Principle: Always prefer `main` (or explicit baseBranch) as the default checkout & build branch
     execFileSync('git', ['clone', '--depth', '1', '--branch', effectiveBaseBranch, '--single-branch', repoUrl, repoDir], {
-      stdio: 'pipe'
+      stdio: 'pipe',
+      env: gitEnv
     });
   } catch {
     // Fallback cleanly if legacy remote uses a different default branch (e.g. `master`)
     fs.rmSync(repoDir, { recursive: true, force: true });
-    execFileSync('git', ['clone', '--depth', '1', repoUrl, repoDir], { stdio: 'pipe' });
+    execFileSync('git', ['clone', '--depth', '1', repoUrl, repoDir], { stdio: 'pipe', env: gitEnv });
     try {
       clonedBaseBranch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
         cwd: repoDir,
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe']
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: gitEnv
       }).trim() || 'HEAD';
     } catch {
       clonedBaseBranch = 'HEAD';
     }
   }
-  execFileSync('git', ['checkout', '-b', branch], { cwd: repoDir, stdio: 'pipe' });
+  execFileSync('git', ['checkout', '-b', branch], { cwd: repoDir, stdio: 'pipe', env: gitEnv });
   return {
     repoUrl,
     repoDir,

@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { buildSanitizedSubprocessEnv } from './exec-async.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getStateDir, loadState, normalizeRelPath, sha256File } from './state-machine.mjs';
@@ -77,7 +78,8 @@ function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBas
   const absRoot = path.resolve(repoDir);
   const args = ['diff', '--numstat', 'HEAD'];
   if (targetSubdir) args.push('--', targetSubdir);
-  const out = execFileSync('git', args, { cwd: absRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const gitEnv = buildSanitizedSubprocessEnv(process.env);
+  const out = execFileSync('git', args, { cwd: absRoot, encoding: 'utf8', env: gitEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   const sealedSet = new Set(sealedBaselineFiles.map(normalizeRelPath));
 
   const changedFiles = [];
@@ -113,6 +115,7 @@ function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBas
     const statusOut = execFileSync('git', ['status', '--porcelain', '-uall'], {
       cwd: absRoot,
       encoding: 'utf8',
+      env: gitEnv,
       stdio: ['ignore', 'pipe', 'pipe']
     });
     const seen = new Set(changedFiles.map((c) => c.file));

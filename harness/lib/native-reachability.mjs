@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeRelPath } from './state-machine.mjs';
-import { spawnAsync } from './exec-async.mjs';
+import { buildSanitizedSubprocessEnv, spawnAsync } from './exec-async.mjs';
 
 /**
  * Framework auto-configuration map:
@@ -700,6 +700,7 @@ function tryGoVulnCheck(repoDir, cveId, { spawnImpl = spawnSync, timeoutMs = 150
     const res = spawnImpl('govulncheck', ['-json', './...'], {
       cwd: repoDir,
       encoding: 'utf8',
+      env: buildSanitizedSubprocessEnv(process.env),
       timeout: timeoutMs,
       shell: false
     });
@@ -728,6 +729,7 @@ function tryJavaJdeps(repoDir, finding, { spawnImpl = spawnSync, timeoutMs = 100
     const res = spawnImpl('jdeps', ['-verbose:class', classesDir], {
       cwd: repoDir,
       encoding: 'utf8',
+      env: buildSanitizedSubprocessEnv(process.env),
       timeout: timeoutMs,
       shell: false
     });

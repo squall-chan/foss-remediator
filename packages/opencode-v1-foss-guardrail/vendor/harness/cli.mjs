@@ -73,15 +73,21 @@ import {
   detectNexusQuarantine
 } from './lib/nexus-quarantine.mjs';
 import { lookupReliableCveFix } from './lib/advisory-lookup.mjs';
-import { queryNexusAvailableVersions, reconcileFixWithNexus } from './lib/nexus-registry.mjs';
+import {
+  queryExternalPublicRegistryFix,
+  queryNexusAvailableVersions,
+  reconcileFixWithNexus
+} from './lib/nexus-registry.mjs';
 import { evaluateSessionCompletion } from './lib/policy-engine.mjs';
-import { enhanceReachability } from './lib/native-reachability.mjs';
+import { enhanceReachability, enhanceReachabilityAsync } from './lib/native-reachability.mjs';
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
   fetchSonatypeIqReport,
   summarizeSonatypeIqReport
 } from './lib/sonatype-iq.mjs';
+import { createIqDiscoveryCoordinator } from './lib/sonatype-iq-scanner.mjs';
+import { resolveEffectivePomChain } from './lib/maven-bom-resolver.mjs';
 import { loadSdlcContext } from './lib/sdlc-context.mjs';
 import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown, renderExecutiveKpiMarkdown } from './lib/ledger-store.mjs';
 import { discoverMarkdownSkills, listCyberTasks, redriveDeadLetters, runDailyCyberOrgScan } from './lib/cyber-core.mjs';
@@ -112,6 +118,7 @@ import {
   initSession,
   loadState,
   recordBaselineQuarantine,
+  recordBuildVerification,
   registerCve,
   transitionPhase
 } from './lib/state-machine.mjs';
@@ -214,27 +221,67 @@ Usage:
 
   if (cmd === 'iq-query') {
     const reportRef = opts.report || positional[0];
-    if (!reportRef) throw new Error('--report <url-or-json-path> is required');
+    if (!reportRef && !opts.repo) throw new Error('--report <url-or-json-path> (or --repo <dir> --app-id <id>) is required');
     const iqReportMap = opts['iq-map'] ? JSON.parse(fs.readFileSync(opts['iq-map'], 'utf8')) : {};
-    const fetched = await fetchSonatypeIqReport(reportRef, {
-      iqReportMap,
-      iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
-      offline: Boolean(opts.offline)
-    });
+    const iqBaseUrl = opts['iq-url'] || process.env.SONATYPE_IQ_URL || null;
+    let fetched = reportRef
+      ? await fetchSonatypeIqReport(reportRef, {
+          iqReportMap,
+          iqBaseUrl,
+          offline: Boolean(opts.offline)
+        })
+      : { loaded: false, warning: 'No --report URL provided; attempting live Sonatype IQ build fallback.' };
+
+    // Principle #2 & #9: Whenever REST API retrieval fails and a target repo is provided,
+    // automatically fall back to executing `clm-maven-plugin:evaluate` / `nexus-iq-cli`!
+    if (!fetched.loaded && opts.repo) {
+      const targetRepo = path.resolve(opts.repo);
+      const det = await detectAdapter(targetRepo);
+      const appId = opts['app-id'] || path.basename(targetRepo);
+      const coord = createIqDiscoveryCoordinator({ restDiscoveryFirst: false });
+      const liveScan = await coord.discoverForApplication({
+        repoDir: targetRepo,
+        repoUrl: targetRepo,
+        ecosystem: det.ecosystem,
+        applicationId: appId,
+        appName: appId,
+        iqServerUrl: iqBaseUrl,
+        preferRestDiscovery: false,
+        offline: Boolean(opts.offline)
+      });
+      if (liveScan?.iqRawData) {
+        fetched = {
+          loaded: true,
+          source: `clm-build-fallback(${liveScan.discoverySource})`,
+          data: liveScan.iqRawData,
+          reportUrl: liveScan.reportUrl || reportRef || null
+        };
+      } else if ((liveScan?.discoveredRows || []).length > 0) {
+        printJson({
+          loaded: true,
+          source: `clm-build-fallback(${liveScan.discoverySource})`,
+          reportUrl: liveScan.reportUrl || reportRef || null,
+          cves: liveScan.discoveredRows
+        });
+        return;
+      }
+    }
+
     if (!fetched.loaded) {
-      printJson({ loaded: false, reportUrl: reportRef, warning: fetched.warning });
+      printJson({ loaded: false, reportUrl: reportRef || null, warning: fetched.warning });
       process.exitCode = 1;
       return;
     }
+    const effectiveReportUrl = fetched.reportUrl || reportRef || null;
     if (opts.cve) {
       const detail = extractCveDetailsFromIqReport(fetched.data, {
         cveId: opts.cve,
         packageKey: opts.pkg || null,
-        reportUrl: reportRef
+        reportUrl: effectiveReportUrl
       });
       printJson({ loaded: true, source: fetched.source, ...detail });
     } else {
-      const summary = summarizeSonatypeIqReport(fetched.data, { reportUrl: reportRef });
+      const summary = summarizeSonatypeIqReport(fetched.data, { reportUrl: effectiveReportUrl });
       printJson({ loaded: true, source: fetched.source, ...summary });
     }
     return;
@@ -274,15 +321,52 @@ Usage:
         nexusVersionMap
       })
     ]);
-    const reconciliation = reconcileFixWithNexus({
+    let reconciliation = reconcileFixWithNexus({
+      ecosystem: opts.ecosystem || null,
       packageKey: opts.pkg,
       installedVersion: opts.installed || '0.0.0',
       reliableFixedVersions: advisory.fixedVersions,
+      advisoryReferences: advisory.references || [],
       nexusInfo,
       minEolMonths: Number(opts['min-eol-months'] || 3),
+      enforceCooldown: !opts['no-cooldown'],
+      isKev: Boolean(advisory.kev),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10)
     });
-    printJson({ advisory, nexusInfo, reconciliation });
+    // Best-effort external reliable fix lookup ONLY when NO internal Nexus fix exists AND advisory confirms a fix floor (RECORD-ONLY!)
+    if (
+      !reconciliation.selectedVersion &&
+      reconciliation.externalFixVersion &&
+      (reconciliation.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' || reconciliation.status === 'NO_FIX_AVAILABLE') &&
+      opts.live
+    ) {
+      const extReg = await queryExternalPublicRegistryFix({
+        ecosystem: opts.ecosystem || null,
+        packageKey: opts.pkg,
+        installedVersion: opts.installed || '0.0.0',
+        minFixFloor: reconciliation.externalFixVersion || null,
+        allowNetwork: true
+      });
+      if (extReg?.externalFixVersion) {
+        reconciliation = {
+          ...reconciliation,
+          selectedVersion: null,
+          externalFixVersion: extReg.externalFixVersion,
+          externalFixUrl: extReg.externalFixUrl || reconciliation.externalFixUrl,
+          externalFixRecordOnly: true,
+          externalRegistrySource: extReg.source
+        };
+      }
+    }
+    printJson({
+      advisory,
+      nexusInfo,
+      reconciliation,
+      externalFixVersion: !reconciliation.selectedVersion ? reconciliation.externalFixVersion || null : null,
+      externalFixUrl: !reconciliation.selectedVersion ? reconciliation.externalFixUrl || null : null,
+      externalFixRecordOnly: Boolean(!reconciliation.selectedVersion && reconciliation.externalFixRecordOnly),
+      applyExternalFix: false
+    });
     return;
   }
 
@@ -335,8 +419,23 @@ Usage:
       appName: repoRows.find((r) => r.appName)?.appName || repoUrl.replace(/\.git$/i, '').split(/[\\/]/).filter(Boolean).pop(),
       rows: repoRows
     }));
+    const preResolvedParentModels = {};
+    for (const entry of entries) {
+      const localSrc = repoMap[entry.repoUrl] || (fs.existsSync(entry.repoUrl) ? entry.repoUrl : null);
+      if (localSrc && fs.existsSync(path.join(localSrc, 'pom.xml'))) {
+        try {
+          preResolvedParentModels[entry.repoUrl] = resolveEffectivePomChain(
+            fs.readFileSync(path.join(localSrc, 'pom.xml'), 'utf8'),
+            { repoDir: localSrc }
+          );
+        } catch {
+          // non-fatal
+        }
+      }
+    }
     const plan = buildPortfolioExecutionPlan(entries, {
       repoMap,
+      effectiveParentModels: preResolvedParentModels,
       maxConcurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
       reserveRatio: opts['reserve-ratio'] != null ? Number(opts['reserve-ratio']) : null,
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build'])
@@ -386,6 +485,13 @@ Usage:
       postScanIq: Boolean(opts['post-scan-iq']),
       postScanConcurrency: opts['post-scan-concurrency'] != null && opts['post-scan-concurrency'] !== 'auto' ? Number(opts['post-scan-concurrency']) : null,
       appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : Number(process.env.FOSS_APP_TIMEOUT_MS || 1_800_000),
+      buildTimeoutMs: opts['build-timeout-ms'] != null ? Number(opts['build-timeout-ms']) : null,
+      allowAutoCodemod: Boolean(opts['auto-codemod']),
+      enableDynamicOodaLoop: Boolean(opts['dynamic-ooda']),
+      emitTieredPrPackages: Boolean(opts['emit-tiered-packages'] || opts['emit-tiered-pr']),
+      workspaceOutputRoot: opts['workspace-root'] ? path.resolve(opts['workspace-root']) : null,
+      compressTieredPackages: !opts['no-compress'],
+      removeOriginalAfterCompress: !opts['keep-uncompressed'],
       maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
       evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
       notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
@@ -477,6 +583,8 @@ Usage:
     const confluenceMap = opts['confluence-map']
       ? JSON.parse(fs.readFileSync(opts['confluence-map'], 'utf8'))
       : {};
+    const advisoryMap = opts['advisory-map'] ? JSON.parse(fs.readFileSync(opts['advisory-map'], 'utf8')) : {};
+    const nexusVersionMap = opts['nexus-map'] ? JSON.parse(fs.readFileSync(opts['nexus-map'], 'utf8')) : {};
     const res = await retryFailedPortfolioApps({
       csvPath: path.resolve(csvPath),
       outDir,
@@ -485,6 +593,13 @@ Usage:
       iqReportMap,
       iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
       confluenceMap,
+      advisoryMap,
+      allowLiveAdvisory: Boolean(opts['live-advisory']),
+      nexusUrl: opts['nexus-url'] || null,
+      nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null,
+      nexusVersionMap,
+      enforceCooldown: opts['no-cooldown'] ? false : true,
+      parentOnlyStrict: Boolean(opts['parent-only-strict']),
       concurrency: opts.concurrency && opts.concurrency !== 'auto' ? Number(opts.concurrency) : 'auto',
       reserveRatio: opts['reserve-ratio'] != null ? Number(opts['reserve-ratio']) : null,
       baseBranch: opts['base-branch'] || 'main',
@@ -492,6 +607,13 @@ Usage:
       postScanIq: Boolean(opts['post-scan-iq']),
       postScanConcurrency: opts['post-scan-concurrency'] != null && opts['post-scan-concurrency'] !== 'auto' ? Number(opts['post-scan-concurrency']) : null,
       appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : Number(process.env.FOSS_APP_TIMEOUT_MS || 1_800_000),
+      buildTimeoutMs: opts['build-timeout-ms'] != null ? Number(opts['build-timeout-ms']) : null,
+      allowAutoCodemod: Boolean(opts['auto-codemod']),
+      enableDynamicOodaLoop: Boolean(opts['dynamic-ooda']),
+      emitTieredPrPackages: Boolean(opts['emit-tiered-packages'] || opts['emit-tiered-pr']),
+      workspaceOutputRoot: opts['workspace-root'] ? path.resolve(opts['workspace-root']) : null,
+      compressTieredPackages: !opts['no-compress'],
+      removeOriginalAfterCompress: !opts['keep-uncompressed'],
       maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
       evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
       notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
@@ -506,7 +628,12 @@ Usage:
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
       applyQuickWins: !opts['dry-run'],
-      skipAggregate: Boolean(opts['no-aggregate'])
+      skipAggregate: Boolean(opts['no-aggregate']),
+      offline: Boolean(opts.offline),
+      intelDir: opts['intel-dir'] ? path.resolve(opts['intel-dir']) : null,
+      dataDir: opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null,
+      dbPath: opts['db-path'] ? path.resolve(opts['db-path']) : null,
+      ontologyDir: opts['ontology-dir'] ? path.resolve(opts['ontology-dir']) : null
     });
     printJson({
       retriedApps: res.retriedApps,
@@ -656,12 +783,34 @@ Usage:
       fetchConfluence: Boolean(opts['fetch-confluence'])
     });
     const findings = normalizeScaInput(rawInput, { format, repoInventory: inv });
+    if (det.ecosystem === 'java-maven' && fs.existsSync(path.join(target, 'pom.xml'))) {
+      try {
+        const effParent = resolveEffectivePomChain(fs.readFileSync(path.join(target, 'pom.xml'), 'utf8'), { repoDir: target });
+        const mgd = new Map(
+          Object.entries(effParent?.effectiveManagedVersions || {}).map(([k, v]) => [k.toLowerCase(), String(v).trim()])
+        );
+        for (const f of findings) {
+          if ((!f.installedVersion || f.installedVersion === 'managed' || f.installedVersion === 'unknown') && f.packageKey) {
+            const hit = mgd.get(String(f.packageKey).toLowerCase());
+            if (hit) f.installedVersion = hit;
+          }
+        }
+        if (effParent?.grandparents?.length && inv.bomGraph) {
+          inv.bomGraph = { ...inv.bomGraph, grandparents: effParent.grandparents };
+        }
+      } catch {
+        // non-fatal
+      }
+    }
     const triaged = [];
 
     const runtimeTrace = opts['runtime-trace'] ? fs.readFileSync(path.resolve(opts['runtime-trace']), 'utf8') : null;
     for (const f of findings) {
-      const baseReach = await det.adapter.reachability(target, f, { coConsumers: inv.coConsumers });
-      const reach = enhanceReachability({
+      const baseReach = await det.adapter.reachability(target, f, {
+        coConsumers: inv.coConsumers,
+        bomGraph: inv.bomGraph || null
+      });
+      const reach = await enhanceReachabilityAsync({
         repoDir: target,
         repoMap,
         ecosystem: det.ecosystem,
@@ -786,7 +935,7 @@ Usage:
         planMdPath: plan.planMdPath,
         planJsonPath: plan.planJsonPath,
         synthesisContextPath: plan.synthesisContextPath || null,
-        testBriefPath: plan.testBriefPath || null,
+        testBriefPath: plan.synthesisBriefMdPath || plan.testBriefPath || null,
         structuredCommentContract: STRUCTURED_TEST_COMMENT_CONTRACT
       });
       process.exitCode = 2;
@@ -804,7 +953,7 @@ Usage:
       planMdPath: plan.planMdPath,
       planJsonPath: plan.planJsonPath,
       synthesisContextPath: plan.synthesisContextPath || null,
-      testBriefPath: plan.testBriefPath || null,
+      testBriefPath: plan.synthesisBriefMdPath || plan.testBriefPath || null,
       mode: plan.mode,
       staticTemplateBlocked: true,
       structuredCommentContract: STRUCTURED_TEST_COMMENT_CONTRACT,
@@ -825,6 +974,26 @@ Usage:
 
   if (cmd === 'remediate') {
     const target = path.resolve(opts.target || '.');
+    const st = loadState(target);
+    const activeCveKey = opts.cve ? String(opts.cve).toUpperCase() : st?.activeCveId || null;
+    const cveRec = activeCveKey ? st?.cves?.[activeCveKey] : null;
+    if (cveRec && !opts.force) {
+      if (cveRec.track === TRACKS.NO_FIX_REMEDIATION_PLAN && !cveRec.humanApprovedPlan) {
+        printJson({ applied: false, blocked: true, rule: 'GR-008', reason: `GR-008: ${activeCveKey} requires humanApprovedPlan before remediation.` });
+        process.exitCode = 2;
+        return;
+      }
+      if (cveRec.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE && !cveRec.impactAssessed) {
+        printJson({ applied: false, blocked: true, rule: 'GR-007', reason: `GR-007: ${activeCveKey} requires impactAssessed before remediation.` });
+        process.exitCode = 2;
+        return;
+      }
+      if (![PHASES.BASELINE_LOCKED, PHASES.REMEDIATED, PHASES.VERIFIED].includes(cveRec.phase)) {
+        printJson({ applied: false, blocked: true, rule: 'GR-001', reason: `GR-001: ${activeCveKey} is in phase ${cveRec.phase} (seal baseline first).` });
+        process.exitCode = 2;
+        return;
+      }
+    }
     const det = await detectAdapter(target);
     const res = await det.adapter.remediate(target, {
       action: opts.action,
@@ -839,9 +1008,22 @@ Usage:
   if (cmd === 'verify') {
     const target = path.resolve(opts.target || '.');
     const det = await detectAdapter(target);
+    const t0 = Date.now();
     const res = await det.adapter.verify(target, { verifyExploits: !opts['no-exploits'] });
+    const passed = Boolean(res.testsPassed && res.compiled !== false);
+    if (loadState(target)) {
+      recordBuildVerification(target, {
+        attempted: true,
+        verified: passed,
+        status: passed ? 'BUILD_PASSED' : 'BUILD_FAILED',
+        exitCode: passed ? 0 : 1,
+        durationMs: Date.now() - t0,
+        logPath: res.logPath || null,
+        detail: res.summary || null
+      });
+    }
     printJson(res);
-    if (!res.testsPassed) process.exitCode = 1;
+    if (!passed) process.exitCode = 1;
     return;
   }
 
@@ -999,9 +1181,18 @@ Usage:
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
       enforceCooldown: opts['no-cooldown'] ? false : true,
       parentOnlyStrict: Boolean(opts['parent-only-strict']),
+      enableNativeReachability: Boolean(opts['native-reachability']),
+      preferMinorOverVex: Boolean(opts['prefer-minor-over-vex']),
       postScanIq: Boolean(opts['post-scan-iq']),
       postScanConcurrency: opts['post-scan-concurrency'] != null && opts['post-scan-concurrency'] !== 'auto' ? Number(opts['post-scan-concurrency']) : null,
       appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : Number(process.env.FOSS_APP_TIMEOUT_MS || 1_800_000),
+      buildTimeoutMs: opts['build-timeout-ms'] != null ? Number(opts['build-timeout-ms']) : null,
+      allowAutoCodemod: Boolean(opts['auto-codemod']),
+      enableDynamicOodaLoop: Boolean(opts['dynamic-ooda']),
+      emitTieredPrPackages: Boolean(opts['emit-tiered-packages'] || opts['emit-tiered-pr']),
+      workspaceOutputRoot: opts['workspace-root'] ? path.resolve(opts['workspace-root']) : null,
+      compressTieredPackages: !opts['no-compress'],
+      removeOriginalAfterCompress: !opts['keep-uncompressed'],
       maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
       resume: Boolean(opts.resume),
       evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
@@ -1625,14 +1816,27 @@ Usage:
     const nexusVersionMap = opts['nexus-map'] ? JSON.parse(fs.readFileSync(path.resolve(opts['nexus-map']), 'utf8')) : {};
     const out = await runSingleRepoDeterministicPipeline({
       repoDir: target,
+      branch: opts['base-branch'] || 'main',
       csvPath: opts.csv ? path.resolve(opts.csv) : null,
       verifyBuild: !opts['no-verify-build'],
       applyQuickWins: !opts['dry-run'],
       allowAutoCodemod: Boolean(opts['auto-codemod']),
+      allowLiveAdvisory: Boolean(opts['live-advisory']),
+      offline: Boolean(opts.offline),
+      enableDynamicOodaLoop: Boolean(opts['dynamic-ooda']),
+      buildTimeoutMs: opts['build-timeout-ms'] != null ? Number(opts['build-timeout-ms']) : null,
+      enforceCooldown: opts['no-cooldown'] ? false : true,
+      parentOnlyStrict: Boolean(opts['parent-only-strict']),
+      emitTieredPrPackages: Boolean(opts['emit-tiered-packages'] || opts['emit-tiered-pr']),
+      workspaceOutputRoot: opts['workspace-root'] ? path.resolve(opts['workspace-root']) : null,
+      compressTieredPackages: !opts['no-compress'],
+      removeOriginalAfterCompress: !opts['keep-uncompressed'],
       iqReportMap,
+      iqBaseUrl: opts['iq-url'] || process.env.SONATYPE_IQ_URL || null,
       advisoryMap,
       nexusVersionMap,
       nexusUrl: opts['nexus-url'] || null,
+      nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null,
       minEolMonths: Number(opts['min-eol-months'] || 3)
     });
     printJson(out);
@@ -1641,18 +1845,35 @@ Usage:
 
   if (cmd === 'codemod') {
     const target = path.resolve(opts.target || positional[0] || '.');
+    const dryRun = Boolean(opts['dry-run']);
+    const st = loadState(target);
+    const cveKey = opts.cve ? String(opts.cve).toUpperCase() : st?.activeCveId || null;
+    const cveRec = cveKey ? st?.cves?.[cveKey] : null;
+    if (!dryRun && cveRec && !opts.force && ![PHASES.BASELINE_LOCKED, PHASES.REMEDIATED, PHASES.VERIFIED].includes(cveRec.phase)) {
+      printJson({ applied: false, blocked: true, rule: 'GR-001', reason: `GR-001: ${cveKey} baseline must be sealed before applying live codemod.` });
+      process.exitCode = 2;
+      return;
+    }
     const det = await detectAdapter(target);
-    const out = await executeDeterministicCodemod({
-      repoDir: target,
-      ecosystem: opts.ecosystem || det.ecosystem,
-      packageKey: opts.pkg || opts.package,
-      installedVersion: opts.from || opts.installed,
-      targetVersion: opts.to || opts.targetVersion,
-      cveId: opts.cve || null,
-      dryRun: Boolean(opts['dry-run']),
-      playbookDir: opts['playbook-dir'] ? path.resolve(opts['playbook-dir']) : null
-    });
-    printJson(out);
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const cmLedger = storeDir || explicitDbPath ? openCyberLedger(storeDir, { readonly: true, dbPath: explicitDbPath }) : null;
+    try {
+      const out = await executeDeterministicCodemod({
+        repoDir: target,
+        ecosystem: opts.ecosystem || det.ecosystem,
+        packageKey: opts.pkg || opts.package,
+        installedVersion: opts.from || opts.installed,
+        targetVersion: opts.to || opts.targetVersion,
+        cveId: opts.cve || null,
+        dryRun,
+        playbookDir: opts['playbook-dir'] ? path.resolve(opts['playbook-dir']) : null,
+        ledger: cmLedger
+      });
+      printJson(out);
+    } finally {
+      cmLedger?.close?.();
+    }
     return;
   }
 
@@ -1863,16 +2084,16 @@ Usage:
     const newFile = opts.new || positional[1];
     if (!oldFile || !newFile) throw new Error('--old <file-or-jar> and --new <file-or-jar> are required');
     const eco = String(opts.ecosystem || 'java-maven').toLowerCase();
-    const parseInput = (filePath) => {
+    const parseInput = async (filePath) => {
       const abs = path.resolve(filePath);
-      if (abs.endsWith('.jar')) return extractJarSignaturesViaJavap(abs);
+      if (abs.endsWith('.jar')) return await extractJarSignaturesViaJavap(abs);
       const raw = fs.readFileSync(abs, 'utf8');
       if (abs.endsWith('.d.ts') || eco.startsWith('node')) return parseDtsApiSignatures(raw);
       if (abs.endsWith('.py') || abs.endsWith('.pyi') || eco.startsWith('python')) return parsePythonApiSignatures(raw);
       return parseJavapPublicOutput(raw);
     };
-    const oldApi = parseInput(oldFile);
-    const newApi = parseInput(newFile);
+    const oldApi = await parseInput(oldFile);
+    const newApi = await parseInput(newFile);
     const diff = diffPublicApiSignatures(oldApi, newApi);
     let impact = null;
     if (opts['call-sites']) {

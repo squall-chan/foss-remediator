@@ -343,15 +343,36 @@ export function inspectXlsxZipEntries(xlsxPath) {
  */
 export function classifyRemediationTier(finding = {}) {
   const track = String(finding?.track || '').toUpperCase();
+  const status = String(finding?.status || finding?.phase || '').toUpperCase();
   if (
     track === TRACKS.DEAD_DEPENDENCY_REMOVAL ||
     track === TRACKS.MINOR_OR_PATCH_UPGRADE ||
-    track === TRACKS.OPENVEX_NOT_AFFECTED
+    track === TRACKS.OPENVEX_NOT_AFFECTED ||
+    track === 'MINOR_UPGRADE' ||
+    track === 'PATCH_UPGRADE' ||
+    track === 'SUBSUMED_BY_PARENT_UPGRADE' ||
+    track === 'QUICK_WIN' ||
+    status === 'SUBSUMED_BY_PARENT_UPGRADE' ||
+    Boolean(finding?.bomContext?.subsumedByParent)
   ) {
     return { tierNumber: 1, tierCode: 'TIER_1', tierLabel: 'Tier 1 — Quick Wins' };
   }
-  if (track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
+  if (track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE || track === 'MAJOR_UPGRADE') {
     return { tierNumber: 2, tierCode: 'TIER_2', tierLabel: 'Tier 2 — Track D Major' };
+  }
+  // Safety net: if track was omitted/aliased but installedVersion -> targetVersion is clearly same-major, route to Tier 1!
+  if (
+    !track &&
+    finding?.installedVersion &&
+    finding?.targetVersion &&
+    /^\d/.test(String(finding.installedVersion)) &&
+    /^\d/.test(String(finding.targetVersion))
+  ) {
+    const instMaj = Number.parseInt(String(finding.installedVersion).split('.')[0], 10);
+    const tgtMaj = Number.parseInt(String(finding.targetVersion).split('.')[0], 10);
+    if (!Number.isNaN(instMaj) && !Number.isNaN(tgtMaj) && instMaj === tgtMaj) {
+      return { tierNumber: 1, tierCode: 'TIER_1', tierLabel: 'Tier 1 — Quick Wins' };
+    }
   }
   return { tierNumber: 3, tierCode: 'TIER_3', tierLabel: 'Tier 3 — Track E No-Fix/EOL' };
 }
@@ -418,6 +439,16 @@ function normalizeFindingForExcel(f, ctx = {}) {
     cleared: f.cleared ? 'YES' : 'NO',
     buildStatus: f.tierBuildStatus || ctx.buildStatus || '-',
     prReady: f.prReady ? 'YES' : 'NO',
+    externalFixVersion:
+      f.track === TRACKS.NO_FIX_REMEDIATION_PLAN ||
+      Boolean(f.externalFixRecordOnly || f.detail?.nexusReconciliation?.externalFixRecordOnly || f.nexusReconciliation?.externalFixRecordOnly)
+        ? f.externalFixVersion || f.detail?.nexusReconciliation?.externalFixVersion || f.nexusReconciliation?.externalFixVersion || ''
+        : '',
+    externalFixUrl:
+      f.track === TRACKS.NO_FIX_REMEDIATION_PLAN ||
+      Boolean(f.externalFixRecordOnly || f.detail?.nexusReconciliation?.externalFixRecordOnly || f.nexusReconciliation?.externalFixRecordOnly)
+        ? f.externalFixUrl || f.detail?.nexusReconciliation?.externalFixUrl || f.nexusReconciliation?.externalFixUrl || ''
+        : '',
     iqReportUrl: f.iqReportUrl || f.sonatypeIqReport || ctx.iqReportUrl || '',
     nextStep: f.plainEnglishSummary || f.recommendedAction || ''
   };
@@ -446,6 +477,8 @@ const CVE_BREAKDOWN_COLUMNS = [
   { header: 'Cleared', key: 'cleared', width: 10 },
   { header: 'Build Status', key: 'buildStatus', width: 28 },
   { header: 'PR Ready', key: 'prReady', width: 10 },
+  { header: 'External Fix Version (Record-Only)', key: 'externalFixVersion', width: 28 },
+  { header: 'External Fix URL (Record-Only)', key: 'externalFixUrl', width: 44 },
   { header: 'Sonatype IQ Report URL', key: 'iqReportUrl', width: 34 },
   { header: 'Developer Next Step', key: 'nextStep', width: 48 }
 ];
@@ -570,7 +603,7 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
       tier3Count: cves.filter((c) => classifyRemediationTier(c).tierNumber === 3).length,
       buildStatus: a.buildStatus || '-',
       buildVerified: a.buildVerified ? 'YES' : 'NO',
-      tieredArchive: a.tieredPrPackage?.archivePath || ''
+      tieredArchive: a.tieredPrPackage?.compression?.archivePath || a.tieredPrPackage?.archivePath || ''
     };
   });
 

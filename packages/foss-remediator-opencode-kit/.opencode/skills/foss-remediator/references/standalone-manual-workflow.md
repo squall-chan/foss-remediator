@@ -25,15 +25,20 @@ Execute every phase of the FOSS remediation methodology end-to-end using standar
 
 ## Phase 1 — Polyglot Discovery, Reachability & 5-Track Triage
 
-1. **Inspect full dependency graph (direct + transitive + Parent BOMs):**
-   - **Maven:** `./mvnw dependency:tree -DoutputType=text` (inspect `<parent>` and `<dependencyManagement>` BOMs first!)
+1. **Inspect full dependency graph (direct + transitive + Multi-Level Parent POMs & BOMs):**
+   - **Maven:** Run `./mvnw dependency:tree -DoutputType=text` AND `./mvnw help:effective-pom -Doutput=.foss-remediator/effective-pom.xml` whenever a repo has **multiple levels of `<parent>` POMs** (e.g., `leaf-module -> sub-parent -> root -> squad-parent -> corp-parent -> spring-boot-starter-parent`). Remember Maven's closest-first precedence:
+     - Child `<properties>` override ancestor `<parent>` properties, **but NEVER penetrate opaque `<scope>import</scope>` BOMs or closer literal `<dependencyManagement>` pins** (and fail closed to Rank-1 child `<dependencyManagement>` whenever an intermediate parent is unresolved!).
+     - Inspect all nested `<modules>` recursively (`root -> sub-parent -> leaf`), never detach corporate/grandparent POMs, and preserve `${revision}` CI-friendly versions.
    - **Gradle:** `./gradlew dependencies`
    - **Node:** `npm ls --all` (or `pnpm list --depth Infinity`) and `npm audit --json`
    - **Python:** `pip list --format=json` (or `pipdeptree`)
    - **Go / .NET / Rust:** `go list -m all`, `dotnet list package --include-transitive`, `cargo tree`
-2. **Discover CVEs (Internal IQ First, Public Failover):**
-   - If an internal Sonatype IQ Server URL is configured in `Agent.md` and credentials are supplied via environment variables, query IQ REST API or run the native IQ scanner (`clm-maven-plugin:evaluate` / IQ CLI).
-   - Otherwise, accept a user-provided SCA CSV/JSON report, run ecosystem audit (`npm audit`, `pip-audit`, `govulncheck`, `dotnet list package --vulnerable`), or query public OSV (`https://api.osv.dev/v1/query`), NVD, CISA KEV, and FIRST EPSS.
+2. **Discover CVEs (Internal IQ REST API First -> Mandatory `clm-maven-plugin:evaluate` Build Fallback -> Public Failover):**
+   - If an internal Sonatype IQ Server URL is configured in `Agent.md` and credentials are supplied via environment variables:
+     1. Query the Sonatype IQ REST API v2 first (`/api/v2/applications`, `/reports`, `/raw`, `/policy`, and Component Remediation API v2).
+     2. **If obtaining the Sonatype IQ report via REST API fails** (HTTP error, 403/404, timeout, missing scan, or stale report), **automatically fall back to running the Maven build plugin** (`mvn com.sonatype.clm:clm-maven-plugin:evaluate -Dclm.serverUrl=... -Dclm.applicationId=... -Dclm.stage=build`)—or `nexus-iq-cli` for non-Maven repos—to generate a fresh Sonatype IQ report.
+     3. Inspect **all** IQ remediation versions (`next-non-failing`, `next-no-violations`, `suggestedVersionChanges`, and per-issue fixed ranges) and resolve parent-managed Maven versions before classifying tracks so **every available same-major minor/patch fix lands in Tier 1 Quick Wins**.
+   - Otherwise (no IQ server / offline), accept a user-provided SCA CSV/JSON report, run ecosystem audit (`npm audit`, `pip-audit`, `govulncheck`, `dotnet list package --vulnerable`), or query public OSV (`https://api.osv.dev/v1/query`), NVD, CISA KEV, and FIRST EPSS.
 3. **Verify Reachability Fail-Closed (Never Bulk-Read the Whole Repo):**
    - Search only targeted package/symbol imports and call sites using `rg` / `grep`:
      ```bash
@@ -41,8 +46,9 @@ Execute every phase of the FOSS remediation methodology end-to-end using standar
      ```
    - Also scan non-code runtime wiring (`*.xml`, `*.yml`, `*.yaml`, `*.properties`, `META-INF/services/*`, templates) because Spring XML/YAML, SPI, and deserialization gadgets can trigger without direct imports.
    - If unsure whether a dynamic loader or reflection invokes the symbol, **fail closed** (treat as `REACHABLE`, never emit a false Track A OpenVEX).
-4. **Verify Fixed Version & `>= 3`-Month EOL Horizon (`GR-009`):**
-   - Check internal Nexus/Artifactory first (if configured) so quarantined or missing versions are excluded; otherwise check Maven Central / npmjs / PyPI / pkg.go.dev / NuGet.
+4. **Verify Fixed Version, External Fix URL & `>= 3`-Month EOL Horizon (`GR-009`):**
+   - Check internal Nexus/Artifactory first (if configured) so quarantined or missing versions are excluded.
+   - **ONLY if NO internal fix version exists** in internal Nexus/Artifactory, try best-effort to find an external fix version through reliable sources (OSV.dev, NVD, GitHub Advisories, Maven Central `central.sonatype.com`, `npmjs.com`, `pypi.org`, `pkg.go.dev`, `nuget.org`, `crates.io`) and **RECORD ONLY** both the external fix version and clickable source/package URL in the Tier 3 / CVE breakdown report — **do NOT apply external-only fix versions to manifests or code** (wait for internal Nexus mirror/unblock). Skip external lookup whenever an internal fix already exists.
    - Check remaining OSS support on `https://endoflife.date/api/<product>.json` (or vendor release docs). Reject any candidate version with `< 90` days remaining OSS EOL.
 5. **Assign One Track per CVE** per [remediation-tracks-and-eol.md](remediation-tracks-and-eol.md):
    - **Track A (`OPENVEX_NOT_AFFECTED`):** Used package, `0` reachable paths to vulnerable symbols -> write OpenVEX v0.2.0 JSON (`0` code edits).

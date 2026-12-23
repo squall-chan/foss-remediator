@@ -209,6 +209,38 @@ function parseManifestInventory(repoDir, profile, manifests) {
           components.push({ group: null, name: m[1], version: m[2], scope: 'runtime', direct: true, purl: `pkg:pypi/${m[1]}@${m[2]}` });
         }
       }
+    } else if (parser === 'regex-kv') {
+      const re = profile.dependencyLineRegex
+        ? new RegExp(profile.dependencyLineRegex, 'gm')
+        : /^\s*["']?([a-zA-Z0-9_.:/@-]+)["']?\s*(?:==|:=|=|:)\s*["']?v?([0-9][a-zA-Z0-9._+-]*)["']?/gm;
+      for (const m of raw.matchAll(re)) {
+        if (m[1] && m[2]) {
+          components.push({
+            group: m[1].includes(':') ? m[1].split(':')[0] : null,
+            name: m[1].includes(':') ? m[1].split(':')[1] : m[1],
+            version: m[2].replace(/^[\^~>=<\s]+/, ''),
+            scope: 'runtime',
+            direct: true,
+            purl: `pkg:${purlType}/${m[1]}@${m[2]}`
+          });
+        }
+      }
+    } else if (parser === 'xml-regex') {
+      const re = profile.dependencyLineRegex
+        ? new RegExp(profile.dependencyLineRegex, 'gm')
+        : /<(?:dependency|package|PackageReference|PackageVersion)\s+[^>]*?(?:name|Include|id)="([^"]+)"[^>]*?version="([^"]+)"/gi;
+      for (const m of raw.matchAll(re)) {
+        if (m[1] && m[2]) {
+          components.push({
+            group: null,
+            name: m[1],
+            version: m[2],
+            scope: 'runtime',
+            direct: true,
+            purl: `pkg:${purlType}/${m[1]}@${m[2]}`
+          });
+        }
+      }
     } else if (profile.dependencyLineRegex) {
       // Custom declarative regex parser for any user-defined language/framework!
       const re = new RegExp(profile.dependencyLineRegex, 'gm');
@@ -289,7 +321,7 @@ async function runShellCommand(repoDir, cmdLine, { phase = 'generic-cmd', ecosys
  */
 export function createGenericAdapter(ecosystemId, profile) {
   const ignoreSet = new Set(profile.ignoreDirs || ['.git', 'node_modules', 'target', 'build', 'dist', 'vendor', '.venv', '.foss-remediator', '.opencode']);
-  const exts = new Set((profile.extensions || []).map((e) => e.toLowerCase()));
+  const exts = new Set((profile.extensions || profile.codeExtensions || []).map((e) => e.toLowerCase()));
   const testRes = (profile.testPatterns || ['(^|/)(tests?|specs?|__tests__)/', '(test|spec)\\.[^.]+$']).map((p) => new RegExp(p, 'i'));
 
   function walkSource(dir, acc = []) {
@@ -323,9 +355,16 @@ export function createGenericAdapter(ecosystemId, profile) {
     async inventory(repoDir) {
       const manifests = findMatchingManifests(repoDir, profile.manifests || []);
       const components = parseManifestInventory(repoDir, profile, manifests);
+      const hasLockfileComponents = components.some((c) => c.direct === false);
+      const resolutionSource =
+        profile.manifestParser === 'go-mod' && hasLockfileComponents
+          ? 'go-sum-lockfile'
+          : profile.manifestParser === 'cargo-toml' && hasLockfileComponents
+            ? 'cargo-lockfile'
+            : `${profile.manifestParser || 'declarative'}-static`;
       return {
         format: 'cyclonedx-1.5',
-        resolutionSource: `${profile.manifestParser || 'declarative'}-static`,
+        resolutionSource,
         components,
         coConsumers: {}
       };
@@ -395,10 +434,11 @@ export function createGenericAdapter(ecosystemId, profile) {
       }
 
       const transitiveParents = coConsumers[finding.packageKey] || [];
+      // Fail-closed reachability (Principle #3): never mark transitive dependencies or referenced uncataloged CVEs as UNREACHABLE!
       const status =
         symbolMatchCount > 0
           ? 'REACHABLE'
-          : reflectionHitCount > 0 || (packageReferenceCount > 0 && symRes.length === 0)
+          : reflectionHitCount > 0 || (packageReferenceCount > 0 && symRes.length === 0) || transitiveParents.length > 0
             ? 'POTENTIALLY_REACHABLE'
             : 'UNREACHABLE';
 
@@ -425,7 +465,7 @@ export function createGenericAdapter(ecosystemId, profile) {
           message: 'No test command configured in ecosystem profile — static verification alone is not allowed.'
         };
       }
-      const res = await runShellCommand(repoDir, cmd, { phase: 'characterize', signal, timeoutMs });
+      const res = await runShellCommand(repoDir, cmd, { phase: 'characterize', ecosystem: ecosystemId, signal, timeoutMs });
       return { passed: res.exitCode === 0, exitCode: res.exitCode, logPath: res.digest.logPath, digest: res.compactText };
     },
 
@@ -465,6 +505,14 @@ export function createGenericAdapter(ecosystemId, profile) {
         } else if (profile.manifestParser === 'go-mod') {
           const ver = plan.targetVersion.startsWith('v') ? plan.targetVersion : `v${plan.targetVersion}`;
           raw = raw.replace(new RegExp(`(${esc}\\s+)v?[0-9][^\\s/]+`, 'g'), `$1${ver}`);
+        } else if (profile.manifestParser === 'cargo-toml') {
+          // Handle both simple (`serde = "1.0.100"`) and inline-table (`serde = { version = "1.0.100", features = [...] }`) Cargo.toml entries!
+          const inlineRe = new RegExp(`(${esc}\\s*=\\s*\\{[^\\r\\n}]*?version\\s*=\\s*["'])([^"']+)(["'])`, 'g');
+          if (inlineRe.test(raw)) {
+            raw = raw.replace(inlineRe, `$1${plan.targetVersion}$3`);
+          } else {
+            raw = raw.replace(new RegExp(`(${esc}\\s*=\\s*["'])([^"']+)(["'])`, 'g'), `$1${plan.targetVersion}$3`);
+          }
         } else {
           raw = raw.replace(new RegExp(`(${esc}[^\\r\\n"':=]*[:=\\s"']+)v?[0-9][a-zA-Z0-9._+-]*`, 'g'), `$1${plan.targetVersion}`);
         }
@@ -493,11 +541,11 @@ export function createGenericAdapter(ecosystemId, profile) {
       const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
       // Execute test command (which compiles & tests in Go/Rust/.NET/Gradle) when distinct from compile-only buildCmd
       const primaryCmd = testCmd || buildCmd;
-      const res = await runShellCommand(repoDir, primaryCmd, { phase: 'verify', env, signal, timeoutMs });
+      const res = await runShellCommand(repoDir, primaryCmd, { phase: 'verify', ecosystem: ecosystemId, env, signal, timeoutMs });
       // Require >= 1 actual exploit/removal proof test in repo before asserting exploitBlocked: true
       let hasExploitProofTest = false;
       if (verifyExploits && res.exitCode === 0) {
-        const exts = new Set((profile.codeExtensions || []).map((e) => e.toLowerCase()));
+        const exts = new Set((profile.extensions || profile.codeExtensions || []).map((e) => e.toLowerCase()));
         const walkTestCheck = (d) => {
           if (hasExploitProofTest || !fs.existsSync(d)) return;
           for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -656,7 +704,8 @@ export async function synthesizeAndProbeEcosystemConfig({
   if (probeInventory) {
     const adapter = createGenericAdapter(cfg.id, cfg);
     const inv = await adapter.inventory(absRepo);
-    probedDependencies = Array.isArray(inv?.dependencies) ? inv.dependencies.length : 0;
+    const comps = Array.isArray(inv?.components) ? inv.components : Array.isArray(inv?.dependencies) ? inv.dependencies : [];
+    probedDependencies = comps.length;
   }
 
   let savedPath = null;

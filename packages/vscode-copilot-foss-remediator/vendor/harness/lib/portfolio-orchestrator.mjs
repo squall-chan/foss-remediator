@@ -28,6 +28,8 @@ import {
   exportExecutiveDashboardHtml
 } from './executive-dashboard.mjs';
 import { buildTieredPrPackagesForRepo } from './tiered-pr-packager.mjs';
+import { evaluateCisaSsvcDecision } from './ssvc-prioritizer.mjs';
+import { buildCycloneDx16WithCdxaAndVex, emitInTotoDsseAttestation } from './attestation-emitter.mjs';
 import { acquireRepo, acquireRepoAsync, slugifyRepoUrl } from './repo-manager.mjs';
 import { buildRepoMap, createRepoScanContext, queryDependencySlice } from './repo-map.mjs';
 import { execFileAsync } from './exec-async.mjs';
@@ -40,8 +42,9 @@ import {
   saveMigrationPlaybook,
   suggestZeroTokenCodemod
 } from './perf-cache.mjs';
-import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
+import { classifyTrack, compareVersions, isConcreteVersion, normalizeScaInput, parseVersion } from './sca-normalizer.mjs';
 import { enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
+import { createIqDiscoveryCoordinator } from './sonatype-iq-scanner.mjs';
 import { loadIntelBundle } from './intel-prefetch.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine, SharedQuarantineRegistry } from './nexus-quarantine.mjs';
@@ -49,6 +52,8 @@ import { runDynamicRemediationLoop } from './dynamic-remediation-loop.mjs';
 import { resolveContextAwarePaths } from './runtime-context.mjs';
 import { lookupReliableCveFix, lookupReliableCveFixesBatch } from './advisory-lookup.mjs';
 import {
+  buildExternalPackageUrl,
+  queryExternalPublicRegistryFix,
   queryNexusAvailableVersions,
   queryNexusAvailableVersionsBatch,
   reconcileFixWithNexus,
@@ -61,7 +66,9 @@ import {
   evaluateParentCompatibilityBoundary,
   generateExternalParentPatchProposal,
   matchFindingToBomRole,
-  resolveEffectivePomChainAsync
+  resolveEffectivePomChain,
+  resolveEffectivePomChainAsync,
+  resolveOwningAncestorForDependency
 } from './maven-bom-resolver.mjs';
 import {
   AdaptiveConcurrencyController,
@@ -76,6 +83,7 @@ import {
   getStateDir,
   initSession,
   loadState,
+  normalizeRelPath,
   recordBaselineQuarantine,
   recordBuildVerification,
   registerCve,
@@ -87,8 +95,7 @@ import {
   evaluateTestConfidence,
   extractExistingTestExemplar,
   generateTestPlan,
-  runAgenticTestSynthesis,
-  scaffoldTestCases
+  runAgenticTestSynthesis
 } from './test-generator.mjs';
 import {
   getPreRemediationContext,
@@ -236,7 +243,17 @@ export async function runAppBuildAndPatchPhase({
   workspaceOutputRoot = null,
   emitTieredPrPackages = false,
   compressTieredPackages = true,
-  removeOriginalAfterCompress = true
+  removeOriginalAfterCompress = true,
+  tier1Tests = null,
+  tier2Tests = null,
+  tier3Tests = null,
+  tier2Files = null,
+  tier3Files = null,
+  tier2BuildProbe = null,
+  tier3BuildProbe = null,
+  trackDRemediatorCallback = null,
+  tier2TestSynthesizerCallback = null,
+  tier3TestSynthesizerCallback = null
 }) {
   const startedAt = Date.now();
   progress?.appStage({ appName, stage: 'INDEX_MAP', detail: 'Detecting adapter & indexing repo-map' });
@@ -260,6 +277,8 @@ export async function runAppBuildAndPatchPhase({
             });
             return {
               passed: Boolean(c?.passed),
+              blueprint: Boolean(c?.blueprint),
+              realBuildExecuted: c?.realBuildExecuted !== false && !c?.blueprint,
               exitCode: c?.exitCode ?? (c?.passed ? 0 : 1),
               durationMs: Date.now() - t0,
               logPath: c?.logPath || c?.digest?.logPath || null,
@@ -338,6 +357,7 @@ export async function runAppBuildAndPatchPhase({
     let detectedQuarantine = null;
     let baselineBuildFailed = false;
     let baselineBuildPassed = null;
+    let baselineBlueprintOnly = false;
     let baselineBuildDetail = null;
     let baselineLogPath = null;
     const t0 = Date.now();
@@ -346,6 +366,7 @@ export async function runAppBuildAndPatchPhase({
       try {
         const probeRes = await effectiveBaselineProbe({ repoUrl, appName, repoDir, ecosystem: det.ecosystem, signal });
         baselineLogPath = probeRes?.logPath || null;
+        baselineBlueprintOnly = Boolean(probeRes?.blueprint && probeRes?.realBuildExecuted === false);
         if (probeRes && !probeRes.passed) {
           baselineBuildFailed = true;
           baselineBuildPassed = false;
@@ -376,6 +397,7 @@ export async function runAppBuildAndPatchPhase({
       detectedQuarantine,
       baselineBuildFailed,
       baselineBuildPassed,
+      baselineBlueprintOnly,
       baselineBuildDetail,
       baselineLogPath,
       durationMs: Date.now() - t0
@@ -386,7 +408,7 @@ export async function runAppBuildAndPatchPhase({
     const t0 = Date.now();
     progress?.appStage({ appName, stage: 'INTEL_TRIAGE', detail: `${rows.length} CVE(s)` });
 
-    const [sdlcContext, iqEnriched] = await Promise.all([
+    const [sdlcContext, iqEnriched, effectiveParentModel] = await Promise.all([
       loadSdlcContext(repoDir, {
         confluenceMap,
         circuitBreaker: networkCircuitBreaker,
@@ -405,7 +427,19 @@ export async function runAppBuildAndPatchPhase({
         signal,
         ...(iqTimeoutMs != null ? { timeoutMs: iqTimeoutMs } : {}),
         ...(iqFetchImpl ? { fetchImpl: iqFetchImpl } : {})
-      })
+      }),
+      det.ecosystem === 'java-maven' && inv.bomGraph?.parent
+        ? resolveEffectivePomChainAsync(inv.bomGraph, {
+            repoDir,
+            nexusUrl: offline ? null : nexusUrl,
+            nexusUrls: offline ? null : nexusUrls,
+            pomMap,
+            m2RepoDir,
+            diskCacheDir: nexusCacheDir,
+            fetchImpl: nexusFetchImpl,
+            signal
+          }).catch(() => null)
+        : Promise.resolve(null)
     ]);
 
     const effectiveRows = iqEnriched.rows;
@@ -420,25 +454,58 @@ export async function runAppBuildAndPatchPhase({
       overlayDir: getStateDir(repoDir)
     });
 
-    const rowByCve = new Map(effectiveRows.map((r) => [r.cveId, r]));
+    // Backfill parent-managed Maven versions (e.g. `installedVersion: 'managed'`) from resolved N-level
+    // effective parent POM BEFORE Nexus reconciliation & Track classification so same-major minor fixes
+    // are NEVER misclassified as Tier 2 Major jumps (where parseVersion('managed').major === 0)!
+    const managedVersionsLower = new Map();
+    for (const [k, v] of Object.entries(effectiveParentModel?.effectiveManagedVersions || {})) {
+      if (isConcreteVersion(v)) managedVersionsLower.set(String(k).toLowerCase(), String(v).trim());
+    }
+    for (const finding of findings) {
+      if (!isConcreteVersion(finding.installedVersion) && finding.packageKey) {
+        const resolvedFromParent = managedVersionsLower.get(String(finding.packageKey).toLowerCase()) || null;
+        if (resolvedFromParent) {
+          finding.installedVersion = resolvedFromParent;
+        }
+      }
+    }
+
+    // Composite (cveId::packageKey) lookup prevents row collision when multiple components share one CVE ID!
+    const rowByCve = new Map();
+    const rowByCvePkg = new Map();
+    for (const r of effectiveRows) {
+      if (!rowByCve.has(r.cveId)) rowByCve.set(r.cveId, r);
+      if (r.packageKey) {
+        rowByCvePkg.set(`${r.cveId}::${String(r.packageKey).toLowerCase()}`, r);
+      }
+    }
+    const getSrcRow = (cveId, packageKey) =>
+      (packageKey ? rowByCvePkg.get(`${cveId}::${String(packageKey).toLowerCase()}`) : null) ||
+      rowByCve.get(cveId) ||
+      {};
+
     const advisoryResults = new Map();
     const findingsNeedingExternalFallback = [];
 
+    const internalIqFixVersionsByCvePkg = new Map();
     for (const finding of findings) {
-      const srcRow = rowByCve.get(finding.cveId) || {};
+      const srcRow = getSrcRow(finding.cveId, finding.packageKey);
       const iqRecObj = srcRow.iqDetail?.recommendedVersions || finding.iqDetail?.recommendedVersions || null;
       const iqCandidates = Array.from(
         new Set(
           [
             ...(Array.isArray(srcRow.fixedVersions) ? srcRow.fixedVersions : []),
-            iqRecObj?.nextNoViolations,
+            ...(Array.isArray(iqRecObj?.allCandidates) ? iqRecObj.allCandidates : []),
             iqRecObj?.nextNonFailing,
+            iqRecObj?.nextNonFailingWithDependencies,
+            iqRecObj?.nextNoViolations,
             iqRecObj?.nextNoViolationsWithDependencies
-          ].filter(Boolean)
+          ].filter((v) => isConcreteVersion(v))
         )
       );
 
       if (iqCandidates.length > 0 && (srcRow.triageSource === 'INTERNAL_SONATYPE_IQ' || srcRow.scanner === 'SONATYPE-IQ-BUILD')) {
+        internalIqFixVersionsByCvePkg.set(`${finding.cveId}::${String(finding.packageKey || '').toLowerCase()}`, iqCandidates);
         finding.fixedVersions = Array.from(new Set([...(finding.fixedVersions || []), ...iqCandidates]));
         const iqAdv = {
           cveId: finding.cveId,
@@ -459,7 +526,21 @@ export async function runAppBuildAndPatchPhase({
         };
         const advKey = `${finding.cveId}::${finding.packageKey || ''}::${det.ecosystem || ''}`;
         advisoryResults.set(advKey, iqAdv);
-        advisoryResults.set(finding.cveId, iqAdv);
+        if (!advisoryResults.has(finding.cveId)) advisoryResults.set(finding.cveId, iqAdv);
+
+        // If Sonatype IQ only recommended a higher MAJOR version (e.g. `next-no-violations` jumped major
+        // due to a non-blocking Age/License policy warning on the same-major minor fix), STILL consult
+        // catalog/advisory lookup so any available same-major Tier 1 minor fix is not missed!
+        const hasSameMajorIqFix =
+          isConcreteVersion(finding.installedVersion) &&
+          iqCandidates.some(
+            (v) =>
+              parseVersion(v).major === parseVersion(finding.installedVersion).major &&
+              compareVersions(v, finding.installedVersion) > 0
+          );
+        if (!hasSameMajorIqFix) {
+          findingsNeedingExternalFallback.push(finding);
+        }
       } else {
         findingsNeedingExternalFallback.push(finding);
       }
@@ -481,7 +562,18 @@ export async function runAppBuildAndPatchPhase({
         cache: advisoryCache
       });
       for (const [k, v] of fallbackAdvisoryResults.entries()) {
-        advisoryResults.set(k, v);
+        const existing = advisoryResults.get(k);
+        if (existing && existing.status === 'INTERNAL_SONATYPE_IQ_VERIFIED') {
+          advisoryResults.set(k, {
+            ...existing,
+            sources: Array.from(new Set([...(existing.sources || []), ...(v?.sources || [])])),
+            fixedVersions: Array.from(new Set([...(existing.fixedVersions || []), ...(v?.fixedVersions || [])])),
+            kev: Boolean(existing.kev || v?.kev),
+            epss: existing.epss ?? v?.epss ?? null
+          });
+        } else {
+          advisoryResults.set(k, v);
+        }
       }
     }
 
@@ -496,12 +588,16 @@ export async function runAppBuildAndPatchPhase({
             const key = c.group ? `${c.group}:${c.name}` : c.name;
             return key.toLowerCase() === String(finding.packageKey).toLowerCase();
           });
-          if (matchedComp && !finding.installedVersion) {
+          if (matchedComp && !isConcreteVersion(finding.installedVersion)) {
             finding.installedVersion = matchedComp.version;
+          }
+          if (!isConcreteVersion(finding.installedVersion)) {
+            const fromParent = managedVersionsLower.get(String(finding.packageKey).toLowerCase()) || null;
+            if (fromParent) finding.installedVersion = fromParent;
           }
         }
         finding.fixedVersions = Array.from(
-          new Set([...(finding.fixedVersions || []), ...(adv.fixedVersions || [])].filter(Boolean))
+          new Set([...(finding.fixedVersions || []), ...(adv.fixedVersions || [])].filter((v) => isConcreteVersion(v)))
         );
       }
     }
@@ -524,9 +620,12 @@ export async function runAppBuildAndPatchPhase({
     return {
       sdlcContext,
       iqEnriched,
+      effectiveParentModel,
       effectiveRows,
       findings,
       rowByCve,
+      getSrcRow,
+      internalIqFixVersionsByCvePkg,
       advisoryResults,
       nexusResults,
       effectiveAllowLiveAdvisory,
@@ -540,8 +639,11 @@ export async function runAppBuildAndPatchPhase({
   const {
     sdlcContext,
     iqEnriched,
+    effectiveParentModel,
     findings,
     rowByCve,
+    getSrcRow,
+    internalIqFixVersionsByCvePkg,
     advisoryResults,
     nexusResults,
     effectiveAllowLiveAdvisory
@@ -573,7 +675,7 @@ export async function runAppBuildAndPatchPhase({
         cache: advisoryCache
       }));
 
-    const srcRowForGraph = rowByCve.get(finding.cveId) || {};
+    const srcRowForGraph = getSrcRow(finding.cveId, finding.packageKey);
     const graphContext = ledger
       ? getPreRemediationContext(ledger, {
           applicationId: applicationId || appName,
@@ -635,15 +737,76 @@ export async function runAppBuildAndPatchPhase({
           }
         : rawNexusInfo;
 
-    const nexusReconciliation = reconcileFixWithNexus({
+    const internalIqVersions =
+      internalIqFixVersionsByCvePkg.get(`${finding.cveId}::${String(finding.packageKey || '').toLowerCase()}`) || [];
+    const nexusConfiguredForRun = Boolean(
+      (!offline && (nexusUrl || nexusUrls)) ||
+        (nexusVersionMap && Object.keys(nexusVersionMap).length > 0)
+    );
+    const strictExternalRecordOnly =
+      nexusConfiguredForRun &&
+      internalIqVersions.length === 0 &&
+      (Boolean(nexusInfo?.packageNotFoundInNexus) ||
+        nexusInfo?.source === 'nexus-error' ||
+        (Boolean(nexusInfo?.queried) && (nexusInfo.availableVersions || []).length === 0));
+
+    let nexusReconciliation = reconcileFixWithNexus({
+      ecosystem: det.ecosystem,
       packageKey: finding.packageKey,
       installedVersion: finding.installedVersion,
       reliableFixedVersions: finding.fixedVersions,
+      internalFixedVersions: internalIqVersions,
+      externalFixedVersions: internalIqVersions.length === 0 ? finding.fixedVersions : [],
+      strictInternalOnly: strictExternalRecordOnly,
+      advisoryReferences: advisoryInfo.references || [],
       nexusInfo,
       minEolMonths,
       enforceCooldown,
+      isKev: Boolean(advisoryInfo.kev ?? finding.kev),
       referenceDate
     });
+
+    // Best-effort external reliable fix & URL discovery ONLY when NO internal fix version exists
+    // AND an advisory actually confirms a fix floor (NEVER fabricate a version for unpatched/EOL CVEs!).
+    // Strict Principle #2 rule: external fix versions are RECORD-ONLY (NEVER applied to target manifests/code!).
+    if (
+      !nexusReconciliation.selectedVersion &&
+      (nexusReconciliation.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' || nexusReconciliation.status === 'NO_FIX_AVAILABLE') &&
+      finding.packageKey
+    ) {
+      let extFixVer = nexusReconciliation.externalFixVersion || null;
+      let extFixUrl = nexusReconciliation.externalFixUrl || null;
+      const confirmedFixFloor = nexusReconciliation.minSameMajorFixFloor || extFixVer || null;
+      if (!offline && confirmedFixFloor && (effectiveAllowLiveAdvisory || Boolean(nexusFetchImpl)) && (!extFixVer || !extFixUrl)) {
+        try {
+          const pubLookup = await queryExternalPublicRegistryFix({
+            ecosystem: det.ecosystem,
+            packageKey: finding.packageKey,
+            installedVersion: finding.installedVersion,
+            minFixFloor: confirmedFixFloor,
+            allowNetwork: true,
+            fetchImpl: nexusFetchImpl || advisoryFetchImpl || globalThis.fetch,
+            circuitBreaker: networkCircuitBreaker,
+            signal
+          });
+          if (pubLookup?.externalFixVersion) extFixVer = extFixVer || pubLookup.externalFixVersion;
+          if (pubLookup?.externalFixUrl) extFixUrl = extFixUrl || pubLookup.externalFixUrl;
+        } catch {
+          // best-effort; never abort triage
+        }
+      }
+      if (!extFixUrl && extFixVer) {
+        extFixUrl = buildExternalPackageUrl(det.ecosystem, finding.packageKey, extFixVer);
+      }
+      const resolvedExtUrl = extFixUrl || (extFixVer ? (advisoryInfo.references || [])[0] || null : null);
+      nexusReconciliation = {
+        ...nexusReconciliation,
+        selectedVersion: null,
+        externalFixVersion: extFixVer,
+        externalFixUrl: resolvedExtUrl,
+        externalFixRecordOnly: Boolean(extFixVer || resolvedExtUrl)
+      };
+    }
 
     let effectiveFinding = finding;
     let upstreamOutcome = null;
@@ -651,12 +814,25 @@ export async function runAppBuildAndPatchPhase({
       upstreamOutcome = upstreamOutcomes[String(finding.packageKey).toLowerCase()] || null;
     }
 
+    const hasNexusInventoryEvidence =
+      Boolean(nexusInfo?.queried) &&
+      ((nexusInfo.availableVersions?.length || 0) > 0 || (nexusInfo.quarantinedVersions?.length || 0) > 0);
+    const blockedExternalRecordOnly =
+      !nexusReconciliation.selectedVersion &&
+      (nexusReconciliation.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' || Boolean(nexusReconciliation.externalFixRecordOnly));
+
     if (upstreamOutcome?.status === 'UPGRADED' && upstreamOutcome.plannedReleaseVersion) {
       effectiveFinding = {
         ...finding,
         fixedVersions: Array.from(new Set([...(finding.fixedVersions || []), upstreamOutcome.plannedReleaseVersion]))
       };
-    } else if (nexusInfo.queried) {
+    } else if (blockedExternalRecordOnly) {
+      // NEVER apply an external-only fix version to target repo manifests — record only & route to Track E!
+      effectiveFinding = {
+        ...finding,
+        fixedVersions: []
+      };
+    } else if (hasNexusInventoryEvidence) {
       if (nexusReconciliation.selectedVersion) {
         effectiveFinding = {
           ...finding,
@@ -682,7 +858,7 @@ export async function runAppBuildAndPatchPhase({
         route = { ...route, track: TRACKS.NO_FIX_REMEDIATION_PLAN, tier: 4, targetVersion: null };
       }
     }
-    const csvRow = rowByCve.get(finding.cveId) || {};
+    const csvRow = getSrcRow(finding.cveId, finding.packageKey);
     const severity = normalizeSeverity(csvRow.severity || advisoryInfo.severity || finding.severity);
     effectiveFinding.severity = severity;
     effectiveFinding.targetVersion = route.targetVersion;
@@ -840,24 +1016,7 @@ export async function runAppBuildAndPatchPhase({
   }
   const appliedConsolidatedPkgResults = new Map();
 
-  // 0-Token N-Level Effective-BOM Resolution (populates grandparents, inherited Java version,
-  // Spring Boot major line, and exact managedOriginMap so IMPORTED_BOM never triggers silent property overrides!)
-  let effectiveParentModel = null;
-  if (det.ecosystem === 'java-maven' && inv.bomGraph?.parent) {
-    try {
-      effectiveParentModel = await resolveEffectivePomChainAsync(inv.bomGraph, {
-        repoDir,
-        nexusUrl,
-        nexusUrls,
-        pomMap,
-        m2RepoDir,
-        diskCacheDir: nexusCacheDir,
-        fetchImpl: nexusFetchImpl
-      });
-    } catch {
-      effectiveParentModel = null;
-    }
-  }
+  // Reuse N-level effectiveParentModel already resolved in Stage A (0 duplicate POM fetches!)
   let parentReleaseContext = null;
 
   // Proactive Wave-k Propagation: if this repo's <parent> was UPGRADED in an earlier wave
@@ -937,19 +1096,22 @@ export async function runAppBuildAndPatchPhase({
           fixedVersions: t.finding.fixedVersions || [],
           minFixedVersion: t.route?.targetVersion || null
         }));
-      if (childFindingList.length > 0 && (nexusUrl || nexusUrls || Object.keys(nexusVersionMap || {}).length > 0)) {
+      if (childFindingList.length > 0 && ((!offline && (nexusUrl || nexusUrls)) || Object.keys(nexusVersionMap || {}).length > 0)) {
         const nexusParentDiscovery = await discoverUpgradedParentCandidate({
           parentArtifact: inv.bomGraph.parent,
           childFindings: childFindingList,
           currentEffectiveModel: effectiveParentModel,
-          nexusUrl,
-          nexusUrls,
+          nexusUrl: offline ? null : nexusUrl,
+          nexusUrls: offline ? null : nexusUrls,
           nexusVersionMap,
           pomMap,
           m2RepoDir,
           diskCacheDir: nexusCacheDir,
           minEolMonths,
-          fetchImpl: nexusFetchImpl
+          enforceCooldown,
+          referenceDate,
+          fetchImpl: nexusFetchImpl,
+          signal
         });
         if (nexusParentDiscovery?.found && nexusParentDiscovery.recommendedTier === 'TIER_1_QUICK_WIN') {
           const cand = nexusParentDiscovery.candidate;
@@ -1122,12 +1284,24 @@ export async function runAppBuildAndPatchPhase({
             tier: effectiveRoute.tier,
             bomContext
           });
-        } else if (compatCheck.family) {
+        } else if (compatCheck.family || effectiveParentModel?.parentChainDepth > 1) {
+          const ancestorAttribution = effectiveParentModel
+            ? resolveOwningAncestorForDependency(effectiveParentModel, finding.packageKey)
+            : null;
           bomContext = {
             ...(bomContext || {}),
-            cohesiveFamily: compatCheck.family.label,
+            ...(compatCheck.family ? { cohesiveFamily: compatCheck.family.label } : {}),
             recommendedOverrideMode: compatCheck.recommendedOverrideMode,
-            recommendedProperty: compatCheck.recommendedProperty || null
+            recommendedProperty: compatCheck.recommendedProperty || null,
+            precedenceReason: compatCheck.precedenceReason || null,
+            ...(ancestorAttribution?.chainDepth > 1
+              ? {
+                  parentChainDepth: ancestorAttribution.chainDepth,
+                  parentChainSummary: ancestorAttribution.chainSummary,
+                  declaringAncestor: ancestorAttribution.declaringAncestor,
+                  owningCorporateParent: ancestorAttribution.owningCorporateParent
+                }
+              : {})
           };
         }
       }
@@ -1243,6 +1417,8 @@ export async function runAppBuildAndPatchPhase({
               bomPropertyName: compatCheck?.recommendedProperty || null,
               familyBom: compatCheck?.family?.familyBom || null,
               atomicFamilyArtifacts: compatCheck?.atomicFamilyArtifacts || [],
+              bomGraph: inv.bomGraph || null,
+              effectiveParentModel,
               temporaryComment: tempComment,
               m2RepoDir
             });
@@ -1304,6 +1480,17 @@ export async function runAppBuildAndPatchPhase({
               ownership: bomRole.ownership,
               track: effectiveRoute.track
             });
+            if (bomRole.ownership === 'CORPORATE') {
+              corporateParentEscalations.push({
+                cveId: finding.cveId,
+                packageKey: finding.packageKey,
+                installedVersion: finding.installedVersion,
+                role: bomRole.role,
+                severity,
+                effectiveParentModel,
+                reason: remRes?.summary || `Corporate ${bomRole.role} requires Platform-level parent POM upgrade (do NOT detach).`
+              });
+            }
           }
           transitionPhase(repoDir, finding.cveId, PHASES.PROPOSAL_READY);
           initialStatus = PHASES.PROPOSAL_READY;
@@ -1413,7 +1600,8 @@ export async function runAppBuildAndPatchPhase({
           ecosystem: det.ecosystem,
           packageKey: w.finding.packageKey,
           installedVersion: w.finding.installedVersion,
-          targetVersion: w.effectiveRoute.targetVersion
+          targetVersion: w.effectiveRoute.targetVersion,
+          ledger
         });
         if (matched) {
           try {
@@ -1425,10 +1613,12 @@ export async function runAppBuildAndPatchPhase({
               targetVersion: w.effectiveRoute.targetVersion,
               cveId: w.finding.cveId,
               dryRun: false,
-              playbookDir
+              playbookDir,
+              ledger
             });
             lane3CodemodResults.push({ cveId: w.finding.cveId, ...cm });
-            if (cm.applied && (cm.modifiedFiles?.length || 0) > 0) {
+            const touchedFiles = cm.filesModified || cm.modifiedFiles || [];
+            if (cm.applied && touchedFiles.length > 0) {
               manifestChangesCount += 1;
             }
           } catch (err) {
@@ -1468,11 +1658,12 @@ export async function runAppBuildAndPatchPhase({
   let buildRecovery = null;
 
   // Zero-Patch Double-Build Elimination (preserves STOP-003/GR-003!):
-  // If 0 manifest edits were applied AND our real native baseline build ALREADY passed cleanly,
-  // reuse that verified baseline build evidence instead of executing an identical 2nd full build!
+  // If 0 manifest edits were applied AND a REAL native baseline build ALREADY passed cleanly
+  // (never reusing a blueprint-only no-test-script pass!), reuse that verified baseline evidence!
   const canReuseVerifiedBaseline =
     manifestChangesCount === 0 &&
     baselineBuildPassed === true &&
+    !baselineOut.baselineBlueprintOnly &&
     !hasDownstreamDependents &&
     !postBuildProbe;
 
@@ -1716,13 +1907,14 @@ export async function runAppBuildAndPatchPhase({
       detail: `${buildStatus} (exit=${buildExitCode ?? '?'}, ${buildDurationMs}ms)`
     });
   } else if (detectedQuarantine?.quarantined) {
+    // STOP-003 (Principle #8): NEVER fabricate buildVerified=true when verifyBuild=false (no real post-patch build ran!)
     buildAttempted = true;
     const stillQuarantined = preliminaryCves.some((c) => c.baselineQuarantined && !c.cleared);
-    buildStatus = stillQuarantined ? 'BUILD_BLOCKED_QUARANTINE' : 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK';
-    buildVerified = !stillQuarantined;
+    buildStatus = stillQuarantined ? 'BUILD_BLOCKED_QUARANTINE' : 'BUILD_NOT_EXECUTED_UNVERIFIED';
+    buildVerified = false;
     buildDetail = stillQuarantined
       ? `Baseline quarantined by ${detectedQuarantine.vendor}; Quick Wins unblocked, remaining Track D/E item(s) still need Nexus unblock or waiver.`
-      : `Baseline quarantined by ${detectedQuarantine.vendor}; unblocked via Quick Wins under GR-002 sealed tests.`;
+      : `Baseline quarantined by ${detectedQuarantine.vendor}; Quick Wins were applied statically (verifyBuild=false) — real post-remediation build is still required before merge approval (STOP-003).`;
   } else if (baselineBuildFailed) {
     buildAttempted = true;
     buildVerified = false;
@@ -1741,7 +1933,12 @@ export async function runAppBuildAndPatchPhase({
         projectKey: inv.bomGraph.project?.group && inv.bomGraph.project?.name ? `${inv.bomGraph.project.group}:${inv.bomGraph.project.name}` : null,
         projectVersion: inv.bomGraph.project?.version || null,
         parent: inv.bomGraph.parent || null,
+        parentChainDepth: effectiveParentModel?.parentChainDepth ?? (inv.bomGraph.parent ? 1 : 0),
+        ancestorChain: effectiveParentModel?.ancestorChain || [],
         grandparents: effectiveParentModel?.grandparents || inv.bomGraph.grandparents || [],
+        closestCorporateParent: effectiveParentModel?.closestCorporateParent || null,
+        rootCorporateParent: effectiveParentModel?.rootCorporateParent || null,
+        unresolvedAncestors: effectiveParentModel?.unresolvedAncestors || [],
         importedBoms: inv.bomGraph.importedBoms || [],
         javaVersion: effectiveParentModel?.effectiveJavaVersion ?? inv.bomGraph.javaVersion ?? null,
         springBootLine: effectiveParentModel?.effectiveSpringBootLine || null,
@@ -1825,6 +2022,16 @@ export async function runAppBuildAndPatchPhase({
       emitTieredPrPackages,
       compressTieredPackages,
       removeOriginalAfterCompress,
+      tier1Tests,
+      tier2Tests,
+      tier3Tests,
+      tier2Files,
+      tier3Files,
+      tier2BuildProbe,
+      tier3BuildProbe,
+      trackDRemediatorCallback,
+      tier2TestSynthesizerCallback,
+      tier3TestSynthesizerCallback,
       plannedWorkItems,
       preliminaryCves,
       codemodResults: lane3CodemodResults,
@@ -2329,7 +2536,8 @@ export async function finalizeAppPostRemediationPhase(ctx) {
               synthesisBriefMdPath: plan?.synthesisBriefMdPath || null
             };
           }
-          const confidence = synthRes?.confidence || evaluateTestConfidence({ repoDir, repoMap, plan });
+          const confidence =
+            synthRes?.confidence || evaluateTestConfidence({ repoDir, repoMap, plan, forbidStaticTemplates: true });
           confidenceScore = confidence.confidenceScore;
           cveTestConfidence = confidence;
           cveTestSynthesis = synthRes;
@@ -2519,7 +2727,8 @@ export async function finalizeAppPostRemediationPhase(ctx) {
               synthesisBriefMdPath: plan?.synthesisBriefMdPath || null
             };
           }
-          const confidence = synthRes?.confidence || evaluateTestConfidence({ repoDir, repoMap, plan });
+          const confidence =
+            synthRes?.confidence || evaluateTestConfidence({ repoDir, repoMap, plan, forbidStaticTemplates: true });
           confidenceScore = confidence.confidenceScore;
           cveTestConfidence = confidence;
           cveTestSynthesis = synthRes;
@@ -2601,12 +2810,26 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         cvss: csvRow.cvss ?? advisoryInfo?.cvss ?? finding.cvss ?? null,
         kev: Boolean(advisoryInfo?.kev ?? finding.kev),
         epss: advisoryInfo?.epss ?? finding.epss ?? null,
+        ssvcDecision: evaluateCisaSsvcDecision({
+          kev: Boolean(advisoryInfo?.kev ?? finding.kev),
+          epss: advisoryInfo?.epss ?? finding.epss ?? null,
+          cvss: csvRow.cvss ?? advisoryInfo?.cvss ?? finding.cvss ?? null,
+          severity,
+          cweId: finding.iqDetail?.cwe || csvRow.iqDetail?.cwe || null,
+          reachability: reach.status,
+          appTier: ctx.tier ?? 2,
+          cleared
+        }).decision,
         cwe: finding.iqDetail?.cwe || csvRow.iqDetail?.cwe || null,
         slaDueDate: csvRow.slaDueDate || null,
         sonatypeIqReport: csvRow.sonatypeIqReport || finding.sonatypeIqReport || null,
         iqDetail: finding.iqDetail || csvRow.iqDetail || null,
         advisoryStatus: advisoryInfo?.status || null,
         nexusComparisonStatus: nexusReconciliation?.status || null,
+        externalFixVersion: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalFixVersion || null : null,
+        externalFixUrl: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalFixUrl || null : null,
+        externalFixRecordOnly: Boolean(!nexusReconciliation?.selectedVersion && nexusReconciliation?.externalFixRecordOnly),
+        externalAdvisoryUrl: !nexusReconciliation?.selectedVersion ? (advisoryInfo?.references || [])[0] || null : null,
         bomRole: bomRole?.role || null,
         parentOwnership: bomRole?.ownership || null,
         subsumedByParent: subsumedCves.find((s) => s.cveId === finding.cveId)?.byParent?.packageKey || null,
@@ -2665,6 +2888,9 @@ export async function finalizeAppPostRemediationPhase(ctx) {
             ? {
                 status: nexusReconciliation.status,
                 selectedVersion: nexusReconciliation.selectedVersion,
+                externalFixVersion: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalFixVersion || null : null,
+                externalFixUrl: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalFixUrl || null : null,
+                externalFixRecordOnly: Boolean(!nexusReconciliation.selectedVersion && nexusReconciliation.externalFixRecordOnly),
                 note: nexusReconciliation.note
               }
             : null,
@@ -2983,6 +3209,45 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     null;
   const resolvedPostIqReportUrl = postRemediationScan?.reportUrl || null;
 
+  // Principle #14: Emit CycloneDX 1.6 CDXA + in-toto DSSE attestation into `.foss-remediator/evidence/attestations/` (non-fatal)
+  let attestationSummary = null;
+  try {
+    const attDir = path.join(getStateDir(repoDir), 'evidence', 'attestations');
+    fs.mkdirSync(attDir, { recursive: true });
+    const cdx = buildCycloneDx16WithCdxaAndVex({
+      appName: appName || path.basename(repoDir),
+      appVersion: inv?.bomGraph?.project?.version || '1.0.0',
+      gitRepoUrl: repoUrl || null,
+      commitSha: commitSha || null,
+      components: inv?.components || [],
+      findings: cveRecords,
+      buildVerified: Boolean(buildVerified),
+      iqReportUrl: resolvedIqReportUrl
+    });
+    const cdxPath = path.join(attDir, 'cyclonedx-1.6-cdxa-vex.json');
+    fs.writeFileSync(cdxPath, JSON.stringify(cdx.document, null, 2), 'utf8');
+    const dssePath = path.join(attDir, 'in-toto-remediation.dsse.json');
+    const dsse = emitInTotoDsseAttestation({
+      outPath: dssePath,
+      subjectName: appName || path.basename(repoDir),
+      commitSha: commitSha || null,
+      buildEvidence: buildEvidence || { verified: Boolean(buildVerified), status: buildStatus },
+      iqReportUrl: resolvedIqReportUrl,
+      sealedTestHashes: Object.entries(loadState(repoDir)?.sealedBaselineHashes || {}).map(([file, sha256]) => ({ file, sha256 })),
+      cyclonedxSha256: cdx.sha256,
+      hmacSecret: process.env.FOSS_ATTESTATION_HMAC_SECRET || null
+    });
+    attestationSummary = {
+      cyclonedxPath: cdxPath,
+      cyclonedxSha256: cdx.sha256,
+      dssePath: dsse.outPath,
+      dsseMode: dsse.mode,
+      dsseSha256: dsse.envelopeSha256
+    };
+  } catch {
+    // non-fatal
+  }
+
   // Optional automatic 3-tier PR-ready packaging under `/workspace/{repoSlug}` + extreme compression
   let tieredPrPackage = null;
   if (ctx.emitTieredPrPackages || ctx.workspaceOutputRoot) {
@@ -2990,7 +3255,8 @@ export async function finalizeAppPostRemediationPhase(ctx) {
       const baseFiles = {};
       const tier1Files = {};
       const snapFiles = ctx.prePatchSnapshot?.files || ctx.prePatchSnapshot || {};
-      for (const [rel, beforeContent] of Object.entries(snapFiles)) {
+      const snapEntries = snapFiles instanceof Map ? Array.from(snapFiles.entries()) : Object.entries(snapFiles);
+      for (const [rel, beforeContent] of snapEntries) {
         if (typeof beforeContent !== 'string') continue;
         baseFiles[rel] = beforeContent;
         const abs = path.join(repoDir, rel);
@@ -3081,6 +3347,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     buildDetail,
     buildEvidence,
     buildRecovery,
+    attestationSummary,
     tieredPrPackage,
     escalationPacket: buildRecovery?.packet || null,
     postRemediationScan,
@@ -3520,7 +3787,8 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
         parentKey: e.packageKey,
         currentVersion: e.installedVersion,
         childFixes: e.childFixes,
-        affectedRepos: appsArr
+        affectedRepos: appsArr,
+        effectiveParentModel: e.effectiveParentModel || null
       });
       return {
         packageKey: e.packageKey,
@@ -4398,7 +4666,11 @@ export async function runParallelPortfolio({
   iqTimeoutMs = undefined,
   dataDir = null,
   dbPath = null,
-  ontologyDir = null
+  ontologyDir = null,
+  workspaceOutputRoot = null,
+  emitTieredPrPackages = false,
+  compressTieredPackages = true,
+  removeOriginalAfterCompress = true
 }) {
   if (!csvPath) throw new Error('csvPath is required');
   const resolvedCsvPath = path.resolve(csvPath);
@@ -4442,6 +4714,11 @@ export async function runParallelPortfolio({
   const sharedIqCache = new Map();
   const sharedConfluenceCache = new Map();
   const quarantineRegistry = new SharedQuarantineRegistry();
+  const effectiveIqCoordinator =
+    iqCoordinator ||
+    (iqBaseUrl || postScanIq || typeof iqScanExecutor === 'function'
+      ? createIqDiscoveryCoordinator({ quarantineRegistry })
+      : null);
   const effectiveAdvisoryCacheDir = intelBundle.advisoryCacheDir || diskCacheDir || null;
   const effectiveNexusCacheDir = diskCacheDir || process.env.NEXUS_VERSION_CACHE_DIR || null;
 
@@ -4480,6 +4757,27 @@ export async function runParallelPortfolio({
     }
   }
 
+  // Pre-resolve local N-level Maven parent chains (0-token sync lookup via ~/.m2 / pomMap) so
+  // `MAVEN_GRANDPARENT_POM` edges wire into the DAG even when an intermediate corporate parent is external!
+  const preResolvedParentModels = {};
+  for (const job of queue) {
+    const localSrc = repoMap[job.repoUrl] || (fs.existsSync(job.repoUrl) ? job.repoUrl : null);
+    if (!localSrc || !fs.existsSync(path.join(localSrc, 'pom.xml'))) continue;
+    try {
+      const m = resolveEffectivePomChain(fs.readFileSync(path.join(localSrc, 'pom.xml'), 'utf8'), {
+        repoDir: localSrc,
+        pomPath: 'pom.xml',
+        pomMap,
+        ...(m2RepoDir ? { m2RepoDir } : {})
+      });
+      if (m && (m.grandparents?.length > 0 || m.parent)) {
+        preResolvedParentModels[job.repoUrl] = m;
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
   // Phase 0.5: Pre-scan manifests to build an intra-portfolio Producer -> Consumer DAG
   // and compute critical-path priorities + CPU/memory headroom concurrency!
   const executionPlan = buildPortfolioExecutionPlan(queue, {
@@ -4488,7 +4786,8 @@ export async function runParallelPortfolio({
     verifyBuild,
     reserveRatio,
     systemProbe,
-    graphSeed
+    graphSeed,
+    effectiveParentModels: preResolvedParentModels
   });
   const jobByRepoUrl = new Map(queue.map((j) => [j.repoUrl, j]));
   const hasAnyJvm = executionPlan.waves.some((w) => w.repos.some((r) => r.ecosystem === 'java-maven' || r.ecosystem === 'java-gradle'));
@@ -4918,7 +5217,12 @@ export async function runParallelPortfolio({
             runtimeTrace,
             externalReachabilityByCve,
             verifyBuild,
+            buildTimeoutMs,
+            allowAutoCodemod,
             enableBuildRecovery,
+            enableDynamicOodaLoop,
+            architectCallback,
+            remediatorCallback,
             buildRecoveryReasoner,
             maxRecoveryHypotheses,
             testSynthesizer,
@@ -4928,8 +5232,12 @@ export async function runParallelPortfolio({
             postBuildProbe,
             postRemediationScanFn,
             postScanIq,
-            iqCoordinator,
+            iqCoordinator: effectiveIqCoordinator,
             iqScanExecutor,
+            workspaceOutputRoot,
+            emitTieredPrPackages,
+            compressTieredPackages,
+            removeOriginalAfterCompress,
             upstreamOutcomes: { ...liveUpstreamOutcomes },
             waveIndex,
             offline: effectiveOffline,

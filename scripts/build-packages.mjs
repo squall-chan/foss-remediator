@@ -125,6 +125,10 @@ const ADAPTER_EXCLUDES = new Set(['node_modules', '.git']);
 fs.rmSync(path.join(SKILL_DIR, 'scripts'), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 assertPureMarkdownDir(SKILL_DIR);
 assertNoProprietaryCoreLeakage(SKILL_DIR);
+const mainSkillBytes = fs.statSync(path.join(SKILL_DIR, 'SKILL.md')).size;
+if (mainSkillBytes > 4000) {
+  throw new Error(`SKILL.md size budget exceeded (${mainSkillBytes} B > 4000 B): ${path.join(SKILL_DIR, 'SKILL.md')}`);
+}
 if (fs.existsSync(EXTRA_SKILLS_DIR)) {
   assertPureMarkdownDir(EXTRA_SKILLS_DIR);
   assertNoProprietaryCoreLeakage(EXTRA_SKILLS_DIR);
@@ -184,18 +188,18 @@ function buildZeroHarnessStandaloneSkillMd() {
     '',
     '# FOSS Vulnerability Remediator (Standalone Pure-Markdown Skill)',
     '',
-    '100% pure Markdown (`SKILL.md` + `references/*.md` — ZERO code, ZERO external runtime dependencies) per `agentskills.io`; adds zero files to target repos.',
+    'Pure Markdown (`SKILL.md` + `references/*.md` — 0 code, 0 external runtime dependencies) per `agentskills.io`; 0 files added to target repos.',
     '',
-    'Execute every phase directly with standard native tools (`git`, `rg`/`grep`, `mvn`/`gradle`/`npm`/`pytest`/`go`/`dotnet`/`cargo`, `curl`, `sha256sum`, `tar`) per [references/standalone-manual-workflow.md](references/standalone-manual-workflow.md).',
+    'Run every phase with native CLI tools (`git`, `rg`/`grep`, `mvn`/`gradle`/`npm`/`pytest`/`go`/`dotnet`/`cargo`, `curl`, `sha256sum`, `tar`) per [references/standalone-manual-workflow.md](references/standalone-manual-workflow.md).',
     '',
     '## Core Principles',
     '',
-    '1. **Native Tools First, LLM Reasoning Where It Counts:** Use native build, dependency-tree, and search tools for mechanical discovery and builds; focus LLM reasoning on Track D/E migrations, retired-method fixes, context-specific tests, and dynamic OODA build pivots.',
-    '2. **Internal IQ / Nexus First + Public Failover:** Check `Agent.md` for internal Sonatype IQ & Nexus URLs first, falling back to OSV.dev, NVD, CISA KEV, FIRST EPSS, and `endoflife.date` when unreachable. Confluence/docs are SOP/architecture guidance only.',
-    '3. **Real Builds, Generous Timeouts & OODA (`STOP-003`):** Branch from `main`; allow `15–30m+` build timeouts; pivot dynamically (`Tier 1 -> Tier 2 -> Tier 3`); static-only or failed builds are never `prReady`.',
-    '4. **Minimal Impact & EOL (`GR-005`, `GR-009`):** No big-bang refactoring (`<= 5` non-test files, `<= 150` net lines per CVE); reject `< 3m` EOL versions.',
-    '5. **NEVER Static Test Templates (`GR-010v2`):** LLM-synthesize all tests from `±12`-line call sites, return usage, CVE/failure modes, retired methods, and `P1`–`P12` with **6-tag developer comments**.',
-    '6. **3-Tier PR Delivery (`/workspace/{repoSlug}`):** Emit `tier-1-quick-wins/`, `tier-2-track-d-major/` (`T1+D`), and `tier-3-track-e-nofix-eol/` (`T1` only, no `T2`) with outside reports, separate build logs, CVE breakdowns, and compressed archive cleanup.',
+    '1. **Native Tools First, LLM Where It Counts:** Use native build/tree/search tools for discovery & builds; focus LLM reasoning on Track D/E migrations, retired-method fixes, context tests & OODA pivots.',
+    '2. **IQ REST->CLM Fallback, Nexus & External Fix URL:** Read `Agent.md` for IQ/Nexus URLs; query IQ REST first, falling back to `clm-maven-plugin:evaluate` (`nexus-iq-cli` non-Maven) on fail/miss. Keep minor fixes in Tier 1; Nexus is golden source (Confluence=SOP). Only if no internal fix exists, best-effort find & record external fix version + URL from reliable sources (record-only, never apply to manifests/code).',
+    '3. **Real Builds, Generous Timeouts & OODA (`STOP-003`):** Branch `main`; allow `15–30m+`; pivot (`Tier 1 -> Tier 2 -> Tier 3`); static-only/failed builds are never `prReady`.',
+    '4. **Minimal Impact, Multi-Level Parents & EOL (`GR-005`, `GR-009`):** `<= 5` non-test files, `<= 150` lines; reject `< 3m` EOL; resolve multi-level Maven `<parent>` closest-first (Rank-1 DM on opaque/unresolved parents).',
+    '5. **NEVER Static Test Templates (`GR-010v2`):** LLM-synthesize tests from `±12`-line call sites, return usage, CVE/failure modes, retired methods & `P1`–`P12` with **6-tag comments**.',
+    '6. **3-Tier PR Delivery (`/workspace/{repoSlug}`):** Emit `tier-1-quick-wins/`, `tier-2-track-d-major/` (`T1+D`), `tier-3-track-e-nofix-eol/` (`T1` only, no `T2`), outside reports, per-tier logs, CVE tables & archive cleanup.',
     '',
     '## 6-Phase Native Workflow',
     '',
@@ -245,7 +249,12 @@ function syncZeroHarnessSkillIntoOpenCodeKit(skillSrcDir, kitSkillDstDir) {
 }
 
 if (fs.existsSync(OPENCODE_KIT_DIR)) {
-  syncZeroHarnessSkillIntoOpenCodeKit(SKILL_DIR, path.join(OPENCODE_KIT_DIR, '.opencode', 'skills', 'foss-remediator'));
+  const kitSkillDir = path.join(OPENCODE_KIT_DIR, '.opencode', 'skills', 'foss-remediator');
+  syncZeroHarnessSkillIntoOpenCodeKit(SKILL_DIR, kitSkillDir);
+  const kitSkillBytes = fs.statSync(path.join(kitSkillDir, 'SKILL.md')).size;
+  if (kitSkillBytes > 4000) {
+    throw new Error(`Standalone OpenCode kit SKILL.md size budget exceeded (${kitSkillBytes} B > 4000 B)`);
+  }
   assertStandaloneOpenCodeKitSafe(OPENCODE_KIT_DIR);
 }
 

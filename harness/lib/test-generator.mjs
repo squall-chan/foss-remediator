@@ -380,10 +380,10 @@ export function generateTestPlan({
     ),
     '',
     '## Recommended Execution Sequence',
-    '1. Generate runnable test scaffold via `foss_test_gen` (`action: "scaffold"`).',
-    '2. Run the generated tests against the **current unmodified baseline** to lock observable behavior.',
-    '3. Verify readiness via `foss_test_gen` (`action: "confidence"`, threshold `>= 80%`) and seal baseline files (`foss_state seal-baseline`).',
-    '4. Only then perform the major upgrade or EOL library removal/replacement and re-verify 100% pass.',
+    '1. Load exact repo call-site context via `foss_test_gen` (`action: "synthesis-context"`) and synthesize 100% repo-specific tests with LLM (`@foss-test-architect`, NEVER static templates) including 6-tag structured developer rationale comments.',
+    '2. Run the synthesized tests against the **current unmodified baseline** to lock observable behavior.',
+    '3. Verify readiness (`>= 80%`) & seal baseline files via `foss_test_gen` (`action: "verify-and-seal"`).',
+    '4. Only then perform the major upgrade or EOL library removal/replacement and re-verify 100% pass + `cli.mjs ci-gate`.',
     ''
   ].join('\n');
 
@@ -1512,7 +1512,7 @@ export function auditTestSuiteQuality({
   plan = null,
   testFiles = null,
   strictMethodTraceability = false,
-  forbidStaticTemplates = false,
+  forbidStaticTemplates = true,
   requireStructuredComments = false
 } = {}) {
   const resolvedFiles = Array.isArray(testFiles)
@@ -1588,7 +1588,7 @@ export function auditTestSuiteQuality({
     // Static Template Prohibition Check (Architecture Principle P3 / GR-010v2)
     if (forbidStaticTemplates) {
       if (
-        /Generated\s+(?:by\s+FOSS\s+Remediator\s+)?(?:Confidence|Go|Rust|RSpec|PHPUnit|static)?\s*(?:Test\s+)?Scaffold|Repo-Grounded\s+(?:Go|Rust|RSpec|PHPUnit)\s+Confidence\s+Test\s+Starter|AUTO-GENERATED\s+STATIC\s+TEMPLATE|STATIC\s+TEST\s+SCAFFOLD/i.test(
+        /Generated\s+(?:by\s+FOSS\s+Remediator\s+)?(?:Major-Upgrade|Library-Removal|Vitest|Confidence|Go|Rust|RSpec|PHPUnit|static)?\s*(?:Confidence\s+)?(?:Test\s+)?(?:Scaffold|Suite)|Repo-Grounded\s+(?:Go|Rust|RSpec|PHPUnit)\s+Confidence\s+Test\s+Starter|AUTO-GENERATED\s+STATIC\s+TEMPLATE|STATIC\s+TEST\s+SCAFFOLD/i.test(
           raw
         )
       ) {
@@ -1780,7 +1780,7 @@ export function evaluateTestConfidence({
   threshold = 80,
   testFiles = null,
   strictMethodTraceability = null,
-  forbidStaticTemplates = false,
+  forbidStaticTemplates = true,
   requireStructuredComments = false,
   coveragePath = null
 }) {

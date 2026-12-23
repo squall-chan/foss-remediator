@@ -190,7 +190,7 @@ async function querySingleRegistryUrl({
           break;
         }
       }
-      if (restOk) {
+      if (restOk && (availSet.size > 0 || quarSet.size > 0)) {
         return {
           queried: true,
           registryUrl: resolvedNexusUrl,
@@ -335,10 +335,13 @@ async function querySingleRegistryUrl({
     }
   }
 
+  const allNotFound404 =
+    errors.length > 0 && errors.every((e) => /\bHTTP 404\b/i.test(String(e)));
   return {
-    queried: false,
+    queried: allNotFound404,
+    packageNotFoundInNexus: allNotFound404,
     registryUrl: resolvedNexusUrl,
-    source: 'nexus-error',
+    source: allNotFound404 ? 'nexus-404-not-found' : 'nexus-error',
     availableVersions: [],
     quarantinedVersions: [],
     versionTimestamps: {},
@@ -603,19 +606,169 @@ export function buildNexusMinorCandidateLadder({
 }
 
 /**
+ * Builds a canonical, human-clickable public upstream registry URL for an external fix version
+ * so developers & Nexus administrators can verify and mirror/unblock the exact upstream release.
+ */
+export function buildExternalPackageUrl(ecosystem, packageKey, version = null) {
+  const pkg = String(packageKey || '').trim();
+  const ver = version ? String(version).trim() : null;
+  if (!pkg) return null;
+  const eco = String(ecosystem || '').toLowerCase();
+
+  if (eco === 'java-maven' || eco === 'java-gradle' || (!eco && pkg.includes(':'))) {
+    const [g, a] = pkg.split(':');
+    if (g && a) {
+      return ver
+        ? `https://central.sonatype.com/artifact/${encodeURIComponent(g)}/${encodeURIComponent(a)}/${encodeURIComponent(ver)}`
+        : `https://central.sonatype.com/artifact/${encodeURIComponent(g)}/${encodeURIComponent(a)}`;
+    }
+  }
+  if (eco === 'node-npm') {
+    const encPkg = pkg.startsWith('@') ? `@${pkg.slice(1).split('/').map(encodeURIComponent).join('/')}` : encodeURIComponent(pkg);
+    return ver ? `https://www.npmjs.com/package/${encPkg}/v/${encodeURIComponent(ver)}` : `https://www.npmjs.com/package/${encPkg}`;
+  }
+  if (eco === 'python-pip') {
+    return ver ? `https://pypi.org/project/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}/` : `https://pypi.org/project/${encodeURIComponent(pkg)}/`;
+  }
+  if (eco === 'go-mod') {
+    const vTag = ver ? (ver.startsWith('v') ? ver : `v${ver}`) : null;
+    return vTag ? `https://pkg.go.dev/${pkg}@${encodeURIComponent(vTag)}` : `https://pkg.go.dev/${pkg}`;
+  }
+  if (eco === 'dotnet-nuget') {
+    return ver
+      ? `https://www.nuget.org/packages/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}`
+      : `https://www.nuget.org/packages/${encodeURIComponent(pkg)}`;
+  }
+  if (eco === 'rust-cargo') {
+    return ver ? `https://crates.io/crates/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}` : `https://crates.io/crates/${encodeURIComponent(pkg)}`;
+  }
+  if (eco === 'ruby-bundler') {
+    return ver
+      ? `https://rubygems.org/gems/${encodeURIComponent(pkg)}/versions/${encodeURIComponent(ver)}`
+      : `https://rubygems.org/gems/${encodeURIComponent(pkg)}`;
+  }
+  if (eco === 'php-composer') {
+    return `https://packagist.org/packages/${pkg}${ver ? `#${encodeURIComponent(ver)}` : ''}`;
+  }
+  return null;
+}
+
+/**
+ * Best-effort public registry lookup (Maven Central / npmjs / PyPI / Go Proxy / NuGet / crates.io /
+ * RubyGems / Packagist) used ONLY when internal Nexus/Artifactory cannot supply a non-quarantined fix
+ * version and network access is allowed. Never modifies internal builds; records verified external version + URL.
+ */
+export async function queryExternalPublicRegistryFix({
+  ecosystem,
+  packageKey,
+  installedVersion = null,
+  minFixFloor = null,
+  allowNetwork = false,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 6000,
+  circuitBreaker = null,
+  signal = null
+} = {}) {
+  const pkg = String(packageKey || '').trim();
+  const eco = String(ecosystem || '').toLowerCase() || (pkg.includes(':') ? 'java-maven' : '');
+  const fallbackUrl = buildExternalPackageUrl(eco, pkg, minFixFloor || null);
+  if (!pkg || !allowNetwork || typeof fetchImpl !== 'function') {
+    return {
+      queried: false,
+      source: 'external-registry-not-queried',
+      packageKey: pkg,
+      externalFixVersion: minFixFloor || null,
+      externalFixUrl: fallbackUrl,
+      availableVersions: []
+    };
+  }
+
+  let publicRegUrl = null;
+  if (eco === 'java-maven' || eco === 'java-gradle') publicRegUrl = 'https://repo1.maven.org/maven2';
+  else if (eco === 'node-npm') publicRegUrl = 'https://registry.npmjs.org';
+  else if (eco === 'python-pip') publicRegUrl = 'https://pypi.org';
+  else if (eco === 'go-mod') publicRegUrl = 'https://proxy.golang.org';
+  else if (eco === 'dotnet-nuget') publicRegUrl = 'https://api.nuget.org';
+  else if (eco === 'rust-cargo') publicRegUrl = 'https://crates.io';
+  else if (eco === 'ruby-bundler') publicRegUrl = 'https://rubygems.org';
+  else if (eco === 'php-composer') publicRegUrl = 'https://repo.packagist.org';
+
+  if (!publicRegUrl) {
+    return {
+      queried: false,
+      source: 'external-registry-unsupported-ecosystem',
+      packageKey: pkg,
+      externalFixVersion: minFixFloor || null,
+      externalFixUrl: fallbackUrl,
+      availableVersions: []
+    };
+  }
+
+  const res = await querySingleRegistryUrl({
+    ecosystem: eco,
+    pkg,
+    resolvedNexusUrl: publicRegUrl,
+    headers: { Accept: 'application/json, application/xml, text/plain, */*' },
+    fetchImpl,
+    timeoutMs,
+    circuitBreaker,
+    signal,
+    maxAttempts: 2
+  });
+
+  const avail = (res.availableVersions || []).filter((v) => !isPrereleaseVersion(v));
+  const instP = installedVersion ? parseVersion(installedVersion) : null;
+  // P0-3 Guard: NEVER fabricate an "external fix" from installedVersion when no advisory confirms a fix floor!
+  if (!minFixFloor) {
+    return {
+      queried: false,
+      source: 'no-confirmed-fix-floor',
+      packageKey: pkg,
+      externalFixVersion: null,
+      externalFixUrl: null,
+      availableVersions: avail
+    };
+  }
+  const floor = minFixFloor;
+  const qualifies = avail.filter((v) => compareVersions(v, floor) >= 0 && (!installedVersion || compareVersions(v, installedVersion) > 0));
+  const sameMajor = instP ? qualifies.filter((v) => parseVersion(v).major === instP.major) : [];
+  const chosen =
+    sameMajor.length > 0
+      ? sameMajor[sameMajor.length - 1]
+      : qualifies.length > 0
+        ? qualifies[qualifies.length - 1]
+        : minFixFloor;
+
+  return {
+    queried: Boolean(res.queried),
+    source: res.queried ? `public-registry(${res.source})` : 'public-registry-unreachable',
+    packageKey: pkg,
+    externalFixVersion: chosen,
+    externalFixUrl: chosen ? buildExternalPackageUrl(eco, pkg, chosen) : null,
+    availableVersions: avail
+  };
+}
+
+/**
  * Compares reliable external/IQ CVE fix versions against available (non-quarantined) internal Nexus versions
  * using the strict remediation priority:
  *   1. Minor / Patch Quick Win (same-major, EOL-safe >= 3m, >= min reliable fix floor, available & non-quarantined in Nexus)
  *   2. Major Upgrade (lowest EOL-safe major >= min reliable major fix floor, available & non-quarantined in Nexus)
- *   3. No Available Fix (either no upstream fix exists OR no non-quarantined fix >= floor exists in internal Nexus)
+ *   3. No Available Fix (either no upstream fix exists OR no non-quarantined fix >= floor exists in internal Nexus —
+ *      in which case `externalFixVersion` and `externalFixUrl` are recorded STRICTLY RECORD-ONLY, NEVER applied!)
  *
  * Also returns `sameMajorCandidateLadder` & `majorCandidateLadder` (newest-first) so build-failure recovery
  * can deterministically step up/down across verified non-quarantined Nexus versions without hallucination.
  */
 export function reconcileFixWithNexus({
+  ecosystem = null,
   packageKey,
   installedVersion,
   reliableFixedVersions = [],
+  internalFixedVersions = [],
+  externalFixedVersions = [],
+  strictInternalOnly = false,
+  advisoryReferences = [],
   nexusInfo = null,
   quarantinedVersions = [],
   minEolMonths = 3,
@@ -627,7 +780,13 @@ export function reconcileFixWithNexus({
 }) {
   const effectiveEnforceCooldown = Boolean(enforceCooldown) && !Boolean(isKev);
   const installed = parseVersion(installedVersion || '0.0.0');
-  const reliableSorted = Array.from(new Set((reliableFixedVersions || []).filter(Boolean))).sort(compareVersions);
+  const internalSet = new Set((internalFixedVersions || []).filter(Boolean).map(String));
+  const externalOnlySet = new Set(
+    (externalFixedVersions || []).filter((v) => v && !internalSet.has(String(v))).map(String)
+  );
+  const reliableSorted = Array.from(
+    new Set([...(reliableFixedVersions || []), ...(internalFixedVersions || []), ...(externalFixedVersions || [])].filter(Boolean))
+  ).sort(compareVersions);
   const nexusQueried = Boolean(nexusInfo?.queried);
   const nexusAvailSet = new Set((nexusInfo?.availableVersions || []).map(String));
   const nexusQuarSet = new Set([
@@ -673,22 +832,42 @@ export function reconcileFixWithNexus({
     }
   }
 
-  // Filter explicitly listed reliable fixes against Nexus availability/quarantine & cooldown
+  const hasNexusInventoryEvidence = nexusQueried && (nexusAvailSet.size > 0 || nexusQuarSet.size > 0);
+  const nexusConfirmedMissing = Boolean(nexusInfo?.packageNotFoundInNexus);
+  // Filter explicitly listed reliable fixes against Nexus availability/quarantine, provenance & cooldown
   const nexusMatched = [];
   const matchedVersionSet = new Set();
   const unavailableOrQuarantinedInNexus = [];
   const supplyChainWarnings = [];
+  const findQualifiedNexusMatch = (targetVer) => {
+    if (nexusAvailSet.has(targetVer)) return targetVer;
+    // Match Maven qualifiers such as `4.1.115` <-> `4.1.115.Final` or `2.15.4` <-> `2.15.4.RELEASE`
+    for (const av of nexusAvailSet) {
+      if (compareVersions(av, targetVer) === 0 && !nexusQuarSet.has(av)) return av;
+    }
+    return null;
+  };
   for (const cand of eolSafeReliable) {
-    const isQuarantined = nexusQuarSet.has(cand.version);
-    const isAvailable = !nexusQueried || nexusAvailSet.has(cand.version);
-    const ageCheck = checkReleaseAge(cand.version);
+    const matchedAvailVer = hasNexusInventoryEvidence ? findQualifiedNexusMatch(cand.version) : null;
+    const isQuarantined = nexusQuarSet.has(cand.version) || (matchedAvailVer ? nexusQuarSet.has(matchedAvailVer) : false);
+    const isExternalOnlyCandidate = externalOnlySet.has(cand.version) && !internalSet.has(cand.version);
+    const blockedByStrictInternal =
+      Boolean(strictInternalOnly) &&
+      isExternalOnlyCandidate &&
+      !matchedAvailVer;
+    const isAvailable =
+      !blockedByStrictInternal &&
+      !nexusConfirmedMissing &&
+      (!hasNexusInventoryEvidence || Boolean(matchedAvailVer));
+    const resolvedVer = matchedAvailVer || cand.version;
+    const ageCheck = checkReleaseAge(resolvedVer);
     if (ageCheck.known && !ageCheck.mature) {
       supplyChainWarnings.push({
-        version: cand.version,
+        version: resolvedVer,
         ageHours: ageCheck.ageHours,
         minReleaseAgeHours,
         publishedAt: ageCheck.publishedAt,
-        warning: `Supply-chain cooldown: ${packageKey}@${cand.version} was published ${ageCheck.ageHours}h ago (< ${minReleaseAgeHours}h policy).`
+        warning: `Supply-chain cooldown: ${packageKey}@${resolvedVer} was published ${ageCheck.ageHours}h ago (< ${minReleaseAgeHours}h policy).`
       });
     }
     if (isQuarantined || !isAvailable) {
@@ -698,12 +877,12 @@ export function reconcileFixWithNexus({
       });
     } else if (effectiveEnforceCooldown && ageCheck.known && !ageCheck.mature) {
       unavailableOrQuarantinedInNexus.push({
-        version: cand.version,
+        version: resolvedVer,
         reason: `cooldown-lt-${minReleaseAgeHours}h`
       });
     } else {
-      nexusMatched.push({ ...cand, releaseAgeHours: ageCheck.ageHours, source: 'reliable-exact' });
-      matchedVersionSet.add(cand.version);
+      nexusMatched.push({ ...cand, version: resolvedVer, releaseAgeHours: ageCheck.ageHours, source: 'reliable-exact' });
+      matchedVersionSet.add(resolvedVer);
     }
   }
 
@@ -773,6 +952,7 @@ export function reconcileFixWithNexus({
   const reliableOnlyPick = pickBest(eolSafeReliable);
 
   if (matchedPick.chosen) {
+    // An internal/reconciled fix version WAS found -> NEVER query or emit an external-only fix!
     const highestReliable = reliableOnlyPick.chosen?.version || matchedPick.chosen.version;
     const expandedToNewer = nexusQueried && matchedPick.chosen.source?.startsWith('nexus-expanded');
     const downgradedForNexus =
@@ -788,6 +968,12 @@ export function reconcileFixWithNexus({
       selectedVersion: matchedPick.chosen.version,
       upgradeKind: matchedPick.upgradeKind,
       selectedEolDate: matchedPick.chosen.eolDate,
+      externalFixVersion: null,
+      externalFixUpgradeKind: 'NONE',
+      externalFixUrl: null,
+      externalRegistryUrl: null,
+      externalAdvisoryUrls: [],
+      externalFixRecordOnly: false,
       reliableCandidateVersions: eolSafeReliable.map((c) => c.version),
       nexusAvailableVersions: nexusInfo?.availableVersions || [],
       nexusQuarantinedVersions: Array.from(nexusQuarSet),
@@ -801,20 +987,35 @@ export function reconcileFixWithNexus({
       note: expandedToNewer
         ? `Minimum reliable fix ${minSameMajorFixFloor || highestReliable} was superseded/unavailable in Nexus; sourced latest non-quarantined EOL-safe Nexus release ${matchedPick.chosen.version} (ladder: ${sameMajorCandidateLadder.join(', ') || majorCandidateLadder.join(', ')}).`
         : downgradedForNexus
-          ? `Reliable source recommends ${highestReliable}, which is unavailable/quarantined in internal Nexus; selected best available non-quarantined Nexus fix ${matchedPick.chosen.version}.`
+          ? `Advisory recommends ${highestReliable}, which is unavailable/quarantined in internal Nexus; selected best available non-quarantined internal Nexus fix ${matchedPick.chosen.version}.`
           : nexusQueried
             ? `Confirmed ${matchedPick.chosen.version} in both reliable advisory source and internal Nexus (non-quarantined).`
             : `Selected ${matchedPick.chosen.version} from reliable advisory source (internal Nexus search not configured/offline).`
     };
   }
 
-  // No reliable fix is available in internal Nexus (either no upstream fix OR all fixed versions >= floor are missing/quarantined in Nexus)
-  const blockedByNexusGap = nexusQueried && eolSafeReliable.length > 0;
+  // ONLY when NO internal fix is available in internal Nexus/repo:
+  // Record best-effort external fix version + clickable URL strictly as RECORD-ONLY (selectedVersion = null, NEVER applied!)
+  const externalFixVersion = reliableOnlyPick.chosen?.version || null;
+  const externalFixUpgradeKind = reliableOnlyPick.chosen ? reliableOnlyPick.upgradeKind : 'NONE';
+  const externalRegistryUrl = externalFixVersion ? buildExternalPackageUrl(ecosystem, packageKey, externalFixVersion) : null;
+  const externalAdvisoryUrls = Array.from(
+    new Set((advisoryReferences || []).filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u.trim())).map((u) => u.trim()))
+  );
+  const externalFixUrl = externalRegistryUrl || externalAdvisoryUrls[0] || null;
+
+  const blockedByNexusGap = (nexusQueried || nexusConfirmedMissing || Boolean(strictInternalOnly)) && eolSafeReliable.length > 0;
   return {
     status: blockedByNexusGap ? 'RELIABLE_FIX_MISSING_IN_NEXUS' : 'NO_FIX_AVAILABLE',
     selectedVersion: null,
     upgradeKind: 'NONE',
     selectedEolDate: null,
+    externalFixVersion,
+    externalFixUpgradeKind,
+    externalFixUrl,
+    externalRegistryUrl,
+    externalAdvisoryUrls,
+    externalFixRecordOnly: Boolean(externalFixVersion || externalFixUrl),
     reliableCandidateVersions: eolSafeReliable.map((c) => c.version),
     nexusAvailableVersions: nexusInfo?.availableVersions || [],
     nexusQuarantinedVersions: Array.from(nexusQuarSet),
@@ -825,8 +1026,8 @@ export function reconcileFixWithNexus({
     unavailableOrQuarantinedInNexus,
     rejectedImminentEol,
     note: blockedByNexusGap
-      ? `Reliable source has fix(es) (${eolSafeReliable.map((c) => c.version).join(', ')}), but none (nor any newer non-quarantined same-major release) are available in internal Nexus — escalate to Track E / request Nexus mirror sync or quarantine review.`
-      : 'No upstream EOL-safe fix exists in reliable sources or internal Nexus — route to Track E remediation plan + seam tests.'
+      ? `No internal Nexus fix is available. RECORD-ONLY external reliable fix: ${externalFixVersion || eolSafeReliable[0].version}${externalFixUrl ? ` (${externalFixUrl})` : ''} — NOT applied to manifests/code; request internal Nexus mirror sync / quarantine review.`
+      : 'No internal or upstream EOL-safe fix exists — route to Track E remediation plan + seam tests.'
   };
 }
 
@@ -1223,6 +1424,8 @@ const _fleetPomXmlCache = new Map();
  * Used by `maven-bom-resolver.mjs` to resolve N-level corporate Parent POM inheritance chains at
  * 0 LLM tokens without running 200 separate `mvn help:effective-pom` invocations.
  */
+const _fleetPomInFlightCache = new Map();
+
 export async function fetchMavenPomFromRegistries(
   packageKey,
   version,
@@ -1280,7 +1483,7 @@ export async function fetchMavenPomFromRegistries(
 
   // 3. Persistent TTL disk cache
   if (diskCacheDir) {
-    const cached = readTtlDiskCache(diskCacheDir, 'maven-poms', cacheKey, NEXUS_TTL_MS);
+    const cached = readTtlDiskCache(diskCacheDir, 'maven-poms', cacheKey, { ttlMs: NEXUS_TTL_MS });
     if (cached?.found && cached.pomXml) {
       _fleetPomXmlCache.set(cacheKey, cached);
       return cached;
@@ -1292,7 +1495,7 @@ export async function fetchMavenPomFromRegistries(
   }
 
   // 4. Single-flight coalesced HTTP GET across configured Nexus / Artifactory / Maven registries
-  return withSingleFlight(`maven-pom:${cacheKey}`, async () => {
+  return withSingleFlight(_fleetPomInFlightCache, `maven-pom:${cacheKey}`, async () => {
     const headers = { ...buildNexusAuthHeaders(env), Accept: 'application/xml, text/xml, */*' };
     const relPath = `${groupId.replace(/\./g, '/')}/${artifactId}/${ver}/${artifactId}-${ver}.pom`;
     for (const reg of registries) {
@@ -1317,7 +1520,7 @@ export async function fetchMavenPomFromRegistries(
           if (text && /<project[\s>]/i.test(text)) {
             const out = { found: true, pomXml: text, source: 'nexus-pom-http', url };
             _fleetPomXmlCache.set(cacheKey, out);
-            if (diskCacheDir) writeTtlDiskCache(diskCacheDir, 'maven-poms', cacheKey, out);
+            if (diskCacheDir) writeTtlDiskCache(diskCacheDir, 'maven-poms', cacheKey, out, { ttlMs: NEXUS_TTL_MS });
             return out;
           }
         }
@@ -1332,4 +1535,5 @@ export async function fetchMavenPomFromRegistries(
 
 export function clearFleetPomCache() {
   _fleetPomXmlCache.clear();
+  _fleetPomInFlightCache.clear();
 }

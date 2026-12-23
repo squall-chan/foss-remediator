@@ -1,0 +1,472 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+
+import {
+  queryExternalPublicRegistryFix,
+  reconcileFixWithNexus
+} from '../lib/nexus-registry.mjs';
+import { evaluateBeforeTool } from '../lib/policy-engine.mjs';
+import { validateRecoveryHypothesis } from '../lib/build-failure-recovery.mjs';
+import { validateStrategyPivotDirective } from '../lib/dynamic-remediation-loop.mjs';
+import { initSession, PHASES, registerCve, sealBaselineFiles, TRACKS, transitionPhase } from '../lib/state-machine.mjs';
+import { defaultAppWorker } from '../lib/portfolio-orchestrator.mjs';
+import { buildTieredPrPackagesForRepo } from '../lib/tiered-pr-packager.mjs';
+import { selectSafeOverrideMechanism, resolveEffectivePomChain } from '../lib/maven-bom-resolver.mjs';
+import { createGenericAdapter } from '../lib/generic-adapter.mjs';
+import { runDailyCyberOrgScan } from '../lib/cyber-core.mjs';
+import * as mavenAdapter from '../../adapters/java-maven/adapter.mjs';
+import * as pythonAdapter from '../../adapters/python-pip/adapter.mjs';
+import * as dotnetAdapter from '../../adapters/dotnet-nuget/adapter.mjs';
+import * as nodeAdapter from '../../adapters/node-npm/adapter.mjs';
+
+function makeTmpDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function readZipEntryTexts(xlsxPath) {
+  const buf = fs.readFileSync(xlsxPath);
+  const entries = {};
+  let offset = 0;
+  while (offset + 30 < buf.length) {
+    if (buf.readUInt32LE(offset) !== 0x04034b50) break;
+    const compression = buf.readUInt16LE(offset + 8);
+    const compSize = buf.readUInt32LE(offset + 18);
+    const nameLen = buf.readUInt16LE(offset + 26);
+    const extraLen = buf.readUInt16LE(offset + 28);
+    const name = buf.subarray(offset + 30, offset + 30 + nameLen).toString('utf8');
+    const dataStart = offset + 30 + nameLen + extraLen;
+    const dataEnd = dataStart + compSize;
+    const raw = buf.subarray(dataStart, dataEnd);
+    entries[name] = compression === 8 ? zlib.inflateRawSync(raw).toString('utf8') : raw.toString('utf8');
+    offset = dataEnd;
+  }
+  return entries;
+}
+
+test('p0-1: Strict record-only external fix blocks empty/404 Nexus leakage AND never fabricates external fix for unpatched EOL CVEs', async () => {
+  // 1. Unpatched / EOL CVE (minFixFloor = null) MUST NOT fabricate an external fix version from Maven Central/npmjs!
+  const unpatchedLookup = await queryExternalPublicRegistryFix({
+    ecosystem: 'java-maven',
+    packageKey: 'commons-httpclient:commons-httpclient',
+    installedVersion: '3.0',
+    minFixFloor: null,
+    allowNetwork: true,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '<metadata><versioning><versions><version>3.0</version><version>3.1</version></versions></versioning></metadata>'
+    })
+  });
+  assert.equal(unpatchedLookup.externalFixVersion, null, 'Must NEVER fabricate a newer still-vulnerable version when minFixFloor is null');
+  assert.equal(unpatchedLookup.externalFixUrl, null);
+  assert.equal(unpatchedLookup.source, 'no-confirmed-fix-floor');
+
+  // 2. Empty internal Nexus (availableVersions: []) with NO internal IQ fix -> strictInternalOnly blocks applying external advisory version!
+  const recEmpty = reconcileFixWithNexus({
+    ecosystem: 'java-maven',
+    packageKey: 'org.apache.commons:commons-text',
+    installedVersion: '1.9',
+    reliableFixedVersions: ['1.12.0'],
+    internalFixedVersions: [],
+    externalFixedVersions: ['1.12.0'],
+    strictInternalOnly: true,
+    nexusInfo: { queried: true, availableVersions: [], quarantinedVersions: [] },
+    referenceDate: '2026-12-23'
+  });
+  assert.equal(recEmpty.selectedVersion, null, 'External-only version must NEVER become selectedVersion when internal Nexus is empty');
+  assert.equal(recEmpty.status, 'RELIABLE_FIX_MISSING_IN_NEXUS');
+  assert.equal(recEmpty.externalFixRecordOnly, true);
+  assert.equal(recEmpty.externalFixVersion, '1.12.0');
+  assert.equal(recEmpty.externalFixUrl, 'https://central.sonatype.com/artifact/org.apache.commons/commons-text/1.12.0');
+
+  // 3. End-to-end defaultAppWorker with empty Nexus + external advisory only -> pom.xml stays untouched (RECORD-ONLY!)
+  const repoDir = makeTmpDir('foss-p0-empty-nexus-');
+  const originalPom = `<project><modelVersion>4.0.0</modelVersion><groupId>com.bank</groupId><artifactId>app</artifactId><version>1.0.0</version>
+    <dependencies><dependency><groupId>org.apache.commons</groupId><artifactId>commons-text</artifactId><version>1.9</version></dependency></dependencies></project>`;
+  fs.writeFileSync(path.join(repoDir, 'pom.xml'), originalPom, 'utf8');
+  fs.mkdirSync(path.join(repoDir, 'src', 'main', 'java', 'com', 'bank'), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, 'src', 'main', 'java', 'com', 'bank', 'App.java'),
+    'package com.bank; import org.apache.commons.text.StringSubstitutor; public class App { String f(String s) { return StringSubstitutor.createInterpolator().replace(s); } }\n',
+    'utf8'
+  );
+
+  const res = await defaultAppWorker({
+    repoUrl: 'https://github.internal/bank/empty-nexus-app.git',
+    repoDir,
+    appName: 'empty-nexus-app',
+    rows: [
+      {
+        repoUrl: 'https://github.internal/bank/empty-nexus-app.git',
+        cveId: 'CVE-2022-42889',
+        packageKey: 'org.apache.commons:commons-text',
+        installedVersion: '1.9',
+        severity: 'CRITICAL'
+      }
+    ],
+    advisoryMap: {
+      'CVE-2022-42889': {
+        cveId: 'CVE-2022-42889',
+        packageKey: 'org.apache.commons:commons-text',
+        fixedVersions: ['1.12.0'],
+        references: ['https://nvd.nist.gov/vuln/detail/CVE-2022-42889']
+      }
+    },
+    nexusVersionMap: {
+      'org.apache.commons:commons-text': { availableVersions: [], quarantinedVersions: [] }
+    },
+    verifyBuild: false,
+    applyQuickWins: true
+  });
+
+  const cve = res.cves[0];
+  assert.equal(cve.targetVersion, null);
+  assert.equal(cve.track, TRACKS.NO_FIX_REMEDIATION_PLAN);
+  assert.equal(cve.externalFixRecordOnly, true);
+  assert.equal(cve.externalFixVersion, '1.12.0');
+  assert.equal(fs.readFileSync(path.join(repoDir, 'pom.xml'), 'utf8'), originalPom, 'pom.xml MUST stay untouched when Nexus has no internal fix');
+});
+
+test('p0-2: policy-engine closes apply_patch/TargetFile bypass, bare -Dmaven.test.skip, and enforces GR-005 <= 150 net lines across hooks & OODA/recovery fences', async () => {
+  const repoDir = makeTmpDir('foss-p0-policy-');
+  fs.mkdirSync(path.join(repoDir, 'src', 'test', 'java'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'src', 'main', 'java'), { recursive: true });
+  const sealedTest = path.join(repoDir, 'src', 'test', 'java', 'BaselineTest.java');
+  const mainSrc = path.join(repoDir, 'src', 'main', 'java', 'Service.java');
+  fs.writeFileSync(sealedTest, 'class BaselineTest {}\n', 'utf8');
+  fs.writeFileSync(mainSrc, 'class Service {}\n', 'utf8');
+
+  initSession(repoDir, { ecosystem: 'java-maven' });
+  registerCve(repoDir, {
+    cveId: 'CVE-2022-1471',
+    packageKey: 'org.yaml:snakeyaml',
+    installedVersion: '1.33',
+    targetVersion: '2.2',
+    track: TRACKS.MINOR_OR_PATCH_UPGRADE
+  });
+  transitionPhase(repoDir, 'CVE-2022-1471', PHASES.TRIAGED);
+  sealBaselineFiles(repoDir, 'CVE-2022-1471', ['src/test/java/BaselineTest.java']);
+
+  // 1. apply_patch targeting sealed baseline test via patchText MUST be blocked by GR-002!
+  const patchSealed = evaluateBeforeTool({
+    tool: 'apply_patch',
+    args: { patchText: '*** Begin Patch\n*** Update File: src/test/java/BaselineTest.java\n@@\n-class BaselineTest {}\n+class BaselineTest { /* hacked */ }\n*** End Patch' },
+    cwd: repoDir
+  });
+  assert.equal(patchSealed.allow, false);
+  assert.equal(patchSealed.ruleId, 'GR-002');
+
+  // 2. multi_replace_file_content targeting .env via capital-T TargetFile MUST be blocked by GR-004!
+  const capTargetSecret = evaluateBeforeTool({
+    tool: 'multi_replace_file_content',
+    args: { TargetFile: path.join(repoDir, '.env'), ReplacementChunks: [{ ReplacementContent: 'API_KEY=leak' }] },
+    cwd: repoDir
+  });
+  assert.equal(capTargetSecret.allow, false);
+  assert.equal(capTargetSecret.ruleId, 'GR-004');
+
+  // 3. Bare -Dmaven.test.skip (without =true) MUST be blocked by GR-003!
+  const bareSkip = evaluateBeforeTool({
+    tool: 'bash',
+    args: { command: 'mvn test -Dmaven.test.skip' },
+    cwd: repoDir
+  });
+  assert.equal(bareSkip.allow, false);
+  assert.equal(bareSkip.ruleId, 'GR-003');
+
+  // 4. Transition to BASELINE_LOCKED so GR-001 passes, then verify > 150 net lines edit MUST be blocked by GR-005
+  // in policy-engine, build-failure-recovery, and dynamic-remediation-loop!
+  transitionPhase(repoDir, 'CVE-2022-1471', PHASES.BASELINE_LOCKED);
+  const hugeContent = Array.from({ length: 170 }, (_, i) => `int x${i} = ${i};`).join('\n');
+  const hugeEdit = evaluateBeforeTool({
+    tool: 'edit_file',
+    args: { filePath: mainSrc, replacement: hugeContent },
+    cwd: repoDir
+  });
+  assert.equal(hugeEdit.allow, false);
+  assert.equal(hugeEdit.ruleId, 'GR-005');
+
+  const hugeRec = validateRecoveryHypothesis({
+    hypothesis: {
+      action: 'SURGICAL_CALLSITE_FIX',
+      rationale: 'big rewrite',
+      fileEdits: [{ path: 'src/main/java/Service.java', target: 'a', replacement: hugeContent }]
+    },
+    packet: { verifiedCandidateMenu: {} }
+  });
+  assert.equal(hugeRec.valid, false);
+  assert.ok(hugeRec.violations.some((v) => v.includes('150')));
+
+  const hugePivot = validateStrategyPivotDirective({
+    directive: {
+      pivot: 'PIVOT_CODEMOD_OR_ADAPTER',
+      rationale: 'big rewrite',
+      fileEdits: [{ path: 'src/main/java/Service.java', target: 'a', replacement: hugeContent }]
+    },
+    packet: { verifiedCandidateMenu: {} }
+  });
+  assert.equal(hugePivot.valid, false);
+  assert.ok(hugePivot.violations.some((v) => v.includes('150')));
+});
+
+test('p0-3: STOP-003 blocks static quarantine BUILD_PASSED fabrication, testless Python/Dotnet false passes & failed npm install; Dotnet emits ACI log', async () => {
+  // 1. Python repo without tests/ MUST NOT claim testsPassed: true via syntax-only compileall!
+  const pyDir = makeTmpDir('foss-p0-py-notest-');
+  fs.writeFileSync(path.join(pyDir, 'requirements.txt'), 'requests==2.32.3\n', 'utf8');
+  fs.writeFileSync(path.join(pyDir, 'app.py'), 'def ping():\n    return "ok"\n', 'utf8');
+  const pyChar = await pythonAdapter.characterize(pyDir);
+  assert.equal(pyChar.passed, false);
+  assert.equal(pyChar.noTestsFound, true);
+  const pyVer = await pythonAdapter.verify(pyDir);
+  assert.equal(pyVer.testsPassed, false, 'compileall without pytest MUST NOT set testsPassed=true');
+  assert.equal(pyVer.noTestsFound, true);
+
+  // 2. Dotnet repo with 0 executed tests MUST NOT claim testsPassed: true AND must emit ACI logPath!
+  const csDir = makeTmpDir('foss-p0-dotnet-notest-');
+  fs.writeFileSync(path.join(csDir, 'App.csproj'), '<Project Sdk="Microsoft.NET.Sdk"></Project>', 'utf8');
+  const dnRes = await dotnetAdapter.verify(csDir, {
+    spawnImpl: async () => ({ status: 0, stdout: 'Build succeeded.\nNo test is available in App.dll.\n', stderr: '' })
+  });
+  assert.equal(dnRes.testsPassed, false, '0 executed .NET tests must NOT pass STOP-003');
+  assert.equal(dnRes.testsExecuted, 0);
+  assert.ok(dnRes.logPath && fs.existsSync(dnRes.logPath), 'Dotnet adapter must persist ACI log file');
+
+  // 3. Node verify({ syncLockfile: true }) MUST abort immediately if npm install --ignore-scripts fails!
+  const npmDir = makeTmpDir('foss-p0-npm-syncfail-');
+  fs.writeFileSync(
+    path.join(npmDir, 'package.json'),
+    JSON.stringify({ name: 'sync-fail', scripts: { test: 'echo ok' } }),
+    'utf8'
+  );
+  let testRunnerCalled = false;
+  const npmVer = await nodeAdapter.verify(npmDir, {
+    syncLockfile: true,
+    runNpmImpl: async (_dir, args) => {
+      if (args[0] === 'install') return { exitCode: 1, compactText: '403 Forbidden - Quarantined', digest: { logPath: null } };
+      testRunnerCalled = true;
+      return { exitCode: 0, compactText: 'PASS', digest: { logPath: null } };
+    }
+  });
+  assert.equal(npmVer.testsPassed, false);
+  assert.equal(npmVer.syncFailed, true);
+  assert.equal(testRunnerCalled, false, 'Must NOT run npm test against stale node_modules when install failed');
+});
+
+test('p0-4: Object.entries(Map) fix populates real Tier 1 PR modified-files + changes.patch, SSVC + DSSE attestations, HUMAN_REVIEW_REPORT external fix & GR-010v2 blocks static/uncommented tiered tests', async () => {
+  // 1. Real defaultAppWorker with emitTieredPrPackages=true populates modified-files/pom.xml + non-empty changes.patch + ssvcDecision + DSSE/CDXA!
+  const repoDir = makeTmpDir('foss-p0-tier-map-');
+  const wsOut = makeTmpDir('foss-p0-tier-ws-');
+  fs.writeFileSync(
+    path.join(repoDir, 'pom.xml'),
+    `<project><modelVersion>4.0.0</modelVersion><groupId>com.bank</groupId><artifactId>remit</artifactId><version>1.0.0</version>
+      <dependencies>
+        <dependency><groupId>org.apache.commons</groupId><artifactId>commons-text</artifactId><version>1.9</version></dependency>
+        <dependency><groupId>commons-httpclient</groupId><artifactId>commons-httpclient</artifactId><version>3.1</version></dependency>
+      </dependencies></project>`,
+    'utf8'
+  );
+  fs.mkdirSync(path.join(repoDir, 'src', 'main', 'java', 'com', 'bank'), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, 'src', 'main', 'java', 'com', 'bank', 'Remit.java'),
+    `package com.bank;
+import org.apache.commons.text.StringSubstitutor;
+import org.apache.commons.httpclient.HttpClient;
+public class Remit {
+  String s(String v) { return StringSubstitutor.createInterpolator().replace(v); }
+  HttpClient c() { return new HttpClient(); }
+}
+`,
+    'utf8'
+  );
+
+  const res = await defaultAppWorker({
+    repoUrl: 'https://github.internal/bank/remit.git',
+    repoDir,
+    appName: 'remit',
+    rows: [
+      { repoUrl: 'https://github.internal/bank/remit.git', cveId: 'CVE-2022-42889', packageKey: 'org.apache.commons:commons-text', installedVersion: '1.9', severity: 'CRITICAL' },
+      { repoUrl: 'https://github.internal/bank/remit.git', cveId: 'CVE-2012-5783', packageKey: 'commons-httpclient:commons-httpclient', installedVersion: '3.1', severity: 'HIGH' }
+    ],
+    advisoryMap: {
+      'CVE-2022-42889': { cveId: 'CVE-2022-42889', packageKey: 'org.apache.commons:commons-text', fixedVersions: ['1.10.0'], kev: true },
+      'CVE-2012-5783': { cveId: 'CVE-2012-5783', packageKey: 'commons-httpclient:commons-httpclient', fixedVersions: ['4.5.14'], references: ['https://nvd.nist.gov/vuln/detail/CVE-2012-5783'] }
+    },
+    nexusVersionMap: {
+      'org.apache.commons:commons-text': { availableVersions: ['1.9', '1.10.0'] },
+      'commons-httpclient:commons-httpclient': { availableVersions: ['3.1'], quarantinedVersions: ['4.5.14'] }
+    },
+    verifyBuild: false,
+    applyQuickWins: true,
+    emitTieredPrPackages: true,
+    workspaceOutputRoot: wsOut,
+    compressTieredPackages: false,
+    removeOriginalAfterCompress: false
+  });
+
+  // P0-8: Tier 1 PR package MUST contain modified-files/pom.xml AND non-empty changes.patch!
+  const t1ModPom = path.join(res.tieredPrPackage.workspaceOutputDir, 'tier-1-quick-wins', 'pr-package', 'modified-files', 'pom.xml');
+  const t1Patch = path.join(res.tieredPrPackage.workspaceOutputDir, 'tier-1-quick-wins', 'pr-package', 'changes.patch');
+  assert.ok(fs.existsSync(t1ModPom), 'Tier 1 pr-package/modified-files/pom.xml must exist (Map iteration fix!)');
+  assert.ok(fs.readFileSync(t1ModPom, 'utf8').includes('<version>1.10.0</version>'));
+  assert.ok(fs.readFileSync(t1Patch, 'utf8').includes('+        <dependency><groupId>org.apache.commons</groupId><artifactId>commons-text</artifactId><version>1.10.0</version></dependency>') || fs.readFileSync(t1Patch, 'utf8').includes('1.10.0'));
+
+  // Principle #13/#14: ssvcDecision computed, DSSE + CycloneDX 1.6 CDXA auto-emitted, HUMAN_REVIEW_REPORT & Excel show Record-Only!
+  assert.ok(res.cves.every((c) => Boolean(c.ssvcDecision)), 'Every cveRecord must compute ssvcDecision');
+  assert.ok(res.attestationSummary?.cyclonedxPath && fs.existsSync(res.attestationSummary.cyclonedxPath));
+  assert.ok(res.attestationSummary?.dssePath && fs.existsSync(res.attestationSummary.dssePath));
+
+  const humanMd = fs.readFileSync(res.reviewReportPath, 'utf8');
+  assert.ok(humanMd.includes('External Fix (Record-Only — NOT Applied)'));
+  assert.ok(humanMd.includes('4.5.14'));
+
+  const xlsxEntries = readZipEntryTexts(res.tieredPrPackage.excelPath);
+  const allSheetsXml = Object.entries(xlsxEntries).filter(([k]) => k.startsWith('xl/worksheets/')).map(([, v]) => v).join('\n');
+  assert.ok(allSheetsXml.includes('External Fix Version (Record-Only)'));
+  assert.ok(allSheetsXml.includes('External Fix URL (Record-Only)'));
+
+  // 2. P0-6: tiered-pr-packager blocks static templates / tautologies AND reports authoredCommentsPassed=false truthfully!
+  const pkgOut = await buildTieredPrPackagesForRepo({
+    repoUrl: 'https://github.internal/bank/gr010-tier.git',
+    ecosystem: 'java-maven',
+    workspaceOutputRoot: makeTmpDir('foss-p0-gr010-ws-'),
+    findings: [
+      { cveId: 'CVE-2022-1471', packageKey: 'org.yaml:snakeyaml', installedVersion: '1.33', targetVersion: '2.2', track: TRACKS.MAJOR_UPGRADE_DEEP_DIVE, severity: 'CRITICAL' }
+    ],
+    tier2Tests: {
+      'BadTemplateTest.java': '// Generated Major-Upgrade Confidence Test Scaffold\nclass BadTemplateTest { @Test void t() { assertTrue(true); } }'
+    },
+    compress: false
+  });
+  assert.equal(pkgOut.tiers.tier2.testSynthesisStatus, 'FAILED_GR010V2_STATIC_OR_TAUTOLOGY');
+  assert.equal(pkgOut.tiers.tier2.testFiles.length, 0, 'Static template / tautology test must be rejected from pr-package/tests');
+});
+
+test('p0-5: Unresolved Level-1 corporate parent fails closed to Rank-1 DM; root UPDATE_VERSION syncs submodule DM; generic-adapter handles Cargo inline tables, regex-kv & transitive fail-closed', async () => {
+  // 1. Unresolved Level-1 corporate parent -> BOM_FAMILY_IMPORT_OVERRIDE (NOT <properties>!)
+  const corpPom = `<project><modelVersion>4.0.0</modelVersion>
+    <parent><groupId>com.bank.platform</groupId><artifactId>corp-parent</artifactId><version>1.0.0</version><relativePath/></parent>
+    <artifactId>svc</artifactId>
+    <dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies>
+  </project>`;
+  const effModel = resolveEffectivePomChain(corpPom, { pomMap: {} });
+  const ov = selectSafeOverrideMechanism({
+    bomGraph: effModel,
+    effectiveModel: effModel,
+    childPackageKey: 'com.fasterxml.jackson.core:jackson-databind',
+    components: [{ group: 'org.springframework.boot', name: 'spring-boot-starter-web', version: '3.2.5' }]
+  });
+  assert.equal(ov.recommendedOverrideMode, 'BOM_FAMILY_IMPORT_OVERRIDE', 'Unresolved Level-1 corporate parent MUST fail closed to Rank-1 child <dependencyManagement>');
+
+  // 2. Root DIRECT_VERSION_UPDATE syncs intermediate submodule <dependencyManagement> pin!
+  const reactorDir = makeTmpDir('foss-p0-reactor-');
+  fs.writeFileSync(
+    path.join(reactorDir, 'pom.xml'),
+    `<project><modelVersion>4.0.0</modelVersion><groupId>com.bank</groupId><artifactId>root</artifactId><version>1.0.0</version><packaging>pom</packaging>
+      <modules><module>sub-parent</module></modules>
+      <dependencies><dependency><groupId>org.apache.commons</groupId><artifactId>commons-text</artifactId><version>1.9</version></dependency></dependencies></project>`,
+    'utf8'
+  );
+  fs.mkdirSync(path.join(reactorDir, 'sub-parent'), { recursive: true });
+  fs.writeFileSync(
+    path.join(reactorDir, 'sub-parent', 'pom.xml'),
+    `<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.bank</groupId><artifactId>root</artifactId><version>1.0.0</version></parent><artifactId>sub-parent</artifactId>
+      <dependencyManagement><dependencies><dependency><groupId>org.apache.commons</groupId><artifactId>commons-text</artifactId><version>1.9</version></dependency></dependencies></dependencyManagement></project>`,
+    'utf8'
+  );
+  const rem = await mavenAdapter.remediate(reactorDir, {
+    action: 'UPDATE_VERSION',
+    packageKey: 'org.apache.commons:commons-text',
+    targetVersion: '1.10.0'
+  });
+  assert.equal(rem.applied, true);
+  assert.ok(fs.readFileSync(path.join(reactorDir, 'sub-parent', 'pom.xml'), 'utf8').includes('<version>1.10.0</version>'));
+
+  // 3. Generic adapter: Cargo inline table update + regex-kv + codeExtensions + fail-closed transitive reachability
+  const cargoDir = makeTmpDir('foss-p0-cargo-');
+  fs.writeFileSync(
+    path.join(cargoDir, 'Cargo.toml'),
+    `[package]\nname = "demo"\nversion = "0.1.0"\n[dependencies]\nserde = { version = "1.0.100", features = ["derive"] }\n`,
+    'utf8'
+  );
+  const cargoAdapter = createGenericAdapter('rust-cargo', {
+    manifests: ['Cargo.toml'],
+    manifestParser: 'cargo-toml',
+    codeExtensions: ['.rs']
+  });
+  const cargoRem = await cargoAdapter.remediate(cargoDir, { action: 'UPDATE_VERSION', packageKey: 'serde', targetVersion: '1.0.210' });
+  assert.equal(cargoRem.applied, true);
+  assert.ok(fs.readFileSync(path.join(cargoDir, 'Cargo.toml'), 'utf8').includes('version = "1.0.210"'));
+
+  const transReach = await cargoAdapter.reachability(
+    cargoDir,
+    { packageKey: 'serde', vulnerableSymbols: [] },
+    { coConsumers: { serde: ['reqwest'] } }
+  );
+  assert.equal(transReach.status, 'POTENTIALLY_REACHABLE', 'Transitive dependency in generic adapter must fail closed');
+
+  const kvDir = makeTmpDir('foss-p0-kv-');
+  fs.writeFileSync(path.join(kvDir, 'deps.conf'), 'my-lib = "1.2.3"\n', 'utf8');
+  const kvAdapter = createGenericAdapter('custom-kv', { manifests: ['deps.conf'], manifestParser: 'regex-kv', codeExtensions: ['.ext'] });
+  const kvInv = await kvAdapter.inventory(kvDir);
+  assert.equal(kvInv.components.length, 1);
+  assert.equal(kvInv.components[0].version, '1.2.3');
+});
+
+test('p0-6: daily-run FALLBACK_OSV_DEGRADED backfills parent-managed Maven versions and queries live OSV batch when online', async () => {
+  const repoDir = makeTmpDir('foss-p0-osv-degraded-');
+  const dataDir = makeTmpDir('foss-p0-osv-data-');
+  const workRoot = makeTmpDir('foss-p0-osv-work-');
+  fs.writeFileSync(
+    path.join(repoDir, 'pom.xml'),
+    `<project><modelVersion>4.0.0</modelVersion>
+      <parent><groupId>com.bank</groupId><artifactId>bank-parent</artifactId><version>1.0.0</version><relativePath/></parent>
+      <artifactId>managed-app</artifactId>
+      <dependencies><dependency><groupId>com.custom</groupId><artifactId>custom-lib</artifactId></dependency></dependencies>
+    </project>`,
+    'utf8'
+  );
+  fs.mkdirSync(path.join(repoDir, 'src', 'main', 'java', 'com', 'bank'), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'src', 'main', 'java', 'com', 'bank', 'A.java'), 'package com.bank; public class A {}\n', 'utf8');
+
+  let osvBatchCalled = false;
+  const res = await runDailyCyberOrgScan({
+    apps: [{ applicationId: 'managed-app', appName: 'managed-app', repoUrl: 'https://github.internal/bank/managed-app.git' }],
+    repoMap: { 'managed-app': repoDir },
+    pomMap: {
+      'com.bank:bank-parent@1.0.0': `<project><modelVersion>4.0.0</modelVersion><groupId>com.bank</groupId><artifactId>bank-parent</artifactId><version>1.0.0</version>
+        <dependencyManagement><dependencies><dependency><groupId>com.custom</groupId><artifactId>custom-lib</artifactId><version>2.0.0</version></dependency></dependencies></dependencyManagement></project>`
+    },
+    advisoryFetchImpl: async (url) => {
+      if (String(url).includes('api.osv.dev/v1/querybatch')) {
+        osvBatchCalled = true;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            results: [{ vulns: [{ id: 'GHSA-1234', aliases: ['CVE-2026-99999'], affected: [{ ranges: [{ events: [{ fixed: '2.0.5' }] }] }] }] }]
+          }),
+          text: async () =>
+            JSON.stringify({
+              results: [{ vulns: [{ id: 'GHSA-1234', aliases: ['CVE-2026-99999'], affected: [{ ranges: [{ events: [{ fixed: '2.0.5' }] }] }] }] }]
+            })
+        };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    },
+    dataDir,
+    workRoot,
+    offline: false,
+    verifyBuild: false,
+    applyQuickWins: false,
+    showProgress: false,
+    enableWatchdog: false,
+    snapshotDate: '2026-12-23'
+  });
+
+  assert.equal(osvBatchCalled, true, 'Online FALLBACK_OSV_DEGRADED must call live OSV querybatch');
+  assert.ok(res.apps[0].cves.some((c) => c.cveId === 'CVE-2026-99999'), 'Managed Maven dep version must backfill & discover live OSV CVE');
+});

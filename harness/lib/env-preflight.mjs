@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { buildSanitizedSubprocessEnv } from './exec-async.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,9 +16,10 @@ function probeCommand(cmd, args = ['--version']) {
   const cacheKey = `${cmd}::${args.join(' ')}`;
   if (_probeCache.has(cacheKey)) return _probeCache.get(cacheKey);
   const isWin = process.platform === 'win32';
+  const safeEnv = buildSanitizedSubprocessEnv(process.env);
   const res = isWin
-    ? spawnSync('cmd.exe', ['/d', '/c', cmd, ...args], { encoding: 'utf8', timeout: 8000 })
-    : spawnSync(cmd, args, { encoding: 'utf8', timeout: 8000 });
+    ? spawnSync('cmd.exe', ['/d', '/c', cmd, ...args], { encoding: 'utf8', env: safeEnv, timeout: 8000 })
+    : spawnSync(cmd, args, { encoding: 'utf8', env: safeEnv, timeout: 8000 });
   const text = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
   const firstLine = text.split(/\r?\n/).find((l) => l.trim()) || '';
   const result = {

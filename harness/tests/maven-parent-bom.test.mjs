@@ -458,11 +458,11 @@ test('E2E Topology 2: Corporate Parent BOM escalation across 2 apps rolls up int
     skipBuildExec: true
   });
 
-  // Both apps keep corporate <parent> intact AND apply cohesive <netty.version> property override!
+  // Both apps keep corporate <parent> intact AND apply Rank-1 child <dependencyManagement> cohesive netty-bom import (fail-closed on unresolved corporate parent)!
   for (const app of res.metrics.apps) {
     const pom = fs.readFileSync(path.join(app.repoDir, 'pom.xml'), 'utf8');
     assert.match(pom, /<artifactId>hkbank-spring-boot-parent<\/artifactId>/, 'Must NEVER detach corporate parent');
-    assert.match(pom, /<netty\.version>4\.1\.115\.Final<\/netty\.version>/, 'Netty overridden via cohesive family property');
+    assert.match(pom, /<artifactId>netty-bom<\/artifactId>[\s\S]*?<version>4\.1\.115\.Final<\/version>/, 'Netty overridden via Rank-1 cohesive family BOM import');
     assert.equal(app.bomSummary.corporateParentEscalations.length, 1);
   }
 

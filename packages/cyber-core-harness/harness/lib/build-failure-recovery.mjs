@@ -634,6 +634,15 @@ export function validateRecoveryHypothesis({
     return { valid: false, violations };
   }
 
+  // Enforce fileEdits guardrails across EVERY action (never let STOP_AND_ESCALATE or version actions sneak raw fileEdits!)
+  const rawFileEdits = Array.isArray(hypothesis.fileEdits) ? hypothesis.fileEdits : [];
+  if (action !== RECOVERY_ACTIONS.SURGICAL_CALLSITE_FIX && rawFileEdits.length > 0) {
+    violations.push(
+      `GR-005: Action ${action} does not permit arbitrary fileEdits (${rawFileEdits.length} rejected); only SURGICAL_CALLSITE_FIX may carry validated fileEdits.`
+    );
+    return { valid: false, violations };
+  }
+
   if (action === RECOVERY_ACTIONS.STOP_AND_ESCALATE || action === RECOVERY_ACTIONS.ISOLATE_POISON_PILL_KEEP_CLEAN_QUICK_WINS) {
     return { valid: true, violations: [] };
   }
@@ -731,6 +740,23 @@ export function validateRecoveryHypothesis({
     }
     if (edits.length > 5) {
       violations.push(`GR-005: SURGICAL_CALLSITE_FIX exceeds blast-radius cap (${edits.length} > 5 files).`);
+    }
+    let totalNetLines = 0;
+    for (const fe of edits) {
+      const targetLines = typeof fe?.target === 'string' ? fe.target.split(/\r?\n/).length : 0;
+      const replLines = typeof fe?.replacement === 'string' ? fe.replacement.split(/\r?\n/).length : 0;
+      totalNetLines += Math.max(targetLines, replLines);
+      const rawPath = String(fe?.path || '').trim();
+      const normPath = rawPath.replace(/\\/g, '/');
+      if (path.isAbsolute(rawPath) || /(?:^|\/)\.\.(?:\/|$)/.test(normPath)) {
+        violations.push(`GR-005: Path traversal or absolute path blocked in fileEdits ("${rawPath}").`);
+      }
+      if (/^\.foss-remediator\/(?:state\.json|audit-log\.jsonl|checkpoints\/)/i.test(normPath)) {
+        violations.push(`GR-006: Immutable harness control file blocked in fileEdits ("${rawPath}").`);
+      }
+    }
+    if (totalNetLines > 150) {
+      violations.push(`GR-005: SURGICAL_CALLSITE_FIX exceeds net changed lines cap (${totalNetLines} > 150 lines).`);
     }
     for (const fe of edits) {
       const rawPath = String(fe?.path || '').trim();

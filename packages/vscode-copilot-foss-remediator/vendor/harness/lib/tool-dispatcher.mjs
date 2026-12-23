@@ -23,7 +23,7 @@ import { evaluateCiBehavioralGate } from './ci-gate.mjs';
 import { createCheckpoint, measureBlastRadius, rollbackCheckpoint } from './blast-radius.mjs';
 import { writeEvidenceBundle, writeHumanReviewReport, writeSessionSummary } from './evidence-bundler.mjs';
 import { computeArchitecturalImpact } from './architectural-narrative.mjs';
-import { evaluateTestConfidence, generateTestPlan, runCallSiteMutationCheck, scaffoldTestCases, auditTestSuiteQuality } from './test-generator.mjs';
+import { evaluateTestConfidence, generateTestPlan, runCallSiteMutationCheck, auditTestSuiteQuality } from './test-generator.mjs';
 import { executeDeterministicCodemod } from './codemod-executor.mjs';
 import { verifyAndDistillCodemod } from './codemod-distiller.mjs';
 import { draftGroundedGovernanceBrief } from './governance-brief-drafter.mjs';
@@ -40,15 +40,21 @@ import {
 } from './portfolio-orchestrator.mjs';
 import { buildQuarantineRecoveryPlan, detectNexusQuarantine } from './nexus-quarantine.mjs';
 import { lookupReliableCveFix } from './advisory-lookup.mjs';
-import { queryNexusAvailableVersions, reconcileFixWithNexus } from './nexus-registry.mjs';
+import {
+  queryExternalPublicRegistryFix,
+  queryNexusAvailableVersions,
+  reconcileFixWithNexus
+} from './nexus-registry.mjs';
+import { resolveEffectivePomChain } from './maven-bom-resolver.mjs';
 import { evaluateSessionCompletion } from './policy-engine.mjs';
-import { enhanceReachability } from './native-reachability.mjs';
+import { enhanceReachability, enhanceReachabilityAsync } from './native-reachability.mjs';
 import {
   enrichCsvRowsWithSonatypeIq,
   extractCveDetailsFromIqReport,
   fetchSonatypeIqReport,
   summarizeSonatypeIqReport
 } from './sonatype-iq.mjs';
+import { createIqDiscoveryCoordinator } from './sonatype-iq-scanner.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
 import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown, renderExecutiveKpiMarkdown } from './ledger-store.mjs';
 import {
@@ -157,7 +163,15 @@ export const FOSS_TOOL_SCHEMAS = [
         advisoryMapPath: { type: 'string' },
         nexusMapPath: { type: 'string' },
         nexusUrl: { type: 'string' },
+        nexusUrls: { type: 'string', description: 'Comma-separated internal Nexus / Artifactory URLs' },
+        iqBaseUrl: { type: 'string', description: 'Internal Sonatype IQ Server base URL' },
         allowLiveAdvisory: { type: 'boolean' },
+        enforceCooldown: { type: 'boolean', description: '72h release-age supply-chain cooldown (default true; bypassed automatically for CISA KEV)' },
+        verifyBuild: { type: 'boolean', description: 'Run mandatory best-effort real native build & tests (default true)' },
+        baseBranch: { type: 'string', description: 'Base Git branch (default main)' },
+        reserveRatio: { type: 'number', description: 'CPU/RAM headroom reserve ratio (default 0.10 = 90% eager)' },
+        emitTieredPrPackages: { type: 'boolean', description: 'Emit 3-tier PR-ready packages under /workspace/{repoSlug}' },
+        workspaceOutputRoot: { type: 'string', description: 'Workspace output root for 3-tier PR packages' },
         runtimeTracePath: { type: 'string' },
         preferMinorOverVex: { type: 'boolean' },
         packageKey: { type: 'string' },
@@ -825,12 +839,17 @@ export function toCompactStatePointer(dir, state) {
       quarantined: Boolean(entry.quarantineInfo?.quarantined)
     };
   }
+  const sealedCount = Math.max(
+    Object.keys(state.sealedBaselineHashes || state.sealedFiles || {}).length,
+    Array.isArray(state.sealedBaselineFiles) ? state.sealedBaselineFiles.length : 0
+  );
   return {
     active: true,
     ecosystem: state.ecosystem,
     branch: state.branch,
-    activeCve: state.activeCve || null,
-    sealedFilesCount: Object.keys(state.sealedFiles || {}).length,
+    activeCve: state.activeCveId || state.activeCve || null,
+    activeCveId: state.activeCveId || state.activeCve || null,
+    sealedFilesCount: sealedCount,
     cveCount: Object.keys(cves).length,
     cves,
     statePath: path.join(getStateDir(dir), 'state.json')
@@ -883,7 +902,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         repoDir: dir,
         plan,
         testFiles: input.files,
-        strictMethodTraceability: strictTrace
+        strictMethodTraceability: strictTrace,
+        forbidStaticTemplates: true
       });
       if (!quality.passed) {
         throw new Error(`GR-010 BLOCKED seal-baseline: ${quality.summary}`);
@@ -892,9 +912,15 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     }
     if (input.action === 'approve-plan') {
       if (!input.cveId) throw new Error('cveId is required for approve-plan');
+      const approver = String(input.approver || input.note || '').trim();
+      if (!approver) {
+        throw new Error('GR-008 BLOCKED approve-plan: explicit human approver identity/ticket reference (approver or note) is required.');
+      }
       const state = loadState(dir);
       if (!state?.cves?.[input.cveId]) throw new Error(`Unknown CVE ${input.cveId}`);
       state.cves[input.cveId].humanApprovedPlan = true;
+      state.cves[input.cveId].humanApprovedBy = approver;
+      state.cves[input.cveId].humanApprovedAt = new Date().toISOString();
       saveState(dir, state);
       return state.cves[input.cveId];
     }
@@ -1006,7 +1032,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       const batchConcurrency =
         input.concurrency && input.concurrency !== 'auto' ? Math.max(1, Number(input.concurrency) || 12) : 12;
       const repos = await mapWithConcurrency(Array.from(grouped.entries()), batchConcurrency, async ([repoUrl, repoRows]) => {
-        const acq = await acquireRepoAsync(repoUrl, { workRoot, repoMap, runId });
+        const baseBranch = repoRows.find((r) => r.branch)?.branch || input.baseBranch || 'main';
+        const acq = await acquireRepoAsync(repoUrl, { workRoot, repoMap, runId, baseBranch });
         if (!loadState(acq.repoDir)) initSession(acq.repoDir, { ecosystem: 'pending', repoUrl, branch: acq.branch });
         return { ...acq, cves: repoRows.map((r) => r.cveId) };
       });
@@ -1014,23 +1041,50 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     }
 
     if (input.action === 'iq-query') {
-      if (!input.iqReport) throw new Error('iqReport is required for iq-query');
+      if (!input.iqReport && !input.targetDir) throw new Error('iqReport (or targetDir for CLM fallback) is required for iq-query');
       const iqReportMap = input.iqReportMapPath
         ? JSON.parse(fs.readFileSync(path.resolve(workspaceDir, input.iqReportMapPath), 'utf8'))
         : {};
-      const fetched = await fetchSonatypeIqReport(input.iqReport, { iqReportMap, baseDir: workspaceDir });
-      if (!fetched.loaded) return { loaded: false, reportUrl: input.iqReport, warning: fetched.warning };
+      const iqBaseUrl = input.iqBaseUrl || process.env.SONATYPE_IQ_URL || null;
+      let fetched = input.iqReport
+        ? await fetchSonatypeIqReport(input.iqReport, { iqReportMap, iqBaseUrl, baseDir: workspaceDir })
+        : { loaded: false, warning: 'No iqReport URL supplied; attempting live CLM build fallback.' };
+      if (!fetched.loaded && input.targetDir) {
+        const targetRepo = resolveDir(input.targetDir);
+        const det = await detectAdapter(targetRepo);
+        const appId = input.applicationId || path.basename(targetRepo);
+        const coord = createIqDiscoveryCoordinator({ restDiscoveryFirst: false });
+        const liveScan = await coord.discoverForApplication({
+          repoDir: targetRepo,
+          repoUrl: targetRepo,
+          ecosystem: det.ecosystem,
+          applicationId: appId,
+          appName: appId,
+          iqServerUrl: iqBaseUrl,
+          preferRestDiscovery: false
+        });
+        if (liveScan?.iqRawData) {
+          fetched = {
+            loaded: true,
+            source: `clm-build-fallback(${liveScan.discoverySource})`,
+            data: liveScan.iqRawData,
+            reportUrl: liveScan.reportUrl || input.iqReport || null
+          };
+        }
+      }
+      if (!fetched.loaded) return { loaded: false, reportUrl: input.iqReport || null, warning: fetched.warning };
+      const effectiveUrl = fetched.reportUrl || input.iqReport || null;
       if (input.cveId) {
         return {
           loaded: true,
           source: fetched.source,
-          ...extractCveDetailsFromIqReport(fetched.data, { cveId: input.cveId, reportUrl: input.iqReport })
+          ...extractCveDetailsFromIqReport(fetched.data, { cveId: input.cveId, packageKey: input.packageKey || null, reportUrl: effectiveUrl })
         };
       }
       return {
         loaded: true,
         source: fetched.source,
-        ...summarizeSonatypeIqReport(fetched.data, { reportUrl: input.iqReport })
+        ...summarizeSonatypeIqReport(fetched.data, { reportUrl: effectiveUrl })
       };
     }
 
@@ -1066,17 +1120,53 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           ecosystem: input.ecosystem || null,
           packageKey: input.packageKey,
           nexusUrl: input.nexusUrl || null,
+          nexusUrls: input.nexusUrls || process.env.NEXUS_URLS || null,
           nexusVersionMap
         })
       ]);
-      const reconciliation = reconcileFixWithNexus({
+      let reconciliation = reconcileFixWithNexus({
+        ecosystem: input.ecosystem || null,
         packageKey: input.packageKey,
         installedVersion: input.installedVersion || '0.0.0',
         reliableFixedVersions: advisory.fixedVersions,
+        advisoryReferences: advisory.references || [],
         nexusInfo,
+        enforceCooldown: input.enforceCooldown !== false,
+        isKev: Boolean(advisory.kev),
         minEolMonths: Number(input.minEolMonths ?? 3)
       });
-      return { advisory, nexusInfo, reconciliation };
+      if (
+        !reconciliation.selectedVersion &&
+        reconciliation.externalFixVersion &&
+        Boolean(input.allowLiveAdvisory)
+      ) {
+        const extReg = await queryExternalPublicRegistryFix({
+          ecosystem: input.ecosystem || null,
+          packageKey: input.packageKey,
+          installedVersion: input.installedVersion || '0.0.0',
+          minFixFloor: reconciliation.minSameMajorFixFloor || reconciliation.externalFixVersion,
+          allowNetwork: true
+        });
+        if (extReg?.externalFixVersion) {
+          reconciliation = {
+            ...reconciliation,
+            selectedVersion: null,
+            externalFixVersion: extReg.externalFixVersion,
+            externalFixUrl: extReg.externalFixUrl || reconciliation.externalFixUrl,
+            externalFixRecordOnly: true,
+            externalRegistrySource: extReg.source
+          };
+        }
+      }
+      return {
+        advisory,
+        nexusInfo,
+        reconciliation,
+        externalFixVersion: !reconciliation.selectedVersion ? reconciliation.externalFixVersion || null : null,
+        externalFixUrl: !reconciliation.selectedVersion ? reconciliation.externalFixUrl || null : null,
+        externalFixRecordOnly: Boolean(!reconciliation.selectedVersion && reconciliation.externalFixRecordOnly),
+        applyExternalFix: false
+      };
     }
 
     if (input.action === 'portfolio-run') {
@@ -1107,10 +1197,15 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         advisoryMap,
         allowLiveAdvisory: Boolean(input.allowLiveAdvisory),
         nexusUrl: input.nexusUrl || null,
+        nexusUrls: input.nexusUrls || null,
+        iqBaseUrl: input.iqBaseUrl || null,
         nexusVersionMap,
         verifyBuild: input.verifyBuild !== false,
         useWorktree: Boolean(input.useWorktree),
-        enforceCooldown: Boolean(input.enforceCooldown),
+        enforceCooldown: input.enforceCooldown !== false,
+        reserveRatio: input.reserveRatio != null ? Number(input.reserveRatio) : null,
+        emitTieredPrPackages: Boolean(input.emitTieredPrPackages),
+        workspaceOutputRoot: input.workspaceOutputRoot ? path.resolve(workspaceDir, input.workspaceOutputRoot) : null,
         enableNativeReachability: Boolean(input.enableNativeReachability),
         preferMinorOverVex: Boolean(input.preferMinorOverVex),
         runtimeTrace,
@@ -1202,14 +1297,21 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         : {};
       const singleOut = await runSingleRepoDeterministicPipeline({
         repoDir: dir,
+        branch: input.baseBranch || 'main',
         csvPath: input.csvPath ? path.resolve(workspaceDir, input.csvPath) : null,
         verifyBuild: input.verifyBuild !== false,
         applyQuickWins: input.applyQuickWins !== false,
         allowAutoCodemod: Boolean(input.allowAutoCodemod),
+        allowLiveAdvisory: Boolean(input.allowLiveAdvisory),
+        enforceCooldown: input.enforceCooldown !== false,
+        emitTieredPrPackages: Boolean(input.emitTieredPrPackages),
+        workspaceOutputRoot: input.workspaceOutputRoot ? path.resolve(workspaceDir, input.workspaceOutputRoot) : null,
         iqReportMap,
+        iqBaseUrl: input.iqBaseUrl || process.env.SONATYPE_IQ_URL || null,
         advisoryMap,
         nexusVersionMap,
         nexusUrl: input.nexusUrl || null,
+        nexusUrls: input.nexusUrls || process.env.NEXUS_URLS || null,
         minEolMonths: Number(input.minEolMonths || 3)
       });
       if (input.compact) {
@@ -1291,13 +1393,33 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     const minEolMonths = input.minEolMonths ?? 3;
     if (!existingState) initSession(dir, { ecosystem: det.ecosystem, repoUrl: filterRepoUrl, policy: { minEolMonths } });
     const findings = normalizeScaInput(rawInput, { format, repoInventory: inv, overlayDir: getStateDir(dir) });
+    // Backfill parent-managed Maven versions (`managed`) before track routing
+    if (det.ecosystem === 'java-maven' && fs.existsSync(path.join(dir, 'pom.xml'))) {
+      try {
+        const effParent = resolveEffectivePomChain(fs.readFileSync(path.join(dir, 'pom.xml'), 'utf8'), { repoDir: dir });
+        const mgd = new Map(
+          Object.entries(effParent?.effectiveManagedVersions || {}).map(([k, v]) => [k.toLowerCase(), String(v).trim()])
+        );
+        for (const f of findings) {
+          if ((!f.installedVersion || f.installedVersion === 'managed' || f.installedVersion === 'unknown') && f.packageKey) {
+            const hit = mgd.get(String(f.packageKey).toLowerCase());
+            if (hit) f.installedVersion = hit;
+          }
+        }
+        if (effParent?.grandparents?.length && inv.bomGraph) {
+          inv.bomGraph = { ...inv.bomGraph, grandparents: effParent.grandparents };
+        }
+      } catch {
+        // non-fatal
+      }
+    }
     const triaged = [];
     const runtimeTrace = input.runtimeTracePath
       ? fs.readFileSync(path.resolve(workspaceDir, input.runtimeTracePath), 'utf8')
       : null;
     for (const f of findings) {
-      const baseReach = await det.adapter.reachability(dir, f, { coConsumers: inv.coConsumers });
-      const reach = enhanceReachability({
+      const baseReach = await det.adapter.reachability(dir, f, { coConsumers: inv.coConsumers, bomGraph: inv.bomGraph || null });
+      const reach = await enhanceReachabilityAsync({
         repoDir: dir,
         repoMap,
         ecosystem: det.ecosystem,
@@ -1519,6 +1641,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           requireGoldenMasterForMajor: Boolean(payload.requireGoldenMasterForMajor),
           requireExploitProofForHighRisk: payload.requireExploitProofForHighRisk !== false,
           requireMutationKillForHighRisk: payload.requireMutationKillForHighRisk !== false,
+          requireStructuredComments: Boolean(payload.requireStructuredComments),
           coveragePath: payload.coveragePath || null,
           ledger
         });
@@ -1554,7 +1677,19 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     if (input.action === 'validate-and-apply-pivot') {
       const payload = input.payloadJson ? JSON.parse(input.payloadJson) : {};
       const directive = payload.directive || payload;
-      const packet = payload.packet || {};
+      // Always require trusted on-disk OODA packet on live writes (prevents LLM candidate-menu forgery!)
+      const oodaPacketPath = path.join(getStateDir(dir), 'evidence', 'OODA_STATE_PACKET.json');
+      if (!fs.existsSync(oodaPacketPath) && !payload.dryRun) {
+        return {
+          applied: false,
+          valid: false,
+          blocked: true,
+          violations: ['Missing trusted on-disk OODA_STATE_PACKET.json — cannot apply live pivot from untrusted payload.packet.']
+        };
+      }
+      const packet = fs.existsSync(oodaPacketPath)
+        ? JSON.parse(fs.readFileSync(oodaPacketPath, 'utf8'))
+        : payload.packet || {};
       const fence = validateStrategyPivotDirective({
         directive,
         packet,
@@ -1563,6 +1698,42 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       });
       if (!fence.valid || payload.dryRun) {
         return { applied: false, ...fence };
+      }
+      // GR-001 check: require BASELINE_LOCKED or REMEDIATED before live edits when activeCve exists
+      const activeCveForPivot = state?.activeCveId ? state.cves?.[state.activeCveId] : null;
+      if (
+        activeCveForPivot &&
+        ![PHASES.BASELINE_LOCKED, PHASES.REMEDIATED, PHASES.VERIFIED].includes(activeCveForPivot.phase) &&
+        ((directive.changes || []).length > 0 || (directive.fileEdits || []).length > 0)
+      ) {
+        return {
+          applied: false,
+          valid: false,
+          blocked: true,
+          rule: 'GR-001',
+          violations: [`GR-001: Cannot apply live pivot while ${activeCveForPivot.cveId} is in phase ${activeCveForPivot.phase} (seal baseline first).`]
+        };
+      }
+      // Validate every fileEdit path against GR-002 (sealed tests), GR-004 (secrets), GR-005 (<=5 files), GR-006 (.foss-remediator/)
+      const sealedSet = new Set((state?.sealedBaselineFiles || []).map((f) => String(f).replace(/\\/g, '/').replace(/^\.\//, '')));
+      const editViolations = [];
+      const pivotEdits = Array.isArray(directive.fileEdits) ? directive.fileEdits : [];
+      if (pivotEdits.length > 5) editViolations.push(`GR-005: Refusing ${pivotEdits.length} fileEdits (max 5).`);
+      for (const fe of pivotEdits) {
+        const rawP = String(fe?.path || '').trim();
+        const normP = rawP.replace(/\\/g, '/').replace(/^\.\//, '');
+        if (!normP || path.isAbsolute(rawP) || /(?:^|\/)\.\.(?:\/|$)/.test(normP)) {
+          editViolations.push(`GR-005: Unsafe fileEdit path "${rawP}".`);
+        } else if (sealedSet.has(normP)) {
+          editViolations.push(`GR-002: Refusing to edit sealed baseline test "${normP}".`);
+        } else if (/^\.foss-remediator\//i.test(normP)) {
+          editViolations.push(`GR-006: Refusing to edit harness state file "${normP}".`);
+        } else if (/(?:^|\/)\.env|\.(?:pem|key|jks|p12|pfx|keystore)|credentials|application-prod\.(?:properties|ya?ml)|secrets?\./i.test(normP)) {
+          editViolations.push(`GR-004: Refusing to edit secret/config file "${normP}".`);
+        }
+      }
+      if (editViolations.length > 0) {
+        return { applied: false, valid: false, blocked: true, violations: editViolations };
       }
       const det = await detectAdapter(dir);
       const appliedChanges = [];
@@ -1578,7 +1749,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         appliedChanges.push({ ...ch, result: r });
       }
       const appliedFileEdits = [];
-      for (const fe of directive.fileEdits || []) {
+      for (const fe of pivotEdits) {
         const abs = path.resolve(dir, fe.path);
         if (!fs.existsSync(abs)) continue;
         const prev = fs.readFileSync(abs, 'utf8');
@@ -1587,13 +1758,29 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           appliedFileEdits.push(fe.path);
         }
       }
+      if (appliedFileEdits.length > 0 && state?.activeCveId && state.cves?.[state.activeCveId]) {
+        const cveRec = state.cves[state.activeCveId];
+        cveRec.modifiedNonTestFiles = Array.from(new Set([...(cveRec.modifiedNonTestFiles || []), ...appliedFileEdits]));
+        saveState(dir, state);
+      }
       return { applied: true, ...fence, appliedChanges, appliedFileEdits };
     }
     if (input.action === 'apply-recovery-hypothesis') {
       const payload = input.payloadJson ? JSON.parse(input.payloadJson) : {};
       const hypothesis = payload.hypothesis || payload;
+      // Always require trusted on-disk BUILD_FAILURE_PACKET.json on live writes!
       const packetPath = path.join(getStateDir(dir), 'evidence', 'BUILD_FAILURE_PACKET.json');
-      const packet = payload.packet || (fs.existsSync(packetPath) ? JSON.parse(fs.readFileSync(packetPath, 'utf8')) : {});
+      if (!fs.existsSync(packetPath) && !payload.dryRun) {
+        return {
+          applied: false,
+          valid: false,
+          blocked: true,
+          violations: ['Missing trusted on-disk BUILD_FAILURE_PACKET.json — cannot apply live recovery from untrusted payload.packet.']
+        };
+      }
+      const packet = fs.existsSync(packetPath)
+        ? JSON.parse(fs.readFileSync(packetPath, 'utf8'))
+        : payload.packet || {};
       const check = validateRecoveryHypothesis({
         hypothesis,
         packet,
@@ -1601,6 +1788,20 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       });
       if (!check.valid || payload.dryRun) {
         return { applied: false, ...check };
+      }
+      const activeCveForRec = state?.activeCveId ? state.cves?.[state.activeCveId] : null;
+      if (
+        activeCveForRec &&
+        ![PHASES.BASELINE_LOCKED, PHASES.REMEDIATED, PHASES.VERIFIED].includes(activeCveForRec.phase) &&
+        ((hypothesis.changes || []).length > 0 || hypothesis.packageKey || (hypothesis.fileEdits || []).length > 0)
+      ) {
+        return {
+          applied: false,
+          valid: false,
+          blocked: true,
+          rule: 'GR-001',
+          violations: [`GR-001: Cannot apply live recovery while ${activeCveForRec.cveId} is in phase ${activeCveForRec.phase} (seal baseline first).`]
+        };
       }
       const det = await detectAdapter(dir);
       const changes = Array.isArray(hypothesis.changes)
@@ -1621,13 +1822,25 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         appliedChanges.push({ ...ch, result: r });
       }
       const appliedFileEdits = [];
-      for (const fe of hypothesis.fileEdits || []) {
-        const abs = path.resolve(dir, fe.path);
-        if (!fs.existsSync(abs)) continue;
-        const prev = fs.readFileSync(abs, 'utf8');
-        if (fe.target && typeof fe.replacement === 'string' && prev.includes(fe.target)) {
-          fs.writeFileSync(abs, prev.replace(fe.target, fe.replacement), 'utf8');
-          appliedFileEdits.push(fe.path);
+      // Only execute fileEdits when action is SURGICAL_CALLSITE_FIX (already validated by validateRecoveryHypothesis!)
+      if (hypothesis.action === 'SURGICAL_CALLSITE_FIX') {
+        const sealedSet = new Set((state?.sealedBaselineFiles || []).map((f) => String(f).replace(/\\/g, '/').replace(/^\.\//, '')));
+        for (const fe of hypothesis.fileEdits || []) {
+          const rawP = String(fe?.path || '').trim();
+          const normP = rawP.replace(/\\/g, '/').replace(/^\.\//, '');
+          if (!normP || path.isAbsolute(rawP) || /(?:^|\/)\.\.(?:\/|$)/.test(normP) || sealedSet.has(normP) || /^\.foss-remediator\//i.test(normP)) continue;
+          const abs = path.resolve(dir, normP);
+          if (!fs.existsSync(abs)) continue;
+          const prev = fs.readFileSync(abs, 'utf8');
+          if (fe.target && typeof fe.replacement === 'string' && prev.includes(fe.target)) {
+            fs.writeFileSync(abs, prev.replace(fe.target, fe.replacement), 'utf8');
+            appliedFileEdits.push(normP);
+          }
+        }
+        if (appliedFileEdits.length > 0 && state?.activeCveId && state.cves?.[state.activeCveId]) {
+          const cveRec = state.cves[state.activeCveId];
+          cveRec.modifiedNonTestFiles = Array.from(new Set([...(cveRec.modifiedNonTestFiles || []), ...appliedFileEdits]));
+          saveState(dir, state);
         }
       }
       return { applied: true, ...check, action: hypothesis.action, appliedChanges, appliedFileEdits };
@@ -1639,7 +1852,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       const cveKey = input.cveId ? String(input.cveId).toUpperCase() : payload.cveId ? String(payload.cveId).toUpperCase() : null;
       const cveEntry = cveKey ? state?.cves?.[cveKey] : null;
       let checkpointPath = null;
-      if (!dryRun && !payload.bypassBaselineCheck && cveEntry) {
+      if (!dryRun && cveEntry) {
         const lockedPhases = new Set([PHASES.BASELINE_LOCKED, PHASES.REMEDIATED, PHASES.VERIFIED, PHASES.EVIDENCE_READY]);
         if (!lockedPhases.has(cveEntry.phase)) {
           return {
@@ -1734,11 +1947,15 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           targetVersion: persisted.targetVersion || null,
           repoDir: dir
         });
+        const hardBlockedList = triage.hardBlockedDiffs || triage.hardBlocked || [];
         goldenMaster = {
           checked: true,
           matched: gmDiff.matched,
           diffCount: (gmDiff.diffs || []).length,
-          hardBlockedCount: (triage.hardBlocked || []).length,
+          hardBlockedCount: hardBlockedList.length,
+          hardBlockedSummary: hardBlockedList
+            .map((d) => `${d.key || d.field || d.recordId || 'record'}: ${d.reason || d.classification || 'regression'}`)
+            .slice(0, 6),
           verdict: triage.verdict
         };
       }
@@ -1865,10 +2082,16 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           blastRadius = null;
         }
       }
+      // Cross-check state.buildVerification so untrusted caller payload cannot fabricate BUILD_PASSED (STOP-003)
+      const persistedBv = state?.buildVerification || null;
+      const safeBuildStatus =
+        persistedBv?.status ||
+        (payload.buildStatus && /^BUILD_PASSED/i.test(String(payload.buildStatus)) ? 'BUILD_NOT_EXECUTED_UNVERIFIED' : payload.buildStatus || null);
       return writeHumanReviewReport(dir, {
         blastRadius,
-        buildStatus: payload.buildStatus || null,
-        buildDetail: payload.buildDetail || null,
+        buildStatus: safeBuildStatus,
+        buildEvidence: persistedBv,
+        buildDetail: payload.buildDetail || persistedBv?.detail || null,
         testVerificationSummary: payload.testVerificationSummary || null
       });
     }
@@ -2014,33 +2237,20 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       };
     }
     if (input.action === 'scaffold') {
-      // Architecture Principle (P3 / GR-010v2): Static test templates are strictly forbidden!
-      // Always route to LLM-backed test synthesis context + brief unless explicitly overridden for legacy compatibility tests.
-      if (input.allowLegacyScaffold !== true) {
-        return {
-          cveId,
-          ecosystem: det.ecosystem,
-          mode: plan.mode,
-          writtenFiles: [],
-          blockedGenericScaffold: true,
-          blockedStaticTemplate: true,
-          briefPath: plan.synthesisBriefMdPath || null,
-          synthesisContextPath: plan.synthesisContextPath || null,
-          planMdPath: plan.planMdPath,
-          reason:
-            'Architecture Principle (P3 / GR-010v2): Static test templates are strictly forbidden. Synthesize 100% repo-specific tests via LLM (@foss-test-architect) using test-synthesis-context.json & TEST_SYNTHESIS_BRIEF.md, supplemented with structured developer rationale comments (CVE, Call-Site, Return-Contract, Failure-Mode, Principles, Rationale).'
-        };
-      }
-      const scaf = scaffoldTestCases({
-        repoDir: dir,
-        repoMap,
+      // Architecture Principle #10 (P3 / GR-010v2): Static test templates are strictly forbidden (zero backdoors!).
+      return {
+        cveId,
         ecosystem: det.ecosystem,
-        plan,
-        writeToTestDir: Boolean(input.writeToTestDir),
-        forbidGenericInTestDir: true,
-        sealedBaselineFiles: state?.sealedBaselineFiles || []
-      });
-      return { ...scaf, planMdPath: plan.planMdPath };
+        mode: plan.mode,
+        writtenFiles: [],
+        blockedGenericScaffold: true,
+        blockedStaticTemplate: true,
+        briefPath: plan.synthesisBriefMdPath || null,
+        synthesisContextPath: plan.synthesisContextPath || null,
+        planMdPath: plan.planMdPath,
+        reason:
+          'Architecture Principle (P3 / GR-010v2): Static test templates are strictly forbidden. Synthesize 100% repo-specific tests via LLM (@foss-test-architect) using test-synthesis-context.json & TEST_SYNTHESIS_BRIEF.md, supplemented with structured developer rationale comments (CVE, Call-Site, Return-Contract, Failure-Mode, Principles, Rationale).'
+      };
     }
     if (input.action === 'confidence') {
       return evaluateTestConfidence({
@@ -2050,6 +2260,8 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         threshold: Number(input.threshold || 80),
         testFiles: Array.isArray(input.files) && input.files.length > 0 ? input.files : null,
         strictMethodTraceability: input.strictMethodTraceability ?? null,
+        forbidStaticTemplates: true,
+        requireStructuredComments: Boolean(input.requireStructuredComments),
         coveragePath: input.coveragePath || null
       });
     }

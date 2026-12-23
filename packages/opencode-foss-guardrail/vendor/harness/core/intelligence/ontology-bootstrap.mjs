@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { buildSanitizedSubprocessEnv } from '../../lib/exec-async.mjs';
 import { estimateTokensFromText, selectModelForTask } from '../../lib/inference-router.mjs';
 import { atomicWriteFileSync } from '../../lib/perf-cache.mjs';
 import {
@@ -239,9 +240,12 @@ function splitCommandLine(cmdStr) {
 export async function createConfluenceMcpClient({ command, args = [], env = process.env, timeoutMs = 15000 } = {}) {
   if (!command) throw new Error('Confluence MCP command is required');
 
+  const sanitizedEnv = buildSanitizedSubprocessEnv(env, {
+    allowEnvKeys: Object.keys(env || {}).filter((k) => /^(?:CONFLUENCE_|ATLASSIAN_|JIRA_|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_FILE)/i.test(k))
+  });
   const child = spawn(command, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
-    env,
+    env: sanitizedEnv,
     windowsHide: true
   });
 

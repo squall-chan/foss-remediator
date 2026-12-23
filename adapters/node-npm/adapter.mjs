@@ -310,11 +310,21 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
 export async function characterize(repoDir, { signal = null, timeoutMs = null } = {}) {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
   if (!pkg.scripts?.test) {
-    return { passed: true, blueprint: true, message: 'No npm test script defined; add Vitest/Jest characterization tests.' };
+    if (pkg.scripts?.build) {
+      const bRun = await runNpm(repoDir, ['run', 'build'], { phase: 'characterize-build', signal, timeoutMs });
+      return { passed: bRun.exitCode === 0, exitCode: bRun.exitCode, realBuildExecuted: true, blueprint: true, logPath: bRun.digest.logPath, digest: bRun.compactText };
+    }
+    return {
+      passed: false,
+      blueprint: true,
+      realBuildExecuted: false,
+      noTestsFound: true,
+      message: 'No npm test/build script defined; add Vitest/Jest characterization tests before sealing baseline (STOP-003).'
+    };
   }
   const testArgs = /\bvitest\b/i.test(String(pkg.scripts.test)) ? ['test', '--', '--run'] : ['test'];
   const run = await runNpm(repoDir, testArgs, { phase: 'characterize', signal, timeoutMs });
-  return { passed: run.exitCode === 0, exitCode: run.exitCode, logPath: run.digest.logPath, digest: run.compactText };
+  return { passed: run.exitCode === 0, exitCode: run.exitCode, realBuildExecuted: true, logPath: run.digest.logPath, digest: run.compactText };
 }
 
 export async function remediate(repoDir, plan) {
@@ -379,7 +389,19 @@ export async function verify(
       installArgs.push('--ignore-scripts');
       scriptsSuppressed = true;
     }
-    await npmRunner(repoDir, installArgs, { phase: 'verify-sync', env, signal, timeoutMs });
+    const syncRun = await npmRunner(repoDir, installArgs, { phase: 'verify-sync', env, signal, timeoutMs });
+    if (syncRun && syncRun.exitCode !== 0) {
+      return {
+        compiled: false,
+        testsPassed: false,
+        exploitBlocked: false,
+        scriptsSuppressed,
+        syncFailed: true,
+        exitCode: syncRun.exitCode ?? 1,
+        logPath: syncRun.digest?.logPath || null,
+        digest: syncRun.compactText || 'npm install --ignore-scripts failed (e.g. Nexus 403 quarantine or ERESOLVE); refusing to test stale node_modules.'
+      };
+    }
   }
   if (!pkg.scripts?.test && !pkg.scripts?.build) {
     return {

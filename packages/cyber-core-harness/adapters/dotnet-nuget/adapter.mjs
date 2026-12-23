@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
-import { normalizeRelPath } from '../../harness/lib/state-machine.mjs';
+import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import { FAST_FAIL_BUILD_ABORT_RE } from '../../harness/lib/nexus-quarantine.mjs';
+import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
 
 const IGNORE_DIRS = new Set(['.git', 'bin', 'obj', 'packages', 'TestResults', '.vs', 'node_modules', '.foss-remediator']);
 
@@ -114,41 +116,60 @@ export async function reachability(repoDir, finding) {
   return { status, confidence: 0.85, packageReferenceCount, symbolMatchCount, reflectionHitCount, transitiveDependents: 0, evidence };
 }
 
-async function runDotnetTest(repoDir, { timeoutMs = null, filter = null, spawnImpl = spawnAsync, signal = null } = {}) {
+async function runDotnetTest(
+  repoDir,
+  { timeoutMs = null, filter = null, verifyExploits = true, env = null, phase = 'verify', spawnImpl = spawnAsync, signal = null } = {}
+) {
   const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'dotnet-nuget', phase: 'build', requestedTimeoutMs: timeoutMs });
   const args = ['test', '--nologo', '--verbosity', 'minimal'];
   if (filter) args.push('--filter', String(filter));
+  const extraEnv = { ...(verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {}), ...(env || {}) };
   const res = await spawnImpl('dotnet', args, {
     cwd: repoDir,
+    env: { ...process.env, ...extraEnv },
     timeoutMs: adaptive.timeoutMs,
     idleTimeoutMs: adaptive.idleTimeoutMs,
     maxTimeoutMs: adaptive.maxTimeoutMs,
+    abortOnOutputPattern: FAST_FAIL_BUILD_ABORT_RE,
     signal
   });
   const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+  const digest = compactToolOutput({
+    logDir: path.join(getStateDir(repoDir), 'logs'),
+    phase: `dotnet-${phase}`,
+    rawStdout: res.stdout || '',
+    rawStderr: res.stderr || '',
+    exitCode: res.status ?? 1
+  });
+  const compactText = (digest.summaryLines || []).join('\n');
   const toolMissing = res.error?.code === 'ENOENT' || /not recognized|ENOENT|cannot find the file/i.test(String(res.error?.message || ''));
   const passed = !toolMissing && !res.error && res.status === 0;
   const testsRunMatch = combined.match(/Total tests:\s*(\d+)|Passed!\s*-\s*Failed:\s*0,\s*Passed:\s*(\d+)/i);
-  const testsExecuted = testsRunMatch ? Number(testsRunMatch[1] || testsRunMatch[2] || 0) : passed ? 1 : 0;
+  // STOP-003 (Principle #8): NEVER fabricate testsExecuted=1 when dotnet test reports 0 tests!
+  const testsExecuted = testsRunMatch ? Number(testsRunMatch[1] || testsRunMatch[2] || 0) : 0;
   const compiled = passed || (!toolMissing && !/Build FAILED|error CS\d+/i.test(combined));
   return {
-    passed,
+    passed: passed && testsExecuted > 0,
     compiled,
     testsPassed: passed && testsExecuted > 0,
     testsExecuted,
-    exploitBlocked: passed && Boolean(filter) && testsExecuted > 0,
+    exploitBlocked: passed && verifyExploits && Boolean(filter) && testsExecuted > 0,
     toolMissing,
-    exitCode: res.status ?? 1,
+    exitCode: passed && testsExecuted > 0 ? 0 : (res.status || 1),
     command: `dotnet ${args.join(' ')}`,
-    output: String(res.stdout || '').slice(-16384),
+    logPath: digest.logPath,
+    digest: compactText,
+    output: compactText,
     error: toolMissing
       ? 'dotnet CLI is not installed or not in PATH — real .NET build/test verification could not execute (STOP-003).'
-      : String(res.stderr || res.error?.message || '').slice(-8192)
+      : passed && testsExecuted === 0
+        ? 'dotnet test executed 0 tests — real test verification required (STOP-003).'
+        : String(res.stderr || res.error?.message || '').slice(-4096)
   };
 }
 
 export async function characterize(repoDir, opts = {}) {
-  return runDotnetTest(repoDir, opts);
+  return runDotnetTest(repoDir, { ...opts, phase: 'characterize' });
 }
 
 export async function remediate(repoDir, plan) {

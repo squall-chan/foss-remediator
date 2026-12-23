@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parsePomHierarchy } from './maven-bom-resolver.mjs';
+import { collectReactorPomFiles, parsePomHierarchy } from './maven-bom-resolver.mjs';
 import {
   AdaptiveRetryStrategist,
   classifyFailureKind,
@@ -151,23 +151,43 @@ export function inspectRepoManifestGraph(repoDir, { repoUrl = null, appName = nu
       }
     }
 
-    // Also register child module coordinates for multi-module Maven aggregators
-    for (const mod of bomGraph.modules || []) {
-      const modPom = path.join(repoDir, mod, 'pom.xml');
-      if (fs.existsSync(modPom)) {
-        try {
-          const modGraph = parsePomHierarchy(fs.readFileSync(modPom, 'utf8'), { repoDir, pomPath: `${mod}/pom.xml` });
-          const g = modGraph.project?.group || bomGraph.project?.group;
-          const a = modGraph.project?.name;
-          if (g && a) {
-            produces.push({
-              artifactKey: `${g}:${a}`,
-              version: modGraph.project?.version || bomGraph.project?.version || null,
-              packaging: modGraph.project?.packaging || 'jar'
-            });
-          }
-        } catch {
-          // Ignore malformed sub-module pom
+    // Recursively register ALL nested multi-level child module coordinates (`produces`) and external `<parent>`/`BOM` consumers
+    const reactorPoms = collectReactorPomFiles(repoDir);
+    const inRepoKeys = new Set(produces.map((p) => p.artifactKey.toLowerCase()));
+    for (const modEntry of reactorPoms) {
+      if (modEntry.depth === 0) continue;
+      const g = modEntry.bomGraph.project?.group || bomGraph.project?.group;
+      const a = modEntry.bomGraph.project?.name;
+      if (g && a) {
+        const key = `${g}:${a}`;
+        if (!inRepoKeys.has(key.toLowerCase())) {
+          inRepoKeys.add(key.toLowerCase());
+          produces.push({
+            artifactKey: key,
+            version: modEntry.bomGraph.project?.version || bomGraph.project?.version || null,
+            packaging: modEntry.bomGraph.project?.packaging || 'jar'
+          });
+        }
+      }
+    }
+    for (const modEntry of reactorPoms) {
+      if (modEntry.depth === 0) continue;
+      if (modEntry.bomGraph.parent && modEntry.bomGraph.parent.ownership !== 'IN_REPO' && !inRepoKeys.has(modEntry.bomGraph.parent.packageKey.toLowerCase())) {
+        consumes.push({
+          artifactKey: modEntry.bomGraph.parent.packageKey,
+          edgeType: 'MAVEN_PARENT_POM',
+          version: modEntry.bomGraph.parent.version,
+          priority: 1
+        });
+      }
+      for (const subBom of modEntry.bomGraph.importedBoms || []) {
+        if (!inRepoKeys.has(subBom.packageKey.toLowerCase())) {
+          consumes.push({
+            artifactKey: subBom.packageKey,
+            edgeType: 'MAVEN_IMPORTED_BOM',
+            version: subBom.version,
+            priority: 2
+          });
         }
       }
     }
@@ -272,7 +292,8 @@ export function buildPortfolioExecutionPlan(
     reserveRatio = null,
     hardCeiling = 64,
     systemProbe = null,
-    graphSeed = null
+    graphSeed = null,
+    effectiveParentModels = null
   } = {}
 ) {
   const nodes = new Map();
@@ -289,6 +310,30 @@ export function buildPortfolioExecutionPlan(
       const key = typeof p === 'string' ? p : p.artifactKey;
       if (key && !info.produces.some((x) => x.artifactKey.toLowerCase() === key.toLowerCase())) {
         info.produces.push({ artifactKey: key, version: p.version || null, packaging: p.packaging || 'pom' });
+      }
+    }
+
+    // Multi-level Grandparent DAG awareness: if resolved effectiveParentModels (or entry.grandparents)
+    // expose a grandparent/root parent that IS in the portfolio even when the intermediate parent is external,
+    // register it as a `MAVEN_GRANDPARENT_POM` upstream consumer so Wave 0 grandparent builds before Wave 1+ grandchild!
+    const effModel =
+      entry.effectiveParentModel ||
+      effectiveParentModels?.[repoUrl] ||
+      (info.bomGraph?.parent ? effectiveParentModels?.[`${info.bomGraph.parent.packageKey}@${info.bomGraph.parent.version}`] : null) ||
+      null;
+    const grandparentList = [
+      ...(effModel?.grandparents || []),
+      ...(entry.grandparents || []),
+      ...(info.bomGraph?.grandparents || [])
+    ];
+    for (const gp of grandparentList) {
+      if (gp?.packageKey && !info.consumes.some((c) => c.artifactKey.toLowerCase() === gp.packageKey.toLowerCase())) {
+        info.consumes.push({
+          artifactKey: gp.packageKey,
+          edgeType: 'MAVEN_GRANDPARENT_POM',
+          version: gp.version || 'unknown',
+          priority: 1
+        });
       }
     }
 
@@ -1508,6 +1553,10 @@ export async function executeDagWithAdaptiveConcurrency({
         };
 
         const runWorkerWithDeadline = async () => {
+          let lastActivityAt = Date.now();
+          const touchActivity = () => {
+            lastActivityAt = Date.now();
+          };
           const workPromise = Promise.resolve().then(async () => {
             const preAcquired = preAcquiredPromise ? await preAcquiredPromise : null;
             if (preAcquired) {
@@ -1522,6 +1571,7 @@ export async function executeDagWithAdaptiveConcurrency({
               attempt: attemptNum,
               timeoutMs: effectiveAppTimeoutMs,
               activeWorkers: active,
+              onActivity: touchActivity,
               onEarlyUpstreamOutcome
             });
           });
@@ -1532,16 +1582,30 @@ export async function executeDagWithAdaptiveConcurrency({
 
           return new Promise((resWork, rejWork) => {
             let settled = false;
-            timeoutHandle = setTimeout(() => {
+            const startedWallMs = Date.now();
+            const hardCeilingMs = Math.max(effectiveAppTimeoutMs, 3_600_000);
+            const checkDeadline = () => {
               if (settled) return;
-              settled = true;
-              appTimeouts += 1;
-              appAbortController.abort(new Error(`App execution exceeded deadline of ${effectiveAppTimeoutMs}ms`));
-              const timeoutErr = new Error(`App '${entry.job.appName}' timed out after ${effectiveAppTimeoutMs}ms`);
-              timeoutErr.code = 'APP_TIMEOUT';
-              timeoutErr.timedOut = true;
-              rejWork(timeoutErr);
-            }, effectiveAppTimeoutMs);
+              const now = Date.now();
+              const idleElapsed = now - lastActivityAt;
+              const totalElapsed = now - startedWallMs;
+              const timedOutIdle = idleElapsed >= effectiveAppTimeoutMs;
+              const timedOutCeiling = totalElapsed >= hardCeilingMs;
+              if (timedOutIdle || timedOutCeiling) {
+                settled = true;
+                appTimeouts += 1;
+                const limitMs = timedOutCeiling ? hardCeilingMs : effectiveAppTimeoutMs;
+                appAbortController.abort(new Error(`App execution exceeded deadline of ${limitMs}ms`));
+                const timeoutErr = new Error(`App '${entry.job.appName}' timed out after ${limitMs}ms`);
+                timeoutErr.code = 'APP_TIMEOUT';
+                timeoutErr.timedOut = true;
+                rejWork(timeoutErr);
+                return;
+              }
+              const nextWake = Math.max(100, Math.min(effectiveAppTimeoutMs - idleElapsed, hardCeilingMs - totalElapsed));
+              timeoutHandle = setTimeout(checkDeadline, nextWake);
+            };
+            timeoutHandle = setTimeout(checkDeadline, effectiveAppTimeoutMs);
 
             workPromise.then(
               (val) => {
@@ -1952,11 +2016,17 @@ export function buildParentBomCohorts(
       .filter((r) => !pickedUrls.has(r.repoUrl))
       .map((r) => ({ ...r, role: needsCanaryGate ? 'FLOOD_MEMBER' : 'DIRECT_PARALLEL' }));
 
+    const effModel = g.effectiveModel;
     cohorts.push({
       cohortId: g.cohortId,
       parentKey: g.parentKey,
       parentVersion: g.parentVersion,
-      effectiveModel: g.effectiveModel,
+      parentChainDepth: effModel?.parentChainDepth ?? (effModel?.ancestorChain?.length || 1),
+      ancestorChain: effModel?.ancestorChain || [],
+      closestCorporateParent: effModel?.closestCorporateParent || null,
+      rootCorporateParent: effModel?.rootCorporateParent || null,
+      hasUnresolvedAncestors: Boolean(effModel?.hasUnresolvedAncestors),
+      effectiveModel: effModel,
       totalRepos: repos.length,
       totalCves: repos.reduce((s, r) => s + r.cveCount, 0),
       needsCanaryGate,

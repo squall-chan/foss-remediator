@@ -3,6 +3,7 @@ import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
 import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
 import {
+  collectReactorPomFiles,
   findAllStaleOverridesRecursive,
   findStaleOverridesAfterParentUpgrade,
   matchFindingToBomRole,
@@ -248,9 +249,9 @@ function maskXmlSections(xml, tags = []) {
   return masked;
 }
 
-function parsePomDependencies(pomText) {
+function parsePomDependencies(pomText, inheritedProps = {}) {
   const cleanPom = stripXmlComments(pomText);
-  const props = parsePomProperties(cleanPom);
+  const props = { ...inheritedProps, ...parsePomProperties(cleanPom) };
   const deps = [];
   // Exclude <dependencyManagement> AND <build><plugins> so plugin dependencies never pollute compile deps!
   const depsSection = cleanPom
@@ -308,19 +309,45 @@ export async function detect(repoDir) {
 export async function inventory(repoDir, { skipMavenExec = false, signal = null, timeoutMs = 300_000, localRepoPrefix = null } = {}) {
   const pomPath = path.join(repoDir, 'pom.xml');
   const pomText = fs.readFileSync(pomPath, 'utf8');
-  const { deps } = parsePomDependencies(pomText);
+  const { props: rootProps, deps } = parsePomDependencies(pomText);
   const bomGraph = parsePomHierarchy(pomText, { repoDir, pomPath: 'pom.xml' });
   const byKey = new Map(deps.map((d) => [`${d.group}:${d.name}`, d]));
 
-  // Multi-module Maven support: walk declared `<modules>` pom.xml files to capture submodule dependencies!
-  for (const modName of extractPomModules(pomText)) {
-    const subPom = path.join(repoDir, modName, 'pom.xml');
-    if (!fs.existsSync(subPom)) continue;
+  // Recursive multi-level Maven reactor support: walk ALL nested `<modules>` pom.xml files
+  // (`pom.xml -> services/pom.xml -> services/payment-api/pom.xml`) while inheriting parent properties!
+  const reactorPoms = collectReactorPomFiles(repoDir);
+  const propsByDir = new Map([['', rootProps]]);
+  for (const modEntry of reactorPoms) {
+    if (modEntry.depth === 0) continue;
     try {
-      const subDeps = parsePomDependencies(fs.readFileSync(subPom, 'utf8')).deps;
-      for (const sd of subDeps) {
+      const parentDir = path.posix.dirname(modEntry.dirRel) === '.' ? '' : path.posix.dirname(modEntry.dirRel);
+      const inheritedProps = propsByDir.get(parentDir) || rootProps;
+      const parsedSub = parsePomDependencies(modEntry.pomText, inheritedProps);
+      propsByDir.set(modEntry.dirRel, parsedSub.props);
+      for (const sd of parsedSub.deps) {
         const sk = `${sd.group}:${sd.name}`;
-        if (!byKey.has(sk)) byKey.set(sk, { ...sd, module: modName });
+        if (!byKey.has(sk)) {
+          byKey.set(sk, { ...sd, module: modEntry.dirRel, pomPath: modEntry.relPomPath });
+        } else if (byKey.get(sk).version === 'managed' && sd.version && sd.version !== 'managed') {
+          byKey.set(sk, { ...byKey.get(sk), version: sd.version, purl: sd.purl, module: modEntry.dirRel });
+        }
+      }
+      // Also capture any distinct external `<parent>` or `<scope>import</scope>` BOM declared on nested submodules!
+      for (const subBom of modEntry.bomGraph?.bomArtifacts || []) {
+        if (subBom.ownership === 'IN_REPO') continue;
+        if (!byKey.has(subBom.packageKey)) {
+          byKey.set(subBom.packageKey, {
+            group: subBom.group,
+            name: subBom.name,
+            version: subBom.version,
+            scope: subBom.role === 'PARENT_POM' ? 'parent' : 'import',
+            direct: true,
+            role: subBom.role,
+            ownership: subBom.ownership,
+            module: modEntry.dirRel,
+            purl: subBom.purl
+          });
+        }
       }
     } catch {
       // non-fatal
@@ -478,14 +505,12 @@ export async function reachability(repoDir, finding, { coConsumers = {}, bomGrap
   const mainRoot = path.join(repoDir, 'src', 'main');
   const files = collectJavaFiles(mainRoot);
   const resourceFiles = collectResourceFiles(path.join(mainRoot, 'resources'));
-  // Multi-module Maven reachability: also walk declared `<modules>` src/main & resources!
-  const rootPomPath = path.join(repoDir, 'pom.xml');
-  if (fs.existsSync(rootPomPath)) {
-    for (const modName of extractPomModules(fs.readFileSync(rootPomPath, 'utf8'))) {
-      const subMain = path.join(repoDir, modName, 'src', 'main');
-      collectJavaFiles(subMain, files);
-      collectResourceFiles(path.join(subMain, 'resources'), resourceFiles);
-    }
+  // Recursive multi-level Maven reachability: walk ALL nested `<modules>` src/main & resources!
+  for (const modEntry of collectReactorPomFiles(repoDir)) {
+    if (modEntry.depth === 0 || !modEntry.dirRel) continue;
+    const subMain = path.join(repoDir, modEntry.dirRel, 'src', 'main');
+    collectJavaFiles(subMain, files);
+    collectResourceFiles(path.join(subMain, 'resources'), resourceFiles);
   }
   const explicitPrefixes = (finding.importPrefixes || []).filter(Boolean);
   const derivedPrefixes = explicitPrefixes.length > 0 ? [] : deriveFallbackJavaPrefixes(finding.packageKey);
@@ -765,6 +790,34 @@ function upsertPomProperty(pomText, propName, value, comment = null) {
  * - Tier 2 direct version / property bump & transitive `<dependencyManagement>` pin
  * Tier 3/4 source-code patches are executed by @foss-remediator under guardrail plugin control.
  */
+function syncExplicitVersionsInDescendantModules(repoDir, groupId, artifactId, targetVersion) {
+  const subUpdated = [];
+  for (const modEntry of collectReactorPomFiles(repoDir)) {
+    if (modEntry.depth === 0 || !modEntry.inheritsFromRootChain) continue;
+    const subRaw = fs.readFileSync(modEntry.absPomPath, 'utf8');
+    // Mask only <build> and <parent> so BOTH explicit <dependencies> AND intermediate submodule <dependencyManagement> pins are synced!
+    const subMasked = maskXmlSections(subRaw, ['build', 'parent']);
+    let subNew = subRaw;
+    let changed = false;
+    for (const m of subMasked.matchAll(/<dependency>[\s\S]*?<\/dependency>/g)) {
+      const cand = subRaw.slice(m.index, m.index + m[0].length);
+      const g = cand.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
+      const a = cand.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
+      const vm = cand.match(/<version>([^<]+)<\/version>/);
+      if (g === groupId && a === artifactId && vm && !/^\$\{(?:revision|sha1|changelist|project\.)/.test(vm[1].trim())) {
+        const rep = cand.replace(/(<version>)([^<]+)(<\/version>)/, `$1${targetVersion}$3`);
+        subNew = subNew.replace(cand, rep);
+        changed = true;
+      }
+    }
+    if (changed && subNew !== subRaw) {
+      fs.writeFileSync(modEntry.absPomPath, subNew, 'utf8');
+      subUpdated.push(modEntry.relPomPath);
+    }
+  }
+  return subUpdated;
+}
+
 export async function remediate(repoDir, plan) {
   const pomPath = path.join(repoDir, 'pom.xml');
   let pom = fs.readFileSync(pomPath, 'utf8');
@@ -773,7 +826,14 @@ export async function remediate(repoDir, plan) {
     throw new Error(`Invalid Maven packageKey: ${plan.packageKey}`);
   }
 
-  const bomGraph = parsePomHierarchy(pom, { repoDir, pomPath: 'pom.xml' });
+  const parsedGraph = parsePomHierarchy(pom, { repoDir, pomPath: 'pom.xml' });
+  const mergedGrandparents =
+    plan.effectiveParentModel?.grandparents?.length
+      ? plan.effectiveParentModel.grandparents
+      : plan.bomGraph?.grandparents?.length
+        ? plan.bomGraph.grandparents
+        : parsedGraph.grandparents || [];
+  const bomGraph = { ...parsedGraph, grandparents: mergedGrandparents };
   const bomRole = matchFindingToBomRole({ packageKey: plan.packageKey }, bomGraph);
 
   if (plan.action === 'REMOVE_DEPENDENCY') {
@@ -803,6 +863,40 @@ export async function remediate(repoDir, plan) {
       }
     }
     if (!removeSpan) {
+      // Multi-level reactor fallback: search nested `<modules>` pom.xml files if dependency is declared in a submodule!
+      const reactorPoms = collectReactorPomFiles(repoDir);
+      const removedFromFiles = [];
+      for (const modEntry of reactorPoms) {
+        if (modEntry.depth === 0) continue;
+        const subRaw = fs.readFileSync(modEntry.absPomPath, 'utf8');
+        const subMasked = maskXmlSections(subRaw, ['build', 'dependencyManagement']);
+        let subSpan = null;
+        for (const m of subMasked.matchAll(/<dependency>[\s\S]*?<\/dependency>/g)) {
+          const cand = subRaw.slice(m.index, m.index + m[0].length);
+          const g = cand.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
+          const a = cand.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
+          if (g === groupId && a === artifactId) {
+            let start = m.index;
+            while (start > 0 && (subRaw[start - 1] === ' ' || subRaw[start - 1] === '\t')) start -= 1;
+            if (start > 0 && subRaw[start - 1] === '\n') start -= 1;
+            if (start > 0 && subRaw[start - 1] === '\r') start -= 1;
+            subSpan = { start, end: m.index + m[0].length };
+            break;
+          }
+        }
+        if (subSpan) {
+          fs.writeFileSync(modEntry.absPomPath, subRaw.slice(0, subSpan.start) + subRaw.slice(subSpan.end), 'utf8');
+          removedFromFiles.push(modEntry.relPomPath);
+        }
+      }
+      if (removedFromFiles.length > 0) {
+        return {
+          applied: true,
+          tier: 1,
+          changedFiles: removedFromFiles,
+          summary: `Removed unused dependency ${plan.packageKey} from submodule(s): ${removedFromFiles.join(', ')}`
+        };
+      }
       return { applied: false, tier: 1, changedFiles: [], summary: `Dependency ${plan.packageKey} not found in pom.xml` };
     }
     pom = pom.slice(0, removeSpan.start) + pom.slice(removeSpan.end);
@@ -812,6 +906,19 @@ export async function remediate(repoDir, plan) {
       tier: 1,
       changedFiles: ['pom.xml'],
       summary: `Removed unused dependency ${plan.packageKey} from pom.xml`
+    };
+  }
+
+  // Grandparent / higher-level ancestor POM guard:
+  // A leaf repo cannot directly bump a Level 2..N grandparent `<parent>` without detaching its immediate `<parent>`.
+  // Route through upgrading the immediate `<parent>` (if available in Nexus) or escalating to the owning parent layer!
+  if (plan.action === 'UPDATE_VERSION' && bomRole.role === 'GRANDPARENT_POM') {
+    return {
+      applied: false,
+      tier: null,
+      remediationMode: 'GRANDPARENT_POM_UPGRADE_VIA_PARENT',
+      changedFiles: [],
+      summary: `Artifact ${plan.packageKey} is an inherited multi-level GRANDPARENT POM (wrapped by direct <parent> ${bomGraph.parent?.packageKey}@${bomGraph.parent?.version}); upgrade the direct <parent> version or escalate to the owning parent POM rather than detaching or pinning it in <dependencyManagement>.`
     };
   }
 
@@ -906,24 +1013,35 @@ export async function remediate(repoDir, plan) {
         return { applied: false, tier: 2, changedFiles: [], summary: `Imported BOM ${plan.packageKey} not found in pom.xml` };
       }
     }
+    fs.writeFileSync(pomPath, pom, 'utf8');
     const staleList =
       plan.staleOverrides ||
-      findStaleOverridesAfterParentUpgrade({
-        bomGraph,
+      findAllStaleOverridesRecursive(repoDir, {
         upgradedBom: { packageKey: plan.packageKey, targetVersion: plan.targetVersion },
+        effectiveNewParentModel: plan.effectiveNewParentModel || null,
         bomMatrix: plan.bomMatrix || null,
-        overlayDir: getStateDir(repoDir)
+        overlayDir: getStateDir(repoDir),
+        m2RepoDir: plan.m2RepoDir
       });
-    const cleanup = removeStaleOverridesFromPom(pom, staleList);
-    pom = cleanup.pomText;
-    fs.writeFileSync(pomPath, pom, 'utf8');
+    const fallbackStale =
+      staleList.length > 0
+        ? staleList
+        : findStaleOverridesAfterParentUpgrade({
+            bomGraph,
+            upgradedBom: { packageKey: plan.packageKey, targetVersion: plan.targetVersion },
+            bomMatrix: plan.bomMatrix || null,
+            overlayDir: getStateDir(repoDir),
+            m2RepoDir: plan.m2RepoDir
+          });
+    const cleanup = scrubStaleOverridesAcrossReactor(repoDir, fallbackStale);
+    const changedFiles = Array.from(new Set(['pom.xml', ...cleanup.changedFiles]));
     return {
       applied: true,
       tier: 2,
       remediationMode: 'IMPORTED_BOM_VERSION_UPDATE',
-      changedFiles: ['pom.xml'],
+      changedFiles,
       cleanedStaleOverrides: cleanup.cleaned,
-      summary: `Upgraded imported BOM ${plan.packageKey} to ${plan.targetVersion} in pom.xml`
+      summary: `Upgraded imported BOM ${plan.packageKey} to ${plan.targetVersion} in pom.xml${cleanup.cleaned.length ? ` and scrubbed ${cleanup.cleaned.length} stale override(s)` : ''}`
     };
   }
 
@@ -939,13 +1057,14 @@ export async function remediate(repoDir, plan) {
       `FOSS-REMEDIATOR BOM FAMILY OVERRIDE (${plan.cveId || plan.packageKey}): cohesive override for ${plan.packageKey}`;
     pom = upsertPomProperty(pom, plan.bomPropertyName, plan.targetVersion, comment);
     fs.writeFileSync(pomPath, pom, 'utf8');
+    const subUpdated = syncExplicitVersionsInDescendantModules(repoDir, groupId, artifactId, plan.targetVersion);
     return {
       applied: true,
       tier: 2,
       remediationMode: 'BOM_FAMILY_PROPERTY_OVERRIDE',
       propertyName: plan.bomPropertyName,
-      changedFiles: ['pom.xml'],
-      summary: `Set cohesive BOM family property <${plan.bomPropertyName}>${plan.targetVersion}</${plan.bomPropertyName}> in pom.xml`
+      changedFiles: ['pom.xml', ...subUpdated],
+      summary: `Set cohesive BOM family property <${plan.bomPropertyName}>${plan.targetVersion}</${plan.bomPropertyName}> in pom.xml${subUpdated.length ? ` (and aligned explicit version in ${subUpdated.join(', ')})` : ''}`
     };
   }
 
@@ -983,13 +1102,14 @@ export async function remediate(repoDir, plan) {
       );
     }
     fs.writeFileSync(pomPath, pom, 'utf8');
+    const subUpdated = syncExplicitVersionsInDescendantModules(repoDir, groupId, artifactId, plan.targetVersion);
     return {
       applied: true,
       tier: 2,
       remediationMode: 'COHESIVE_FAMILY_ATOMIC_DM_PINS',
       pinnedArtifacts: artifactsToPin,
-      changedFiles: ['pom.xml'],
-      summary: `Atomically pinned ${artifactsToPin.length} cohesive sibling artifact(s) to ${plan.targetVersion} at top of <dependencyManagement> in pom.xml`
+      changedFiles: ['pom.xml', ...subUpdated],
+      summary: `Atomically pinned ${artifactsToPin.length} cohesive sibling artifact(s) to ${plan.targetVersion} at top of <dependencyManagement> in pom.xml${subUpdated.length ? ` (and aligned explicit version in ${subUpdated.join(', ')})` : ''}`
     };
   }
 
@@ -1019,12 +1139,13 @@ export async function remediate(repoDir, plan) {
       );
     }
     fs.writeFileSync(pomPath, pom, 'utf8');
+    const subUpdated = syncExplicitVersionsInDescendantModules(repoDir, groupId, artifactId, plan.targetVersion);
     return {
       applied: true,
       tier: 2,
       remediationMode: 'BOM_FAMILY_IMPORT_OVERRIDE',
-      changedFiles: ['pom.xml'],
-      summary: `Imported cohesive family BOM ${plan.familyBom.group}:${plan.familyBom.artifact}@${plan.targetVersion} at top of <dependencyManagement> in pom.xml`
+      changedFiles: ['pom.xml', ...subUpdated],
+      summary: `Imported cohesive family BOM ${plan.familyBom.group}:${plan.familyBom.artifact}@${plan.targetVersion} at top of <dependencyManagement> in pom.xml${subUpdated.length ? ` (and aligned explicit version in ${subUpdated.join(', ')})` : ''}`
     };
   }
 
@@ -1067,12 +1188,13 @@ export async function remediate(repoDir, plan) {
         );
       }
       fs.writeFileSync(pomPath, pom, 'utf8');
+      const subUpdated = syncExplicitVersionsInDescendantModules(repoDir, groupId, artifactId, plan.targetVersion);
       return {
         applied: true,
         tier: 2,
         remediationMode: 'TRANSITIVE_DEPENDENCY_MANAGEMENT',
-        changedFiles: ['pom.xml'],
-        summary: `Pinned transitive dependency ${plan.packageKey} to ${plan.targetVersion} via <dependencyManagement> in pom.xml`
+        changedFiles: ['pom.xml', ...subUpdated],
+        summary: `Pinned ${plan.packageKey} to ${plan.targetVersion} via <dependencyManagement> in pom.xml${subUpdated.length ? ` (and aligned explicit version in ${subUpdated.join(', ')})` : ''}`
       };
     }
     const block = matchedBlock.text;
@@ -1082,12 +1204,13 @@ export async function remediate(repoDir, plan) {
       const updatedBlock = block.replace(/<\/artifactId>/, `</artifactId>\n      <version>${plan.targetVersion}</version>`);
       pom = pom.slice(0, matchedBlock.start) + updatedBlock + pom.slice(matchedBlock.end);
       fs.writeFileSync(pomPath, pom, 'utf8');
+      const subUpdated = syncExplicitVersionsInDescendantModules(repoDir, groupId, artifactId, plan.targetVersion);
       return {
         applied: true,
         tier: 2,
         remediationMode: 'BOM_EXPLICIT_VERSION_PIN',
-        changedFiles: ['pom.xml'],
-        summary: `Pinned BOM-managed ${plan.packageKey} to ${plan.targetVersion} in pom.xml`
+        changedFiles: ['pom.xml', ...subUpdated],
+        summary: `Pinned BOM-managed ${plan.packageKey} to ${plan.targetVersion} in pom.xml${subUpdated.length ? ` (and aligned ${subUpdated.join(', ')})` : ''}`
       };
     }
     const currentExpr = verMatch[1].trim();
@@ -1107,12 +1230,13 @@ export async function remediate(repoDir, plan) {
       pom = pom.slice(0, matchedBlock.start) + updatedBlock + pom.slice(matchedBlock.end);
     }
     fs.writeFileSync(pomPath, pom, 'utf8');
+    const subUpdated = syncExplicitVersionsInDescendantModules(repoDir, groupId, artifactId, plan.targetVersion);
     return {
       applied: true,
       tier: 2,
       remediationMode: 'DIRECT_VERSION_UPDATE',
-      changedFiles: ['pom.xml'],
-      summary: `Updated ${plan.packageKey} to ${plan.targetVersion} in pom.xml`
+      changedFiles: ['pom.xml', ...subUpdated],
+      summary: `Updated ${plan.packageKey} to ${plan.targetVersion} in pom.xml${subUpdated.length ? ` (and aligned ${subUpdated.join(', ')})` : ''}`
     };
   }
 
@@ -1167,10 +1291,26 @@ export async function verify(
     localRepoPrefix,
     skipQualityPlugins
   });
+  const combinedOut = `${run.stdout || ''}\n${run.stderr || ''}\n${run.digest?.summaryLines?.join('\n') || ''}`;
+  const testsRunMatches = Array.from(combinedOut.matchAll(/Tests run:\s*(\d+)/gi));
+  const totalTestsRun = testsRunMatches.reduce((acc, m) => acc + Number(m[1] || 0), 0);
+  const explicitlyZeroTests = /\bNo tests to run\b/i.test(combinedOut) || (testsRunMatches.length > 0 && totalTestsRun === 0);
+  const testDirExists = fs.existsSync(path.join(repoDir, 'src', 'test'));
+  const hasExploitTests =
+    verifyExploits &&
+    testDirExists &&
+    collectJavaFiles(path.join(repoDir, 'src', 'test')).some((f) => {
+      try {
+        return /foss\.verify\.exploits|FOSS_VERIFY_EXPLOITS/i.test(fs.readFileSync(f, 'utf8'));
+      } catch {
+        return false;
+      }
+    });
   return {
     compiled: run.ok,
-    testsPassed: compileOnly ? false : run.ok,
-    exploitBlocked: !compileOnly && run.ok && verifyExploits,
+    testsPassed: compileOnly ? false : run.ok && !explicitlyZeroTests,
+    testsExecuted: totalTestsRun,
+    exploitBlocked: !compileOnly && run.ok && !explicitlyZeroTests && hasExploitTests,
     exitCode: run.exitCode,
     earlyAborted: run.earlyAborted,
     earlyAbortMatch: run.earlyAbortMatch,

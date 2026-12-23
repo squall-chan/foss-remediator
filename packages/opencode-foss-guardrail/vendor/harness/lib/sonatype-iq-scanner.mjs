@@ -10,7 +10,7 @@ import {
   spawnAsyncWithRetry
 } from './resilience.mjs';
 import { getStateDir } from './state-machine.mjs';
-import { fetchSonatypeIqReport, parseSonatypeIqRef } from './sonatype-iq.mjs';
+import { computeMinFixVersions, fetchSonatypeIqReport, parseSonatypeIqRef } from './sonatype-iq.mjs';
 
 function buildIqAuthHeaders(env = process.env) {
   const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
@@ -156,7 +156,7 @@ function extractVersionFromChangeItem(vc) {
   return direct ? String(direct).trim() : null;
 }
 
-function extractIqRemediationVersions(remediationObj, issue = null) {
+function extractIqRemediationVersions(remediationObj, issue = null, { installedVersion = null, violations = [] } = {}) {
   const root = remediationObj?.remediation || remediationObj || {};
   const changes = [
     ...(Array.isArray(root?.versionChanges) ? root.versionChanges : []),
@@ -171,7 +171,9 @@ function extractIqRemediationVersions(remediationObj, issue = null) {
     versions.push(ver);
     if (type === 'next-no-violations' && !recommended.nextNoViolations) recommended.nextNoViolations = ver;
     else if (type === 'next-non-failing' && !recommended.nextNonFailing) recommended.nextNonFailing = ver;
-    else if (type === 'next-no-violations-with-dependencies' && !recommended.nextNoViolationsWithDependencies) {
+    else if (type.includes('no-security-violations') && !recommended.nextNoSecurityViolations) {
+      recommended.nextNoSecurityViolations = ver;
+    } else if (type === 'next-no-violations-with-dependencies' && !recommended.nextNoViolationsWithDependencies) {
       recommended.nextNoViolationsWithDependencies = ver;
     } else if (type === 'next-non-failing-with-dependencies' && !recommended.nextNonFailingWithDependencies) {
       recommended.nextNonFailingWithDependencies = ver;
@@ -193,6 +195,10 @@ function extractIqRemediationVersions(remediationObj, issue = null) {
       if (/[<\[,()]/.test(s)) versions.push(...parseFixedVersionsFromRange(s));
       else if (/^[0-9]+\.[0-9]/.test(s)) versions.push(s);
     };
+    pushIssueVal(issue.minFixVersion);
+    pushIssueVal(issue.minimumFixVersion);
+    pushIssueVal(issue.recommendedVersion);
+    pushIssueVal(issue.remediationVersion);
     pushIssueVal(issue.fixedVersion);
     pushIssueVal(issue.fixedVersions);
     pushIssueVal(issue.patchedVersion);
@@ -207,11 +213,30 @@ function extractIqRemediationVersions(remediationObj, issue = null) {
       }
     }
   }
-  const uniqueVersions = Array.from(new Set(versions));
+  const scanViolationText = (text) => {
+    if (!text) return;
+    for (const m of String(text).matchAll(/(?:fixed\s+in|upgrade\s+to|minimum\s+fix(?:\s+version)?|remediat(?:e|ed)\s+(?:in|to))\s*(?:version\s*)?[v:]?\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)/gi)) {
+      versions.push(m[1].trim());
+    }
+  };
+  for (const v of violations || []) {
+    scanViolationText([v?.reason, v?.explanation, v?.remediation, v?.summary].filter(Boolean).join(' '));
+    for (const con of v?.constraints || []) {
+      for (const cond of con?.conditions || []) {
+        scanViolationText([cond?.conditionSummary, cond?.conditionReason].filter(Boolean).join(' '));
+      }
+    }
+  }
+  const { minFixVersion, minSameMajorFixVersion, sortedCandidates } = computeMinFixVersions(versions, installedVersion);
+  const uniqueVersions = sortedCandidates.length > 0 ? sortedCandidates : Array.from(new Set(versions));
   if (uniqueVersions.length > 0) {
+    recommended.minFixVersion = minFixVersion;
+    recommended.minSameMajorFixVersion = minSameMajorFixVersion;
     recommended.allCandidates = uniqueVersions;
   }
   return {
+    minFixVersion,
+    minSameMajorFixVersion,
     fixedVersions: uniqueVersions,
     recommendedVersions: Object.keys(recommended).length > 0 ? recommended : null
   };
@@ -494,7 +519,10 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
     const secIssues = comp.securityData?.securityIssues || [];
 
     for (const issue of secIssues) {
-      const iqRem = extractIqRemediationVersions(comp.remediation, issue);
+      const iqRem = extractIqRemediationVersions(comp.remediation, issue, {
+        installedVersion,
+        violations: [...(comp.policyViolations || []), ...(comp.violations || [])]
+      });
       const idCandidates = [issue.cve, issue.cveId, issue.reference, issue.id]
         .filter(Boolean)
         .map((x) => String(x).trim().toUpperCase());
@@ -527,6 +555,8 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
         installedVersion,
         packageUrl: purl,
         fixedVersions: iqRem.fixedVersions,
+        iqMinFixVersion: iqRem.minFixVersion || null,
+        iqMinSameMajorFixVersion: iqRem.minSameMajorFixVersion || null,
         triageSource: 'INTERNAL_SONATYPE_IQ',
         severity: sevLabel,
         cvss,
@@ -539,6 +569,8 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
           cvssVector: issue.vector || null,
           directDependency: comp.dependencyData?.directDependency ?? null,
           pathnames: comp.pathnames || [],
+          iqMinFixVersion: iqRem.minFixVersion || null,
+          iqMinSameMajorFixVersion: iqRem.minSameMajorFixVersion || null,
           recommendedVersions: iqRem.recommendedVersions,
           policyViolations: policyHit ? [policyHit] : []
         }
@@ -789,18 +821,26 @@ export function createIqDiscoveryCoordinator({
           row.fixedVersions = mergedFixed;
           const prevRec = row.iqDetail?.recommendedVersions || {};
           const nextRec = hit.recommendedVersions || {};
+          const allCands = Array.from(
+            new Set([
+              ...(prevRec.allCandidates || []),
+              ...(nextRec.allCandidates || []),
+              ...mergedFixed
+            ])
+          );
+          const minInfo = computeMinFixVersions(allCands, row.installedVersion);
+          row.iqMinFixVersion = minInfo.minFixVersion || row.iqMinFixVersion || null;
+          row.iqMinSameMajorFixVersion = minInfo.minSameMajorFixVersion || row.iqMinSameMajorFixVersion || null;
           row.iqDetail = {
             ...(row.iqDetail || {}),
+            iqMinFixVersion: row.iqMinFixVersion,
+            iqMinSameMajorFixVersion: row.iqMinSameMajorFixVersion,
             recommendedVersions: {
               ...prevRec,
               ...nextRec,
-              allCandidates: Array.from(
-                new Set([
-                  ...(prevRec.allCandidates || []),
-                  ...(nextRec.allCandidates || []),
-                  ...mergedFixed
-                ])
-              )
+              minFixVersion: row.iqMinFixVersion,
+              minSameMajorFixVersion: row.iqMinSameMajorFixVersion,
+              allCandidates: minInfo.sortedCandidates.length > 0 ? minInfo.sortedCandidates : allCands
             }
           };
         }
@@ -911,7 +951,22 @@ export function createIqDiscoveryCoordinator({
               const hit = remMap.get(row.packageUrl);
               if (hit) {
                 row.fixedVersions = hit.fixedVersions;
-                row.iqDetail = { ...(row.iqDetail || {}), recommendedVersions: hit.recommendedVersions };
+                const minInfo = computeMinFixVersions(hit.fixedVersions || [], row.installedVersion);
+                row.iqMinFixVersion = minInfo.minFixVersion || hit.minFixVersion || row.iqMinFixVersion || null;
+                row.iqMinSameMajorFixVersion =
+                  minInfo.minSameMajorFixVersion || hit.minSameMajorFixVersion || row.iqMinSameMajorFixVersion || null;
+                row.iqDetail = {
+                  ...(row.iqDetail || {}),
+                  iqMinFixVersion: row.iqMinFixVersion,
+                  iqMinSameMajorFixVersion: row.iqMinSameMajorFixVersion,
+                  recommendedVersions: hit.recommendedVersions
+                    ? {
+                        ...hit.recommendedVersions,
+                        minFixVersion: row.iqMinFixVersion,
+                        minSameMajorFixVersion: row.iqMinSameMajorFixVersion
+                      }
+                    : null
+                };
               }
             }
           }
@@ -1207,18 +1262,26 @@ export function createIqDiscoveryCoordinator({
                     row.fixedVersions = mergedFixed;
                     const prevRec = row.iqDetail?.recommendedVersions || {};
                     const nextRec = hit.recommendedVersions || {};
+                    const allCands = Array.from(
+                      new Set([
+                        ...(prevRec.allCandidates || []),
+                        ...(nextRec.allCandidates || []),
+                        ...mergedFixed
+                      ])
+                    );
+                    const minInfo = computeMinFixVersions(allCands, row.installedVersion);
+                    row.iqMinFixVersion = minInfo.minFixVersion || row.iqMinFixVersion || null;
+                    row.iqMinSameMajorFixVersion = minInfo.minSameMajorFixVersion || row.iqMinSameMajorFixVersion || null;
                     row.iqDetail = {
                       ...(row.iqDetail || {}),
+                      iqMinFixVersion: row.iqMinFixVersion,
+                      iqMinSameMajorFixVersion: row.iqMinSameMajorFixVersion,
                       recommendedVersions: {
                         ...prevRec,
                         ...nextRec,
-                        allCandidates: Array.from(
-                          new Set([
-                            ...(prevRec.allCandidates || []),
-                            ...(nextRec.allCandidates || []),
-                            ...mergedFixed
-                          ])
-                        )
+                        minFixVersion: row.iqMinFixVersion,
+                        minSameMajorFixVersion: row.iqMinSameMajorFixVersion,
+                        allCandidates: minInfo.sortedCandidates.length > 0 ? minInfo.sortedCandidates : allCands
                       }
                     };
                   }

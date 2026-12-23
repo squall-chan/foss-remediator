@@ -605,12 +605,19 @@ export function writeHumanReviewReport(
 
     const advisoryInfo = cve.advisoryInfo || bundle?.advisoryInfo || null;
     const nexusRecon = cve.nexusReconciliation || bundle?.nexusReconciliation || null;
+    const iqMinFixVer = cve.iqMinFixVersion || nexusRecon?.iqMinFixVersion || null;
+    const iqMinSameMajorVer = cve.iqMinSameMajorFixVersion || nexusRecon?.iqMinSameMajorFixVersion || null;
     const standaloneExtVer = !cve.targetVersion && !nexusRecon?.selectedVersion ? (cve.externalFixVersion || nexusRecon?.externalFixVersion || null) : null;
     const standaloneExtUrl = !cve.targetVersion && !nexusRecon?.selectedVersion ? (cve.externalFixUrl || nexusRecon?.externalFixUrl || null) : null;
     const advisoryNexusSection =
-      advisoryInfo || nexusRecon || standaloneExtVer || standaloneExtUrl
+      advisoryInfo || nexusRecon || iqMinFixVer || standaloneExtVer || standaloneExtUrl
         ? [
             '## External Reliable Source vs. Internal Nexus Reconciliation',
+            ...(iqMinFixVer
+              ? [
+                  `- **Sonatype IQ Minimum Fix Version (Recorded in SQLite):** \`${iqMinFixVer}\`${iqMinSameMajorVer && iqMinSameMajorVer !== iqMinFixVer ? ` (Same-Major Min Fix: \`${iqMinSameMajorVer}\`)` : ''}`
+                ]
+              : []),
             ...(advisoryInfo
               ? [
                   `- **Reliable External Advisory Status:** \`${advisoryInfo.status}\` (Sources: ${(advisoryInfo.sources || []).map((s) => `\`${s}\``).join(', ') || 'none'})`,

@@ -1141,6 +1141,8 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
   ecosystem = null,
   packageKey,
   installedVersion = null,
+  iqMinFixVersion = null,
+  internalIqVersions = [],
   advisoryReferences = [],
   nexusInfo = null,
   nexusUrl = null,
@@ -1163,6 +1165,109 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
     return reconciliation;
   }
 
+  // Anti-False-No-Fix Guard: If internal Sonatype IQ ALREADY reported a minimum fix version (`iqMinFixVersion`),
+  // verify it directly across ALL configured internal Nexus servers FIRST before ever falling back to external!
+  const effectiveIqMin =
+    iqMinFixVersion ||
+    (Array.isArray(internalIqVersions) && internalIqVersions.length > 0
+      ? [...internalIqVersions].sort(compareVersions)[0]
+      : null);
+
+  let iqProbe = null;
+  if (effectiveIqMin) {
+    const hasExplicitOfflineInventory =
+      (nexusInfo?.configuredRegistries || []).includes('offline-map') &&
+      ((nexusInfo?.availableVersions?.length || 0) > 0 || (nexusInfo?.quarantinedVersions?.length || 0) > 0);
+    const offlineFoundInAvail =
+      hasExplicitOfflineInventory &&
+      (nexusInfo?.availableVersions || []).some((av) => av === effectiveIqMin || compareVersions(av, effectiveIqMin) === 0);
+    const offlineQuarantined =
+      (nexusInfo?.quarantinedVersions || []).some((qv) => qv === effectiveIqMin || compareVersions(qv, effectiveIqMin) === 0) ||
+      (quarantinedVersions || []).some((qv) => qv === effectiveIqMin || compareVersions(qv, effectiveIqMin) === 0);
+
+    iqProbe = !offline
+      ? await verifyVersionAcrossAllInternalNexus({
+          ecosystem,
+          packageKey,
+          version: effectiveIqMin,
+          nexusUrl,
+          nexusUrls,
+          nexusInfo,
+          quarantinedVersions,
+          fetchImpl,
+          circuitBreaker,
+          signal,
+          env
+        })
+      : {
+          directProbeExecuted: false,
+          packageKey,
+          version: effectiveIqMin,
+          foundInInternal: Boolean(offlineFoundInAvail && !offlineQuarantined),
+          quarantinedInInternal: offlineQuarantined,
+          foundVersion: offlineFoundInAvail && !offlineQuarantined ? effectiveIqMin : null,
+          foundRegistryUrl: offlineFoundInAvail && !offlineQuarantined ? 'offline-map' : null,
+          totalConfiguredRegistries: (nexusInfo?.configuredRegistries || []).length,
+          configuredRegistries: nexusInfo?.configuredRegistries || [],
+          checkedRegistries: nexusInfo?.checkedRegistries || [],
+          unreachableRegistries: nexusInfo?.unreachableRegistries || [],
+          allInternalRegistriesVerified: Boolean(nexusInfo?.allInternalRegistriesVerified),
+          confirmedAbsentInAllInternal: Boolean(hasExplicitOfflineInventory && !offlineFoundInAvail)
+        };
+
+    const eol = evaluateEolHorizon(packageKey, iqProbe.foundVersion || effectiveIqMin, {
+      referenceDate,
+      minEolMonths,
+      eolCatalog
+    });
+    const instMajor = installedVersion ? parseVersion(installedVersion).major : null;
+
+    if (iqProbe.foundInInternal && !iqProbe.quarantinedInInternal && iqProbe.foundVersion && eol.safe) {
+      const foundMajor = parseVersion(iqProbe.foundVersion).major;
+      return {
+        ...reconciliation,
+        status: 'CONFIRMED_IN_INTERNAL_NEXUS_DIRECT_PROBE',
+        selectedVersion: iqProbe.foundVersion,
+        upgradeKind: instMajor !== null && foundMajor === instMajor ? 'SAME_MAJOR' : 'MAJOR',
+        selectedEolDate: eol.eolDate,
+        iqMinFixVersion: effectiveIqMin,
+        externalFixVersion: null,
+        externalFixUpgradeKind: 'NONE',
+        externalFixUrl: null,
+        externalRegistryUrl: null,
+        externalAdvisoryUrls: [],
+        externalFixRecordOnly: false,
+        foundInternalRegistryUrl: iqProbe.foundRegistryUrl,
+        internalNexusExhaustion: iqProbe,
+        note: `Direct exact-version double-check confirmed Sonatype IQ minimum fix ${packageKey}@${iqProbe.foundVersion} IS available (non-quarantined) in internal Nexus ${iqProbe.foundRegistryUrl}.`
+      };
+    }
+
+    // If Sonatype IQ gave an EOL-safe internal minimum fix AND it is NOT quarantined AND NOT confirmed absent across ALL configured internal Nexus servers
+    // (e.g., Nexus unconfigured, offline, unindexed, or one/more internal servers unreachable), NEVER falsely report "no-fix internal"!
+    if (!iqProbe.quarantinedInInternal && !iqProbe.confirmedAbsentInAllInternal && eol.safe) {
+      const iqMajor = parseVersion(effectiveIqMin).major;
+      return {
+        ...reconciliation,
+        status: 'INTERNAL_SONATYPE_IQ_MIN_FIX_PRESERVED',
+        selectedVersion: effectiveIqMin,
+        upgradeKind: instMajor !== null && iqMajor === instMajor ? 'SAME_MAJOR' : 'MAJOR',
+        selectedEolDate: eol.eolDate,
+        iqMinFixVersion: effectiveIqMin,
+        externalFixVersion: null,
+        externalFixUpgradeKind: 'NONE',
+        externalFixUrl: null,
+        externalRegistryUrl: null,
+        externalAdvisoryUrls: [],
+        externalFixRecordOnly: false,
+        internalNexusExhaustion: iqProbe,
+        note: `Preserved internal Sonatype IQ minimum fix ${packageKey}@${effectiveIqMin} (not quarantined and not confirmed absent across all internal Nexus servers — avoided false no-fix internal report).`
+      };
+    }
+  }
+
+  // ONLY when TRULY NO non-quarantined minimum fix version is available internally:
+  // perform best-effort external lookup via reliable sources + double-check across ALL internal Nexus servers!
   let extFixVer = reconciliation.externalFixVersion || null;
   let extFixUrl = reconciliation.externalFixUrl || null;
   let externalRegistrySource = reconciliation.externalRegistrySource || null;
@@ -1216,6 +1321,7 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
           selectedVersion: exhaustion.foundVersion,
           upgradeKind: instMajor !== null && foundMajor === instMajor ? 'SAME_MAJOR' : 'MAJOR',
           selectedEolDate: eol.eolDate,
+          iqMinFixVersion: effectiveIqMin || null,
           externalFixVersion: null,
           externalFixUpgradeKind: 'NONE',
           externalFixUrl: null,
@@ -1263,6 +1369,7 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
   return {
     ...reconciliation,
     selectedVersion: null,
+    iqMinFixVersion: effectiveIqMin || null,
     externalFixVersion: extFixVer,
     externalFixUrl: resolvedExtUrl,
     externalFixRecordOnly: Boolean(extFixVer || resolvedExtUrl),

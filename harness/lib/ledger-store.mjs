@@ -252,6 +252,11 @@ function buildSingleAppBreakdown(app, { includeFindings = true } = {}) {
             packageKey: f.packageKey || f.resourceKey || null,
             installedVersion: f.installedVersion || null,
             targetVersion: f.targetVersion || null,
+            iqMinFixVersion: f.iqMinFixVersion || null,
+            iqMinSameMajorFixVersion: f.iqMinSameMajorFixVersion || null,
+            externalFixVersion: f.externalFixVersion || null,
+            externalFixUrl: f.externalFixUrl || null,
+            externalFixRecordOnly: Boolean(f.externalFixRecordOnly),
             severity: normalizeSeverityKey(f.severity),
             cvss: f.cvss ?? null,
             kev: Boolean(f.kev),
@@ -395,7 +400,7 @@ function ensureColumn(db, tableName, colName, colDef) {
   }
 }
 
-const LEDGER_SCHEMA_VERSION = 9;
+const LEDGER_SCHEMA_VERSION = 10;
 
 function initSchema(db, { sqliteStrategy = null } = {}) {
   const preferJournal = sqliteStrategy?.preferJournalMode === 'DELETE' ? 'DELETE' : 'WAL';
@@ -538,6 +543,13 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
   ensureColumn(db, 'app_snapshots', 'structured_report_json', 'TEXT');
 
   ensureColumn(db, 'findings', 'iq_report_url', 'TEXT');
+  ensureColumn(db, 'findings', 'iq_min_fix_version', 'TEXT');
+  ensureColumn(db, 'findings', 'iq_min_same_major_fix_version', 'TEXT');
+  ensureColumn(db, 'findings', 'iq_recommended_versions_json', 'TEXT');
+  ensureColumn(db, 'findings', 'external_fix_version', 'TEXT');
+  ensureColumn(db, 'findings', 'external_fix_url', 'TEXT');
+  ensureColumn(db, 'findings', 'external_fix_record_only', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'findings', 'internal_nexus_exhaustion_json', 'TEXT');
   ensureColumn(db, 'findings', 'blast_risk_tier', 'TEXT');
   ensureColumn(db, 'findings', 'blast_score', 'INTEGER');
   ensureColumn(db, 'findings', 'confidence_score', 'REAL');
@@ -551,6 +563,8 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
   ensureColumn(db, 'findings', 'cwe', 'TEXT');
   ensureColumn(db, 'findings', 'ssvc_decision', 'TEXT');
   ensureColumn(db, 'findings', 'detail_json', 'TEXT');
+
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_findings_iq_min_fix ON findings (snapshot_date, task_type, iq_min_fix_version);`);
 
   // Native SQLite views for instant 1-line SQL querying of per-application vulnerability breakdowns & IQ report URLs
   db.exec(`
@@ -638,6 +652,12 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
       f.package_key,
       f.installed_version,
       f.target_version,
+      f.iq_min_fix_version,
+      f.iq_min_same_major_fix_version,
+      f.external_fix_version,
+      f.external_fix_url,
+      f.external_fix_record_only,
+      f.nexus_status,
       f.severity,
       f.cvss,
       f.kev,
@@ -1147,7 +1167,7 @@ export function openCyberLedger(
     }
     const fCols = includeBlobs
       ? '*'
-      : `application_id, finding_id, resource_key, package_key, installed_version, target_version, severity, cvss, kev, epss, cwe, reachability, track, status, cleared, pr_ready, first_seen_date, age_days, iq_policy_action, iq_report_url, blast_risk_tier, blast_score, confidence_score, advisory_status, nexus_status, recommended_action, plain_english_summary, evidence_path, deep_dive_path, proposal_path, vex_path`;
+      : `application_id, finding_id, resource_key, package_key, installed_version, target_version, iq_min_fix_version, iq_min_same_major_fix_version, external_fix_version, external_fix_url, external_fix_record_only, severity, cvss, kev, epss, cwe, reachability, track, status, cleared, pr_ready, first_seen_date, age_days, iq_policy_action, iq_report_url, blast_risk_tier, blast_score, confidence_score, advisory_status, nexus_status, recommended_action, plain_english_summary, evidence_path, deep_dive_path, proposal_path, vex_path`;
 
     const allFindingRows = db
       .prepare(`SELECT ${fCols} FROM findings WHERE ${fConds.join(' AND ')} ORDER BY application_id, finding_id, resource_key`)
@@ -1223,6 +1243,13 @@ export function openCyberLedger(
           packageKey: f.package_key,
           installedVersion: f.installed_version,
           targetVersion: f.target_version,
+          iqMinFixVersion: f.iq_min_fix_version || null,
+          iqMinSameMajorFixVersion: f.iq_min_same_major_fix_version || null,
+          iqRecommendedVersions: includeBlobs ? safeJsonParse(f.iq_recommended_versions_json, null) : null,
+          externalFixVersion: f.external_fix_version || null,
+          externalFixUrl: f.external_fix_url || null,
+          externalFixRecordOnly: Boolean(f.external_fix_record_only),
+          internalNexusExhaustion: includeBlobs ? safeJsonParse(f.internal_nexus_exhaustion_json, null) : null,
           severity: f.severity,
           cvss: f.cvss,
           kev: Boolean(f.kev),
@@ -1516,8 +1543,10 @@ export function openCyberLedger(
            plain_english_summary, deep_dive_path, proposal_path, vex_path,
            advisory_status, nexus_status, cwe, detail_json,
            subsumed_by_parent, effort_tier, estimated_dev_hours, quarantined, blocker_category,
-           ssvc_decision
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           ssvc_decision,
+           iq_min_fix_version, iq_min_same_major_fix_version, iq_recommended_versions_json,
+           external_fix_version, external_fix_url, external_fix_record_only, internal_nexus_exhaustion_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
       for (const f of findings) {
@@ -1596,7 +1625,24 @@ export function openCyberLedger(
           effCls.estimatedDevHours,
           effCls.quarantined ? 1 : 0,
           effCls.blockerCategory,
-          ssvcEval.decision
+          ssvcEval.decision,
+          f.iqMinFixVersion || f.detail?.nexusReconciliation?.iqMinFixVersion || f.iqDetail?.remediationVersions?.minFixVersion || null,
+          f.iqMinSameMajorFixVersion || f.detail?.nexusReconciliation?.iqMinSameMajorFixVersion || f.iqDetail?.remediationVersions?.minSameMajorFixVersion || null,
+          f.iqRecommendedVersions || f.iqDetail?.remediationVersions
+            ? JSON.stringify(f.iqRecommendedVersions || f.iqDetail?.remediationVersions)
+            : null,
+          !f.targetVersion && !f.detail?.nexusReconciliation?.selectedVersion
+            ? (f.externalFixVersion || f.detail?.nexusReconciliation?.externalFixVersion || null)
+            : null,
+          !f.targetVersion && !f.detail?.nexusReconciliation?.selectedVersion
+            ? (f.externalFixUrl || f.detail?.nexusReconciliation?.externalFixUrl || null)
+            : null,
+          !f.targetVersion && !f.detail?.nexusReconciliation?.selectedVersion && Boolean(f.externalFixRecordOnly || f.detail?.nexusReconciliation?.externalFixRecordOnly)
+            ? 1
+            : 0,
+          f.internalNexusExhaustion || f.detail?.nexusReconciliation?.internalNexusExhaustion
+            ? JSON.stringify(f.internalNexusExhaustion || f.detail?.nexusReconciliation?.internalNexusExhaustion)
+            : null
         );
       }
 

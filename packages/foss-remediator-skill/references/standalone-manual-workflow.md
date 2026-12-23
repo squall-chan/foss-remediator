@@ -83,21 +83,22 @@ Even without an automation engine, **NEVER waste LLM context bulk-reading entire
      ```
      Harvest the generated `iq-eval-result.json` / `target/sonatype-clm/*.json` and the printed IQ report URL from Maven stdout.
    - **Non-Maven Ecosystems:** Run `nexus-iq-cli -s "$SONATYPE_IQ_URL" -i "<applicationId>" -t build -r .foss-remediator/iq-eval-result.json .`
-3. **Step C — Zero-Loss Tier 1 Minor-Fix Extraction:**
-   - Extract **ALL** IQ remediation fields (`next-non-failing`, `next-no-violations`, `next-*-with-dependencies`, `suggestedVersionChanges`, `packageUrl`-only version changes, and per-issue `fixedVersions` / `vulnerableVersionRange`).
+3. **Step C — Zero-Loss Sonatype IQ Minimum Fix & Tier 1 Minor-Fix Extraction:**
+   - Extract **ALL** IQ remediation fields (`next-non-failing`, `next-no-violations`, `next-no-security-violations`, `next-*-with-dependencies`, `suggestedVersionChanges`, `packageUrl`-only version changes, per-issue `minFixVersion` / `fixedVersions` / `vulnerableVersionRange`, and policy violation remediation text) and explicitly record the canonical **minimum fix version (`iqMinFixVersion`)** per `(cveId, packageKey)` finding.
    - Backfill any `installedVersion: managed` Maven component from `.foss-remediator/effective-pom.xml` **before** track classification so same-major minor/patch fixes are **never** misrouted out of Tier 1!
+   - **NEVER falsely report "no-fix internal"** when Sonatype IQ already reported an EOL-safe internal minimum fix version that is NOT quarantined and NOT confirmed absent across ALL configured internal Nexus servers.
    - Deduplicate by `(cveId, packageKey)` (never by `cveId` alone, because one CVE can affect multiple sibling artifacts).
-   - If IQ is unavailable (`> 10s`), lacks a fix, or suggests only a higher-major jump where a same-major minor fix may still exist, also query OSV.dev (`https://api.osv.dev/v1/query`), NVD, CISA KEV, and FIRST EPSS (`https://api.first.org/data/v1/epss?cve=<CVE>`).
+   - Consult external reliable sources (OSV.dev `https://api.osv.dev/v1/query`, NVD, CISA KEV, FIRST EPSS) ONLY when IQ is unavailable (`> 10s`), truly has no internal minimum fix version, or suggests only a higher-major jump where a same-major minor fix may still exist in internal Nexus.
 
-### 1.3 Multi-Nexus Golden Source + Strict Record-Only External Fix Version & URL
+### 1.3 Multi-Nexus Golden Source + Zero False No-Fix Guard + Strict Record-Only External Fix Version & URL
 
 1. **Internal Nexus / Artifactory Is the Golden Source** (Confluence / wikis are SOP & architecture guidance only — never treat wiki version tables as authoritative):
-   - Check internal Nexus/Artifactory registries (`Agent.md` URLs) first, falling back from empty REST searches to `maven-metadata.xml` (matching Maven qualifiers like `.Final` / `.RELEASE`) and excluding any version quarantined by Nexus Firewall (`403` / policy block).
-   - Never let an empty unindexed REST search wipe a verified Sonatype IQ minor fix; verify via `maven-metadata.xml` or actual dependency resolution.
-2. **Strict Record-Only External Fix Rule (ONLY When No Internal Fix Exists):**
-   - **Skip external fix lookup** whenever internal Sonatype IQ or internal Nexus/Artifactory already provides a non-quarantined EOL-safe fix version!
-   - **ONLY when NO internal fix version exists** (all internal registries lack a safe version or return 404/quarantined) **AND** a confirmed upstream fix version floor exists (never fabricate an external fix for an unpatched or zero-fix EOL CVE!):
-     - Best-effort look up the fixed version on reliable public upstream sources (**OSV.dev**, **NVD**, **GitHub Advisories**, **Maven Central** `central.sonatype.com`, **npmjs.com**, **pypi.org**, **pkg.go.dev**, **nuget.org**, **crates.io**, **rubygems.org**, **packagist.org**).
+   - Check ALL configured internal Nexus/Artifactory registries (`Agent.md` URLs, `pom.xml` `<repositories>`, `~/.m2/settings.xml`, `.npmrc`, `pip.conf`) first, falling back from empty or pagination-truncated REST searches to `maven-metadata.xml` (matching Maven qualifiers like `.Final` / `.RELEASE`) and excluding any version quarantined by Nexus Firewall (`403` / policy block).
+   - Never let an empty unindexed REST search or partially unreachable Nexus server wipe a verified Sonatype IQ minimum fix (`iqMinFixVersion`); verify exact coordinates directly across all internal Nexus servers first and preserve the IQ minimum fix unless confirmed `404` absent or `403` quarantined everywhere internally.
+2. **Strict Record-Only External Fix Rule (ONLY When Truly No Internal Minimum Fix Version Exists):**
+   - **Skip external fix lookup** whenever internal Sonatype IQ or internal Nexus/Artifactory already provides a non-quarantined EOL-safe minimum fix version!
+   - **ONLY when TRULY NO non-quarantined minimum fix version exists internally** (no internal IQ/Nexus fix, or confirmed `404` absent / `403` quarantined across ALL configured internal Nexus servers) **AND** a confirmed upstream fix version floor exists (never fabricate an external fix for an unpatched or zero-fix EOL CVE!):
+     - Best-effort look up the fixed version on reliable public upstream sources (**OSV.dev**, **NVD**, **GitHub Advisories**, **Maven Central** `central.sonatype.com`, **npmjs.com**, **pypi.org**, **pkg.go.dev**, **nuget.org**, **crates.io**, **rubygems.org**, **packagist.org**) and double-check that exact version across every configured internal Nexus server (promoting it back to internal if found!).
      - **RECORD ONLY** both `External Fix Version (Record-Only)` and clickable `External Fix URL (Record-Only)` in `TIER_3_TRACK_E_NOFIX_EOL_REPORT.md` and `{repoSlug}-cve-breakdown.md`/`.csv`.
      - **NEVER apply an external-only fix version to target repository manifests or source code!** Route the CVE to Track E / Tier 3 so platform/security teams can mirror/unblock it in internal Nexus first.
 3. **Imminent-EOL Rejection (`GR-009`) & CISA SSVC Prioritization:**

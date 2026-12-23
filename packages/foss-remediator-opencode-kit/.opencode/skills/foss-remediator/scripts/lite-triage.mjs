@@ -4,20 +4,24 @@
  *
  * Capabilities:
  *  1. Reads local SCA CSV/JSON (including Sonatype IQ exported JSON — harvesting next-non-failing,
- *     next-no-violations, suggestedVersionChanges, per-issue fixed ranges) or single CLI CVE flags.
+ *     next-no-violations, next-no-security-violations, suggestedVersionChanges, per-issue minFixVersion /
+ *     fixedVersions / vulnerableVersionRange, and policy violation remediation text) and computes canonical
+ *     `iqMinFixVersion` and `iqMinSameMajorFixVersion`.
  *  2. Backfills Maven `installedVersion: managed` from `--scan-json` so same-major minor fixes
  *     reliably route to Tier 1 Quick Wins.
  *  3. Checks ALL configured internal Nexus / Artifactory URLs (`--nexus-urls`, `--nexus-url`,
  *     `NEXUS_URLS`, `NEXUS_URL`, and `Agent.md` when `--repo` is supplied — excluding public hosts)
  *     for Maven (`maven-metadata.xml` + exact `.pom` probe), npm, and PyPI, plus OSV.dev sequentially
  *     (or runs 100% `--offline`).
- *  4. STRICT All-Internal-Nexus Exhaustion + Record-Only External Fix Rule:
- *       - Skips external lookup whenever an internal IQ/Nexus fix exists.
- *       - ONLY when NO internal fix exists AND a confirmed upstream fix floor exists, double-checks
- *         that exact version across EVERY configured internal Nexus server (promoting back to internal
- *         if ANY internal server hosts it non-quarantined!), and otherwise records `externalFixVersion`
- *         + clickable `externalFixUrl` (`externalFixRecordOnly: true`, `selectedVersion: null`) alongside
- *         `internalNexusExhaustion` proof (`confirmedAbsentInAllInternal`, `checkedRegistries`, `unreachableRegistries`).
+ *  4. ZERO FALSE NO-FIX INTERNAL GUARD & STRICT RECORD-ONLY EXTERNAL FIX RULE:
+ *       - NEVER falsely reports "no-fix internal" when Sonatype IQ already reported an internal
+ *         `iqMinFixVersion` that is not quarantined and not confirmed absent across all internal Nexus servers.
+ *       - Skips external lookup whenever an internal IQ/Nexus minimum fix version exists.
+ *       - ONLY when TRULY NO non-quarantined minimum fix version is available internally AND a confirmed
+ *         upstream fix floor exists, double-checks that exact version across EVERY configured internal
+ *         Nexus server (promoting back to internal if ANY internal server hosts it non-quarantined!), and
+ *         otherwise records `externalFixVersion` + clickable `externalFixUrl` (`externalFixRecordOnly: true`,
+ *         `selectedVersion: null`) alongside `internalNexusExhaustion` proof.
  *
  * Usage:
  *   node lite-triage.mjs --input <sca.csv|iq.json> [--repo .] [--ecosystem java-maven] [--scan-json scan.json]
@@ -155,7 +159,33 @@ function parseSimpleCsv(raw) {
   }).filter((r) => r.cveId && r.packageKey);
 }
 
-function extractIqExportRows(json) {
+export function computeMinFixVersionsLite(candidates = [], installedVersion = null) {
+  const unique = [...new Set((candidates || []).map((v) => String(v || '').trim()).filter(isConcreteVersion))].sort(compareVersions);
+  const upgrades = isConcreteVersion(installedVersion)
+    ? unique.filter((v) => compareVersions(v, installedVersion) > 0)
+    : unique;
+  const sameMajor = isConcreteVersion(installedVersion)
+    ? upgrades.filter((v) => isSameMajor(installedVersion, v))
+    : [];
+  const minSameMajorFixVersion = sameMajor[0] || null;
+  const minFixVersion = minSameMajorFixVersion || upgrades[0] || unique[0] || null;
+  return { minFixVersion, minSameMajorFixVersion, sortedCandidates: upgrades.length > 0 ? upgrades : unique };
+}
+
+function extractVersionsFromRangeLite(rangeStr) {
+  const out = [];
+  const raw = String(rangeStr || '').trim();
+  if (!raw) return out;
+  for (const m of raw.matchAll(/,\s*([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)\s*\)/g)) {
+    if (isConcreteVersion(m[1])) out.push(m[1].trim());
+  }
+  for (const m of raw.matchAll(/<\s*([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)/g)) {
+    if (isConcreteVersion(m[1])) out.push(m[1].trim());
+  }
+  return out;
+}
+
+export function extractIqExportRows(json) {
   const rows = [];
   const components = json?.components || json?.reportData?.components || [];
   for (const comp of components) {
@@ -163,7 +193,14 @@ function extractIqExportRows(json) {
     const pkgKey = id.groupId && id.artifactId ? `${id.groupId}:${id.artifactId}` : id.packageId || id.name || comp.displayName || '';
     const installed = id.version || comp.version || 'managed';
     const iqFixes = new Set();
-    for (const key of ['next-non-failing', 'next-no-violations', 'next-non-failing-with-dependencies', 'next-no-violations-with-dependencies']) {
+    for (const key of [
+      'next-non-failing',
+      'next-no-violations',
+      'next-no-security-violations',
+      'next-non-failing-with-dependencies',
+      'next-no-violations-with-dependencies',
+      'next-no-security-violations-with-dependencies'
+    ]) {
       const v = comp.remediation?.[key]?.componentIdentifier?.coordinates?.version || comp.recommendedVersions?.[key];
       if (isConcreteVersion(v)) iqFixes.add(String(v).trim());
     }
@@ -171,19 +208,35 @@ function extractIqExportRows(json) {
       const v = chg?.data?.component?.componentIdentifier?.coordinates?.version || chg?.version;
       if (isConcreteVersion(v)) iqFixes.add(String(v).trim());
     }
+    for (const pv of comp.policyViolations || comp.violations || []) {
+      const text = `${pv?.reason || ''} ${pv?.explanation || ''} ${pv?.remediation || ''}`;
+      for (const m of text.matchAll(/(?:fixed\s+in|upgrade\s+to|minimum\s+fix(?:\s+version)?|remediated\s+in)\s*(?:version\s*)?v?([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)/gi)) {
+        if (isConcreteVersion(m[1])) iqFixes.add(m[1].trim());
+      }
+    }
     const issues = comp.securityData?.securityIssues || comp.vulnerabilities || [];
     for (const iss of issues) {
       const cveId = String(iss.reference || iss.cveId || iss.id || '').toUpperCase();
       if (!cveId) continue;
       const issueFixes = new Set(iqFixes);
-      for (const fv of iss.fixedVersions || []) {
+      for (const fv of [
+        ...(Array.isArray(iss.fixedVersions) ? iss.fixedVersions : []),
+        iss.minFixVersion,
+        iss.minimumFixVersion,
+        iss.recommendedVersion,
+        iss.remediationVersion,
+        ...extractVersionsFromRangeLite(iss.vulnerableVersionRange || iss.versionRange)
+      ]) {
         if (isConcreteVersion(fv)) issueFixes.add(String(fv).trim());
       }
+      const minInfo = computeMinFixVersionsLite([...issueFixes], installed);
       rows.push({
         cveId,
         packageKey: pkgKey,
         installedVersion: installed,
-        internalFixedVersions: [...issueFixes].sort(compareVersions),
+        internalFixedVersions: minInfo.sortedCandidates,
+        iqMinFixVersion: minInfo.minFixVersion,
+        iqMinSameMajorFixVersion: minInfo.minSameMajorFixVersion,
         severity: String(iss.severityLabel || iss.severity || 'HIGH').toUpperCase(),
         kev: Boolean(iss.kev),
         iqReportUrl: json.reportHtmlUrl || json.reportUrl || null,
@@ -380,6 +433,9 @@ export async function runLiteTriage({
     }
 
     const internalCandidates = [...(item.internalFixedVersions || [])].filter(isConcreteVersion).sort(compareVersions);
+    const iqMinInfo = computeMinFixVersionsLite(internalCandidates, installed);
+    const iqMinFixVersion = item.iqMinFixVersion || iqMinInfo.minFixVersion || null;
+    const iqMinSameMajorFixVersion = item.iqMinSameMajorFixVersion || iqMinInfo.minSameMajorFixVersion || null;
     const perReg = !offline && allInternalNexusUrls.length > 0
       ? await Promise.all(allInternalNexusUrls.map((u) => queryOneInternalRegistry(u, ecosystem, item.packageKey, { fetchImpl })))
       : [];
@@ -392,7 +448,7 @@ export async function runLiteTriage({
       unreachableRegs.length === 0 &&
       perReg.every((r) => r.notFound);
 
-    const hasInternalMinor = internalCandidates.some((v) => isSameMajor(installed, v));
+    const hasInternalMinor = Boolean(iqMinSameMajorFixVersion) || internalCandidates.some((v) => isSameMajor(installed, v));
     let osvInfo = { fixedVersions: [], advisoryUrl: null };
     if (!offline && (internalCandidates.length === 0 || !hasInternalMinor)) {
       osvInfo = await queryOsvFixedVersions(item.cveId, ecosystem, item.packageKey, { fetchImpl });
@@ -400,7 +456,7 @@ export async function runLiteTriage({
 
     let eligibleInternal = [];
     if (reachableRegs.length > 0 && mergedNexusVersions.length > 0) {
-      const floor = [...internalCandidates, ...osvInfo.fixedVersions].sort(compareVersions)[0] || null;
+      const floor = iqMinFixVersion || [...internalCandidates, ...osvInfo.fixedVersions].sort(compareVersions)[0] || null;
       if (floor) {
         eligibleInternal = mergedNexusVersions.filter((v) => compareVersions(v, floor) >= 0);
       }
@@ -424,46 +480,82 @@ export async function runLiteTriage({
       selectedVersion = internalMinor[internalMinor.length - 1];
       track = 'MINOR_OR_PATCH_UPGRADE';
       tier = 'TIER_1';
-      rationale = `Same-major internal minor/patch fix available (${installed} -> ${selectedVersion}); verify >= ${MIN_EOL_DAYS}d OSS EOL before applying.`;
+      rationale = `Same-major internal minor/patch fix available (${installed} -> ${selectedVersion}; IQ min fix: ${iqMinFixVersion || selectedVersion}); verify >= ${MIN_EOL_DAYS}d OSS EOL before applying.`;
     } else if (internalMajor.length > 0) {
       selectedVersion = internalMajor[0];
       track = 'MAJOR_UPGRADE_DEEP_DIVE';
       tier = 'TIER_2';
-      rationale = `Only major-version internal fix available (${installed} -> ${selectedVersion}); requires Track D impact analysis (GR-007) + P1-P12 LLM tests.`;
+      rationale = `Only major-version internal fix available (${installed} -> ${selectedVersion}; IQ min fix: ${iqMinFixVersion || selectedVersion}); requires Track D impact analysis (GR-007) + P1-P12 LLM tests.`;
     } else {
-      const confirmedUpstreamFloor = osvInfo.fixedVersions.filter(isConcreteVersion)[0] || null;
-      if (confirmedUpstreamFloor) {
-        // Double-check exact version across EVERY configured internal Nexus server before marking External Record-Only!
+      // Anti-False-No-Fix Guard: if Sonatype IQ already reported `iqMinFixVersion`, probe it directly across ALL
+      // internal Nexus servers first and preserve it unless confirmed 404 absent / 403 quarantined everywhere internally!
+      if (iqMinFixVersion) {
         if (!offline && allInternalNexusUrls.length > 0) {
           internalNexusExhaustion = await probeExactVersionInAllInternalRegistries(
             allInternalNexusUrls,
             ecosystem,
             item.packageKey,
-            confirmedUpstreamFloor,
+            iqMinFixVersion,
             { fetchImpl }
           );
           if (internalNexusExhaustion.foundInInternal) {
-            selectedVersion = confirmedUpstreamFloor;
+            selectedVersion = iqMinFixVersion;
             const sameMaj = isSameMajor(installed, selectedVersion);
             track = sameMaj ? 'MINOR_OR_PATCH_UPGRADE' : 'MAJOR_UPGRADE_DEEP_DIVE';
             tier = sameMaj ? 'TIER_1' : 'TIER_2';
-            rationale = `Exact-version double-check confirmed ${item.packageKey}@${selectedVersion} IS available in internal Nexus ${internalNexusExhaustion.foundRegistryUrl}; promoted from external candidate back to internal fix.`;
+            rationale = `Direct exact-version double-check confirmed Sonatype IQ minimum fix ${item.packageKey}@${selectedVersion} IS available in internal Nexus ${internalNexusExhaustion.foundRegistryUrl}.`;
+          } else if (!internalNexusExhaustion.quarantinedInInternal && !internalNexusExhaustion.confirmedAbsentInAllInternal) {
+            selectedVersion = iqMinFixVersion;
+            const sameMaj = isSameMajor(installed, selectedVersion);
+            track = sameMaj ? 'MINOR_OR_PATCH_UPGRADE' : 'MAJOR_UPGRADE_DEEP_DIVE';
+            tier = sameMaj ? 'TIER_1' : 'TIER_2';
+            rationale = `Preserved internal Sonatype IQ minimum fix ${item.packageKey}@${selectedVersion} (not quarantined and not confirmed absent across all internal Nexus servers — avoided false no-fix internal report).`;
           }
+        } else {
+          selectedVersion = iqMinFixVersion;
+          const sameMaj = isSameMajor(installed, selectedVersion);
+          track = sameMaj ? 'MINOR_OR_PATCH_UPGRADE' : 'MAJOR_UPGRADE_DEEP_DIVE';
+          tier = sameMaj ? 'TIER_1' : 'TIER_2';
+          rationale = `Preserved internal Sonatype IQ minimum fix ${item.packageKey}@${selectedVersion} (offline/no internal Nexus configured).`;
         }
-        if (!selectedVersion) {
-          externalFixVersion = confirmedUpstreamFloor;
-          externalFixUrl = buildExternalPackageUrl(ecosystem, item.packageKey, confirmedUpstreamFloor) || osvInfo.advisoryUrl;
-          externalFixRecordOnly = true;
-          const exhaustNote =
-            internalNexusExhaustion?.unreachableRegistries?.length > 0
-              ? ` WARNING: ${internalNexusExhaustion.unreachableRegistries.length}/${internalNexusExhaustion.totalConfiguredRegistries} internal Nexus server(s) unreachable — cannot confirm absence across all internal registries.`
-              : internalNexusExhaustion?.confirmedAbsentInAllInternal
-                ? ` Confirmed absent across all ${internalNexusExhaustion.totalConfiguredRegistries} configured internal Nexus server(s).`
-                : '';
-          rationale = `No internal fix available. Recorded external upstream fix ${externalFixVersion} (RECORD-ONLY — DO NOT APPLY to manifests/code; request internal Nexus mirror/unblock).${exhaustNote}`;
+      }
+
+      // ONLY when TRULY NO non-quarantined minimum fix version is available internally:
+      // best-effort external reliable lookup + exact-version double-check across all internal Nexus servers!
+      if (!selectedVersion) {
+        const confirmedUpstreamFloor = osvInfo.fixedVersions.filter(isConcreteVersion)[0] || iqMinFixVersion || null;
+        if (confirmedUpstreamFloor) {
+          if (!offline && allInternalNexusUrls.length > 0 && (!internalNexusExhaustion || confirmedUpstreamFloor !== iqMinFixVersion)) {
+            internalNexusExhaustion = await probeExactVersionInAllInternalRegistries(
+              allInternalNexusUrls,
+              ecosystem,
+              item.packageKey,
+              confirmedUpstreamFloor,
+              { fetchImpl }
+            );
+            if (internalNexusExhaustion.foundInInternal) {
+              selectedVersion = confirmedUpstreamFloor;
+              const sameMaj = isSameMajor(installed, selectedVersion);
+              track = sameMaj ? 'MINOR_OR_PATCH_UPGRADE' : 'MAJOR_UPGRADE_DEEP_DIVE';
+              tier = sameMaj ? 'TIER_1' : 'TIER_2';
+              rationale = `Exact-version double-check confirmed ${item.packageKey}@${selectedVersion} IS available in internal Nexus ${internalNexusExhaustion.foundRegistryUrl}; promoted from external candidate back to internal fix.`;
+            }
+          }
+          if (!selectedVersion) {
+            externalFixVersion = confirmedUpstreamFloor;
+            externalFixUrl = buildExternalPackageUrl(ecosystem, item.packageKey, confirmedUpstreamFloor) || osvInfo.advisoryUrl;
+            externalFixRecordOnly = true;
+            const exhaustNote =
+              internalNexusExhaustion?.unreachableRegistries?.length > 0
+                ? ` WARNING: ${internalNexusExhaustion.unreachableRegistries.length}/${internalNexusExhaustion.totalConfiguredRegistries} internal Nexus server(s) unreachable — cannot confirm absence across all internal registries.`
+                : internalNexusExhaustion?.confirmedAbsentInAllInternal
+                  ? ` Confirmed absent across all ${internalNexusExhaustion.totalConfiguredRegistries} configured internal Nexus server(s).`
+                  : '';
+            rationale = `No internal minimum fix version available. Recorded external upstream fix ${externalFixVersion} (RECORD-ONLY — DO NOT APPLY to manifests/code; request internal Nexus mirror/unblock).${exhaustNote}`;
+          }
+        } else {
+          rationale = 'No internal or confirmed upstream fix version available (unpatched/EOL). Route to Track E Remove/Replace proposal (GR-008).';
         }
-      } else {
-        rationale = 'No internal or confirmed upstream fix version available (unpatched/EOL). Route to Track E Remove/Replace proposal (GR-008).';
       }
     }
 
@@ -472,6 +564,8 @@ export async function runLiteTriage({
       packageKey: item.packageKey,
       ecosystem,
       installedVersion: installed || 'unknown',
+      iqMinFixVersion,
+      iqMinSameMajorFixVersion,
       severity: item.severity || 'HIGH',
       kev: Boolean(item.kev),
       ssvc: classifySsvcLite({ kev: item.kev, severity: item.severity, reachable: true }),

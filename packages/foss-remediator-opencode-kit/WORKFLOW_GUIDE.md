@@ -92,10 +92,10 @@ flowchart TD
     FLOOR -->|"No (Unpatched / Zero-Fix EOL)"| NOFIX["Track E (Tier 3) Remove/Replace Proposal<br/>(NEVER fabricate external fix version!)"]
 ```
 
-**Why this prevents missed Tier 1 Quick Wins:**
-- Always harvest **all** IQ remediation recommendations (`next-non-failing`, `next-no-violations`, `next-*-with-dependencies`, `suggestedVersionChanges`, and per-issue `fixedVersions`).
+**Why this prevents missed Tier 1 Quick Wins & false "no-fix internal" reports:**
+- Always harvest **all** IQ remediation signals (`next-non-failing`, `next-no-violations`, `next-no-security-violations`, `next-*-with-dependencies`, `suggestedVersionChanges`, per-issue `minFixVersion`/`fixedVersions`/`vulnerableVersionRange`, and policy violation text) and record canonical **`iqMinFixVersion`** per finding.
 - Always backfill Maven `installedVersion: managed` from `./mvnw help:effective-pom` **before** checking whether a fix is same-major (Tier 1) vs. major (Tier 2).
-- Never let an empty/unindexed Nexus REST search wipe a verified IQ minor fix — check `maven-metadata.xml` directly (including qualifiers like `.Final`).
+- **NEVER falsely report "no-fix internal"** when Sonatype IQ already reported an EOL-safe internal minimum fix version that is not quarantined and not confirmed absent across ALL configured internal Nexus servers — verify exact coordinates directly across every internal Nexus server first and fall back to best-effort external lookup ONLY when truly no internal minimum fix version exists.
 - Deduplicate findings by `(cveId, packageKey)` so shared CVEs spanning multiple artifacts never overwrite each other.
 
 #### B. Multi-Level Maven `<parent>` POM & Multi-Module Reactor Decision Matrix

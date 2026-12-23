@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withSingleFlight } from './perf-cache.mjs';
 import { adaptCircuitBreaker, classifyHttpFailure, fetchWithResilience, mapWithConcurrency } from './resilience.mjs';
+import { compareVersions, isConcreteVersion, parseVersion } from './sca-normalizer.mjs';
 
 const _healthyIqOriginsByScope = new WeakMap();
 
@@ -549,6 +550,43 @@ function parseVersionFromRangeExpr(expr) {
   return out;
 }
 
+function extractFixedVersionsFromPolicyViolations(violations = []) {
+  const out = [];
+  const scanText = (text) => {
+    if (!text) return;
+    for (const m of String(text).matchAll(/(?:fixed\s+in|upgrade\s+to|minimum\s+fix(?:\s+version)?|remediat(?:e|ed)\s+(?:in|to))\s*(?:version\s*)?[v:]?\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)/gi)) {
+      out.push(m[1].trim());
+    }
+  };
+  for (const v of violations || []) {
+    scanText([v?.reason, v?.explanation, v?.remediation, v?.summary].filter(Boolean).join(' '));
+    for (const con of v?.constraints || []) {
+      for (const cond of con?.conditions || []) {
+        scanText([cond?.conditionSummary, cond?.conditionReason].filter(Boolean).join(' '));
+      }
+    }
+  }
+  return out;
+}
+
+export function computeMinFixVersions(candidates = [], installedVersion = null) {
+  const concrete = Array.from(new Set((candidates || []).filter((v) => isConcreteVersion(v)).map((v) => String(v).trim())))
+    .sort(compareVersions);
+  if (concrete.length === 0) {
+    return { minFixVersion: null, minSameMajorFixVersion: null, sortedCandidates: [] };
+  }
+  const hasInstalled = isConcreteVersion(installedVersion);
+  const upgrades = hasInstalled
+    ? concrete.filter((v) => compareVersions(v, installedVersion) > 0)
+    : concrete;
+  const pool = upgrades.length > 0 ? upgrades : concrete;
+  const instMajor = hasInstalled ? parseVersion(installedVersion).major : null;
+  const sameMajor = instMajor !== null ? pool.filter((v) => parseVersion(v).major === instMajor) : [];
+  const minSameMajorFixVersion = sameMajor.length > 0 ? sameMajor[0] : null;
+  const minFixVersion = minSameMajorFixVersion || pool[0] || null;
+  return { minFixVersion, minSameMajorFixVersion, sortedCandidates: pool };
+}
+
 function extractFixedVersionsFromSecurityIssue(issue) {
   if (!issue || typeof issue !== 'object') return [];
   const versions = [];
@@ -566,6 +604,10 @@ function extractFixedVersionsFromSecurityIssue(issue) {
       versions.push(s);
     }
   };
+  pushVal(issue.minFixVersion);
+  pushVal(issue.minimumFixVersion);
+  pushVal(issue.recommendedVersion);
+  pushVal(issue.remediationVersion);
   pushVal(issue.fixedVersion);
   pushVal(issue.fixedVersions);
   pushVal(issue.patchedVersion);
@@ -583,7 +625,7 @@ function extractFixedVersionsFromSecurityIssue(issue) {
   return Array.from(new Set(versions));
 }
 
-function extractRemediationVersions(comp, matchedIssue = null) {
+function extractRemediationVersions(comp, matchedIssue = null, installedVersion = null) {
   const remRoot = comp?.remediation?.remediation || comp?.remediation || {};
   const versionChanges = [
     ...(Array.isArray(remRoot?.versionChanges) ? remRoot.versionChanges : []),
@@ -592,6 +634,7 @@ function extractRemediationVersions(comp, matchedIssue = null) {
   ];
   let nextNoViolations = null;
   let nextNonFailing = null;
+  let nextNoSecurityViolations = null;
   let nextNoViolationsWithDependencies = null;
   let nextNonFailingWithDependencies = null;
   const allCandidates = [];
@@ -613,6 +656,7 @@ function extractRemediationVersions(comp, matchedIssue = null) {
     const type = String(vc.type || '').toLowerCase();
     if (type === 'next-no-violations' && !nextNoViolations) nextNoViolations = cleanVer;
     else if (type === 'next-non-failing' && !nextNonFailing) nextNonFailing = cleanVer;
+    else if (type.includes('no-security-violations') && !nextNoSecurityViolations) nextNoSecurityViolations = cleanVer;
     else if (type === 'next-no-violations-with-dependencies' && !nextNoViolationsWithDependencies) {
       nextNoViolationsWithDependencies = cleanVer;
     } else if (type === 'next-non-failing-with-dependencies' && !nextNonFailingWithDependencies) {
@@ -627,13 +671,22 @@ function extractRemediationVersions(comp, matchedIssue = null) {
   for (const iv of extractFixedVersionsFromSecurityIssue(matchedIssue)) {
     allCandidates.push(iv);
   }
+  for (const pv of extractFixedVersionsFromPolicyViolations([...(comp?.policyViolations || []), ...(comp?.violations || [])])) {
+    allCandidates.push(pv);
+  }
+
+  const effectiveInstalled = installedVersion || componentKeyAndVersion(comp).version || null;
+  const { minFixVersion, minSameMajorFixVersion, sortedCandidates } = computeMinFixVersions(allCandidates, effectiveInstalled);
 
   return {
+    minFixVersion,
+    minSameMajorFixVersion,
     nextNoViolations,
     nextNonFailing,
+    nextNoSecurityViolations,
     nextNoViolationsWithDependencies,
     nextNonFailingWithDependencies,
-    allCandidates: Array.from(new Set(allCandidates))
+    allCandidates: sortedCandidates.length > 0 ? sortedCandidates : Array.from(new Set(allCandidates))
   };
 }
 
@@ -693,7 +746,7 @@ export function extractCveDetailsFromIqReport(iqJson, { cveId, packageKey = null
     const pkgMatches = targetPkg && compPkg && compPkg.toLowerCase() === targetPkg;
 
     if (matchedIssue || violationMentionsCve || (!targetCve && pkgMatches)) {
-      const remediation = extractRemediationVersions(comp, matchedIssue);
+      const remediation = extractRemediationVersions(comp, matchedIssue, version);
       const cvss = matchedIssue?.severity != null ? Number(matchedIssue.severity) : null;
       const severity = mapCvssOrThreatToSeverity(cvss, matchedIssue?.threatCategory);
       const depData = comp?.dependencyData || {};
@@ -707,6 +760,8 @@ export function extractCveDetailsFromIqReport(iqJson, { cveId, packageKey = null
         packageKey: compPkg,
         purl,
         installedVersion: version,
+        iqMinFixVersion: remediation.minFixVersion || null,
+        iqMinSameMajorFixVersion: remediation.minSameMajorFixVersion || null,
         severity,
         cvss: Number.isFinite(cvss) ? cvss : null,
         cvssVector: matchedIssue?.cvssVector || null,
@@ -746,19 +801,23 @@ export function summarizeSonatypeIqReport(iqJson, { reportUrl = null } = {}) {
     const issues = comp?.securityData?.securityIssues || [];
     const remediation = extractRemediationVersions(comp);
     for (const iss of issues) {
+      const issRem = extractRemediationVersions(comp, iss, version);
       findings.push({
         cveId: String(iss.reference || '').toUpperCase(),
         source: iss.source || 'sonatype-iq',
         packageKey,
         purl,
         installedVersion: version,
+        iqMinFixVersion: issRem.minFixVersion || remediation.minFixVersion || null,
+        iqMinSameMajorFixVersion: issRem.minSameMajorFixVersion || remediation.minSameMajorFixVersion || null,
         cvss: iss.severity != null ? Number(iss.severity) : null,
         severity: mapCvssOrThreatToSeverity(iss.severity, iss.threatCategory) || 'UNKNOWN',
         cwe: iss.cwe || null,
         directDependency: typeof comp?.dependencyData?.directDependency === 'boolean'
           ? comp.dependencyData.directDependency
           : null,
-        nextNoViolations: remediation.nextNoViolations,
+        nextNoViolations: issRem.nextNoViolations || remediation.nextNoViolations,
+        nextNonFailing: issRem.nextNonFailing || remediation.nextNonFailing,
         advisoryUrl: iss.url || null
       });
     }
@@ -845,6 +904,9 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
           ? row.installedVersion
           : detail.installedVersion || row.installedVersion,
       fixedVersions: mergedFixed.length > 0 ? mergedFixed : row.fixedVersions,
+      iqMinFixVersion: detail.iqMinFixVersion || detail.recommendedVersions?.minFixVersion || row.iqMinFixVersion || null,
+      iqMinSameMajorFixVersion:
+        detail.iqMinSameMajorFixVersion || detail.recommendedVersions?.minSameMajorFixVersion || row.iqMinSameMajorFixVersion || null,
       ...(mergedFixed.length > 0 && !row.triageSource ? { triageSource: 'INTERNAL_SONATYPE_IQ' } : {}),
       severity: row.severity || detail.severity,
       cvss: row.cvss ?? detail.cvss,

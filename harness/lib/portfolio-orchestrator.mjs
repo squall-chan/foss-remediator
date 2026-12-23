@@ -43,7 +43,7 @@ import {
   suggestZeroTokenCodemod
 } from './perf-cache.mjs';
 import { classifyTrack, compareVersions, isConcreteVersion, normalizeScaInput, parseVersion } from './sca-normalizer.mjs';
-import { enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
+import { computeMinFixVersions, enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
 import { createIqDiscoveryCoordinator } from './sonatype-iq-scanner.mjs';
 import { loadIntelBundle } from './intel-prefetch.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
@@ -490,24 +490,46 @@ export async function runAppBuildAndPatchPhase({
     const findingsNeedingExternalFallback = [];
 
     const internalIqFixVersionsByCvePkg = new Map();
+    const iqMinFixByCvePkg = new Map();
     for (const finding of findings) {
       const srcRow = getSrcRow(finding.cveId, finding.packageKey);
       const iqRecObj = srcRow.iqDetail?.recommendedVersions || finding.iqDetail?.recommendedVersions || null;
+      const isFromInternalIq = Boolean(
+        srcRow.triageSource === 'INTERNAL_SONATYPE_IQ' ||
+          srcRow.scanner === 'SONATYPE-IQ-BUILD' ||
+          srcRow.iqDetail?.found ||
+          iqRecObj ||
+          srcRow.iqMinFixVersion
+      );
       const iqCandidates = Array.from(
         new Set(
           [
             ...(Array.isArray(srcRow.fixedVersions) ? srcRow.fixedVersions : []),
             ...(Array.isArray(iqRecObj?.allCandidates) ? iqRecObj.allCandidates : []),
+            srcRow.iqMinFixVersion,
+            srcRow.iqMinSameMajorFixVersion,
+            iqRecObj?.minFixVersion,
+            iqRecObj?.minSameMajorFixVersion,
             iqRecObj?.nextNonFailing,
             iqRecObj?.nextNonFailingWithDependencies,
             iqRecObj?.nextNoViolations,
+            iqRecObj?.nextNoSecurityViolations,
             iqRecObj?.nextNoViolationsWithDependencies
           ].filter((v) => isConcreteVersion(v))
         )
       );
 
-      if (iqCandidates.length > 0 && (srcRow.triageSource === 'INTERNAL_SONATYPE_IQ' || srcRow.scanner === 'SONATYPE-IQ-BUILD')) {
-        internalIqFixVersionsByCvePkg.set(`${finding.cveId}::${String(finding.packageKey || '').toLowerCase()}`, iqCandidates);
+      if (iqCandidates.length > 0 && isFromInternalIq) {
+        const minInfo = computeMinFixVersions(iqCandidates, finding.installedVersion);
+        const cvePkgKey = `${finding.cveId}::${String(finding.packageKey || '').toLowerCase()}`;
+        internalIqFixVersionsByCvePkg.set(cvePkgKey, minInfo.sortedCandidates.length > 0 ? minInfo.sortedCandidates : iqCandidates);
+        iqMinFixByCvePkg.set(cvePkgKey, {
+          iqMinFixVersion: minInfo.minFixVersion || srcRow.iqMinFixVersion || iqRecObj?.minFixVersion || null,
+          iqMinSameMajorFixVersion: minInfo.minSameMajorFixVersion || srcRow.iqMinSameMajorFixVersion || iqRecObj?.minSameMajorFixVersion || null,
+          iqRecommendedVersions: iqRecObj
+            ? { ...iqRecObj, minFixVersion: minInfo.minFixVersion, minSameMajorFixVersion: minInfo.minSameMajorFixVersion }
+            : { minFixVersion: minInfo.minFixVersion, minSameMajorFixVersion: minInfo.minSameMajorFixVersion, allCandidates: minInfo.sortedCandidates }
+        });
         finding.fixedVersions = Array.from(new Set([...(finding.fixedVersions || []), ...iqCandidates]));
         const iqAdv = {
           cveId: finding.cveId,
@@ -515,7 +537,8 @@ export async function runAppBuildAndPatchPhase({
           status: 'INTERNAL_SONATYPE_IQ_VERIFIED',
           sources: ['internal-sonatype-iq'],
           fixedVersions: finding.fixedVersions,
-          summary: `Internal Sonatype IQ remediation guidance (${iqCandidates.join(', ')})`,
+          iqMinFixVersion: minInfo.minFixVersion || null,
+          summary: `Internal Sonatype IQ remediation guidance (min fix: ${minInfo.minFixVersion || iqCandidates[0]}; candidates: ${iqCandidates.join(', ')})`,
           severity: srcRow.severity || finding.severity || null,
           cvss: srcRow.cvss ?? finding.cvss ?? null,
           kev: Boolean(finding.kev),
@@ -638,6 +661,7 @@ export async function runAppBuildAndPatchPhase({
       rowByCve,
       getSrcRow,
       internalIqFixVersionsByCvePkg,
+      iqMinFixByCvePkg,
       advisoryResults,
       nexusResults,
       discoveredInternalNexusUrls,
@@ -657,6 +681,7 @@ export async function runAppBuildAndPatchPhase({
     rowByCve,
     getSrcRow,
     internalIqFixVersionsByCvePkg,
+    iqMinFixByCvePkg,
     advisoryResults,
     nexusResults,
     discoveredInternalNexusUrls,
@@ -751,8 +776,13 @@ export async function runAppBuildAndPatchPhase({
           }
         : rawNexusInfo;
 
-    const internalIqVersions =
-      internalIqFixVersionsByCvePkg.get(`${finding.cveId}::${String(finding.packageKey || '').toLowerCase()}`) || [];
+    const cvePkgLookupKey = `${finding.cveId}::${String(finding.packageKey || '').toLowerCase()}`;
+    const internalIqVersions = internalIqFixVersionsByCvePkg.get(cvePkgLookupKey) || [];
+    const iqMinMeta = iqMinFixByCvePkg.get(cvePkgLookupKey) || {
+      iqMinFixVersion: null,
+      iqMinSameMajorFixVersion: null,
+      iqRecommendedVersions: null
+    };
     const nexusConfiguredForRun = Boolean(
       discoveredInternalNexusUrls.length > 0 ||
         (nexusVersionMap && Object.keys(nexusVersionMap).length > 0)
@@ -780,9 +810,11 @@ export async function runAppBuildAndPatchPhase({
       referenceDate
     });
 
-    // Principle #2 Mandatory Double-Check: ONLY when NO internal fix was selected, best-effort lookup external
-    // reliable fix version + URL AND directly probe EVERY configured internal Nexus server for that exact version!
-    // If ANY internal Nexus server already hosts it (non-quarantined & EOL-safe), promote it back to an internal fix!
+    // Principle #2 Mandatory Double-Check & Anti-False-No-Fix Guard:
+    // 1. If internal Sonatype IQ reported a minimum fix version (`iqMinFixVersion`), probe ALL internal Nexus servers
+    //    and preserve the internal IQ minimum fix unless confirmed absent/quarantined across EVERY internal server!
+    // 2. ONLY when TRULY NO non-quarantined minimum fix version is available internally, run best-effort external lookup
+    //    via reliable sources + direct probe across all internal Nexus servers (strictly RECORD-ONLY, never applied!).
     if (
       !nexusReconciliation.selectedVersion &&
       (nexusReconciliation.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' || nexusReconciliation.status === 'NO_FIX_AVAILABLE') &&
@@ -793,6 +825,8 @@ export async function runAppBuildAndPatchPhase({
         ecosystem: det.ecosystem,
         packageKey: finding.packageKey,
         installedVersion: finding.installedVersion,
+        iqMinFixVersion: iqMinMeta.iqMinFixVersion,
+        internalIqVersions,
         advisoryReferences: advisoryInfo.references || [],
         nexusInfo,
         nexusUrls: discoveredInternalNexusUrls,
@@ -805,6 +839,15 @@ export async function runAppBuildAndPatchPhase({
         circuitBreaker: networkCircuitBreaker,
         signal
       });
+    }
+
+    if (nexusReconciliation && (iqMinMeta.iqMinFixVersion || iqMinMeta.iqMinSameMajorFixVersion || iqMinMeta.iqRecommendedVersions)) {
+      nexusReconciliation = {
+        ...nexusReconciliation,
+        iqMinFixVersion: nexusReconciliation.iqMinFixVersion || iqMinMeta.iqMinFixVersion || null,
+        iqMinSameMajorFixVersion: nexusReconciliation.iqMinSameMajorFixVersion || iqMinMeta.iqMinSameMajorFixVersion || null,
+        iqRecommendedVersions: iqMinMeta.iqRecommendedVersions || nexusReconciliation.iqRecommendedVersions || null
+      };
     }
 
     let effectiveFinding = finding;
@@ -825,7 +868,11 @@ export async function runAppBuildAndPatchPhase({
         ...finding,
         fixedVersions: Array.from(new Set([...(finding.fixedVersions || []), upstreamOutcome.plannedReleaseVersion]))
       };
-    } else if (nexusReconciliation.status === 'CONFIRMED_IN_INTERNAL_NEXUS_DIRECT_PROBE' && nexusReconciliation.selectedVersion) {
+    } else if (
+      (nexusReconciliation.status === 'CONFIRMED_IN_INTERNAL_NEXUS_DIRECT_PROBE' ||
+        nexusReconciliation.status === 'INTERNAL_SONATYPE_IQ_MIN_FIX_PRESERVED') &&
+      nexusReconciliation.selectedVersion
+    ) {
       effectiveFinding = {
         ...finding,
         fixedVersions: [nexusReconciliation.selectedVersion]
@@ -877,6 +924,7 @@ export async function runAppBuildAndPatchPhase({
       advisoryInfo,
       nexusInfo,
       nexusReconciliation,
+      iqMinMeta,
       bomRole,
       upstreamOutcome,
       graphContext
@@ -2272,6 +2320,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         csvRow,
         advisoryInfo,
         nexusReconciliation,
+        iqMinMeta,
         bomRole,
         graphContext,
         bomContext,
@@ -2827,6 +2876,9 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         cwe: finding.iqDetail?.cwe || csvRow.iqDetail?.cwe || null,
         slaDueDate: csvRow.slaDueDate || null,
         sonatypeIqReport: csvRow.sonatypeIqReport || finding.sonatypeIqReport || null,
+        iqMinFixVersion: iqMinMeta?.iqMinFixVersion || nexusReconciliation?.iqMinFixVersion || csvRow.iqMinFixVersion || finding.iqMinFixVersion || null,
+        iqMinSameMajorFixVersion: iqMinMeta?.iqMinSameMajorFixVersion || nexusReconciliation?.iqMinSameMajorFixVersion || csvRow.iqMinSameMajorFixVersion || finding.iqMinSameMajorFixVersion || null,
+        iqRecommendedVersions: iqMinMeta?.iqRecommendedVersions || nexusReconciliation?.iqRecommendedVersions || csvRow.iqDetail?.remediationVersions || finding.iqDetail?.remediationVersions || null,
         iqDetail: finding.iqDetail || csvRow.iqDetail || null,
         advisoryStatus: advisoryInfo?.status || null,
         nexusComparisonStatus: nexusReconciliation?.status || null,
@@ -2893,6 +2945,8 @@ export async function finalizeAppPostRemediationPhase(ctx) {
             ? {
                 status: nexusReconciliation.status,
                 selectedVersion: nexusReconciliation.selectedVersion,
+                iqMinFixVersion: nexusReconciliation.iqMinFixVersion || iqMinMeta?.iqMinFixVersion || null,
+                iqMinSameMajorFixVersion: nexusReconciliation.iqMinSameMajorFixVersion || iqMinMeta?.iqMinSameMajorFixVersion || null,
                 externalFixVersion: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalFixVersion || null : null,
                 externalFixUrl: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalFixUrl || null : null,
                 externalFixRecordOnly: Boolean(!nexusReconciliation.selectedVersion && nexusReconciliation.externalFixRecordOnly),

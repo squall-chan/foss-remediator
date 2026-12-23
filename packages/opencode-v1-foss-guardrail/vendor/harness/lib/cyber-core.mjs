@@ -277,7 +277,14 @@ function decorateFossAppResult(workerRes, { appEntry, iqResolved, discovery, com
         findingId: c.cveId,
         resourceKey: c.packageUrl || c.packageKey || 'unknown',
         iqPolicyAction: matchedRow?.iqPolicyAction || null,
-        iqReportUrl: c.sonatypeIqReport || matchedRow?.sonatypeIqReport || resolvedIqReportUrl || null
+        iqReportUrl: c.sonatypeIqReport || matchedRow?.sonatypeIqReport || resolvedIqReportUrl || null,
+        iqMinFixVersion: c.iqMinFixVersion || matchedRow?.iqMinFixVersion || c.detail?.nexusReconciliation?.iqMinFixVersion || null,
+        iqMinSameMajorFixVersion: c.iqMinSameMajorFixVersion || matchedRow?.iqMinSameMajorFixVersion || c.detail?.nexusReconciliation?.iqMinSameMajorFixVersion || null,
+        iqRecommendedVersions: c.iqRecommendedVersions || matchedRow?.iqDetail?.remediationVersions || null,
+        externalFixVersion: c.externalFixVersion || null,
+        externalFixUrl: c.externalFixUrl || null,
+        externalFixRecordOnly: Boolean(c.externalFixRecordOnly),
+        internalNexusExhaustion: c.internalNexusExhaustion || c.detail?.nexusReconciliation?.internalNexusExhaustion || null
       };
     })
   };

@@ -23,6 +23,9 @@ import { buildTieredPrPackagesForRepo } from '../lib/tiered-pr-packager.mjs';
 import { selectSafeOverrideMechanism, resolveEffectivePomChain } from '../lib/maven-bom-resolver.mjs';
 import { createGenericAdapter } from '../lib/generic-adapter.mjs';
 import { runDailyCyberOrgScan } from '../lib/cyber-core.mjs';
+import { extractCveDetailsFromIqReport } from '../lib/sonatype-iq.mjs';
+import { extractAllCvesFromIqReport } from '../lib/sonatype-iq-scanner.mjs';
+import { openCyberLedger } from '../lib/ledger-store.mjs';
 import * as mavenAdapter from '../../adapters/java-maven/adapter.mjs';
 import * as pythonAdapter from '../../adapters/python-pip/adapter.mjs';
 import * as dotnetAdapter from '../../adapters/dotnet-nuget/adapter.mjs';
@@ -663,4 +666,318 @@ test('p0-7: All-Internal-Nexus exhaustion auto-discovers Agent.md/pom.xml regist
   assert.equal(extMiss.externalFixRecordOnly, true);
   assert.equal(extMiss.externalFixVersion, '1.5.0');
   assert.equal(extMiss.internalNexusExhaustion.confirmedAbsentInAllInternal, true);
+});
+
+test('p0-8: Triage extracts Sonatype IQ minimum fix version into SQLite, prevents false no-fix internal reports, and only looks up external fixes when truly no internal min fix exists', async () => {
+  // 1. Unit verify canonical `iqMinFixVersion` / `iqMinSameMajorFixVersion` extraction across ALL IQ report signals
+  const iqRawReport = {
+    reportHtmlUrl: 'https://iq.corp.internal/ui/links/application/minfix-app/report/rep-80',
+    components: [
+      {
+        componentIdentifier: { format: 'maven', coordinates: { groupId: 'com.corp', artifactId: 'payments-sdk', version: '2.1.0' } },
+        remediation: {
+          versionChanges: [
+            { type: 'next-non-failing', data: { component: { componentIdentifier: { coordinates: { version: '2.1.5' } } } } },
+            { type: 'next-no-violations', data: { component: { componentIdentifier: { coordinates: { version: '3.0.0' } } } } }
+          ]
+        },
+        securityData: {
+          securityIssues: [{ reference: 'CVE-2026-1001', severity: 8.8, cwe: 'CWE-502' }]
+        }
+      },
+      {
+        componentIdentifier: { format: 'maven', coordinates: { groupId: 'org.example', artifactId: 'range-lib', version: '2.14.0' } },
+        securityData: {
+          securityIssues: [{ reference: 'CVE-2026-1003', severity: 9.1, vulnerableVersionRange: '[2.0.0,2.17.1)' }]
+        }
+      },
+      {
+        componentIdentifier: { format: 'maven', coordinates: { groupId: 'org.example', artifactId: 'policy-lib', version: '3.1.0' } },
+        policyViolations: [{ reason: 'Security-High: upgrade to version 3.2.4 to remediate CVE-2026-1004' }],
+        securityData: {
+          securityIssues: [{ reference: 'CVE-2026-1004', severity: 7.5 }]
+        }
+      }
+    ]
+  };
+
+  const detail1 = extractCveDetailsFromIqReport(iqRawReport, { cveId: 'CVE-2026-1001', packageKey: 'com.corp:payments-sdk' });
+  assert.equal(detail1.found, true);
+  assert.equal(detail1.iqMinFixVersion, '2.1.5');
+  assert.equal(detail1.iqMinSameMajorFixVersion, '2.1.5');
+
+  const detailRange = extractCveDetailsFromIqReport(iqRawReport, { cveId: 'CVE-2026-1003', packageKey: 'org.example:range-lib' });
+  assert.equal(detailRange.iqMinFixVersion, '2.17.1');
+
+  const detailPolicy = extractCveDetailsFromIqReport(iqRawReport, { cveId: 'CVE-2026-1004', packageKey: 'org.example:policy-lib' });
+  assert.equal(detailPolicy.iqMinFixVersion, '3.2.4');
+
+  const scannerRows = extractAllCvesFromIqReport(iqRawReport, {
+    applicationId: 'minfix-app',
+    appName: 'minfix-app',
+    repoUrl: 'https://github.internal/org/minfix-app'
+  });
+  const sRow1 = scannerRows.find((r) => r.cveId === 'CVE-2026-1001');
+  const sRowRange = scannerRows.find((r) => r.cveId === 'CVE-2026-1003');
+  const sRowPolicy = scannerRows.find((r) => r.cveId === 'CVE-2026-1004');
+  assert.equal(sRow1.iqMinFixVersion, '2.1.5');
+  assert.equal(sRow1.iqMinSameMajorFixVersion, '2.1.5');
+  assert.equal(sRowRange.iqMinFixVersion, '2.17.1');
+  assert.equal(sRowPolicy.iqMinFixVersion, '3.2.4');
+
+  // 2. End-to-end daily scan + SQLite persistence:
+  //    - CVE-2026-1001 has IQ min fix `2.1.5` while Nexus #1 returns stale `2.1.0` & Nexus #2 returns 503 (partial outage):
+  //      MUST preserve internal IQ min fix (Tier 1, NO false no-fix internal, NO external Maven Central lookup!)
+  //      and persist `iq_min_fix_version = '2.1.5'` in SQLite `findings` & `v_latest_app_findings`.
+  //    - CVE-2026-1002 has NO IQ fix & ALL internal Nexus servers confirm 404 -> runs external lookup (record-only!),
+  //      persists `iq_min_fix_version IS NULL`, `target_version IS NULL`, `external_fix_version = '1.4.0'`,
+  //      `external_fix_url`, `external_fix_record_only = 1` in SQLite, and leaves `pom.xml` untouched for that dep!
+  const repoDir = makeTmpDir('foss-p0-8-repo-');
+  const workRoot = makeTmpDir('foss-p0-8-work-');
+  const dataDir = makeTmpDir('foss-p0-8-ledger-');
+  const outDir = makeTmpDir('foss-p0-8-out-');
+  fs.mkdirSync(path.join(repoDir, 'src', 'main', 'java', 'com', 'bank'), { recursive: true });
+  const initialPom = `<project><modelVersion>4.0.0</modelVersion><groupId>com.bank</groupId><artifactId>minfix-app</artifactId><version>1.0.0</version>
+  <dependencies>
+    <dependency><groupId>com.corp</groupId><artifactId>payments-sdk</artifactId><version>2.1.0</version></dependency>
+    <dependency><groupId>com.vendor</groupId><artifactId>ext-only-lib</artifactId><version>1.0.0</version></dependency>
+  </dependencies>
+</project>\n`;
+  fs.writeFileSync(path.join(repoDir, 'pom.xml'), initialPom, 'utf8');
+  fs.writeFileSync(
+    path.join(repoDir, 'src', 'main', 'java', 'com', 'bank', 'Service.java'),
+    `package com.bank;
+import com.corp.payments.PayClient;
+import com.vendor.extonly.ExtHelper;
+public class Service {
+  public String run(String x) { return new PayClient().pay(x) + new ExtHelper().call(x); }
+}\n`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(repoDir, 'Agent.md'),
+    `# App Config\n- sonatype_iq_server_url: https://iq.corp.internal\n- nexus_urls: https://nexus-hk.internal/repo, https://nexus-uk.internal/repo\n`,
+    'utf8'
+  );
+
+  const jsonResp = (obj) => {
+    const raw = JSON.stringify(obj);
+    return { ok: true, status: 200, json: async () => obj, text: async () => raw };
+  };
+  const publicLookupCalls = [];
+  const iqAndNexusFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('repo1.maven.org')) {
+      publicLookupCalls.push(u);
+      if (u.includes('ext-only-lib')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '<metadata><versioning><versions><version>1.0.0</version><version>1.4.0</version></versions></versioning></metadata>'
+        };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }
+    if (u.includes('iq.corp.internal/api/v2/applications?')) {
+      return jsonResp({ applications: [{ id: 'int-80', publicId: 'minfix-app', name: 'minfix-app' }] });
+    }
+    if (u.includes('iq.corp.internal/api/v2/applications') && !u.includes('/reports/')) {
+      return jsonResp({ applications: [{ id: 'int-80', publicId: 'minfix-app', name: 'minfix-app' }] });
+    }
+    if (u.includes('iq.corp.internal/api/v2/reports/applications/int-80')) {
+      return jsonResp([
+        {
+          stage: 'build',
+          evaluationDate: new Date().toISOString(),
+          reportDataUrl: 'api/v2/applications/minfix-app/reports/rep-80/raw',
+          reportHtmlUrl: 'ui/links/application/minfix-app/report/rep-80'
+        }
+      ]);
+    }
+    if (u.includes('iq.corp.internal/api/v2/applications/minfix-app/reports/rep-80/raw')) {
+      return jsonResp({
+        reportHtmlUrl: 'https://iq.corp.internal/ui/links/application/minfix-app/report/rep-80',
+        components: [
+          {
+            componentIdentifier: { format: 'maven', coordinates: { groupId: 'com.corp', artifactId: 'payments-sdk', version: '2.1.0' } },
+            remediation: {
+              versionChanges: [
+                { type: 'next-non-failing', data: { component: { componentIdentifier: { coordinates: { version: '2.1.5' } } } } },
+                { type: 'next-no-violations', data: { component: { componentIdentifier: { coordinates: { version: '3.0.0' } } } } }
+              ]
+            },
+            securityData: { securityIssues: [{ reference: 'CVE-2026-1001', severity: 8.5, cwe: 'CWE-502' }] }
+          },
+          {
+            componentIdentifier: { format: 'maven', coordinates: { groupId: 'com.vendor', artifactId: 'ext-only-lib', version: '1.0.0' } },
+            securityData: { securityIssues: [{ reference: 'CVE-2026-1002', severity: 9.0, cwe: 'CWE-20' }] }
+          }
+        ]
+      });
+    }
+    if (u.includes('iq.corp.internal/api/v2/components/remediation')) {
+      return jsonResp({ remediation: { versionChanges: [] } });
+    }
+    // Internal Nexus responses:
+    // - payments-sdk: Server #1 returns stale metadata (`2.1.0` only) & 404 on direct probe; Server #2 is temporarily 503 unreachable!
+    // - ext-only-lib: BOTH internal Nexus servers confirm 404 absent!
+    if (u.includes('payments-sdk')) {
+      if (u.includes('nexus-hk.internal') && u.includes('maven-metadata.xml')) {
+        return { ok: true, status: 200, text: async () => '<metadata><versioning><versions><version>2.1.0</version></versions></versioning></metadata>' };
+      }
+      if (u.includes('nexus-hk.internal')) {
+        return { ok: false, status: 404, text: async () => '' };
+      }
+      if (u.includes('nexus-uk.internal')) {
+        return { ok: false, status: 503, text: async () => 'temporarily unavailable' };
+      }
+    }
+    if (u.includes('ext-only-lib')) {
+      if (u.includes('nexus-hk.internal') || u.includes('nexus-uk.internal')) {
+        return { ok: false, status: 404, text: async () => '' };
+      }
+    }
+    return { ok: false, status: 404, text: async () => '' };
+  };
+
+  const scanRes = await runDailyCyberOrgScan({
+    apps: [
+      {
+        applicationId: 'minfix-app',
+        appName: 'minfix-app',
+        repoUrl: 'https://github.internal/org/minfix-app',
+        branch: 'main'
+      }
+    ],
+    repoMap: { 'minfix-app': repoDir },
+    dataDir,
+    outDir,
+    workRoot,
+    snapshotDate: '2026-12-23',
+    offline: false,
+    allowLiveAdvisory: false,
+    skipBuildExec: true,
+    verifyBuild: false,
+    showProgress: false,
+    enableWatchdog: false,
+    iqScanExecutor: async () => {
+      throw new Error('REST discovery should have succeeded without CLM build fallback in p0-8');
+    },
+    iqFetchImpl: iqAndNexusFetch,
+    nexusFetchImpl: iqAndNexusFetch,
+    advisoryFetchImpl: iqAndNexusFetch,
+    advisoryMap: {
+      'CVE-2026-1002': {
+        cveId: 'CVE-2026-1002',
+        packageKey: 'com.vendor:ext-only-lib',
+        severity: 'CRITICAL',
+        fixedVersions: ['1.4.0'],
+        references: ['https://osv.dev/vulnerability/CVE-2026-1002']
+      }
+    }
+  });
+
+  assert.equal(scanRes.apps.length, 1);
+  // External Maven Central lookup MUST NOT have been called for `payments-sdk` (internal IQ min fix preserved!)
+  assert.equal(
+    publicLookupCalls.some((u) => u.includes('payments-sdk')),
+    false,
+    'Must NEVER query public external registries when Sonatype IQ already supplied a preserved internal minimum fix'
+  );
+
+  // Verify triage & manifest outcome on the returned app result:
+  // `payments-sdk` upgraded to 2.1.5 (NOT falsely no-fix!), while `ext-only-lib` stayed untouched (record-only!)
+  const appCves = scanRes.apps[0].cves || [];
+  const c1 = appCves.find((c) => c.cveId === 'CVE-2026-1001');
+  const c2 = appCves.find((c) => c.cveId === 'CVE-2026-1002');
+  assert.ok(c1 && c2, 'Both IQ CVEs must be triaged');
+  assert.equal(c1.iqMinFixVersion, '2.1.5');
+  assert.equal(c1.targetVersion, '2.1.5');
+  assert.equal(c1.track, 'MINOR_OR_PATCH_UPGRADE');
+  assert.equal(c1.externalFixRecordOnly, false);
+  assert.equal(c2.iqMinFixVersion, null);
+  assert.equal(c2.targetVersion, null);
+  assert.equal(c2.track, 'NO_FIX_REMEDIATION_PLAN');
+  assert.equal(c2.externalFixVersion, '1.4.0');
+  assert.equal(c2.externalFixUrl, 'https://central.sonatype.com/artifact/com.vendor/ext-only-lib/1.4.0');
+  assert.equal(c2.externalFixRecordOnly, true);
+  // Original repoDir must stay clean (isolated workspace), and if workspace persists its pom.xml reflects only payments-sdk upgrade
+  const origPom = fs.readFileSync(path.join(repoDir, 'pom.xml'), 'utf8');
+  assert.match(origPom, /<artifactId>ext-only-lib<\/artifactId>\s*<version>1\.0\.0<\/version>/);
+
+  // Verify SQLite `findings` table AND `v_latest_app_findings` view recorded `iq_min_fix_version` & record-only external fields!
+  const ledger = openCyberLedger(dataDir, { readonly: true });
+  try {
+    const dbRows = ledger.db
+      .prepare(
+        `SELECT finding_id, package_key, target_version, track, iq_min_fix_version, iq_min_same_major_fix_version,
+                external_fix_version, external_fix_url, external_fix_record_only, nexus_status
+         FROM v_latest_app_findings
+         WHERE application_id = 'minfix-app'
+         ORDER BY finding_id`
+      )
+      .all();
+    const r1 = dbRows.find((r) => r.finding_id === 'CVE-2026-1001');
+    const r2 = dbRows.find((r) => r.finding_id === 'CVE-2026-1002');
+    assert.ok(r1, 'CVE-2026-1001 must exist in v_latest_app_findings');
+    assert.equal(r1.iq_min_fix_version, '2.1.5', 'SQLite must persist iq_min_fix_version from Sonatype IQ');
+    assert.equal(r1.iq_min_same_major_fix_version, '2.1.5');
+    assert.equal(r1.target_version, '2.1.5', 'Must NOT falsely report no-fix internal when IQ min fix is preserved');
+    assert.equal(r1.track, 'MINOR_OR_PATCH_UPGRADE');
+    assert.equal(r1.external_fix_version, null);
+    assert.equal(r1.external_fix_record_only, 0);
+
+    assert.ok(r2, 'CVE-2026-1002 must exist in v_latest_app_findings');
+    assert.equal(r2.iq_min_fix_version, null);
+    assert.equal(r2.target_version, null, 'External-only fix must NEVER become target_version');
+    assert.equal(r2.track, 'NO_FIX_REMEDIATION_PLAN');
+    assert.equal(r2.external_fix_version, '1.4.0');
+    assert.equal(r2.external_fix_url, 'https://central.sonatype.com/artifact/com.vendor/ext-only-lib/1.4.0');
+    assert.equal(r2.external_fix_record_only, 1);
+
+    const breakdown = ledger.queryAppVulnerabilityBreakdown({ applicationId: 'minfix-app' });
+    const bf1 = breakdown.applications[0].findings.find((f) => f.cveId === 'CVE-2026-1001');
+    const bf2 = breakdown.applications[0].findings.find((f) => f.cveId === 'CVE-2026-1002');
+    assert.equal(bf1.iqMinFixVersion, '2.1.5');
+    assert.equal(bf2.externalFixVersion, '1.4.0');
+    assert.equal(bf2.externalFixRecordOnly, true);
+  } finally {
+    ledger.close();
+  }
+
+  // 3. OpenCode kit `lite-triage.mjs` extracts `iqMinFixVersion` from IQ export & prevents false no-fix internal reports
+  const liteTriageMod = await import(
+    `file:///${path
+      .resolve('packages/foss-remediator-opencode-kit/.opencode/skills/foss-remediator/scripts/lite-triage.mjs')
+      .replace(/\\/g, '/')}`
+  );
+  const iqExportRows = liteTriageMod.extractIqExportRows(iqRawReport);
+  const exp1 = iqExportRows.find((r) => r.cveId === 'CVE-2026-1001');
+  const expRange = iqExportRows.find((r) => r.cveId === 'CVE-2026-1003');
+  assert.equal(exp1.iqMinFixVersion, '2.1.5');
+  assert.equal(expRange.iqMinFixVersion, '2.17.1');
+
+  let osvCalledForPreservedIq = false;
+  const liteRes = await liteTriageMod.runLiteTriage({
+    ecosystem: 'java-maven',
+    nexusUrls: ['https://nexus-hk.internal/repo', 'https://nexus-uk.internal/repo'],
+    rows: [exp1],
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('api.osv.dev')) {
+        osvCalledForPreservedIq = true;
+        return { ok: false, status: 404, json: async () => null };
+      }
+      if (u.includes('nexus-hk.internal') && u.includes('maven-metadata.xml')) {
+        return { ok: true, status: 200, text: async () => '<metadata><versioning><versions><version>2.1.0</version></versions></versioning></metadata>' };
+      }
+      if (u.includes('nexus-hk.internal')) return { ok: false, status: 404, text: async () => '' };
+      return { ok: false, status: 503, text: async () => 'service unavailable' };
+    }
+  });
+  assert.equal(osvCalledForPreservedIq, false, 'lite-triage must NOT query external OSV when IQ already gave same-major min fix');
+  assert.equal(liteRes.findings[0].iqMinFixVersion, '2.1.5');
+  assert.equal(liteRes.findings[0].selectedVersion, '2.1.5', 'lite-triage must preserve IQ min fix instead of falsely reporting no-fix internal');
+  assert.equal(liteRes.findings[0].tier, 'TIER_1');
+  assert.equal(liteRes.findings[0].externalFixRecordOnly, false);
 });

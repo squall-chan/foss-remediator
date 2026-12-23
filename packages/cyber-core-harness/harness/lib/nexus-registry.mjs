@@ -1212,3 +1212,124 @@ export async function resolveGoldenApprovedReplacement({
     evaluatedCandidates
   };
 }
+
+const _fleetPomXmlCache = new Map();
+
+/**
+ * Fetches a Maven `.pom` XML once per unique `(groupId:artifactId, version)` across the fleet
+ * from (1) in-memory fleet cache, (2) offline `pomMap`, (3) local `~/.m2/repository`, (4) TTL disk cache,
+ * or (5) internal Nexus / Artifactory / Maven registries via single-flight coalesced HTTP GET.
+ *
+ * Used by `maven-bom-resolver.mjs` to resolve N-level corporate Parent POM inheritance chains at
+ * 0 LLM tokens without running 200 separate `mvn help:effective-pom` invocations.
+ */
+export async function fetchMavenPomFromRegistries(
+  packageKey,
+  version,
+  {
+    nexusUrl = null,
+    nexusUrls = null,
+    m2RepoDir = null,
+    pomMap = null,
+    diskCacheDir = null,
+    fetchImpl = globalThis.fetch,
+    timeoutMs = 8000,
+    circuitBreaker = null,
+    signal = null,
+    env = process.env
+  } = {}
+) {
+  if (!packageKey || !version || !String(packageKey).includes(':')) {
+    return { found: false, pomXml: null, source: null, url: null };
+  }
+  const [groupId, artifactId] = String(packageKey).trim().split(':');
+  const ver = String(version).trim();
+  const gavKey = `${groupId}:${artifactId}@${ver}`;
+
+  // 1. Offline pomMap (highest priority for deterministic tests & pre-fetched air-gapped bundles)
+  if (pomMap) {
+    const mapped = pomMap[gavKey] || pomMap[gavKey.toLowerCase()];
+    if (mapped) {
+      return { found: true, pomXml: String(mapped), source: 'pom-map', url: null };
+    }
+  }
+
+  // 2. Local ~/.m2/repository
+  const resolvedM2 = m2RepoDir || env.MAVEN_REPO_LOCAL || null;
+  if (resolvedM2) {
+    const localPomPath = path.join(resolvedM2, ...groupId.split('.'), artifactId, ver, `${artifactId}-${ver}.pom`);
+    if (fs.existsSync(localPomPath)) {
+      try {
+        return {
+          found: true,
+          pomXml: fs.readFileSync(localPomPath, 'utf8'),
+          source: 'local-m2-repo',
+          url: localPomPath
+        };
+      } catch {
+        // fall through
+      }
+    }
+  }
+
+  const registries = parseNexusUrls({ nexusUrl, nexusUrls, env });
+  const cacheKey = `${gavKey}::${registries.join(',')}`;
+  if (_fleetPomXmlCache.has(cacheKey)) {
+    return _fleetPomXmlCache.get(cacheKey);
+  }
+
+  // 3. Persistent TTL disk cache
+  if (diskCacheDir) {
+    const cached = readTtlDiskCache(diskCacheDir, 'maven-poms', cacheKey, NEXUS_TTL_MS);
+    if (cached?.found && cached.pomXml) {
+      _fleetPomXmlCache.set(cacheKey, cached);
+      return cached;
+    }
+  }
+
+  if (registries.length === 0 || typeof fetchImpl !== 'function') {
+    return { found: false, pomXml: null, source: null, url: null };
+  }
+
+  // 4. Single-flight coalesced HTTP GET across configured Nexus / Artifactory / Maven registries
+  return withSingleFlight(`maven-pom:${cacheKey}`, async () => {
+    const headers = { ...buildNexusAuthHeaders(env), Accept: 'application/xml, text/xml, */*' };
+    const relPath = `${groupId.replace(/\./g, '/')}/${artifactId}/${ver}/${artifactId}-${ver}.pom`;
+    for (const reg of registries) {
+      const url = `${reg}/${relPath}`;
+      try {
+        const resp = await fetchWithResilience(
+          url,
+          { method: 'GET', headers },
+          {
+            fetchImpl,
+            timeoutMs,
+            totalBudgetMs: Math.max(timeoutMs, 10_000),
+            maxAttempts: 2,
+            baseDelayMs: 200,
+            maxDelayMs: 1500,
+            circuitBreaker,
+            signal
+          }
+        );
+        if (resp.ok) {
+          const text = await resp.text();
+          if (text && /<project[\s>]/i.test(text)) {
+            const out = { found: true, pomXml: text, source: 'nexus-pom-http', url };
+            _fleetPomXmlCache.set(cacheKey, out);
+            if (diskCacheDir) writeTtlDiskCache(diskCacheDir, 'maven-poms', cacheKey, out);
+            return out;
+          }
+        }
+      } catch {
+        // try next registry
+      }
+    }
+    const miss = { found: false, pomXml: null, source: 'not-found', url: null };
+    return miss;
+  });
+}
+
+export function clearFleetPomCache() {
+  _fleetPomXmlCache.clear();
+}

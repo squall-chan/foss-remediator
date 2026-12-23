@@ -12,7 +12,7 @@ This is a **100% self-contained, zero-code OpenCode starter kit** (pure Markdown
   - `foss-remediator` (minimal-impact surgical implementer with `<= 5` non-test files / `<= 150` lines budget)
   - `foss-review-summarizer` (read-only independent adversarial PR reviewer)
 - `.opencode/commands/` — Ready-to-use slash commands: `/foss-preflight`, `/foss-triage`, `/foss-gen-tests`, `/foss-remediate`, `/foss-verify`, `/foss-run`, `/foss-review-brief`.
-- `.opencode/skills/foss-remediator/` — Pure-Markdown `agentskills.io` skill (`SKILL.md` + `references/*.md`), including complete zero-harness manual recipes in `references/standalone-manual-workflow.md`.
+- `.opencode/skills/foss-remediator/` — Pure-Markdown `agentskills.io` skill (`SKILL.md` + `references/*.md`), including complete native CLI recipes in `references/standalone-manual-workflow.md`.
 
 ## Quick Install (2 Minutes)
 

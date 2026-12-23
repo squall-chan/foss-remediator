@@ -8,7 +8,7 @@ Welcome! This guide walks you step-by-step from a fresh machine (or locked-down 
 
 Think of this tool like a **car** and a **GPS guidebook**:
 
-1. **The Proprietary Private Core Harness (`packages/cyber-core-harness/` + OpenCode/Copilot plugins)** is the **engine** (`private: true`, `UNLICENSED`). It contains the **proprietary Operational Cyber Ontology + Delta-Edge Knowledge Graph intelligence engine (`harness/core/intelligence/`)**, runs your builds, talks to your internal Sonatype IQ server, enforces safety guardrails (`GR-001`–`GR-009`), and stores daily results in a small SQLite database file. You keep this strictly proprietary inside your company.
+1. **The Proprietary Private Core Harness (`packages/cyber-core-harness/` + OpenCode/Copilot plugins)** is the **engine** (`private: true`, `UNLICENSED`). It contains the **proprietary Operational Cyber Ontology + Delta-Edge Knowledge Graph intelligence engine (`harness/core/intelligence/`)**, runs your builds, talks to your internal Sonatype IQ server, enforces safety guardrails (`GR-001`–`GR-010v2`, `STOP-003`), and stores daily results in a small SQLite database file. You keep this strictly proprietary inside your company.
 2. **The Shareable External Kits (`packages/foss-remediator-skill/`, `packages/foss-remediator-opencode-kit/`, & `packages/skills/`)** are the **guidebooks** — **0 code files, 0 plugins, and 0 proprietary graph/ontology internals** (enforced automatically by `scripts/ip-boundary-check.mjs` on every `npm run build:packages`). Both work **100% standalone** when carved out and shared externally (running sequentially with native dev tools & higher LLM token usage), and `packages/foss-remediator-skill/` automatically accelerates to `0`-token Quick Wins and DAG parallelism when paired with the private Core Harness.
 
 > **Best part:** You install this **once** on your workstation, sandbox, or CI runner. **Zero files are ever copied into your application Git repositories.**
@@ -71,7 +71,7 @@ node scripts/install-global.mjs --target all             # Both OpenCode v2 + VS
 npm test
 ```
 
-You should see all **217 automated tests pass** with `0` failures.
+You should see all **234+ automated tests pass** with `0` failures.
 
 ### What Gets Installed (And Where)
 

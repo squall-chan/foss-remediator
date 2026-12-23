@@ -574,7 +574,7 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
     };
   });
 
-  return writeXlsxWorkbook(outPath, [
+  const sheets = [
     {
       name: 'Executive Summary',
       columns: [
@@ -606,5 +606,40 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
       ],
       rows: appRollupRows
     }
-  ]);
+  ];
+
+  const parentCohorts = Array.isArray(metrics.parentBomCohorts) ? metrics.parentBomCohorts : [];
+  if (parentCohorts.length > 0) {
+    sheets.push({
+      name: 'Parent BOM Leverage',
+      columns: [
+        { header: 'Shared Parent POM (FQN)', key: 'parentKey', width: 38 },
+        { header: 'Installed Version', key: 'installedVersion', width: 18 },
+        { header: 'Recommended Version', key: 'recommendedVersion', width: 20 },
+        { header: 'Availability / Gate', key: 'availability', width: 26 },
+        { header: 'Affected Repos', key: 'affectedReposCount', width: 15 },
+        { header: 'Leverage (x)', key: 'leverageMultiplier', width: 14 },
+        { header: 'Subsumed CVEs', key: 'subsumedCvesCount', width: 15 },
+        { header: 'Crit/High Cleared', key: 'criticalHighCleared', width: 18 },
+        { header: 'Stale Overrides Scrubbed', key: 'staleOverridesCleaned', width: 22 },
+        { header: 'Canary Pass %', key: 'canaryPassRate', width: 15 },
+        { header: 'SCM Repository', key: 'scmRepoUrl', width: 38 }
+      ],
+      rows: parentCohorts.map((c) => ({
+        parentKey: c.parentKey || '-',
+        installedVersion: c.installedVersion || '-',
+        recommendedVersion: c.recommendedVersion || 'Pending Platform Release',
+        availability: c.availability || 'MONITORED',
+        affectedReposCount: Number(c.affectedReposCount || 0),
+        leverageMultiplier: `${Number(c.leverageMultiplier || 1)}x`,
+        subsumedCvesCount: Number(c.subsumedCvesCount || 0),
+        criticalHighCleared: Number(c.criticalHighCleared || 0),
+        staleOverridesCleaned: Number(c.staleOverridesCleaned || 0),
+        canaryPassRate: c.canaryPassRatePct != null ? `${c.canaryPassRatePct}%` : '-',
+        scmRepoUrl: c.scmRepoUrl || ''
+      }))
+    });
+  }
+
+  return writeXlsxWorkbook(outPath, sheets);
 }

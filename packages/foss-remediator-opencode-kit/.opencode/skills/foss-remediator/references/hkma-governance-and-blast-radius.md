@@ -10,13 +10,13 @@
 - **Change-Set Diff Blast Budget (`GR-005`):** `<= 5` non-test files modified, `<= 150` net non-test lines changed, `0` sealed baseline test violations.
 
 ## Guardrails (`GR-001`..`GR-010v2`, `STOP-003`)
-*(Enforced out-of-band when the guardrail plugin & `cli.mjs ci-gate` are installed; strictly self-enforced by the agent — plus `opencode.json` shell denies where configured — in Standalone Mode.)*
+*(Strictly enforced by agent discipline and `opencode.json` shell deny rules in this standalone kit.)*
 - `GR-001`: Block manifest/source edits before `BASELINE_LOCKED` (baseline tests passing + sealed).
 - `GR-002`: Block editing/deleting sealed baseline test files (verify via `sha256sum` in Standalone Mode).
 - `GR-003`: Block test-skip flags (`-DskipTests`, `--no-verify`, etc.) and destructive git commands (`git push --force`).
 - `GR-004`: Block reading/leaking secrets, keystores (`*.p12`, `*.jks`, `.env`), or credentials.
 - `GR-005`: Track and enforce minimal-impact diff blast-radius budget (`<= 5` non-test files, `<= 150` net lines per CVE).
-- `GR-006`: Record audit trail of actions & guardrail checks (`.foss-remediator/audit-log.jsonl` when plugin is active, or explicit evidence log in Standalone Mode).
+- `GR-006`: Record an explicit audit trail of remediation actions, build logs, and guardrail checks in the per-tier evidence reports.
 - `GR-007`: Block Track D major-upgrade edits until call-site impact analysis (`impactAssessed`) is documented.
 - `GR-008`: Block Track E no-fix code edits until explicit human approval (`humanApprovedPlan: true`) is granted.
 - `GR-009`: Block manifest edits targeting versions with `< 3` months remaining OSS EOL.

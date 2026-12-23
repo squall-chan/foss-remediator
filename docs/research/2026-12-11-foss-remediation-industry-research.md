@@ -1,7 +1,7 @@
 # Industry Best Practices: Agentic FOSS Vulnerability Remediation for Low-Test Legacy Applications in Regulated Banking
 
 **Date:** 2026-12-11  
-**Target Audience:** Principal Engineers, Enterprise Architects, AppSec & DevSecOps Leads (HKMA-Regulated Banking)  
+**Target Audience:** Staff Engineers, Enterprise Architects, AppSec & DevSecOps Leads (HKMA-Regulated Banking)  
 **Scope:** Polyglot Enterprise Applications (with Java / Spring Boot Reference Deep-Dive)
 
 ---

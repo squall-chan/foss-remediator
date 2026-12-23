@@ -56,9 +56,12 @@ import {
 } from './nexus-registry.mjs';
 import { enhanceReachability, enhanceReachabilityAsync } from './native-reachability.mjs';
 import {
+  discoverUpgradedParentCandidate,
   evaluateChildSubsumption,
   evaluateParentCompatibilityBoundary,
-  matchFindingToBomRole
+  generateExternalParentPatchProposal,
+  matchFindingToBomRole,
+  resolveEffectivePomChainAsync
 } from './maven-bom-resolver.mjs';
 import {
   AdaptiveConcurrencyController,
@@ -176,13 +179,16 @@ export async function runAppBuildAndPatchPhase({
   nexusUrls = null,
   nexusVersionMap = {},
   nexusFetchImpl = undefined,
+  pomMap = null,
+  m2RepoDir = undefined,
+  parentOnlyStrict = false,
   sharedAdvisoryCache = null,
   sharedNexusCache = null,
   sharedIqCache = null,
   sharedConfluenceCache = null,
   quarantineRegistry = null,
   networkCircuitBreaker = null,
-  enforceCooldown = false,
+  enforceCooldown = true,
   enableNativeReachability = false,
   preferMinorOverVex = false,
   runtimeTrace = null,
@@ -834,6 +840,26 @@ export async function runAppBuildAndPatchPhase({
   }
   const appliedConsolidatedPkgResults = new Map();
 
+  // 0-Token N-Level Effective-BOM Resolution (populates grandparents, inherited Java version,
+  // Spring Boot major line, and exact managedOriginMap so IMPORTED_BOM never triggers silent property overrides!)
+  let effectiveParentModel = null;
+  if (det.ecosystem === 'java-maven' && inv.bomGraph?.parent) {
+    try {
+      effectiveParentModel = await resolveEffectivePomChainAsync(inv.bomGraph, {
+        repoDir,
+        nexusUrl,
+        nexusUrls,
+        pomMap,
+        m2RepoDir,
+        diskCacheDir: nexusCacheDir,
+        fetchImpl: nexusFetchImpl
+      });
+    } catch {
+      effectiveParentModel = null;
+    }
+  }
+  let parentReleaseContext = null;
+
   // Proactive Wave-k Propagation: if this repo's <parent> was UPGRADED in an earlier wave
   if (det.ecosystem === 'java-maven' && inv.bomGraph?.parent && applyQuickWins) {
     const parentKey = inv.bomGraph.parent.packageKey;
@@ -845,7 +871,8 @@ export async function runAppBuildAndPatchPhase({
         const proRes = await det.adapter.remediate(repoDir, {
           action: 'UPDATE_PARENT_VERSION',
           packageKey: parentKey,
-          targetVersion: parentUp.plannedReleaseVersion
+          targetVersion: parentUp.plannedReleaseVersion,
+          m2RepoDir
         });
         if (proRes?.applied) {
           manifestChangesCount += 1;
@@ -860,6 +887,16 @@ export async function runAppBuildAndPatchPhase({
           });
           dynamicBomMatrix[parentKey] = {
             [parentUp.plannedReleaseVersion]: parentUp.fixedChildPackages
+          };
+          parentReleaseContext = {
+            role: 'CHILD_CONSUMER',
+            parentKey,
+            fromVersion: inv.bomGraph.parent.version,
+            targetVersion: parentUp.plannedReleaseVersion,
+            availability: 'WAIT_FOR_UPSTREAM_RELEASE',
+            blockedOnUpstreamRelease: `${parentKey}@${parentUp.plannedReleaseVersion}`,
+            upstreamRepoUrl: parentUp.upstreamRepoUrl || null,
+            cleanedStaleOverrides: proRes.cleanedStaleOverrides || []
           };
           upstreamDependencies.push({
             upstreamAppName: parentUp.upstreamAppName,
@@ -888,6 +925,69 @@ export async function runAppBuildAndPatchPhase({
         status: parentUp.status,
         upstreamReportPath: parentUp.upstreamReportPath || null
       });
+    } else if (!parentInCsv && !parentUp && inv.bomGraph.parent.ownership !== 'IN_REPO') {
+      // Case 1 (Invisible Parent Already Published in Nexus!):
+      // Check ONCE whether a newer non-quarantined EOL-safe version of this corporate/OSS parent ALREADY
+      // exists in Nexus and subsumes child CVEs (1-line parent bump beats hundreds of local overrides!).
+      const childFindingList = triagedItems
+        .filter((t) => !t.bomRole?.isBomOrParent && t.finding?.packageKey)
+        .map((t) => ({
+          cveId: t.finding.cveId,
+          packageKey: t.finding.packageKey,
+          fixedVersions: t.finding.fixedVersions || [],
+          minFixedVersion: t.route?.targetVersion || null
+        }));
+      if (childFindingList.length > 0 && (nexusUrl || nexusUrls || Object.keys(nexusVersionMap || {}).length > 0)) {
+        const nexusParentDiscovery = await discoverUpgradedParentCandidate({
+          parentArtifact: inv.bomGraph.parent,
+          childFindings: childFindingList,
+          currentEffectiveModel: effectiveParentModel,
+          nexusUrl,
+          nexusUrls,
+          nexusVersionMap,
+          pomMap,
+          m2RepoDir,
+          diskCacheDir: nexusCacheDir,
+          minEolMonths,
+          fetchImpl: nexusFetchImpl
+        });
+        if (nexusParentDiscovery?.found && nexusParentDiscovery.recommendedTier === 'TIER_1_QUICK_WIN') {
+          const cand = nexusParentDiscovery.candidate;
+          const proRes = await det.adapter.remediate(repoDir, {
+            action: 'UPDATE_PARENT_VERSION',
+            packageKey: parentKey,
+            targetVersion: cand.targetVersion,
+            effectiveNewParentModel: cand.effectiveModel,
+            m2RepoDir
+          });
+          if (proRes?.applied) {
+            manifestChangesCount += 1;
+            upgradedBoms.push({
+              cveId: cand.subsumed[0]?.cveId || 'NEXUS_PARENT_UPGRADE',
+              packageKey: parentKey,
+              fromVersion: inv.bomGraph.parent.version,
+              targetVersion: cand.targetVersion,
+              role: 'PARENT_POM',
+              ownership: inv.bomGraph.parent.ownership,
+              cleanedStaleOverrides: proRes.cleanedStaleOverrides || []
+            });
+            dynamicBomMatrix[parentKey] = {
+              [cand.targetVersion]: cand.effectiveModel?.effectiveManagedVersions || {}
+            };
+            parentReleaseContext = {
+              role: 'CHILD_CONSUMER',
+              parentKey,
+              fromVersion: inv.bomGraph.parent.version,
+              targetVersion: cand.targetVersion,
+              availability: 'ALREADY_IN_NEXUS',
+              blockedOnUpstreamRelease: null,
+              impactLevel: cand.diff?.impactLevel || 'PARENT_PATCH_SAFE',
+              subsumedCount: cand.subsumedCount,
+              cleanedStaleOverrides: proRes.cleanedStaleOverrides || []
+            };
+          }
+        }
+      }
     }
   }
 
@@ -989,6 +1089,7 @@ export async function runAppBuildAndPatchPhase({
       ) {
         compatCheck = evaluateParentCompatibilityBoundary({
           bomGraph: inv.bomGraph,
+          effectiveModel: effectiveParentModel,
           components: inv.components,
           childPackageKey: finding.packageKey,
           targetVersion: effectiveRoute.targetVersion,
@@ -1112,20 +1213,40 @@ export async function runAppBuildAndPatchPhase({
                 : bomRole?.role === 'IMPORTED_BOM'
                   ? 'UPDATE_BOM_VERSION'
                   : 'UPDATE_VERSION';
-          const tempComment =
-            !bomRole?.isBomOrParent && lockedParents.length > 0
-              ? `FOSS-REMEDIATOR TEMPORARY OVERRIDE (${finding.cveId}): remove once ${lockedParents[0].packageKey} is upgraded`
-              : null;
-          remRes = await det.adapter.remediate(repoDir, {
-            action,
-            cveId: finding.cveId,
-            packageKey: finding.packageKey,
-            targetVersion: effectiveRoute.targetVersion,
-            overrideMode: compatCheck?.recommendedOverrideMode || null,
-            bomPropertyName: compatCheck?.recommendedProperty || null,
-            familyBom: compatCheck?.family?.familyBom || null,
-            temporaryComment: tempComment
-          });
+          const isExternalParentManaged =
+            !bomRole?.isBomOrParent &&
+            det.ecosystem === 'java-maven' &&
+            Boolean(inv.bomGraph?.parent) &&
+            (lockedParents.length > 0 || Boolean(effectiveParentModel?.managedOriginMap?.[finding.packageKey]));
+          const parentTargetRef = lockedParents[0] || inv.bomGraph?.parent || null;
+          const tempComment = isExternalParentManaged && parentTargetRef
+            ? `FOSS-REMEDIATOR TEMPORARY OVERRIDE (${finding.cveId}) [FOSS-TACTICAL-OVERRIDE]: remove once ${parentTargetRef.packageKey} upgrades past ${parentTargetRef.version}`
+            : null;
+
+          // Case 3 Policy Choice: Dual Relief (default) emits precedence-safe tactical override + Platform Parent Proposal;
+          // Strict Parent-Only Mode (`parentOnlyStrict: true`) holds child repo for Platform Parent release without local override!
+          if (parentOnlyStrict && isExternalParentManaged && upgradedBoms.length === 0) {
+            remRes = {
+              applied: false,
+              tier: null,
+              remediationMode: 'DEFERRED_PARENT_ONLY_STRICT',
+              changedFiles: [],
+              summary: `Held ${finding.packageKey} under strict parent-only policy; awaiting Platform upgrade of ${parentTargetRef.packageKey}@${parentTargetRef.version}.`
+            };
+          } else {
+            remRes = await det.adapter.remediate(repoDir, {
+              action,
+              cveId: finding.cveId,
+              packageKey: finding.packageKey,
+              targetVersion: effectiveRoute.targetVersion,
+              overrideMode: compatCheck?.recommendedOverrideMode || null,
+              bomPropertyName: compatCheck?.recommendedProperty || null,
+              familyBom: compatCheck?.family?.familyBom || null,
+              atomicFamilyArtifacts: compatCheck?.atomicFamilyArtifacts || [],
+              temporaryComment: tempComment,
+              m2RepoDir
+            });
+          }
           if (latticeEntry && remRes?.applied) {
             appliedConsolidatedPkgResults.set(pkgNorm, remRes);
           }
@@ -1620,15 +1741,19 @@ export async function runAppBuildAndPatchPhase({
         projectKey: inv.bomGraph.project?.group && inv.bomGraph.project?.name ? `${inv.bomGraph.project.group}:${inv.bomGraph.project.name}` : null,
         projectVersion: inv.bomGraph.project?.version || null,
         parent: inv.bomGraph.parent || null,
+        grandparents: effectiveParentModel?.grandparents || inv.bomGraph.grandparents || [],
         importedBoms: inv.bomGraph.importedBoms || [],
-        javaVersion: inv.bomGraph.javaVersion || null,
+        javaVersion: effectiveParentModel?.effectiveJavaVersion ?? inv.bomGraph.javaVersion ?? null,
+        springBootLine: effectiveParentModel?.effectiveSpringBootLine || null,
         waveIndex,
         upgradedBoms,
         lockedParents,
         subsumedCves,
         compatibilityBlockedCves,
         corporateParentEscalations,
-        upstreamDependencies
+        upstreamDependencies,
+        parentReleaseContext,
+        scmRepoUrl: effectiveParentModel?.scmRepoUrl || null
       }
     : null;
 
@@ -2934,6 +3059,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         sdlcContext,
         repoMap,
         ledger,
+        parentReleaseContext: bomSummary?.parentReleaseContext || null,
         compress: ctx.compressTieredPackages !== false,
         removeOriginalAfterCompress: ctx.removeOriginalAfterCompress !== false
       });
@@ -3312,9 +3438,50 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
   const quarantinedItems = allCves.filter((c) => c.baselineQuarantined);
   const failedAppsList = appResults.filter((a) => a.status !== 'COMPLETED');
 
-  // Corporate / Shared Parent BOM Escalation Rollup across portfolio apps
+  // Corporate / Shared Parent BOM Escalation Rollup + Fleet Parent Leverage Cohorts across portfolio apps
   const corpParentMap = new Map();
+  const fleetParentCohortsMap = new Map();
   for (const app of appResults) {
+    const pInfo = app.bomSummary?.parent;
+    if (pInfo?.packageKey) {
+      const pRel = app.bomSummary?.parentReleaseContext || null;
+      const pKey = `${pInfo.packageKey}@${pInfo.version || 'unknown'}`;
+      if (!fleetParentCohortsMap.has(pKey)) {
+        fleetParentCohortsMap.set(pKey, {
+          parentKey: pInfo.packageKey,
+          installedVersion: pInfo.version || 'unknown',
+          recommendedVersion: pRel?.targetVersion || null,
+          availability: pRel?.availability || (app.bomSummary?.lockedParents?.length ? 'PLATFORM_ESCALATION' : 'MONITORED'),
+          scmRepoUrl: app.bomSummary?.scmRepoUrl || null,
+          affectedRepos: new Set(),
+          subsumedCvesCount: 0,
+          criticalHighCleared: 0,
+          staleOverridesCleaned: 0,
+          childFixes: []
+        });
+      }
+      const cohort = fleetParentCohortsMap.get(pKey);
+      cohort.affectedRepos.add(app.appName || app.repoUrl);
+      if (pRel?.targetVersion && !cohort.recommendedVersion) cohort.recommendedVersion = pRel.targetVersion;
+      if (pRel?.availability && cohort.availability === 'MONITORED') cohort.availability = pRel.availability;
+      cohort.subsumedCvesCount += (app.bomSummary?.subsumedCves || []).length;
+      cohort.staleOverridesCleaned += (pRel?.cleanedStaleOverrides || []).length +
+        (app.bomSummary?.upgradedBoms || []).reduce((s, b) => s + (b.cleanedStaleOverrides?.length || 0), 0);
+      for (const c of app.cves || []) {
+        const sev = normalizeSeverity(c.severity);
+        if (c.cleared && (sev === 'CRITICAL' || sev === 'HIGH')) cohort.criticalHighCleared += 1;
+        if (c.packageKey && c.targetVersion && c.packageKey !== pInfo.packageKey) {
+          cohort.childFixes.push({
+            cveId: c.cveId,
+            packageKey: c.packageKey,
+            installedVersion: c.installedVersion,
+            targetVersion: c.targetVersion,
+            findingCount: 1
+          });
+        }
+      }
+    }
+
     for (const esc of app.bomSummary?.corporateParentEscalations || []) {
       const key = `${esc.packageKey}@${esc.installedVersion || 'unknown'}`;
       if (!corpParentMap.has(key)) {
@@ -3325,23 +3492,79 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
           severity: normalizeSeverity(esc.severity),
           cves: new Set(),
           apps: new Set(),
-          downstreamOpenCveCount: 0
+          downstreamOpenCveCount: 0,
+          childFixes: []
         });
       }
       const entry = corpParentMap.get(key);
       entry.cves.add(esc.cveId);
       entry.apps.add(app.appName || app.repoUrl);
       entry.downstreamOpenCveCount += (app.cves || []).filter((c) => !c.cleared && c.cveId !== esc.cveId).length;
+      for (const c of app.cves || []) {
+        if (c.packageKey && c.targetVersion && c.packageKey !== esc.packageKey) {
+          entry.childFixes.push({
+            cveId: c.cveId,
+            packageKey: c.packageKey,
+            installedVersion: c.installedVersion,
+            targetVersion: c.targetVersion,
+            findingCount: 1
+          });
+        }
+      }
     }
   }
   const corporateParentRollup = Array.from(corpParentMap.values())
-    .map((e) => ({
-      ...e,
-      cves: Array.from(e.cves).sort(),
-      apps: Array.from(e.apps).sort(),
-      appCount: e.apps.size
-    }))
+    .map((e) => {
+      const appsArr = Array.from(e.apps).sort();
+      const proposal = generateExternalParentPatchProposal({
+        parentKey: e.packageKey,
+        currentVersion: e.installedVersion,
+        childFixes: e.childFixes,
+        affectedRepos: appsArr
+      });
+      return {
+        packageKey: e.packageKey,
+        installedVersion: e.installedVersion,
+        role: e.role,
+        severity: e.severity,
+        cves: Array.from(e.cves).sort(),
+        apps: appsArr,
+        appCount: appsArr.length,
+        downstreamOpenCveCount: e.downstreamOpenCveCount,
+        parentPatchProposal: proposal
+      };
+    })
     .sort((a, b) => b.appCount - a.appCount);
+
+  const parentBomCohorts = Array.from(fleetParentCohortsMap.values())
+    .map((c) => {
+      const reposArr = Array.from(c.affectedRepos).sort();
+      const patchProposal =
+        c.childFixes.length > 0
+          ? generateExternalParentPatchProposal({
+              parentKey: c.parentKey,
+              currentVersion: c.installedVersion,
+              suggestedNextVersion: c.recommendedVersion,
+              childFixes: c.childFixes,
+              affectedRepos: reposArr
+            })
+          : null;
+      return {
+        parentKey: c.parentKey,
+        installedVersion: c.installedVersion,
+        recommendedVersion: c.recommendedVersion,
+        availability: c.availability,
+        scmRepoUrl: c.scmRepoUrl,
+        affectedReposCount: reposArr.length,
+        affectedRepos: reposArr,
+        subsumedCvesCount: c.subsumedCvesCount,
+        criticalHighCleared: c.criticalHighCleared,
+        staleOverridesCleaned: c.staleOverridesCleaned,
+        leverageMultiplier: Math.max(1, reposArr.length),
+        proposedPomPatchXml: patchProposal?.proposedPomPatchXml || null
+      };
+    })
+    .sort((a, b) => b.affectedReposCount - a.affectedReposCount || a.parentKey.localeCompare(b.parentKey));
 
   return {
     runId: runId || new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19),
@@ -3361,6 +3584,7 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
     uniqueDistinctCves: cveMap.size,
     sharedCves,
     corporateParentRollup,
+    parentBomCohorts,
     uniqueOnlyCveCount: uniqueCveIds.length,
     quarantinedTotal: quarantinedItems.length,
     quarantinedUnblocked: quarantinedItems.filter((c) => c.cleared || CLEARED_PHASES.has(c.status)).length,
@@ -3824,6 +4048,26 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
           )
         ]
       : []),
+    ...((metrics.parentBomCohorts || []).length > 0
+      ? [
+          '',
+          '### High-Leverage Shared Maven Parent POM Cohorts',
+          '',
+          '| Shared Parent POM | Change (From -> To) | Availability / Gate | Affected Repos | Leverage | Subsumed CVEs | Stale Scrubbed |',
+          '| :--- | :--- | :--- | :---: | :---: | :---: | :---: |',
+          ...metrics.parentBomCohorts.map((c) =>
+            mdTableRow([
+              `\`${c.parentKey}\``,
+              `\`${c.installedVersion} -> ${c.recommendedVersion || 'Pending Platform Release'}\``,
+              `\`${c.availability}\``,
+              String(c.affectedReposCount),
+              `**${c.leverageMultiplier}x**`,
+              String(c.subsumedCvesCount),
+              String(c.staleOverridesCleaned)
+            ])
+          )
+        ]
+      : []),
     ...(metrics.executionPlan &&
     (metrics.executionPlan.totalWaves > 1 ||
       (metrics.executionPlan.edges?.length || 0) > 0 ||
@@ -4079,7 +4323,10 @@ export async function runParallelPortfolio({
   nexusUrls = null,
   nexusVersionMap = {},
   nexusFetchImpl = undefined,
-  enforceCooldown = false,
+  pomMap = null,
+  m2RepoDir = undefined,
+  parentOnlyStrict = false,
+  enforceCooldown = true,
   enableNativeReachability = false,
   preferMinorOverVex = false,
   runtimeTrace = null,
@@ -4652,6 +4899,9 @@ export async function runParallelPortfolio({
             nexusUrls: effectiveOffline ? null : nexusUrls,
             nexusVersionMap: mergedNexusMap,
             nexusFetchImpl,
+            pomMap,
+            m2RepoDir,
+            parentOnlyStrict,
             sharedAdvisoryCache,
             sharedNexusCache,
             sharedIqCache,

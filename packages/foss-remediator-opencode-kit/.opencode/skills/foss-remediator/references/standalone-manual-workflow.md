@@ -1,6 +1,6 @@
-# Standalone Manual Workflow (Zero Harness Required)
+# Standalone Manual Workflow (Native CLI Tools)
 
-Use this guide whenever `cyber-core-harness` (`cli.mjs`) is **not** installed. Every phase of the FOSS remediation methodology runs end-to-end with standard developer CLI tools (`git`, `rg`/`grep`, ecosystem build tools, `curl`, `sha256sum`, `tar`).
+Execute every phase of the FOSS remediation methodology end-to-end using standard developer CLI tools (`git`, `rg`/`grep`, ecosystem build tools, `curl`, `sha256sum`, `tar`). Every phase of the FOSS remediation methodology runs end-to-end with standard developer CLI tools (`git`, `rg`/`grep`, ecosystem build tools, `curl`, `sha256sum`, `tar`).
 
 > **Expected Trade-off:** Standalone mode delivers the exact same engineering discipline, 3-tier PR isolation, and `P1`–`P12` test quality, but executes **sequentially** (one repo / CVE pass at a time), consumes significantly more LLM tokens, and relies on **strict agent self-enforcement** of guardrails `GR-001`–`GR-010v2` and `STOP-003` (plus shell deny rules if configured in `opencode.json`).
 

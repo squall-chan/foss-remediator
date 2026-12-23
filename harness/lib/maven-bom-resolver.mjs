@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { compareVersions, parseVersion } from './sca-normalizer.mjs';
+import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
+import { fetchMavenPomFromRegistries, queryNexusAvailableVersions } from './nexus-registry.mjs';
 
 const OSS_PARENT_GROUP_PREFIXES = [
   'org.springframework.boot',
@@ -489,6 +490,7 @@ export function detectSpringBootLine(bomGraph, components = []) {
  */
 export function evaluateParentCompatibilityBoundary({
   bomGraph,
+  effectiveModel = null,
   components = [],
   childPackageKey,
   targetVersion,
@@ -498,8 +500,8 @@ export function evaluateParentCompatibilityBoundary({
   const [group = '', artifact = ''] = pkg.includes(':') ? pkg.split(':') : [pkg, ''];
   const family = resolveCohesiveBomFamily(pkg);
   const targetParsed = targetVersion ? parseVersion(targetVersion) : null;
-  const bootLine = detectSpringBootLine(bomGraph, components);
-  const javaVersion = bomGraph?.javaVersion || null;
+  const bootLine = effectiveModel?.effectiveSpringBootLine || detectSpringBootLine(bomGraph, components);
+  const javaVersion = effectiveModel?.effectiveJavaVersion ?? bomGraph?.javaVersion ?? null;
 
   const isSpringBoot2 = bootLine?.major === 2;
   const isLegacyJdk = javaVersion != null && javaVersion < 17;
@@ -558,20 +560,13 @@ export function evaluateParentCompatibilityBoundary({
     }
   }
 
-  // Recommend cohesive family property or BOM override when applicable
-  const usesSpringBootParent =
-    Boolean(bootLine) ||
-    Boolean(bomGraph?.parent?.packageKey?.includes('spring-boot')) ||
-    (bomGraph?.importedBoms || []).some((b) => b.packageKey.includes('spring-boot-dependencies'));
-
-  let recommendedOverrideMode = 'TRANSITIVE_DEPENDENCY_MANAGEMENT';
-  let recommendedProperty = null;
-  if (family?.springBootProperty && usesSpringBootParent) {
-    recommendedOverrideMode = 'BOM_FAMILY_PROPERTY_OVERRIDE';
-    recommendedProperty = family.springBootProperty;
-  } else if (family?.familyBom) {
-    recommendedOverrideMode = 'BOM_FAMILY_IMPORT_OVERRIDE';
-  }
+  // Precedence-Safe Override Mechanism Selection (fixes silent property override bug when parent IMPORTS a BOM!)
+  const overrideDecision = selectSafeOverrideMechanism({
+    bomGraph,
+    effectiveModel,
+    childPackageKey: pkg,
+    components
+  });
 
   return {
     compatible: true,
@@ -580,8 +575,149 @@ export function evaluateParentCompatibilityBoundary({
       : null,
     requiredParentTrack: null,
     family,
-    recommendedOverrideMode,
-    recommendedProperty
+    recommendedOverrideMode: overrideDecision.recommendedOverrideMode,
+    recommendedProperty: overrideDecision.recommendedProperty,
+    atomicFamilyArtifacts: overrideDecision.atomicFamilyArtifacts || [],
+    precedenceOrigin: overrideDecision.precedenceOrigin || null,
+    precedenceReason: overrideDecision.precedenceReason || null
+  };
+}
+
+/**
+ * Precedence-Safe Maven Override Mechanism Selector (0 LLM tokens):
+ * Solves Maven Pitfall #1: overriding `<jackson-bom.version>` in a child POM ONLY works when
+ * an ancestor `<parent>` directly binds `${jackson-bom.version}` in its `<dependencyManagement>`.
+ * When a corporate parent IMPORTS `spring-boot-dependencies` (`<scope>import</scope>`) or pins a
+ * literal version, child `<properties>` are silently ignored by Maven — so we emit a cohesive
+ * family BOM import placed FIRST in child `<dependencyManagement>`, or atomic sibling DM pins.
+ */
+export function selectSafeOverrideMechanism({
+  bomGraph = null,
+  effectiveModel = null,
+  childPackageKey,
+  components = []
+} = {}) {
+  const pkg = String(childPackageKey || '').trim();
+  const pkgLower = pkg.toLowerCase();
+  const family = resolveCohesiveBomFamily(pkg);
+
+  // Lookup exact managed origin from resolved N-level effective parent model
+  let origin = null;
+  if (effectiveModel?.managedOriginMap) {
+    origin =
+      effectiveModel.managedOriginMap[pkg] ||
+      Object.entries(effectiveModel.managedOriginMap).find(([k]) => k.toLowerCase() === pkgLower)?.[1] ||
+      null;
+    if (!origin && family) {
+      origin =
+        Object.entries(effectiveModel.managedOriginMap).find(([k]) => resolveCohesiveBomFamily(k)?.id === family.id)?.[1] ||
+        null;
+    }
+  }
+
+  // Compute all present sibling artifacts in this cohesive family (for atomic non-BOM family pins like Tomcat/Logback)
+  const atomicFamilyArtifacts = [];
+  if (family && Array.isArray(components)) {
+    const seen = new Set();
+    for (const c of components) {
+      const k = c.packageKey || (c.group && c.name ? `${c.group}:${c.name}` : null);
+      if (k && resolveCohesiveBomFamily(k)?.id === family.id && !seen.has(k.toLowerCase())) {
+        seen.add(k.toLowerCase());
+        atomicFamilyArtifacts.push(k);
+      }
+    }
+    if (!seen.has(pkgLower) && pkg.includes(':')) atomicFamilyArtifacts.unshift(pkg);
+  }
+
+  // Case A: Exact ancestor `<dependencyManagement>` binds an inherited property directly (NOT inside an imported BOM!)
+  if (origin?.originKind === 'INHERITED_PROPERTY' && origin.propName) {
+    return {
+      recommendedOverrideMode: 'BOM_FAMILY_PROPERTY_OVERRIDE',
+      recommendedProperty: origin.propName,
+      atomicFamilyArtifacts,
+      precedenceOrigin: origin,
+      precedenceReason: `Ancestor ${origin.declaredIn} manages ${pkg} via inherited property \${${origin.propName}}; overriding <${origin.propName}> in child <properties> is Maven-precedence safe.`
+    };
+  }
+
+  // Case B: Parent/ancestor manages via `<scope>import</scope>` BOM or literal `<version>` pin -> child <properties> would be SILENTLY IGNORED!
+  if (origin?.originKind === 'IMPORTED_BOM' || origin?.originKind === 'PARENT_LITERAL_DM') {
+    if (family?.familyBom) {
+      return {
+        recommendedOverrideMode: 'BOM_FAMILY_IMPORT_OVERRIDE',
+        recommendedProperty: null,
+        atomicFamilyArtifacts,
+        precedenceOrigin: origin,
+        precedenceReason: `${pkg} is managed via ${origin.originKind} (${origin.bomKey || origin.declaredIn}); child <properties> overrides do NOT penetrate imported BOMs/literal pins. Placing ${family.familyBom.group}:${family.familyBom.artifact} FIRST in child <dependencyManagement> guarantees precedence without version skew.`
+      };
+    }
+    if (family && atomicFamilyArtifacts.length > 1) {
+      return {
+        recommendedOverrideMode: 'COHESIVE_FAMILY_ATOMIC_DM_PINS',
+        recommendedProperty: null,
+        atomicFamilyArtifacts,
+        precedenceOrigin: origin,
+        precedenceReason: `${pkg} belongs to cohesive family ${family.label} (no standalone BOM) managed via ${origin.originKind}; pinning all ${atomicFamilyArtifacts.length} sibling artifacts atomically in child <dependencyManagement> prevents version skew.`
+      };
+    }
+    return {
+      recommendedOverrideMode: 'TRANSITIVE_DEPENDENCY_MANAGEMENT',
+      recommendedProperty: null,
+      atomicFamilyArtifacts,
+      precedenceOrigin: origin,
+      precedenceReason: `${pkg} is managed via ${origin.originKind}; explicit entry in child <dependencyManagement> deterministically beats parent management.`
+    };
+  }
+
+  // Case C: Fallback when no N-level effectiveModel XML resolved an origin — distinguish `<parent>` Spring Boot inheritance vs. `<scope>import</scope>` BOM!
+  const importsSpringBootBomDirectly = (bomGraph?.importedBoms || []).some((b) =>
+    String(b.packageKey || '').toLowerCase().includes('spring-boot-dependencies')
+  );
+  const inheritsSpringBootParent = Boolean(
+    bomGraph?.parent?.packageKey?.toLowerCase().includes('spring-boot') ||
+      (bomGraph?.grandparents || []).some((g) => String(g.packageKey || '').toLowerCase().includes('spring-boot-starter-parent')) ||
+      (!importsSpringBootBomDirectly && detectSpringBootLine(bomGraph, components))
+  );
+  const importsSpringBootBomOnly = !inheritsSpringBootParent && importsSpringBootBomDirectly;
+
+  if (family?.springBootProperty && inheritsSpringBootParent) {
+    return {
+      recommendedOverrideMode: 'BOM_FAMILY_PROPERTY_OVERRIDE',
+      recommendedProperty: family.springBootProperty,
+      atomicFamilyArtifacts,
+      precedenceOrigin: { originKind: 'INHERITED_PROPERTY', propName: family.springBootProperty, declaredIn: 'spring-boot-starter-parent' },
+      precedenceReason: `Inherits spring-boot-starter-parent directly; overriding <${family.springBootProperty}> propagates cleanly across the ${family.label}.`
+    };
+  }
+  if (family?.familyBom) {
+    return {
+      recommendedOverrideMode: 'BOM_FAMILY_IMPORT_OVERRIDE',
+      recommendedProperty: null,
+      atomicFamilyArtifacts,
+      precedenceOrigin: importsSpringBootBomOnly
+        ? { originKind: 'IMPORTED_BOM', bomKey: 'org.springframework.boot:spring-boot-dependencies' }
+        : null,
+      precedenceReason: importsSpringBootBomOnly
+        ? `Imports spring-boot-dependencies as a BOM (not <parent> inheritance); placing ${family.familyBom.group}:${family.familyBom.artifact} FIRST in child <dependencyManagement> avoids silent property override failure.`
+        : `Importing ${family.familyBom.group}:${family.familyBom.artifact} FIRST in <dependencyManagement> updates the entire ${family.label} atomically.`
+    };
+  }
+  if (family && atomicFamilyArtifacts.length > 1) {
+    return {
+      recommendedOverrideMode: 'COHESIVE_FAMILY_ATOMIC_DM_PINS',
+      recommendedProperty: null,
+      atomicFamilyArtifacts,
+      precedenceOrigin: null,
+      precedenceReason: `Pinning all ${atomicFamilyArtifacts.length} siblings of ${family.label} atomically in <dependencyManagement> prevents version skew.`
+    };
+  }
+
+  return {
+    recommendedOverrideMode: 'TRANSITIVE_DEPENDENCY_MANAGEMENT',
+    recommendedProperty: null,
+    atomicFamilyArtifacts,
+    precedenceOrigin: null,
+    precedenceReason: `Explicit <dependencyManagement> pin in child pom.xml overrides transitive mediation deterministically.`
   };
 }
 
@@ -851,4 +987,851 @@ export function findStaleOverridesAfterParentUpgrade({
   }
 
   return stale;
+}
+
+const CI_FRIENDLY_VERSION_PROPS = new Set(['revision', 'sha1', 'changelist', 'project.version', 'project.parent.version']);
+
+function parseScmRepoUrlFromPom(cleanPom) {
+  const scmBlock = cleanPom.match(/<scm>([\s\S]*?)<\/scm>/)?.[1];
+  if (!scmBlock) return null;
+  const raw =
+    scmBlock.match(/<developerConnection>([^<]+)<\/developerConnection>/)?.[1] ||
+    scmBlock.match(/<connection>([^<]+)<\/connection>/)?.[1] ||
+    scmBlock.match(/<url>([^<]+)<\/url>/)?.[1] ||
+    null;
+  if (!raw) return null;
+  return raw.trim().replace(/^scm:git:/i, '').trim();
+}
+
+function parseEnforcerAndPluginsFromPom(cleanPom, props = {}) {
+  const plugins = {};
+  const enforcerRules = [];
+  const buildBlock = cleanPom.match(/<build>([\s\S]*?)<\/build>/)?.[1] || '';
+  for (const pm of buildBlock.matchAll(/<plugin>([\s\S]*?)<\/plugin>/g)) {
+    const pb = pm[1];
+    const g = resolveNestedProps(pb.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim() || 'org.apache.maven.plugins', props);
+    const a = resolveNestedProps(pb.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim() || '', props);
+    const v = resolveNestedProps(pb.match(/<version>([^<]+)<\/version>/)?.[1]?.trim() || '', props);
+    if (a && v && !v.includes('${')) plugins[`${g}:${a}`] = v;
+    if (a === 'maven-enforcer-plugin') {
+      if (/<requireJavaVersion>/.test(pb)) {
+        const reqJava = pb.match(/<requireJavaVersion>[\s\S]*?<version>([^<]+)<\/version>/)?.[1]?.trim() || 'configured';
+        enforcerRules.push({ rule: 'requireJavaVersion', spec: resolveNestedProps(reqJava, props) });
+      }
+      if (/<bannedDependencies>/.test(pb)) enforcerRules.push({ rule: 'bannedDependencies', spec: 'configured' });
+      if (/<requireUpperBoundDeps\s*\/?>/.test(pb)) enforcerRules.push({ rule: 'requireUpperBoundDeps', spec: 'configured' });
+    }
+  }
+  return { plugins, enforcerRules };
+}
+
+function parseDirectDependenciesFromPom(cleanPom, props = {}) {
+  const depsOnly = cleanPom
+    .replace(/<parent>[\s\S]*?<\/parent>/g, '')
+    .replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/g, '')
+    .replace(/<build>[\s\S]*?<\/build>/g, '');
+  const out = [];
+  for (const m of depsOnly.matchAll(/<dependency>([\s\S]*?)<\/dependency>/g)) {
+    const b = m[1];
+    const g = resolveNestedProps(b.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim() || '', props);
+    const a = resolveNestedProps(b.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim() || '', props);
+    const rawV = b.match(/<version>([^<]+)<\/version>/)?.[1]?.trim() || null;
+    if (!g || !a) continue;
+    const propMatch = rawV ? rawV.match(/^\$\{([^}]+)\}$/) : null;
+    const resolvedV = rawV ? resolveNestedProps(rawV, props) : null;
+    out.push({
+      group: g,
+      name: a,
+      packageKey: `${g}:${a}`,
+      rawVersion: rawV,
+      propName: propMatch ? propMatch[1] : null,
+      version: resolvedV
+    });
+  }
+  return out;
+}
+
+function mergeParentModelFromPomChain(childBomGraph, pomXmlLoaderSyncOrResolvedMap, { maxDepth = 6 } = {}) {
+  const ancestorChain = [];
+  const grandparents = [];
+  const effectiveProperties = {};
+  const effectiveManagedVersions = {};
+  const managedOriginMap = {};
+  const pluginVersions = {};
+  const enforcerRules = [];
+  let scmRepoUrl = null;
+
+  const visited = new Set();
+
+  const walkAncestor = (pkgKey, ver, depth, isDirectParent = false, viaImportedBom = false, importOrder = 0) => {
+    if (depth > maxDepth || !pkgKey || !ver || !pkgKey.includes(':')) return;
+    const id = `${pkgKey}@${ver}`;
+    if (visited.has(id)) return;
+    visited.add(id);
+
+    const raw = pomXmlLoaderSyncOrResolvedMap(pkgKey, ver);
+    if (!raw) {
+      // Even if XML isn't available locally, preserve ancestor stub for Spring Boot line detection
+      if (!viaImportedBom) {
+        const stub = {
+          packageKey: pkgKey,
+          version: ver,
+          role: isDirectParent ? 'PARENT_POM' : 'GRANDPARENT_POM',
+          ownership: classifyParentOwnership(pkgKey.split(':')[0]),
+          xmlResolved: false
+        };
+        ancestorChain.push(stub);
+        if (!isDirectParent) grandparents.push(stub);
+      }
+      return;
+    }
+
+    const clean = stripXmlComments(raw);
+    const [g] = pkgKey.split(':');
+    const localProps = parsePropertiesBlock(clean);
+    localProps['project.version'] = ver;
+    localProps['project.groupId'] = g;
+    if (!scmRepoUrl && !viaImportedBom) {
+      scmRepoUrl = parseScmRepoUrlFromPom(clean);
+    }
+
+    // 1. Walk higher <parent> first so child ancestors override grandparents
+    const parentMatch = clean.match(/<parent>([\s\S]*?)<\/parent>/);
+    if (parentMatch) {
+      const pg = parentMatch[1].match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
+      const pa = parentMatch[1].match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
+      const pv = resolveNestedProps(parentMatch[1].match(/<version>([^<]+)<\/version>/)?.[1]?.trim() || '', localProps);
+      if (pg && pa && pv && !pv.includes('${')) {
+        walkAncestor(`${pg}:${pa}`, pv, depth + 1, false, viaImportedBom, importOrder);
+      }
+    }
+
+    if (!viaImportedBom) {
+      Object.assign(effectiveProperties, localProps);
+      const { plugins, enforcerRules: rules } = parseEnforcerAndPluginsFromPom(clean, effectiveProperties);
+      Object.assign(pluginVersions, plugins);
+      for (const r of rules) {
+        if (!enforcerRules.some((x) => x.rule === r.rule && x.spec === r.spec)) enforcerRules.push(r);
+      }
+      const node = {
+        packageKey: pkgKey,
+        version: ver,
+        role: isDirectParent ? 'PARENT_POM' : 'GRANDPARENT_POM',
+        ownership: classifyParentOwnership(g),
+        xmlResolved: true
+      };
+      ancestorChain.push(node);
+      if (!isDirectParent) grandparents.push(node);
+    }
+
+    // Effective props context for resolving expressions inside this POM
+    const resolveProps = viaImportedBom ? { ...localProps } : { ...effectiveProperties, ...localProps };
+
+    // 2. Parse <dependencyManagement> (preserving EXACT originKind: INHERITED_PROPERTY vs PARENT_LITERAL_DM vs IMPORTED_BOM!)
+    const dmMatch = clean.match(/<dependencyManagement>([\s\S]*?)<\/dependencyManagement>/);
+    if (dmMatch) {
+      let localImportIdx = 0;
+      for (const m of dmMatch[1].matchAll(/<dependency>([\s\S]*?)<\/dependency>/g)) {
+        const block = m[1];
+        const dg = resolveNestedProps(block.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim() || '', resolveProps);
+        const da = resolveNestedProps(block.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim() || '', resolveProps);
+        const rawDv = block.match(/<version>([^<]+)<\/version>/)?.[1]?.trim() || '';
+        const dv = resolveNestedProps(rawDv, resolveProps);
+        const scope = (block.match(/<scope>([^<]+)<\/scope>/)?.[1] || '').trim().toLowerCase();
+        const type = (block.match(/<type>([^<]+)<\/type>/)?.[1] || '').trim().toLowerCase();
+        if (!dg || !da || !dv || dv.includes('${')) continue;
+
+        if (scope === 'import' && type === 'pom') {
+          localImportIdx += 1;
+          walkAncestor(`${dg}:${da}`, dv, depth + 1, false, true, importOrder || localImportIdx);
+        } else {
+          const depKey = `${dg}:${da}`;
+          const propExprMatch = rawDv.match(/^\$\{([^}]+)\}$/);
+          if (viaImportedBom) {
+            // Imported BOMs follow Maven's first-declaration-wins rule and NEVER overwrite parent direct DM
+            if (!effectiveManagedVersions[depKey]) {
+              effectiveManagedVersions[depKey] = dv;
+              managedOriginMap[depKey] = {
+                version: dv,
+                originKind: 'IMPORTED_BOM',
+                propName: null,
+                bomKey: pkgKey,
+                bomVersion: ver,
+                importOrder: importOrder || 1,
+                declaredIn: `${pkgKey}@${ver}`
+              };
+            }
+          } else {
+            // Direct parent/grandparent <dependencyManagement> beats imported BOMs and earlier grandparents
+            effectiveManagedVersions[depKey] = dv;
+            managedOriginMap[depKey] = {
+              version: dv,
+              originKind: propExprMatch ? 'INHERITED_PROPERTY' : 'PARENT_LITERAL_DM',
+              propName: propExprMatch ? propExprMatch[1] : null,
+              bomKey: null,
+              bomVersion: null,
+              declaredIn: `${pkgKey}@${ver}`
+            };
+          }
+        }
+      }
+    }
+  };
+
+  if (childBomGraph?.parent?.packageKey && childBomGraph.parent.version && childBomGraph.parent.version !== 'unknown') {
+    walkAncestor(childBomGraph.parent.packageKey, childBomGraph.parent.version, 0, true, false, 0);
+  }
+  let childImpIdx = 0;
+  for (const imp of childBomGraph?.importedBoms || []) {
+    if (imp.packageKey && imp.version && imp.version !== 'managed' && !imp.version.includes('${')) {
+      childImpIdx += 1;
+      walkAncestor(imp.packageKey, imp.version, 1, false, true, childImpIdx);
+    }
+  }
+
+  // Merge child's own properties on top to compute effective Java version
+  const mergedProps = { ...effectiveProperties, ...(childBomGraph?.properties || {}) };
+  const effectiveJavaVersion = parseJavaMajorVersion(mergedProps);
+
+  // Populate grandparents back onto childBomGraph when available
+  if (childBomGraph && grandparents.length > 0) {
+    childBomGraph.grandparents = grandparents;
+  }
+
+  const enrichedGraph = {
+    ...(childBomGraph || {}),
+    grandparents,
+    importedBoms: [
+      ...(childBomGraph?.importedBoms || []),
+      ...Object.values(managedOriginMap)
+        .filter((o) => o.originKind === 'IMPORTED_BOM' && o.bomKey)
+        .map((o) => ({ packageKey: o.bomKey, version: o.bomVersion }))
+    ]
+  };
+  const effectiveSpringBootLine = detectSpringBootLine(enrichedGraph, []);
+
+  return {
+    parent: childBomGraph?.parent || null,
+    ancestorChain,
+    grandparents,
+    effectiveProperties: mergedProps,
+    effectiveJavaVersion,
+    effectiveSpringBootLine,
+    effectiveManagedVersions,
+    managedOriginMap,
+    scmRepoUrl,
+    enforcerRules,
+    pluginVersions
+  };
+}
+
+/**
+ * Synchronous N-level Effective-BOM resolver using local `~/.m2/repository` and optional offline `pomMap`.
+ * Populates `grandparents`, `effectiveJavaVersion`, `effectiveSpringBootLine`, `managedOriginMap`,
+ * `scmRepoUrl`, and `enforcerRules` at 0 LLM tokens.
+ */
+export function resolveEffectivePomChain(
+  pomTextOrGraph,
+  {
+    repoDir = null,
+    pomPath = 'pom.xml',
+    m2RepoDir = process.env.MAVEN_REPO_LOCAL || path.join(os.homedir(), '.m2', 'repository'),
+    pomMap = null,
+    maxDepth = 6
+  } = {}
+) {
+  const bomGraph =
+    typeof pomTextOrGraph === 'string'
+      ? parsePomHierarchy(pomTextOrGraph, { repoDir, pomPath })
+      : pomTextOrGraph;
+
+  const loaderSync = (pkgKey, ver) => {
+    const gav = `${pkgKey}@${ver}`;
+    if (pomMap) {
+      const hit = pomMap[gav] || pomMap[gav.toLowerCase()];
+      if (hit) return String(hit);
+    }
+    const [g, a] = pkgKey.split(':');
+    const localPath = path.join(m2RepoDir, ...g.split('.'), a, ver, `${a}-${ver}.pom`);
+    if (fs.existsSync(localPath)) {
+      try {
+        return fs.readFileSync(localPath, 'utf8');
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  return mergeParentModelFromPomChain(bomGraph, loaderSync, { maxDepth });
+}
+
+/**
+ * Async N-level Effective-BOM resolver: resolves `~/.m2/repository`, `pomMap`, AND 1-shot internal
+ * Nexus HTTP `.pom` fetches (cached once fleet-wide per parent GAV — 0 LLM tokens!).
+ */
+export async function resolveEffectivePomChainAsync(
+  pomTextOrGraph,
+  {
+    repoDir = null,
+    pomPath = 'pom.xml',
+    m2RepoDir = process.env.MAVEN_REPO_LOCAL || path.join(os.homedir(), '.m2', 'repository'),
+    pomMap = null,
+    nexusUrl = null,
+    nexusUrls = null,
+    diskCacheDir = null,
+    fetchImpl = globalThis.fetch,
+    pomFetchFn = null,
+    maxDepth = 6,
+    signal = null
+  } = {}
+) {
+  const bomGraph =
+    typeof pomTextOrGraph === 'string'
+      ? parsePomHierarchy(pomTextOrGraph, { repoDir, pomPath })
+      : pomTextOrGraph;
+
+  const resolvedXmlMap = new Map();
+  const queue = [];
+  const seen = new Set();
+
+  const enqueue = (pkgKey, ver, depth) => {
+    if (!pkgKey || !ver || depth > maxDepth || !pkgKey.includes(':') || ver === 'unknown' || ver === 'managed' || ver.includes('${')) {
+      return;
+    }
+    const id = `${pkgKey}@${ver}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    queue.push({ pkgKey, ver, depth });
+  };
+
+  if (bomGraph?.parent) enqueue(bomGraph.parent.packageKey, bomGraph.parent.version, 0);
+  for (const imp of bomGraph?.importedBoms || []) enqueue(imp.packageKey, imp.version, 1);
+
+  while (queue.length > 0) {
+    const batch = queue.splice(0, queue.length);
+    await Promise.all(
+      batch.map(async ({ pkgKey, ver, depth }) => {
+        const res =
+          typeof pomFetchFn === 'function'
+            ? await pomFetchFn(pkgKey, ver)
+            : await fetchMavenPomFromRegistries(pkgKey, ver, {
+                nexusUrl,
+                nexusUrls,
+                m2RepoDir,
+                pomMap,
+                diskCacheDir,
+                fetchImpl,
+                signal
+              });
+        const xml = typeof res === 'string' ? res : res?.found ? res.pomXml : null;
+        if (!xml) return;
+        resolvedXmlMap.set(`${pkgKey}@${ver}`, xml);
+
+        const clean = stripXmlComments(xml);
+        const props = parsePropertiesBlock(clean);
+        props['project.version'] = ver;
+        const pMatch = clean.match(/<parent>([\s\S]*?)<\/parent>/);
+        if (pMatch) {
+          const pg = pMatch[1].match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
+          const pa = pMatch[1].match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
+          const pv = resolveNestedProps(pMatch[1].match(/<version>([^<]+)<\/version>/)?.[1]?.trim() || '', props);
+          if (pg && pa && pv) enqueue(`${pg}:${pa}`, pv, depth + 1);
+        }
+        const dmMatch = clean.match(/<dependencyManagement>([\s\S]*?)<\/dependencyManagement>/);
+        if (dmMatch) {
+          for (const m of dmMatch[1].matchAll(/<dependency>([\s\S]*?)<\/dependency>/g)) {
+            const b = m[1];
+            const scope = (b.match(/<scope>([^<]+)<\/scope>/)?.[1] || '').trim().toLowerCase();
+            const type = (b.match(/<type>([^<]+)<\/type>/)?.[1] || '').trim().toLowerCase();
+            if (scope === 'import' && type === 'pom') {
+              const dg = resolveNestedProps(b.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim() || '', props);
+              const da = resolveNestedProps(b.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim() || '', props);
+              const dv = resolveNestedProps(b.match(/<version>([^<]+)<\/version>/)?.[1]?.trim() || '', props);
+              if (dg && da && dv) enqueue(`${dg}:${da}`, dv, depth + 1);
+            }
+          }
+        }
+      })
+    );
+  }
+
+  return mergeParentModelFromPomChain(bomGraph, (k, v) => resolvedXmlMap.get(`${k}@${v}`) || null, { maxDepth });
+}
+
+/**
+ * 0-Token Parent POM Diff comparing two resolved `EffectiveParentModel` snapshots (`oldModel -> newModel`).
+ * Classifies upgrade risk (`PARENT_PATCH_SAFE` | `PARENT_MINOR_CANARY` | `PARENT_MAJOR_MIGRATION`).
+ */
+export function diffEffectiveParentModels(oldModel, newModel) {
+  const oldManaged = oldModel?.effectiveManagedVersions || {};
+  const newManaged = newModel?.effectiveManagedVersions || {};
+  const changedManagedVersions = [];
+  let hasMajorLibJump = false;
+
+  for (const [pkgKey, newVer] of Object.entries(newManaged)) {
+    const oldVer = oldManaged[pkgKey] || null;
+    if (oldVer && oldVer !== newVer) {
+      const pOld = parseVersion(oldVer);
+      const pNew = parseVersion(newVer);
+      const isMajor = pNew.major > pOld.major;
+      if (isMajor) hasMajorLibJump = true;
+      changedManagedVersions.push({ packageKey: pkgKey, from: oldVer, to: newVer, isMajor });
+    }
+  }
+
+  const oldJava = oldModel?.effectiveJavaVersion ?? null;
+  const newJava = newModel?.effectiveJavaVersion ?? null;
+  const javaMajorBump = oldJava != null && newJava != null && newJava > oldJava;
+
+  const oldBoot = oldModel?.effectiveSpringBootLine?.major ?? null;
+  const newBoot = newModel?.effectiveSpringBootLine?.major ?? null;
+  const jakartaTransition = Boolean((oldBoot === 2 && newBoot != null && newBoot >= 3) || (oldJava != null && oldJava < 17 && newJava != null && newJava >= 17));
+
+  const oldRules = new Set((oldModel?.enforcerRules || []).map((r) => `${r.rule}:${r.spec}`));
+  const enforcerRuleChanges = (newModel?.enforcerRules || []).filter((r) => !oldRules.has(`${r.rule}:${r.spec}`));
+
+  const oldP = parseVersion(oldModel?.parent?.version || '0.0.0');
+  const newP = parseVersion(newModel?.parent?.version || '0.0.0');
+
+  let impactLevel = 'PARENT_PATCH_SAFE';
+  if (newP.major > oldP.major || javaMajorBump || jakartaTransition || hasMajorLibJump) {
+    impactLevel = 'PARENT_MAJOR_MIGRATION';
+  } else if (newP.minor > oldP.minor || enforcerRuleChanges.length > 0 || changedManagedVersions.length > 5) {
+    impactLevel = 'PARENT_MINOR_CANARY';
+  }
+
+  return {
+    impactLevel,
+    changedManagedVersions,
+    javaMajorBump,
+    oldJavaVersion: oldJava,
+    newJavaVersion: newJava,
+    jakartaTransition,
+    enforcerRuleChanges
+  };
+}
+
+/**
+ * Queries internal Nexus ONCE per unique `(parentKey, installedVersion)` to check whether a newer
+ * non-quarantined, EOL-safe corporate/OSS parent version ALREADY exists in Nexus and subsumes child CVEs!
+ * Eliminates thousands of unnecessary child overrides across large Java fleets (0 LLM tokens).
+ */
+export async function discoverUpgradedParentCandidate({
+  parentArtifact,
+  childFindings = [],
+  currentEffectiveModel = null,
+  nexusUrl = null,
+  nexusUrls = null,
+  nexusVersionMap = null,
+  pomMap = null,
+  m2RepoDir = undefined,
+  diskCacheDir = null,
+  minEolMonths = 3,
+  fetchImpl = globalThis.fetch,
+  nexusQueryFn = null,
+  pomFetchFn = null,
+  signal = null
+} = {}) {
+  if (!parentArtifact?.packageKey || !parentArtifact?.version || parentArtifact.version === 'unknown') {
+    return { found: false, availability: 'UNKNOWN', candidate: null, reason: 'Missing parent coordinates' };
+  }
+
+  const pkgKey = parentArtifact.packageKey;
+  const installedVer = parentArtifact.version;
+  const installedP = parseVersion(installedVer);
+
+  const reg =
+    typeof nexusQueryFn === 'function'
+      ? await nexusQueryFn(pkgKey)
+      : await queryNexusAvailableVersions({
+          ecosystem: 'java-maven',
+          packageKey: pkgKey,
+          nexusUrl,
+          nexusUrls,
+          nexusVersionMap,
+          diskCacheDir,
+          fetchImpl,
+          signal
+        });
+
+  const quarSet = new Set((reg?.quarantinedVersions || []).map(String));
+  const newerSafe = (reg?.availableVersions || [])
+    .map(String)
+    .filter((v) => !quarSet.has(v) && compareVersions(v, installedVer) > 0)
+    .filter((v) => {
+      const eol = evaluateEolHorizon(pkgKey, v, { minEolMonths });
+      return eol.status !== 'EOL_IMMINENT' && eol.status !== 'EOL_EXPIRED';
+    })
+    .sort(compareVersions);
+
+  if (newerSafe.length === 0) {
+    return {
+      found: false,
+      availability: 'NO_NEWER_SAFE_PARENT_IN_NEXUS',
+      candidate: null,
+      queriedVersionsCount: (reg?.availableVersions || []).length,
+      reason: `No newer non-quarantined EOL-safe version of ${pkgKey} above ${installedVer} found in Nexus.`
+    };
+  }
+
+  // Prefer same-major versions first (highest first, up to 3 probes), then next-major only if needed
+  const sameMajor = newerSafe.filter((v) => parseVersion(v).major === installedP.major).reverse();
+  const nextMajor = newerSafe.filter((v) => parseVersion(v).major > installedP.major).reverse();
+  const probeList = [...sameMajor.slice(0, 3), ...nextMajor.slice(0, 2)];
+
+  const evaluateCandidate = async (candVer) => {
+    const stubGraph = {
+      parent: { ...parentArtifact, version: candVer },
+      importedBoms: [],
+      properties: {}
+    };
+    const newModel = await resolveEffectivePomChainAsync(stubGraph, {
+      m2RepoDir,
+      pomMap,
+      nexusUrl,
+      nexusUrls,
+      diskCacheDir,
+      fetchImpl,
+      pomFetchFn,
+      signal
+    });
+    const diff = diffEffectiveParentModels(
+      currentEffectiveModel || { parent: parentArtifact, effectiveManagedVersions: {} },
+      newModel
+    );
+    const subsumed = [];
+    for (const f of childFindings || []) {
+      const minFix = f.minFixedVersion || (f.fixedVersions?.length ? [...f.fixedVersions].sort(compareVersions)[0] : null);
+      if (!f.packageKey || !minFix) continue;
+      const managedVer =
+        newModel.effectiveManagedVersions[f.packageKey] ||
+        Object.entries(newModel.effectiveManagedVersions).find(
+          ([k]) => k.toLowerCase() === String(f.packageKey).toLowerCase()
+        )?.[1] ||
+        null;
+      if (managedVer && compareVersions(managedVer, minFix) >= 0) {
+        subsumed.push({ cveId: f.cveId, packageKey: f.packageKey, resolvedVersion: managedVer });
+      }
+    }
+    return {
+      packageKey: pkgKey,
+      fromVersion: installedVer,
+      targetVersion: candVer,
+      isSameMajor: parseVersion(candVer).major === installedP.major,
+      subsumed,
+      subsumedCount: subsumed.length,
+      diff,
+      effectiveModel: newModel
+    };
+  };
+
+  let bestSameMajor = null;
+  let bestMajor = null;
+  for (const candVer of probeList) {
+    const res = await evaluateCandidate(candVer);
+    if (res.subsumedCount === 0) continue;
+    if (res.isSameMajor && !res.diff.javaMajorBump && !res.diff.jakartaTransition) {
+      if (!bestSameMajor || res.subsumedCount > bestSameMajor.subsumedCount) bestSameMajor = res;
+      if (bestSameMajor.subsumedCount === childFindings.length) break;
+    } else if (!bestMajor || res.subsumedCount > bestMajor.subsumedCount) {
+      bestMajor = res;
+    }
+  }
+
+  const chosen = bestSameMajor || bestMajor;
+  if (!chosen) {
+    return {
+      found: false,
+      availability: 'NEWER_PARENT_DOES_NOT_FIX_CVES',
+      candidate: null,
+      latestNexusVersion: newerSafe[newerSafe.length - 1],
+      reason: `Newer ${pkgKey} versions exist in Nexus (up to ${newerSafe[newerSafe.length - 1]}), but none subsume the open child CVEs.`
+    };
+  }
+
+  return {
+    found: true,
+    availability: 'IN_NEXUS',
+    recommendedTier: chosen.isSameMajor && chosen.diff.impactLevel !== 'PARENT_MAJOR_MIGRATION' ? 'TIER_1_QUICK_WIN' : 'TIER_2_TRACK_D_MAJOR',
+    candidate: chosen,
+    reason: `Published ${pkgKey}@${chosen.targetVersion} in Nexus subsumes ${chosen.subsumedCount}/${childFindings.length} child CVE(s) (${chosen.diff.impactLevel}).`
+  };
+}
+
+/**
+ * Recursively scans root `pom.xml` AND all multi-module `<modules>/<module>/pom.xml` files for stale
+ * child overrides that would silently downgrade an upgraded Parent POM or imported BOM:
+ *   1. `PROPERTY` — ANY property bound in `effectiveNewParentModel.managedOriginMap` (or cohesive family)
+ *   2. `DEPENDENCY_MANAGEMENT` — explicit child `<dependencyManagement>` pin `<= newParentManagedVer`
+ *   3. `IMPORTED_BOM` — stale child cohesive family BOM `<scope>import</scope>` `<= newParentManagedVer`
+ *   4. `DIRECT_DEPENDENCY_VERSION` — explicit `<dependencies><dependency><version>` `<= newParentManagedVer`
+ *      (preserving CI-friendly `${revision}`, `${sha1}`, `${changelist}`, `${project.version}`!)
+ */
+export function findAllStaleOverridesRecursive(
+  repoDir,
+  {
+    upgradedBom,
+    effectiveNewParentModel = null,
+    bomMatrix = null,
+    overlayDir = null,
+    m2RepoDir = undefined
+  } = {}
+) {
+  if (!repoDir || !upgradedBom?.packageKey || !upgradedBom?.targetVersion) return [];
+  const rootPomPath = path.join(repoDir, 'pom.xml');
+  if (!fs.existsSync(rootPomPath)) return [];
+
+  const localManaged =
+    effectiveNewParentModel?.effectiveManagedVersions &&
+    Object.keys(effectiveNewParentModel.effectiveManagedVersions).length > 0
+      ? effectiveNewParentModel.effectiveManagedVersions
+      : resolveManagedVersionsFromLocalPom(
+          upgradedBom.packageKey,
+          upgradedBom.targetVersion,
+          m2RepoDir ? { m2RepoDir } : {}
+        );
+  const matrix = bomMatrix || loadBomManagedMatrix(overlayDir);
+  const managedMap = localManaged || matrix[upgradedBom.packageKey]?.[upgradedBom.targetVersion] || null;
+  if (!managedMap || Object.keys(managedMap).length === 0) return [];
+
+  const managedLower = new Map(Object.entries(managedMap).map(([k, v]) => [k.toLowerCase(), { key: k, version: v }]));
+
+  // Map every property name bound by the new parent model to its effective version
+  const parentPropVersions = new Map();
+  for (const origin of Object.values(effectiveNewParentModel?.managedOriginMap || {})) {
+    if (origin.originKind === 'INHERITED_PROPERTY' && origin.propName && origin.version) {
+      parentPropVersions.set(origin.propName, origin.version);
+    }
+  }
+  // Also map cohesive family properties
+  for (const [k, v] of Object.entries(managedMap)) {
+    const fam = resolveCohesiveBomFamily(k);
+    if (fam?.springBootProperty && !parentPropVersions.has(fam.springBootProperty)) {
+      parentPropVersions.set(fam.springBootProperty, v);
+    }
+  }
+
+  const stale = [];
+  const visitedPoms = new Set();
+
+  const scanPomRel = (relPomPath) => {
+    const abs = path.resolve(repoDir, relPomPath);
+    if (visitedPoms.has(abs) || !fs.existsSync(abs)) return;
+    visitedPoms.add(abs);
+
+    const raw = fs.readFileSync(abs, 'utf8');
+    const clean = stripXmlComments(raw);
+    const bomGraph = parsePomHierarchy(raw, { repoDir, pomPath: relPomPath });
+    const normRel = relPomPath.replace(/\\/g, '/');
+
+    // 1. Stale <properties> (any parent-bound property OR cohesive family property <= new parent managed version)
+    for (const [propName, propVal] of Object.entries(bomGraph.properties || {})) {
+      if (CI_FRIENDLY_VERSION_PROPS.has(propName)) continue;
+      const parentVer = parentPropVersions.get(propName);
+      if (parentVer && propVal && !propVal.includes('${') && compareVersions(propVal, parentVer) <= 0) {
+        stale.push({
+          file: normRel,
+          kind: 'PROPERTY',
+          propertyName: propName,
+          staleVersion: propVal,
+          parentManagedVersion: parentVer,
+          reason: `Stale property <${propName}>${propVal}</${propName}> in ${normRel} would downgrade ${upgradedBom.packageKey}@${upgradedBom.targetVersion} (${parentVer}).`
+        });
+      }
+    }
+
+    // 2. Stale <dependencyManagement> explicit overrides
+    for (const dmOv of bomGraph.managedOverrides || []) {
+      const hit = managedLower.get(dmOv.packageKey.toLowerCase());
+      if (hit && dmOv.version && dmOv.version !== 'managed' && !dmOv.version.includes('${') && compareVersions(dmOv.version, hit.version) <= 0) {
+        stale.push({
+          file: normRel,
+          kind: 'DEPENDENCY_MANAGEMENT',
+          packageKey: dmOv.packageKey,
+          staleVersion: dmOv.version,
+          parentManagedVersion: hit.version,
+          reason: `Stale <dependencyManagement> pin ${dmOv.packageKey}@${dmOv.version} in ${normRel} is <= upgraded parent version ${hit.version}.`
+        });
+      }
+    }
+
+    // 3. Stale imported family BOMs in child <dependencyManagement>
+    for (const imp of bomGraph.importedBoms || []) {
+      if (imp.packageKey.toLowerCase() === upgradedBom.packageKey.toLowerCase()) continue;
+      const fam = COHESIVE_BOM_FAMILIES.find(
+        (f) => f.familyBom && `${f.familyBom.group}:${f.familyBom.artifact}`.toLowerCase() === imp.packageKey.toLowerCase()
+      );
+      if (!fam) continue;
+      const parentFamVer = Object.entries(managedMap).find(([k]) => resolveCohesiveBomFamily(k)?.id === fam.id)?.[1];
+      if (parentFamVer && imp.version && !imp.version.includes('${') && compareVersions(imp.version, parentFamVer) <= 0) {
+        stale.push({
+          file: normRel,
+          kind: 'IMPORTED_BOM',
+          packageKey: imp.packageKey,
+          staleVersion: imp.version,
+          parentManagedVersion: parentFamVer,
+          reason: `Stale child family BOM import ${imp.packageKey}@${imp.version} in ${normRel} is <= upgraded parent managed version ${parentFamVer}.`
+        });
+      }
+    }
+
+    // 4. Stale explicit <version> tags directly inside <dependencies> (Maven Rule #1: beats parent DM!)
+    const directDeps = parseDirectDependenciesFromPom(clean, bomGraph.properties || {});
+    for (const dep of directDeps) {
+      if (!dep.rawVersion) continue;
+      if (dep.propName && CI_FRIENDLY_VERSION_PROPS.has(dep.propName)) continue;
+      if (!dep.version || dep.version.includes('${')) continue;
+      const hit = managedLower.get(dep.packageKey.toLowerCase());
+      if (hit && compareVersions(dep.version, hit.version) <= 0) {
+        stale.push({
+          file: normRel,
+          kind: 'DIRECT_DEPENDENCY_VERSION',
+          packageKey: dep.packageKey,
+          staleVersion: dep.version,
+          rawVersion: dep.rawVersion,
+          parentManagedVersion: hit.version,
+          reason: `Explicit <version>${dep.rawVersion}</version> on ${dep.packageKey} in ${normRel} overrides upgraded parent (${hit.version}); strip redundant <version> to inherit.`
+        });
+      }
+    }
+
+    // Recurse into multi-module reactor children
+    for (const mod of bomGraph.modules || []) {
+      if (!mod || mod.includes('..')) continue;
+      const childRel = path.posix.join(path.posix.dirname(normRel) === '.' ? '' : path.posix.dirname(normRel), mod.replace(/\\/g, '/'), 'pom.xml');
+      scanPomRel(childRel);
+    }
+  };
+
+  scanPomRel('pom.xml');
+  return stale;
+}
+
+/**
+ * Generates a ready-to-apply Parent POM patch proposal for external/Platform-owned corporate parents
+ * (Case 3 deduplicated `PLATFORM_PARENT_BOM_ESCALATION` ticket) showing exact XML mutations,
+ * affected downstream repo count, and total CVE leverage multiplier.
+ */
+export function generateExternalParentPatchProposal({
+  parentKey,
+  currentVersion,
+  suggestedNextVersion = null,
+  childFixes = [],
+  effectiveParentModel = null,
+  affectedRepos = []
+} = {}) {
+  const [groupId = 'com.org', artifactId = 'parent-pom'] = String(parentKey || '').split(':');
+  const nextVer =
+    suggestedNextVersion ||
+    (() => {
+      const p = parseVersion(currentVersion || '1.0.0');
+      return `${p.major}.${p.minor}.${p.patch + 1}`;
+    })();
+
+  // Deduplicate desired child upgrades to highest requested target version per packageKey
+  const byPkg = new Map();
+  let totalFindingsCleared = 0;
+  for (const item of childFixes || []) {
+    totalFindingsCleared += Number(item.findingCount || 1);
+    const k = String(item.packageKey || '').trim();
+    if (!k || !item.targetVersion) continue;
+    const prev = byPkg.get(k);
+    if (!prev || compareVersions(item.targetVersion, prev.targetVersion) > 0) {
+      byPkg.set(k, {
+        packageKey: k,
+        fromVersion: item.installedVersion || effectiveParentModel?.effectiveManagedVersions?.[k] || 'managed',
+        targetVersion: item.targetVersion,
+        cveIds: Array.from(new Set([...(prev?.cveIds || []), ...(item.cveIds || (item.cveId ? [item.cveId] : []))]))
+      });
+    }
+  }
+
+  const propPatches = [];
+  const dmPatches = [];
+  const seenProps = new Set();
+  for (const fix of byPkg.values()) {
+    const origin = effectiveParentModel?.managedOriginMap?.[fix.packageKey] || null;
+    if (origin?.originKind === 'INHERITED_PROPERTY' && origin.propName) {
+      if (!seenProps.has(origin.propName)) {
+        seenProps.add(origin.propName);
+        propPatches.push({
+          propertyName: origin.propName,
+          fromVersion: origin.version || fix.fromVersion,
+          targetVersion: fix.targetVersion,
+          cveIds: fix.cveIds
+        });
+      }
+    } else {
+      const fam = resolveCohesiveBomFamily(fix.packageKey);
+      if (fam?.familyBom) {
+        const bomKey = `${fam.familyBom.group}:${fam.familyBom.artifact}`;
+        if (!dmPatches.some((d) => d.packageKey === bomKey)) {
+          dmPatches.push({
+            kind: 'BOM_IMPORT',
+            packageKey: bomKey,
+            groupId: fam.familyBom.group,
+            artifactId: fam.familyBom.artifact,
+            targetVersion: fix.targetVersion,
+            cveIds: fix.cveIds
+          });
+        }
+      } else {
+        const [dg, da] = fix.packageKey.split(':');
+        dmPatches.push({
+          kind: 'DEPENDENCY_PIN',
+          packageKey: fix.packageKey,
+          groupId: dg,
+          artifactId: da,
+          targetVersion: fix.targetVersion,
+          cveIds: fix.cveIds
+        });
+      }
+    }
+  }
+
+  const xmlLines = [
+    `<!-- Proposed Patch for ${groupId}:${artifactId} (${currentVersion} -> ${nextVer}) -->`,
+    `<!-- Resolves ${totalFindingsCleared} CVE finding(s) across ${affectedRepos.length} downstream repo(s) (${affectedRepos.length}x fleet leverage) -->`
+  ];
+  if (propPatches.length > 0) {
+    xmlLines.push('<properties>');
+    for (const p of propPatches) {
+      xmlLines.push(`  <!-- Fixes ${p.cveIds.join(', ')} (${p.fromVersion} -> ${p.targetVersion}) -->`);
+      xmlLines.push(`  <${p.propertyName}>${p.targetVersion}</${p.propertyName}>`);
+    }
+    xmlLines.push('</properties>');
+  }
+  if (dmPatches.length > 0) {
+    xmlLines.push('<dependencyManagement>');
+    xmlLines.push('  <dependencies>');
+    for (const d of dmPatches) {
+      xmlLines.push(`    <!-- Fixes ${d.cveIds.join(', ')} -->`);
+      xmlLines.push('    <dependency>');
+      xmlLines.push(`      <groupId>${d.groupId}</groupId>`);
+      xmlLines.push(`      <artifactId>${d.artifactId}</artifactId>`);
+      xmlLines.push(`      <version>${d.targetVersion}</version>`);
+      if (d.kind === 'BOM_IMPORT') {
+        xmlLines.push('      <type>pom</type>');
+        xmlLines.push('      <scope>import</scope>');
+      }
+      xmlLines.push('    </dependency>');
+    }
+    xmlLines.push('  </dependencies>');
+    xmlLines.push('</dependencyManagement>');
+  }
+
+  return {
+    parentKey: `${groupId}:${artifactId}`,
+    scmRepoUrl: effectiveParentModel?.scmRepoUrl || null,
+    currentVersion,
+    suggestedNextVersion: nextVer,
+    affectedReposCount: affectedRepos.length,
+    affectedRepos: affectedRepos.slice(0, 50),
+    totalFindingsCleared,
+    leverageMultiplier: Math.max(1, affectedRepos.length),
+    propertyPatches: propPatches,
+    dependencyManagementPatches: dmPatches,
+    proposedPomPatchXml: xmlLines.join('\n')
+  };
 }

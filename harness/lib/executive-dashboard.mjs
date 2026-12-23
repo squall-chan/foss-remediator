@@ -186,7 +186,8 @@ function aggregateDashboardModel({
   schemaHealth = null,
   valueStreamOverlay = [],
   ragThresholds = DEFAULT_RAG_THRESHOLDS,
-  filterValueStream = null
+  filterValueStream = null,
+  parentBomCohorts = []
 } = {}) {
   const overlay = buildValueStreamOverlayIndex(valueStreamOverlay);
   const appMetaById = new Map();
@@ -686,6 +687,7 @@ function aggregateDashboardModel({
     ecosystems,
     trendHistory,
     blockers,
+    parentBomCohorts: Array.isArray(parentBomCohorts) ? parentBomCohorts : [],
     applications: scopedApps,
     findings: scopedFindings
   };
@@ -718,6 +720,58 @@ export async function buildExecutiveDashboardData(
     explicitPlan,
     schemaReasonerCallback
   });
+  let parentBomCohorts = [];
+  if (typeof dbOrPath === 'string' && fs.existsSync(dbOrPath)) {
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      const rdb = new DatabaseSync(dbOrPath, { readOnly: true });
+      try {
+        const hasCohortTbl = rdb
+          .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'parent_bom_cohorts'`)
+          .get();
+        if (hasCohortTbl) {
+          const targetDt =
+            snap.snapshotDate ||
+            rdb.prepare(`SELECT MAX(snapshot_date) AS d FROM parent_bom_cohorts`).get()?.d ||
+            null;
+          let rows = targetDt
+            ? rdb
+                .prepare(
+                  `SELECT * FROM parent_bom_cohorts WHERE snapshot_date = ? ORDER BY affected_repos_count DESC, subsumed_cves_count DESC`
+                )
+                .all(targetDt)
+            : [];
+          if (rows.length === 0) {
+            const latestCohortDt = rdb.prepare(`SELECT MAX(snapshot_date) AS d FROM parent_bom_cohorts`).get()?.d || null;
+            if (latestCohortDt) {
+              rows = rdb
+                .prepare(
+                  `SELECT * FROM parent_bom_cohorts WHERE snapshot_date = ? ORDER BY affected_repos_count DESC, subsumed_cves_count DESC`
+                )
+                .all(latestCohortDt);
+            }
+          }
+          parentBomCohorts = rows.map((r) => ({
+            parentKey: r.parent_key,
+            installedVersion: r.installed_version,
+            recommendedVersion: r.recommended_version,
+            availability: r.availability,
+            scmRepoUrl: r.scm_repo_url,
+            affectedReposCount: Number(r.affected_repos_count || 0),
+            subsumedCvesCount: Number(r.subsumed_cves_count || 0),
+            criticalHighCleared: Number(r.critical_high_cleared || 0),
+            staleOverridesCleaned: Number(r.stale_overrides_cleaned || 0),
+            canaryPassRatePct: r.canary_pass_rate_pct != null ? Number(r.canary_pass_rate_pct) : null,
+            leverageMultiplier: Number(r.leverage_multiplier || 1)
+          }));
+        }
+      } finally {
+        rdb.close();
+      }
+    } catch {
+      // Non-fatal on foreign/older SQLite schemas without parent_bom_cohorts
+    }
+  }
   return aggregateDashboardModel({
     snapshotDate: snap.snapshotDate,
     availableDates: snap.availableDates,
@@ -730,7 +784,8 @@ export async function buildExecutiveDashboardData(
     schemaHealth: snap.schemaHealth,
     valueStreamOverlay: overlayEntries,
     ragThresholds: effectiveRagThresholds,
-    filterValueStream
+    filterValueStream,
+    parentBomCohorts
   });
 }
 
@@ -841,7 +896,8 @@ export function buildExecutiveDashboardDataFromPortfolio(
     allFindings: findings,
     runs: [{ snapshot_date: snapshotDate, catalog_total_apps: metrics?.totalApps || apps.length }],
     valueStreamOverlay,
-    ragThresholds: effectiveRagThresholds
+    ragThresholds: effectiveRagThresholds,
+    parentBomCohorts: metrics?.parentBomCohorts || []
   });
 }
 
@@ -1706,6 +1762,24 @@ a.link:hover { text-decoration: underline; }
           '</tr>';
         }).join('') +
         '</tbody></table></div>';
+    } else if (explorerTab === 'parents') {
+      const cohorts = (DATA.parentBomCohorts || []).filter(function (c) {
+        return !q || (c.parentKey + ' ' + (c.installedVersion || '') + ' ' + (c.recommendedVersion || '') + ' ' + (c.availability || '')).toLowerCase().includes(q);
+      });
+      tableHtml = '<div class="table-scroll"><table><thead><tr><th>Shared Parent POM (FQN)</th><th>Change (From -> To)</th><th>Availability / Gate</th><th class="num">Affected Repos</th><th class="num">Leverage</th><th class="num">Subsumed CVEs</th><th class="num">Stale Scrubbed</th><th class="num">Canary Pass</th></tr></thead><tbody>' +
+        cohorts.map(function (c) {
+          return '<tr>' +
+            '<td class="mono"><strong>' + esc(c.parentKey) + '</strong></td>' +
+            '<td class="mono">' + esc(c.installedVersion || '-') + ' -> ' + esc(c.recommendedVersion || 'Pending Platform Release') + '</td>' +
+            '<td class="mono">' + esc(c.availability || 'MONITORED') + '</td>' +
+            '<td class="num">' + Number(c.affectedReposCount || 0) + '</td>' +
+            '<td class="num"><strong>' + Number(c.leverageMultiplier || 1) + 'x</strong></td>' +
+            '<td class="num">' + Number(c.subsumedCvesCount || 0) + '</td>' +
+            '<td class="num">' + Number(c.staleOverridesCleaned || 0) + '</td>' +
+            '<td class="num">' + (c.canaryPassRatePct != null ? c.canaryPassRatePct + '%' : '-') + '</td>' +
+          '</tr>';
+        }).join('') +
+        '</tbody></table></div>';
     } else {
       const filtered = findings.filter(function (f) {
         if (sevFilter !== 'ALL' && f.severity !== sevFilter) return false;
@@ -1730,9 +1804,12 @@ a.link:hover { text-decoration: underline; }
         '</tbody></table></div>';
     }
 
+    const parentCohortsList = DATA.parentBomCohorts || [];
     card.innerHTML =
       '<div class="panel-head"><h2 class="panel-title">Application & CVE ID Explorer</h2>' +
-      '<div class="segmented"><button id="tabApps" class="' + (explorerTab === 'apps' ? 'active' : '') + '">Applications (' + apps.length + ')</button><button id="tabCves" class="' + (explorerTab === 'cves' ? 'active' : '') + '">CVE ID Breakdown (' + findings.length + ')</button></div></div>' +
+      '<div class="segmented"><button id="tabApps" class="' + (explorerTab === 'apps' ? 'active' : '') + '">Applications (' + apps.length + ')</button><button id="tabCves" class="' + (explorerTab === 'cves' ? 'active' : '') + '">CVE ID Breakdown (' + findings.length + ')</button>' +
+      (parentCohortsList.length > 0 ? '<button id="tabParents" class="' + (explorerTab === 'parents' ? 'active' : '') + '">Parent BOM Leverage (' + parentCohortsList.length + ')</button>' : '') +
+      '</div></div>' +
       '<div class="filters-row">' +
         '<input class="input-ctrl" id="searchInput" type="search" placeholder="Filter app, CVE ID, package..." value="' + esc(searchText) + '" style="min-width:240px" />' +
         (explorerTab === 'cves'
@@ -1744,6 +1821,9 @@ a.link:hover { text-decoration: underline; }
 
     document.getElementById('tabApps').onclick = function () { explorerTab = 'apps'; renderExplorer(); };
     document.getElementById('tabCves').onclick = function () { explorerTab = 'cves'; renderExplorer(); };
+    if (parentCohortsList.length > 0 && document.getElementById('tabParents')) {
+      document.getElementById('tabParents').onclick = function () { explorerTab = 'parents'; renderExplorer(); };
+    }
     const sIn = document.getElementById('searchInput');
     sIn.oninput = function (e) { searchText = e.target.value; renderExplorer(); document.getElementById('searchInput').focus(); };
     if (explorerTab === 'cves') {

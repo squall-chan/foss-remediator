@@ -141,16 +141,21 @@ test('carveout-2: Standalone packages/foss-remediator-opencode-kit/ is plug-and-
       );
     }
 
-    // Verify synced skill matches canonical packages/foss-remediator-skill byte-for-byte
-    const canonicalSkill = fs.readFileSync(
-      path.join(ROOT, 'packages', 'foss-remediator-skill', 'SKILL.md'),
-      'utf8'
+    // Verify zero Core Harness CLI guide or references exist anywhere inside the external OpenCode kit!
+    const kitSkillDir = path.join(isolatedKitDir, '.opencode', 'skills', 'foss-remediator');
+    assert.equal(
+      fs.existsSync(path.join(kitSkillDir, 'references', 'cli-and-portfolio-guide.md')),
+      false,
+      'cli-and-portfolio-guide.md MUST NOT be bundled inside packages/foss-remediator-opencode-kit/'
     );
-    const kitSkill = fs.readFileSync(
-      path.join(isolatedKitDir, '.opencode', 'skills', 'foss-remediator', 'SKILL.md'),
-      'utf8'
-    );
-    assert.equal(kitSkill, canonicalSkill, 'Kit skill must stay byte-exact synced with packages/foss-remediator-skill');
+    const kitSkill = fs.readFileSync(path.join(kitSkillDir, 'SKILL.md'), 'utf8');
+    assert.ok(Buffer.byteLength(kitSkill, 'utf8') <= 4000, 'Kit SKILL.md must remain <= 4000B');
+    assert.ok(!/cli-and-portfolio-guide|cyber-core-harness|cli\.mjs/i.test(kitSkill), 'Kit SKILL.md must contain zero Core Harness CLI references');
+    const kitLinks = Array.from(new Set([...kitSkill.matchAll(/\]\((references\/[^)]+\.md)\)/g)].map((m) => m[1])));
+    assert.equal(kitLinks.length, 4, 'Kit SKILL.md must link exclusively to the 4 standalone reference docs');
+    for (const rel of kitLinks) {
+      assert.ok(fs.existsSync(path.join(kitSkillDir, rel)), `Broken reference link in kit skill: ${rel}`);
+    }
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
@@ -175,6 +180,11 @@ test('carveout-3: Negative verification proves scanStandaloneOpenCodeKit catches
       'utf8'
     );
     fs.writeFileSync(
+      path.join(mutatedKit, '.opencode', 'skills', 'foss-remediator', 'references', 'cli-and-portfolio-guide.md'),
+      'Run `node <cyber-core-harness>/cli.mjs daily-run`.\n',
+      'utf8'
+    );
+    fs.writeFileSync(
       path.join(mutatedKit, 'opencode.json'),
       JSON.stringify({ default_agent: 'foss-orchestrator', instructions: ['.opencode/MISSING.md'], permissions: [] }),
       'utf8'
@@ -185,6 +195,7 @@ test('carveout-3: Negative verification proves scanStandaloneOpenCodeKit catches
 
     assert.ok(ruleIds.has('KIT-PLUGIN-FORBIDDEN'), 'Must catch .opencode/plugins/');
     assert.ok(ruleIds.has('KIT-CODE-FORBIDDEN'), 'Must catch .ts/.mjs code files');
+    assert.ok(ruleIds.has('KIT-CORE-CLI-FILE'), 'Must catch cli-and-portfolio-guide.md leakage');
     assert.ok(ruleIds.has('KIT-HARNESS-MCP-TOOL'), 'Must catch nonexistent foss_* MCP tool calls');
     assert.ok(ruleIds.has('KIT-ORG-SCOPE'), 'Must catch @hkbank/ org scope');
     assert.ok(ruleIds.has('PROP-SCHEMA-TABLE'), 'Must catch proprietary SQLite view leaks');

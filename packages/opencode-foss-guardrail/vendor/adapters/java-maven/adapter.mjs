@@ -3,6 +3,7 @@ import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
 import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
 import {
+  findAllStaleOverridesRecursive,
   findStaleOverridesAfterParentUpgrade,
   matchFindingToBomRole,
   parsePomHierarchy
@@ -660,19 +661,19 @@ function removeStaleOverridesFromPom(pomText, staleOverrides = []) {
   for (const ov of staleOverrides) {
     if (ov.kind === 'PROPERTY' && ov.propertyName) {
       const escProp = ov.propertyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const propLineRe = new RegExp(`^[ \\t]*<${escProp}>[^<]+</${escProp}>[ \\t]*\\r?\\n?`, 'm');
+      const propLineRe = new RegExp(`(?:^[ \\t]*<!--[^>]*FOSS-(?:TACTICAL-OVERRIDE|REMEDIATOR)[^>]*-->[ \\t]*\\r?\\n)?^[ \\t]*<${escProp}>[^<]+</${escProp}>[ \\t]*\\r?\\n?`, 'm');
       if (propLineRe.test(updated)) {
         updated = updated.replace(propLineRe, '');
         cleaned.push(ov);
       }
-    } else if (ov.kind === 'DEPENDENCY_MANAGEMENT' && ov.packageKey) {
+    } else if ((ov.kind === 'DEPENDENCY_MANAGEMENT' || ov.kind === 'IMPORTED_BOM') && ov.packageKey) {
       const [g, a] = ov.packageKey.split(':');
       if (!g || !a) continue;
       const dmMatch = updated.match(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/);
       if (dmMatch) {
         const dmBlock = dmMatch[0];
         const depRe = new RegExp(
-          `\\s*<dependency>\\s*<groupId>${g.replace(/\./g, '\\.')}</groupId>\\s*<artifactId>${a.replace(/\./g, '\\.')}</artifactId>[\\s\\S]*?</dependency>`,
+          `(?:\\s*<!--[^>]*FOSS-(?:TACTICAL-OVERRIDE|REMEDIATOR)[^>]*-->)?\\s*<dependency>\\s*<groupId>${g.replace(/\./g, '\\.')}</groupId>\\s*<artifactId>${a.replace(/\./g, '\\.')}</artifactId>[\\s\\S]*?</dependency>`,
           'm'
         );
         if (depRe.test(dmBlock)) {
@@ -681,9 +682,54 @@ function removeStaleOverridesFromPom(pomText, staleOverrides = []) {
           cleaned.push(ov);
         }
       }
+    } else if (ov.kind === 'DIRECT_DEPENDENCY_VERSION' && ov.packageKey) {
+      const [g, a] = ov.packageKey.split(':');
+      if (!g || !a) continue;
+      // Strip ONLY the redundant <version> tag inside <dependencies> (never touching <dependencyManagement> or <build>)
+      const masked = maskXmlSections(updated, ['build', 'dependencyManagement', 'parent']);
+      let stripped = false;
+      for (const m of masked.matchAll(/<dependency>[\s\S]*?<\/dependency>/g)) {
+        const candidate = updated.slice(m.index, m.index + m[0].length);
+        const cg = candidate.match(/<groupId>([^<]+)<\/groupId>/)?.[1]?.trim();
+        const ca = candidate.match(/<artifactId>([^<]+)<\/artifactId>/)?.[1]?.trim();
+        if (cg === g && ca === a && /<version>[^<]+<\/version>/.test(candidate)) {
+          const withoutVer = candidate.replace(/[ \t]*<version>[^<]+<\/version>[ \t]*\r?\n?/, '');
+          updated = updated.slice(0, m.index) + withoutVer + updated.slice(m.index + m[0].length);
+          stripped = true;
+          break;
+        }
+      }
+      if (stripped) cleaned.push(ov);
     }
   }
   return { pomText: updated, cleaned };
+}
+
+/**
+ * Scrubs stale overrides recursively across root `pom.xml` AND all multi-module `<modules>/<module>/pom.xml`
+ * files after a Parent POM or imported BOM upgrade (OpenRewrite `RemoveRedundantDependencyVersions` equivalent).
+ */
+export function scrubStaleOverridesAcrossReactor(repoDir, staleOverrides = []) {
+  const byFile = new Map();
+  for (const ov of staleOverrides || []) {
+    const rel = String(ov.file || 'pom.xml').replace(/\\/g, '/');
+    if (!byFile.has(rel)) byFile.set(rel, []);
+    byFile.get(rel).push(ov);
+  }
+  const changedFiles = [];
+  const cleaned = [];
+  for (const [rel, list] of byFile.entries()) {
+    const abs = path.resolve(repoDir, rel);
+    if (!fs.existsSync(abs)) continue;
+    const before = fs.readFileSync(abs, 'utf8');
+    const res = removeStaleOverridesFromPom(before, list);
+    if (res.cleaned.length > 0 && res.pomText !== before) {
+      fs.writeFileSync(abs, res.pomText, 'utf8');
+      changedFiles.push(rel);
+      cleaned.push(...res.cleaned);
+    }
+  }
+  return { changedFiles, cleaned };
 }
 
 function upsertPomProperty(pomText, propName, value, comment = null) {
@@ -797,28 +843,38 @@ export async function remediate(repoDir, plan) {
     }
     pom = pom.slice(0, parentStart) + updatedParent + pom.slice(parentEnd);
 
-    // Strip stale child overrides that are now <= upgraded parent managed versions
+    // Write updated parent version first, then scrub stale overrides recursively across root + all <modules>/*/pom.xml
+    fs.writeFileSync(pomPath, pom, 'utf8');
     const staleList =
       plan.staleOverrides ||
-      findStaleOverridesAfterParentUpgrade({
-        bomGraph,
+      findAllStaleOverridesRecursive(repoDir, {
         upgradedBom: { packageKey: plan.packageKey, targetVersion: plan.targetVersion },
+        effectiveNewParentModel: plan.effectiveNewParentModel || null,
         bomMatrix: plan.bomMatrix || null,
-        overlayDir: getStateDir(repoDir)
+        overlayDir: getStateDir(repoDir),
+        m2RepoDir: plan.m2RepoDir
       });
-    const cleanup = removeStaleOverridesFromPom(pom, staleList);
-    pom = cleanup.pomText;
-
-    fs.writeFileSync(pomPath, pom, 'utf8');
+    const fallbackStale =
+      staleList.length > 0
+        ? staleList
+        : findStaleOverridesAfterParentUpgrade({
+            bomGraph,
+            upgradedBom: { packageKey: plan.packageKey, targetVersion: plan.targetVersion },
+            bomMatrix: plan.bomMatrix || null,
+            overlayDir: getStateDir(repoDir),
+            m2RepoDir: plan.m2RepoDir
+          });
+    const cleanup = scrubStaleOverridesAcrossReactor(repoDir, fallbackStale);
+    const changedFiles = Array.from(new Set(['pom.xml', ...cleanup.changedFiles]));
     const cleanNote =
       cleanup.cleaned.length > 0
-        ? ` and removed ${cleanup.cleaned.length} stale override(s) (${cleanup.cleaned.map((c) => c.propertyName || c.packageKey).join(', ')})`
+        ? ` and removed ${cleanup.cleaned.length} stale override(s) (${cleanup.cleaned.map((c) => `${c.file || 'pom.xml'}:${c.propertyName || c.packageKey}`).join(', ')})`
         : '';
     return {
       applied: true,
       tier: 2,
       remediationMode: 'PARENT_POM_VERSION_UPDATE',
-      changedFiles: ['pom.xml'],
+      changedFiles,
       cleanedStaleOverrides: cleanup.cleaned,
       summary: `Upgraded <parent> ${plan.packageKey} to ${plan.targetVersion} in pom.xml${cleanNote}`
     };
@@ -890,6 +946,50 @@ export async function remediate(repoDir, plan) {
       propertyName: plan.bomPropertyName,
       changedFiles: ['pom.xml'],
       summary: `Set cohesive BOM family property <${plan.bomPropertyName}>${plan.targetVersion}</${plan.bomPropertyName}> in pom.xml`
+    };
+  }
+
+  // Cohesive family atomic <dependencyManagement> pins (for non-BOM families like Tomcat/Logback when parent uses IMPORTED_BOM or literal DM)
+  if (
+    plan.action === 'UPDATE_VERSION' &&
+    plan.overrideMode === 'COHESIVE_FAMILY_ATOMIC_DM_PINS' &&
+    plan.targetVersion
+  ) {
+    const artifactsToPin = Array.from(
+      new Set([plan.packageKey, ...(plan.atomicFamilyArtifacts || [])].filter((k) => k && String(k).includes(':')))
+    );
+    const tagComment =
+      plan.temporaryComment ||
+      `FOSS-TACTICAL-OVERRIDE (${plan.cveId || plan.packageKey}): atomic cohesive family pin — remove once parent upgrades`;
+    const entries = [];
+    for (const artKey of artifactsToPin) {
+      const [ag, aa] = artKey.split(':');
+      entries.push(
+        `      <!-- ${tagComment} -->\n      <dependency>\n        <groupId>${ag}</groupId>\n        <artifactId>${aa}</artifactId>\n        <version>${plan.targetVersion}</version>\n      </dependency>`
+      );
+    }
+    const blockXml = entries.join('\n');
+    if (/<dependencyManagement>[\s\S]*?<dependencies>/.test(pom)) {
+      pom = pom.replace(/(<dependencyManagement>[\s\S]*?<dependencies>)/, `$1\n${blockXml}`);
+    } else if (/<dependencies>/.test(pom)) {
+      pom = pom.replace(
+        /<dependencies>/,
+        `<dependencyManagement>\n    <dependencies>\n${blockXml}\n    </dependencies>\n  </dependencyManagement>\n  <dependencies>`
+      );
+    } else {
+      pom = pom.replace(
+        /<\/project>/,
+        `  <dependencyManagement>\n    <dependencies>\n${blockXml}\n    </dependencies>\n  </dependencyManagement>\n</project>`
+      );
+    }
+    fs.writeFileSync(pomPath, pom, 'utf8');
+    return {
+      applied: true,
+      tier: 2,
+      remediationMode: 'COHESIVE_FAMILY_ATOMIC_DM_PINS',
+      pinnedArtifacts: artifactsToPin,
+      changedFiles: ['pom.xml'],
+      summary: `Atomically pinned ${artifactsToPin.length} cohesive sibling artifact(s) to ${plan.targetVersion} at top of <dependencyManagement> in pom.xml`
     };
   }
 

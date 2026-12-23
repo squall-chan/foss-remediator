@@ -367,7 +367,8 @@ Usage:
       nexusUrl: opts['nexus-url'] || null,
       nexusUrls: opts['nexus-urls'] || process.env.NEXUS_URLS || null,
       nexusVersionMap,
-      enforceCooldown: Boolean(opts['enforce-cooldown']),
+      enforceCooldown: opts['no-cooldown'] ? false : true,
+      parentOnlyStrict: Boolean(opts['parent-only-strict']),
       enableNativeReachability: Boolean(opts['native-reachability']),
       preferMinorOverVex: Boolean(opts['prefer-minor-over-vex']),
       runtimeTrace,
@@ -384,7 +385,7 @@ Usage:
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
       postScanIq: Boolean(opts['post-scan-iq']),
       postScanConcurrency: opts['post-scan-concurrency'] != null && opts['post-scan-concurrency'] !== 'auto' ? Number(opts['post-scan-concurrency']) : null,
-      appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : 600_000,
+      appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : Number(process.env.FOSS_APP_TIMEOUT_MS || 1_800_000),
       maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
       evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
       notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
@@ -490,7 +491,7 @@ Usage:
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
       postScanIq: Boolean(opts['post-scan-iq']),
       postScanConcurrency: opts['post-scan-concurrency'] != null && opts['post-scan-concurrency'] !== 'auto' ? Number(opts['post-scan-concurrency']) : null,
-      appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : 600_000,
+      appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : Number(process.env.FOSS_APP_TIMEOUT_MS || 1_800_000),
       maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
       evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
       notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
@@ -996,9 +997,11 @@ Usage:
       nexusVersionMap,
       confluenceMap,
       verifyBuild: !(opts['skip-build-unsafe'] || opts['no-verify-build']),
+      enforceCooldown: opts['no-cooldown'] ? false : true,
+      parentOnlyStrict: Boolean(opts['parent-only-strict']),
       postScanIq: Boolean(opts['post-scan-iq']),
       postScanConcurrency: opts['post-scan-concurrency'] != null && opts['post-scan-concurrency'] !== 'auto' ? Number(opts['post-scan-concurrency']) : null,
-      appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : 600_000,
+      appTimeoutMs: opts['app-timeout-ms'] != null ? Number(opts['app-timeout-ms']) : Number(process.env.FOSS_APP_TIMEOUT_MS || 1_800_000),
       maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
       resume: Boolean(opts.resume),
       evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
@@ -1152,6 +1155,10 @@ Usage:
       }
       if (action === 'bom-leverage') {
         printJson(ledger.queryBomLeverage({ limit: Number(opts.limit || 20) }));
+        return;
+      }
+      if (action === 'parent-bom-leverage') {
+        printJson(ledger.queryParentBomLeverage({ snapshotDate: opts.date || null, runId: opts['run-id'] || null }));
         return;
       }
       if (action === 'blast-graph') {

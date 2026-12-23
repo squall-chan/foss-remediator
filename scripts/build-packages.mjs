@@ -130,9 +130,122 @@ if (fs.existsSync(EXTRA_SKILLS_DIR)) {
   assertNoProprietaryCoreLeakage(EXTRA_SKILLS_DIR);
 }
 
-// 1B. Sync dual-mode skill verbatim into the Shareable Standalone OpenCode Multi-Agent Kit & verify zero harness coupling / zero IP leakage
+// 1B. Sync standalone-only skill (ZERO Core Harness CLI guide/refs!) into the Shareable Standalone OpenCode Multi-Agent Kit
+function scrubSkillRefForZeroHarnessKit(relName, content) {
+  let text = String(content || '');
+  if (relName === 'standalone-manual-workflow.md') {
+    text = text
+      .replace(
+        /# Standalone Manual Workflow \(Zero Harness Required\)/,
+        '# Standalone Manual Workflow (Native CLI Tools)'
+      )
+      .replace(
+        /Use this guide whenever `cyber-core-harness` \(`cli\.mjs`\) is \*\*not\*\* installed\./,
+        'Execute every phase of the FOSS remediation methodology end-to-end using standard developer CLI tools (`git`, `rg`/`grep`, ecosystem build tools, `curl`, `sha256sum`, `tar`).'
+      );
+  } else if (relName === 'remediation-tracks-and-eol.md') {
+    text = text.replace(
+      /check the harness EOL catalog when attached, or query `https:\/\/endoflife\.date\/api\/<product>\.json` \/ vendor release schedules directly in Standalone Mode\./,
+      'query `https://endoflife.date/api/<product>.json` or vendor release schedules directly before selecting a target version.'
+    );
+  } else if (relName === 'testing-principles-and-confidence.md') {
+    text = text
+      .replace(
+        /Static boilerplate templates and canned scaffolds \(`--write-scaffold` \/ `action: "scaffold"`, or copy-pasted generic test skeletons\)/,
+        'Static boilerplate templates and canned scaffolds (copy-pasted generic test skeletons)'
+      )
+      .replace(
+        /automated via `cli\.mjs ci-gate` \(exiting `2` on regression\) when the Cyber Core Harness is installed, or manually verified in Standalone Mode per \[standalone-manual-workflow\.md\]\(standalone-manual-workflow\.md\)/,
+        'verified manually before merge per [standalone-manual-workflow.md](standalone-manual-workflow.md)'
+      );
+  } else if (relName === 'hkma-governance-and-blast-radius.md') {
+    text = text
+      .replace(
+        /\*\(Enforced out-of-band when the guardrail plugin & `cli\.mjs ci-gate` are installed; strictly self-enforced by the agent — plus `opencode\.json` shell denies where configured — in Standalone Mode\.\)\*/,
+        '*(Strictly enforced by agent discipline and `opencode.json` shell deny rules in this standalone kit.)*'
+      )
+      .replace(
+        /Record audit trail of actions & guardrail checks \(`\.foss-remediator\/audit-log\.jsonl` when plugin is active, or explicit evidence log in Standalone Mode\)\./,
+        'Record an explicit audit trail of remediation actions, build logs, and guardrail checks in the per-tier evidence reports.'
+      );
+  }
+  return text;
+}
+
+function buildZeroHarnessStandaloneSkillMd() {
+  return [
+    '---',
+    'name: foss-remediator',
+    'description: Standalone pure-Markdown agentskills.io skill for polyglot minimal-impact FOSS vulnerability remediation using native repository and build CLI tools.',
+    'cyber_task: foss-remediation',
+    'version: 3.3.0',
+    'guardrails: GR-001,GR-002,GR-003,GR-004,GR-005,GR-007,GR-008,GR-009,GR-010v2,STOP-003',
+    '---',
+    '',
+    '# FOSS Vulnerability Remediator (Standalone Pure-Markdown Skill)',
+    '',
+    '100% pure Markdown (`SKILL.md` + `references/*.md` — ZERO code, ZERO external runtime dependencies) per `agentskills.io`; adds zero files to target repos.',
+    '',
+    'Execute every phase directly with standard native tools (`git`, `rg`/`grep`, `mvn`/`gradle`/`npm`/`pytest`/`go`/`dotnet`/`cargo`, `curl`, `sha256sum`, `tar`) per [references/standalone-manual-workflow.md](references/standalone-manual-workflow.md).',
+    '',
+    '## Core Principles',
+    '',
+    '1. **Native Tools First, LLM Reasoning Where It Counts:** Use native build, dependency-tree, and search tools for mechanical discovery and builds; focus LLM reasoning on Track D/E migrations, retired-method fixes, context-specific tests, and dynamic OODA build pivots.',
+    '2. **Internal IQ / Nexus First + Public Failover:** Check `Agent.md` for internal Sonatype IQ & Nexus URLs first, falling back to OSV.dev, NVD, CISA KEV, FIRST EPSS, and `endoflife.date` when unreachable. Confluence/docs are SOP/architecture guidance only.',
+    '3. **Real Builds, Generous Timeouts & OODA (`STOP-003`):** Branch from `main`; allow `15–30m+` build timeouts; pivot dynamically (`Tier 1 -> Tier 2 -> Tier 3`); static-only or failed builds are never `prReady`.',
+    '4. **Minimal Impact & EOL (`GR-005`, `GR-009`):** No big-bang refactoring (`<= 5` non-test files, `<= 150` net lines per CVE); reject `< 3m` EOL versions.',
+    '5. **NEVER Static Test Templates (`GR-010v2`):** LLM-synthesize all tests from `±12`-line call sites, return usage, CVE/failure modes, retired methods, and `P1`–`P12` with **6-tag developer comments**.',
+    '6. **3-Tier PR Delivery (`/workspace/{repoSlug}`):** Emit `tier-1-quick-wins/`, `tier-2-track-d-major/` (`T1+D`), and `tier-3-track-e-nofix-eol/` (`T1` only, no `T2`) with outside reports, separate build logs, CVE breakdowns, and compressed archive cleanup.',
+    '',
+    '## 6-Phase Native Workflow',
+    '',
+    '| Phase | Native Actions | Outcome |',
+    '| --- | --- | --- |',
+    '| **0 — Pre-Flight** | Check toolchain, branch from `main`, read `Agent.md`. | Clean isolated remediation branch. |',
+    '| **1 — Triage** | Dep tree + `rg` reachability + IQ/OSV/EOL (`>=3m`). | Route Tracks A (VEX), B (removal), C (minor), D (major), E (no-fix). |',
+    '| **1.5 — Tests** | Read `±12` lines + return usage; author `P1`–`P12` tests + 6 tags. | Context-backed behavioral tests (`GR-010v2`). |',
+    '| **2 — Lock** | Pass baseline tests + manual `P12` mutant kill/revert; `sha256sum`. | Sealed baseline tests (`GR-001`, `GR-002`). |',
+    '| **3–4 — Verify** | Checkpoint, minimal/retired fix, real build, exploit proof, rescan. | 5-oracle verified build (`STOP-003`, `GR-005`). |',
+    '| **5 — Deliver** | Assemble `/workspace/{repoSlug}` 3-tier bundles + MD/CSV + archive. | PR-ready 3-tier bundles + HITL review stop. |',
+    '',
+    '## References',
+    '',
+    '- [references/standalone-manual-workflow.md](references/standalone-manual-workflow.md) — Step-by-step native CLI recipes across all 6 phases.',
+    '- [references/remediation-tracks-and-eol.md](references/remediation-tracks-and-eol.md) — 5-track matrix, 3-tier isolation, and `>= 3m` EOL rule.',
+    '- [references/testing-principles-and-confidence.md](references/testing-principles-and-confidence.md) — Zero Static Templates (`GR-010v2`), `P1`–`P12`, and 6-tag developer comments.',
+    '- [references/hkma-governance-and-blast-radius.md](references/hkma-governance-and-blast-radius.md) — HKMA TM-G-1/C-RAF, blast score, and `GR-001`..`GR-010v2` + `STOP-003`.',
+    ''
+  ].join('\n');
+}
+
+function syncZeroHarnessSkillIntoOpenCodeKit(skillSrcDir, kitSkillDstDir) {
+  const dstRefsDir = path.join(kitSkillDstDir, 'references');
+  fs.mkdirSync(dstRefsDir, { recursive: true });
+  fs.writeFileSync(path.join(kitSkillDstDir, 'SKILL.md'), buildZeroHarnessStandaloneSkillMd(), 'utf8');
+
+  const keepRefs = new Set([
+    'standalone-manual-workflow.md',
+    'remediation-tracks-and-eol.md',
+    'testing-principles-and-confidence.md',
+    'hkma-governance-and-blast-radius.md'
+  ]);
+  const srcRefsDir = path.join(skillSrcDir, 'references');
+  for (const name of keepRefs) {
+    const srcPath = path.join(srcRefsDir, name);
+    if (!fs.existsSync(srcPath)) continue;
+    const raw = fs.readFileSync(srcPath, 'utf8');
+    fs.writeFileSync(path.join(dstRefsDir, name), scrubSkillRefForZeroHarnessKit(name, raw), 'utf8');
+  }
+  // Remove any excluded files (including cli-and-portfolio-guide.md!)
+  for (const existing of fs.readdirSync(dstRefsDir, { withFileTypes: true })) {
+    if (!keepRefs.has(existing.name)) {
+      fs.rmSync(path.join(dstRefsDir, existing.name), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+}
+
 if (fs.existsSync(OPENCODE_KIT_DIR)) {
-  copyCleanDir(SKILL_DIR, path.join(OPENCODE_KIT_DIR, '.opencode', 'skills', 'foss-remediator'));
+  syncZeroHarnessSkillIntoOpenCodeKit(SKILL_DIR, path.join(OPENCODE_KIT_DIR, '.opencode', 'skills', 'foss-remediator'));
   assertStandaloneOpenCodeKitSafe(OPENCODE_KIT_DIR);
 }
 

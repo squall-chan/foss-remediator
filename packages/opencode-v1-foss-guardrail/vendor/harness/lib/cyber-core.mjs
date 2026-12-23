@@ -1268,6 +1268,64 @@ export async function runDailyCyberOrgScan({
       peakConcurrency: controller?.maxConcurrency || 1
     });
 
+    // Persist shared Maven Parent POM cohort leverage metrics to SQLite before Dashboard export
+    try {
+      const cohortAgg = new Map();
+      for (const appRes of dagExec.results || []) {
+        const pInfo = appRes?.bomSummary?.parent;
+        if (!pInfo?.packageKey) continue;
+        const pRel = appRes.bomSummary?.parentReleaseContext || null;
+        const cKey = `${pInfo.packageKey}@${pInfo.version || 'unknown'}`;
+        if (!cohortAgg.has(cKey)) {
+          cohortAgg.set(cKey, {
+            parentKey: pInfo.packageKey,
+            installedVersion: pInfo.version || 'unknown',
+            recommendedVersion: pRel?.targetVersion || null,
+            availability: pRel?.availability || (appRes.bomSummary?.lockedParents?.length ? 'PLATFORM_ESCALATION' : 'MONITORED'),
+            scmRepoUrl: appRes.bomSummary?.scmRepoUrl || null,
+            affectedRepos: new Set(),
+            subsumedCvesCount: 0,
+            criticalHighCleared: 0,
+            staleOverridesCleaned: 0
+          });
+        }
+        const entry = cohortAgg.get(cKey);
+        entry.affectedRepos.add(appRes.appName || appRes.applicationId || appRes.repoUrl || 'app');
+        if (pRel?.targetVersion && !entry.recommendedVersion) entry.recommendedVersion = pRel.targetVersion;
+        if (pRel?.availability && entry.availability === 'MONITORED') entry.availability = pRel.availability;
+        entry.subsumedCvesCount += (appRes.bomSummary?.subsumedCves || []).length;
+        entry.staleOverridesCleaned += (pRel?.cleanedStaleOverrides || []).length;
+        for (const f of appRes.findings || appRes.cves || []) {
+          const sev = String(f.severity || '').toUpperCase();
+          if (f.cleared && (sev === 'CRITICAL' || sev === 'HIGH')) entry.criticalHighCleared += 1;
+        }
+      }
+      if (cohortAgg.size > 0 && typeof ledger.recordParentBomCohorts === 'function') {
+        ledger.recordParentBomCohorts({
+          runId: resolvedRunId,
+          snapshotDate,
+          cohorts: Array.from(cohortAgg.values()).map((c) => {
+            const repos = Array.from(c.affectedRepos).sort();
+            return {
+              parentKey: c.parentKey,
+              installedVersion: c.installedVersion,
+              recommendedVersion: c.recommendedVersion,
+              availability: c.availability,
+              scmRepoUrl: c.scmRepoUrl,
+              affectedReposCount: repos.length,
+              affectedRepos: repos,
+              subsumedCvesCount: c.subsumedCvesCount,
+              criticalHighCleared: c.criticalHighCleared,
+              staleOverridesCleaned: c.staleOverridesCleaned,
+              leverageMultiplier: Math.max(1, repos.length)
+            };
+          })
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+
     progress.finish({
       clearedTotal: finalized.snapshotDoc.summary.clearedFindings,
       totalCves: finalized.snapshotDoc.summary.totalFindings,

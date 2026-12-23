@@ -16,7 +16,7 @@
 - **Parent-BOM-Aware Parallelism:** Run all applications in full parallel (`PARALLEL_SINGLE_WAVE`) when 0 intra-portfolio Parent BOM dependencies exist; automatically switch to **Adaptive DAG Waves (`ADAPTIVE_DAG_WAVES`)** when Parent POM / imported BOM dependencies exist. Within a Java repo, upgrade `<parent>` / imported BOMs first (Pass 1) so child CVEs subsume cleanly without redundant overrides.
 
 ## Imminent-EOL Rejection Rule (`GR-009`)
-- Every candidate version is verified against remaining OSS support (default `--min-eol-months 3` = `90` days): check the harness EOL catalog when attached, or query `https://endoflife.date/api/<product>.json` / vendor release schedules directly in Standalone Mode.
+- Every candidate version is verified against remaining OSS support (default `--min-eol-months 3` = `90` days): query `https://endoflife.date/api/<product>.json` or vendor release schedules directly before selecting a target version.
 - Example: Spring Boot `4.0.x` with `< 3` months remaining OSS support is deterministically rejected in favor of `4.1.x`.
 
 ## 3-Tier PR-Ready Delivery & Fixing-Tiering Isolation (`/workspace/{repoSlug}`)

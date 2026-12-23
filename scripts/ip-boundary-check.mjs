@@ -20,7 +20,7 @@ export const PROPRIETARY_CORE_LEAK_PATTERNS = [
   },
   {
     id: 'PROP-SCHEMA-TABLE',
-    re: /\b(?:graph_nodes|graph_edges_current|graph_edge_history|ontology_class_closure|entity_aliases|knowledge_fts|analysis_call_sites|analysis_remediation_passes|v_agent_architect_context|v_org_library_method_exposure)\b/i
+    re: /\b(?:graph_nodes|graph_edges_current|graph_edge_history|ontology_class_closure|entity_aliases|knowledge_fts|analysis_call_sites|analysis_remediation_passes|v_agent_architect_context|v_org_library_method_exposure|parent_bom_cohorts|v_parent_bom_fleet_leverage)\b/i
   },
   {
     id: 'PROP-CONCEPT',
@@ -115,6 +115,8 @@ const STANDALONE_FORBIDDEN_CODE_RE = /\.(mjs|cjs|js|ts|py|sh|ps1|sqlite|db)$/i;
 const STANDALONE_HARD_COUPLING_PATTERNS = [
   { id: 'KIT-HARNESS-IMPORT', re: /\.\.\/\.\.\/harness\//i },
   { id: 'KIT-HARNESS-CLI', re: /\bnode\s+harness\//i },
+  { id: 'KIT-CORE-CLI-FILE', re: /\bcli-and-portfolio-guide\.md\b/i },
+  { id: 'KIT-CORE-CLI-REF', re: /\b(?:cyber-core-harness|opencode-foss-guardrail|cli\.mjs)\b/i },
   { id: 'KIT-ADAPTER-PATH', re: /\badapters\/<ecosystem>/i },
   { id: 'KIT-ORG-SCOPE', re: /@hkbank\//i }
 ];
@@ -171,6 +173,10 @@ export function scanStandaloneOpenCodeKit(kitDir) {
       }
       if (STANDALONE_FORBIDDEN_CODE_RE.test(entry.name)) {
         issues.push({ file: rel, line: 0, ruleId: 'KIT-CODE-FORBIDDEN', match: entry.name });
+        continue;
+      }
+      if (entry.name.toLowerCase() === 'cli-and-portfolio-guide.md') {
+        issues.push({ file: rel, line: 0, ruleId: 'KIT-CORE-CLI-FILE', match: entry.name });
         continue;
       }
       if (entry.name.endsWith('.json') && rel !== 'opencode.json') {

@@ -395,7 +395,7 @@ function ensureColumn(db, tableName, colName, colDef) {
   }
 }
 
-const LEDGER_SCHEMA_VERSION = 8;
+const LEDGER_SCHEMA_VERSION = 9;
 
 function initSchema(db, { sqliteStrategy = null } = {}) {
   const preferJournal = sqliteStrategy?.preferJournalMode === 'DELETE' ? 'DELETE' : 'WAL';
@@ -897,6 +897,48 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
     FROM app_snapshots s
     LEFT JOIN applications a ON a.application_id = s.application_id
     GROUP BY s.snapshot_date, s.task_type, NULLIF(TRIM(COALESCE(a.value_stream, '')), '');
+
+    CREATE TABLE IF NOT EXISTS parent_bom_cohorts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id TEXT NOT NULL,
+      snapshot_date TEXT NOT NULL,
+      parent_key TEXT NOT NULL,
+      installed_version TEXT NOT NULL,
+      recommended_version TEXT,
+      availability TEXT NOT NULL DEFAULT 'MONITORED',
+      scm_repo_url TEXT,
+      affected_repos_count INTEGER NOT NULL DEFAULT 0,
+      subsumed_cves_count INTEGER NOT NULL DEFAULT 0,
+      critical_high_cleared INTEGER NOT NULL DEFAULT 0,
+      stale_overrides_cleaned INTEGER NOT NULL DEFAULT 0,
+      canary_pass_rate_pct REAL,
+      leverage_multiplier INTEGER NOT NULL DEFAULT 1,
+      proposed_pom_patch_xml TEXT,
+      affected_repos_json TEXT,
+      updated_at TEXT NOT NULL,
+      UNIQUE(run_id, parent_key, installed_version)
+    );
+    CREATE INDEX IF NOT EXISTS idx_parent_bom_cohorts_date ON parent_bom_cohorts (snapshot_date, affected_repos_count DESC);
+
+    DROP VIEW IF EXISTS v_parent_bom_fleet_leverage;
+    CREATE VIEW v_parent_bom_fleet_leverage AS
+    SELECT
+      snapshot_date,
+      parent_key,
+      installed_version,
+      recommended_version,
+      availability,
+      scm_repo_url,
+      affected_repos_count,
+      subsumed_cves_count,
+      critical_high_cleared,
+      stale_overrides_cleaned,
+      canary_pass_rate_pct,
+      leverage_multiplier,
+      proposed_pom_patch_xml
+    FROM parent_bom_cohorts
+    WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM parent_bom_cohorts)
+    ORDER BY affected_repos_count DESC, subsumed_cves_count DESC;
   `);
 
   initExecutiveMetricsSchema(db, ensureColumn);
@@ -3442,6 +3484,128 @@ export function openCyberLedger(
             totalEstimatedCostUsd: Number(r.total_estimated_cost_usd || 0)
           };
         })
+      };
+    },
+
+    /**
+     * Persists shared Maven Parent POM cohort leverage & canary metrics into SQLite WAL
+     * (Proprietary Core intelligence for leadership leverage reporting & executive dashboard).
+     */
+    recordParentBomCohorts({ runId, snapshotDate = new Date().toISOString().slice(0, 10), cohorts = [] } = {}) {
+      if (!runId || !Array.isArray(cohorts) || cohorts.length === 0) return { recorded: 0 };
+      const now = new Date().toISOString();
+      const stmt = db.prepare(`
+        INSERT INTO parent_bom_cohorts (
+          run_id, snapshot_date, parent_key, installed_version, recommended_version,
+          availability, scm_repo_url, affected_repos_count, subsumed_cves_count,
+          critical_high_cleared, stale_overrides_cleaned, canary_pass_rate_pct,
+          leverage_multiplier, proposed_pom_patch_xml, affected_repos_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, parent_key, installed_version) DO UPDATE SET
+          recommended_version = excluded.recommended_version,
+          availability = excluded.availability,
+          scm_repo_url = COALESCE(excluded.scm_repo_url, parent_bom_cohorts.scm_repo_url),
+          affected_repos_count = excluded.affected_repos_count,
+          subsumed_cves_count = excluded.subsumed_cves_count,
+          critical_high_cleared = excluded.critical_high_cleared,
+          stale_overrides_cleaned = excluded.stale_overrides_cleaned,
+          canary_pass_rate_pct = COALESCE(excluded.canary_pass_rate_pct, parent_bom_cohorts.canary_pass_rate_pct),
+          leverage_multiplier = excluded.leverage_multiplier,
+          proposed_pom_patch_xml = COALESCE(excluded.proposed_pom_patch_xml, parent_bom_cohorts.proposed_pom_patch_xml),
+          affected_repos_json = excluded.affected_repos_json,
+          updated_at = excluded.updated_at
+      `);
+      let recorded = 0;
+      db.exec('BEGIN;');
+      try {
+        for (const c of cohorts) {
+          if (!c?.parentKey) continue;
+          stmt.run(
+            String(runId),
+            String(snapshotDate),
+            String(c.parentKey),
+            String(c.installedVersion || 'unknown'),
+            c.recommendedVersion ? String(c.recommendedVersion) : null,
+            String(c.availability || 'MONITORED'),
+            c.scmRepoUrl ? String(c.scmRepoUrl) : null,
+            Number(c.affectedReposCount || (c.affectedRepos || []).length || 0),
+            Number(c.subsumedCvesCount || 0),
+            Number(c.criticalHighCleared || 0),
+            Number(c.staleOverridesCleaned || 0),
+            c.canaryPassRatePct != null ? Number(c.canaryPassRatePct) : null,
+            Number(c.leverageMultiplier || Math.max(1, Number(c.affectedReposCount || 1))),
+            c.proposedPomPatchXml ? String(c.proposedPomPatchXml) : null,
+            JSON.stringify(c.affectedRepos || []),
+            now
+          );
+          recorded += 1;
+        }
+        db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+      return { recorded };
+    },
+
+    /**
+     * Queries high-leverage shared Maven Parent POM cohorts (latest snapshot or specific snapshotDate).
+     */
+    queryParentBomLeverage({ snapshotDate = null, runId = null } = {}) {
+      const hasTable = db
+        .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'parent_bom_cohorts'`)
+        .get();
+      if (!hasTable) return { snapshotDate: null, cohorts: [] };
+
+      let rows = [];
+      let resolvedDate = snapshotDate;
+      if (runId) {
+        rows = db
+          .prepare(
+            `SELECT * FROM parent_bom_cohorts WHERE run_id = ? ORDER BY affected_repos_count DESC, subsumed_cves_count DESC`
+          )
+          .all(String(runId));
+        resolvedDate = rows[0]?.snapshot_date || snapshotDate;
+      } else {
+        resolvedDate =
+          snapshotDate ||
+          db.prepare(`SELECT MAX(snapshot_date) AS d FROM parent_bom_cohorts`).get()?.d ||
+          null;
+        if (resolvedDate) {
+          rows = db
+            .prepare(
+              `SELECT * FROM parent_bom_cohorts WHERE snapshot_date = ? ORDER BY affected_repos_count DESC, subsumed_cves_count DESC`
+            )
+            .all(resolvedDate);
+        }
+      }
+      return {
+        snapshotDate: resolvedDate,
+        cohorts: rows.map((r) => ({
+          parentKey: r.parent_key,
+          installedVersion: r.installed_version,
+          recommendedVersion: r.recommended_version,
+          availability: r.availability,
+          scmRepoUrl: r.scm_repo_url,
+          affectedReposCount: Number(r.affected_repos_count || 0),
+          subsumedCvesCount: Number(r.subsumed_cves_count || 0),
+          criticalHighCleared: Number(r.critical_high_cleared || 0),
+          staleOverridesCleaned: Number(r.stale_overrides_cleaned || 0),
+          canaryPassRatePct: r.canary_pass_rate_pct != null ? Number(r.canary_pass_rate_pct) : null,
+          leverageMultiplier: Number(r.leverage_multiplier || 1),
+          proposedPomPatchXml: r.proposed_pom_patch_xml || null,
+          affectedRepos: (() => {
+            try {
+              return JSON.parse(r.affected_repos_json || '[]');
+            } catch {
+              return [];
+            }
+          })()
+        }))
       };
     }
   };

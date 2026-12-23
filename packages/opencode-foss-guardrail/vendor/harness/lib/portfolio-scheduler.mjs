@@ -1853,3 +1853,315 @@ export async function executeDagWithAdaptiveConcurrency({
     launch();
   });
 }
+
+/**
+ * Groups Java repositories sharing a common Maven `<parent>` GAV (`parentKey@version`) into
+ * `ParentCohort` clusters and deterministically selects 3–4 Stratified Canaries when a cohort
+ * exceeds `canaryThreshold` (default 5 repos) — 0 LLM tokens!
+ *
+ * Stratification axes:
+ *  1. FASTEST_SMOKE               — shortest historical build duration / fewest modules
+ *  2. HIGHEST_SURFACE             — most open CVEs / highest code-graph risk score
+ *  3. COMPLEX_MULTIMODULE_OR_OV   — multi-module reactor or most existing child overrides
+ *  4. OLDEST_JDK_OR_COMPAT_EDGE   — lowest effective Java version / distinct Spring sub-line
+ */
+export function buildParentBomCohorts(
+  repoNodes = [],
+  { effectiveParentModels = {}, canaryThreshold = 5, maxCanaries = 4, graphSeed = null } = {}
+) {
+  const groups = new Map();
+
+  for (const node of repoNodes || []) {
+    if (node.ecosystem && node.ecosystem !== 'java-maven') continue;
+    const parentEdge = (node.consumes || []).find((c) => c.edgeType === 'MAVEN_PARENT_POM');
+    const parentKey = node.parentKey || node.bomGraph?.parent?.packageKey || parentEdge?.artifactKey || null;
+    const parentVersion = node.parentVersion || node.bomGraph?.parent?.version || parentEdge?.version || 'unknown';
+    if (!parentKey) continue;
+
+    const cohortKey = `${parentKey.toLowerCase()}@${parentVersion}`;
+    if (!groups.has(cohortKey)) {
+      groups.set(cohortKey, {
+        cohortId: cohortKey,
+        parentKey,
+        parentVersion,
+        effectiveModel: effectiveParentModels[`${parentKey}@${parentVersion}`] || effectiveParentModels[cohortKey] || null,
+        repos: []
+      });
+    }
+    const eff =
+      node.effectiveParentModel ||
+      effectiveParentModels[node.repoUrl] ||
+      effectiveParentModels[`${parentKey}@${parentVersion}`] ||
+      null;
+    groups.get(cohortKey).repos.push({
+      repoUrl: node.repoUrl,
+      appName: node.appName || node.repoUrl,
+      cveCount: Array.isArray(node.rows) ? node.rows.length : Number(node.cveCount || 0),
+      moduleCount: Array.isArray(node.bomGraph?.modules) ? node.bomGraph.modules.length : Number(node.moduleCount || 0),
+      overrideCount:
+        (node.bomGraph?.propertyOverrides?.length || 0) +
+        (node.bomGraph?.managedOverrides?.length || 0) +
+        Number(node.overrideCount || 0),
+      javaVersion: node.javaVersion ?? eff?.effectiveJavaVersion ?? node.bomGraph?.javaVersion ?? 17,
+      historicalDurationMs: Number(node.historicalDurationMs || graphSeed?.durationByApp?.[node.repoUrl] || 30_000),
+      riskScore: Number(graphSeed?.priorityByApp?.[node.repoUrl]?.score || 0)
+    });
+  }
+
+  const cohorts = [];
+  for (const g of groups.values()) {
+    const repos = g.repos;
+    const needsCanaryGate = repos.length > canaryThreshold;
+    const canaries = [];
+    const pickedUrls = new Set();
+
+    const pickOne = (reason, comparator) => {
+      if (canaries.length >= maxCanaries) return;
+      const remaining = repos.filter((r) => !pickedUrls.has(r.repoUrl)).sort(comparator);
+      if (remaining.length > 0) {
+        const chosen = remaining[0];
+        pickedUrls.add(chosen.repoUrl);
+        canaries.push({ ...chosen, role: 'CANARY', canaryReason: reason });
+      }
+    };
+
+    if (needsCanaryGate) {
+      // 1. Fastest smoke canary (quickest feedback loop)
+      pickOne(
+        'FASTEST_SMOKE',
+        (a, b) => a.moduleCount - b.moduleCount || a.historicalDurationMs - b.historicalDurationMs || a.appName.localeCompare(b.appName)
+      );
+      // 2. Highest CVE / call-site surface canary (highest ABI break detection power)
+      pickOne(
+        'HIGHEST_SURFACE',
+        (a, b) => b.cveCount - a.cveCount || b.riskScore - a.riskScore || a.appName.localeCompare(b.appName)
+      );
+      // 3. Complex multi-module or override-heavy canary (exercises recursive stale scrubbing)
+      pickOne(
+        'COMPLEX_MULTIMODULE_OR_OVERRIDES',
+        (a, b) => b.moduleCount - a.moduleCount || b.overrideCount - a.overrideCount || a.appName.localeCompare(b.appName)
+      );
+      // 4. Oldest JDK / compatibility-boundary canary (catches Enforcer / Jakarta / JDK breaks early)
+      pickOne(
+        'OLDEST_JDK_OR_COMPAT_EDGE',
+        (a, b) => a.javaVersion - b.javaVersion || a.appName.localeCompare(b.appName)
+      );
+    }
+
+    const floodMembers = repos
+      .filter((r) => !pickedUrls.has(r.repoUrl))
+      .map((r) => ({ ...r, role: needsCanaryGate ? 'FLOOD_MEMBER' : 'DIRECT_PARALLEL' }));
+
+    cohorts.push({
+      cohortId: g.cohortId,
+      parentKey: g.parentKey,
+      parentVersion: g.parentVersion,
+      effectiveModel: g.effectiveModel,
+      totalRepos: repos.length,
+      totalCves: repos.reduce((s, r) => s + r.cveCount, 0),
+      needsCanaryGate,
+      canaries,
+      floodMembers
+    });
+  }
+
+  return cohorts.sort((a, b) => b.totalRepos - a.totalRepos || a.parentKey.localeCompare(b.parentKey));
+}
+
+async function runPoolBounded(items, concurrency, fn) {
+  const limit = Math.max(1, Number(concurrency) || 1);
+  const results = new Array(items.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+  return results;
+}
+
+/**
+ * Executes Stratified Canary-Gated Speculative Parallelism for a shared Parent POM cohort:
+ *  - Speculatively pre-warms flood members (Lanes 0–1: mirror/clone/IQ/code-graph) WHILE Canaries build.
+ *  - If 100% of Canaries pass -> immediately flood-releases all remaining repos across adaptive workers (0 LLM tokens!).
+ *  - If Canaries hit a shared failure -> circuit-breaks the fleet flood and invokes `onCanaryFailureFn` ONCE
+ *    (supporting `RETRY_PARENT`, `APPLY_DISTILLED_CODEMOD`, `SPLIT_COHORT`, or `ABORT_COHORT`).
+ *  - If only an isolated legacy-JDK canary fails while modern canaries pass -> auto-splits the cohort so clean
+ *    repos still flood on Tier 1 while legacy repos isolate cleanly to Tier 2/3!
+ */
+export async function executeParentCohortCanaryFlood({
+  cohort,
+  runCanaryFn,
+  runFloodMemberFn,
+  preWarmFloodMemberFn = null,
+  onCanaryFailureFn = null,
+  maxConcurrency = 8
+}) {
+  if (!cohort) throw new Error('cohort is required');
+  const execFlood = runFloodMemberFn || runCanaryFn;
+
+  // Small cohort (<= threshold): run all directly in full parallel without canary staging
+  if (!cohort.needsCanaryGate || (cohort.canaries || []).length === 0) {
+    const allRepos = [...(cohort.canaries || []), ...(cohort.floodMembers || [])];
+    const directResults = await runPoolBounded(allRepos, maxConcurrency, (r) => execFlood(r, { stage: 'DIRECT_PARALLEL' }));
+    const passedCount = directResults.filter((r) => r?.passed !== false && r?.ok !== false).length;
+    return {
+      cohortId: cohort.cohortId,
+      parentKey: cohort.parentKey,
+      parentVersion: cohort.parentVersion,
+      mode: 'DIRECT_PARALLEL',
+      circuitBroken: false,
+      splitCohort: false,
+      canaryResults: [],
+      floodResults: directResults,
+      isolatedLegacyRepos: [],
+      canaryCertificate: {
+        parentKey: cohort.parentKey,
+        parentVersion: cohort.parentVersion,
+        totalTested: directResults.length,
+        passedCount,
+        passRatePct: directResults.length > 0 ? Math.round((passedCount / directResults.length) * 100) : 100,
+        verifiedAt: new Date().toISOString()
+      }
+    };
+  }
+
+  // Launch speculative pre-warm (Lanes 0-1) for flood members concurrently with Canary builds!
+  const preWarmPromise =
+    typeof preWarmFloodMemberFn === 'function'
+      ? runPoolBounded(cohort.floodMembers, Math.max(2, maxConcurrency), (r) =>
+          Promise.resolve(preWarmFloodMemberFn(r)).catch(() => null)
+        )
+      : Promise.resolve([]);
+
+  let canaryAttempt = 0;
+  let canaryResults = [];
+  let appliedCodemod = null;
+  let circuitBroken = false;
+  let splitCohort = false;
+  let isolatedLegacyRepos = [];
+  let floodTargets = [...cohort.floodMembers];
+  let failureDirective = null;
+
+  while (canaryAttempt < 2) {
+    canaryAttempt += 1;
+    canaryResults = await runPoolBounded(cohort.canaries, Math.min(maxConcurrency, cohort.canaries.length), (c) =>
+      runCanaryFn(c, { stage: 'CANARY', attempt: canaryAttempt, distilledCodemod: appliedCodemod })
+    );
+
+    const failedCanaries = canaryResults.filter((r) => r?.passed === false || r?.ok === false);
+    if (failedCanaries.length === 0) break;
+
+    // Detect shared root-cause signature vs isolated legacy JDK sub-cohort
+    const sigCounts = new Map();
+    for (const f of failedCanaries) {
+      const sig = String(f.errorSignature || f.error || 'UNKNOWN_BUILD_ERROR');
+      sigCounts.set(sig, (sigCounts.get(sig) || 0) + 1);
+    }
+    const topSig = Array.from(sigCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || 'UNKNOWN_BUILD_ERROR';
+    const isSharedFailure = failedCanaries.length >= Math.ceil(canaryResults.length / 2) || (sigCounts.get(topSig) || 0) >= 2;
+
+    if (typeof onCanaryFailureFn === 'function') {
+      failureDirective = await onCanaryFailureFn({
+        cohort,
+        attempt: canaryAttempt,
+        canaryResults,
+        failedCanaries,
+        sharedErrorSignature: topSig,
+        isSharedFailure
+      });
+    }
+
+    if (failureDirective?.action === 'RETRY_PARENT' && canaryAttempt < 2) {
+      continue;
+    }
+    if (failureDirective?.action === 'APPLY_DISTILLED_CODEMOD' && failureDirective.codemod) {
+      appliedCodemod = failureDirective.codemod;
+      if (canaryAttempt < 2) continue;
+      break;
+    }
+    if (failureDirective?.action === 'SPLIT_COHORT') {
+      splitCohort = true;
+      const maxFailedJdk = Math.max(
+        ...failedCanaries.map((fc, idx) => Number(fc.javaVersion ?? cohort.canaries[idx]?.javaVersion ?? 11))
+      );
+      const excludePredicate =
+        typeof failureDirective.isolatePredicate === 'function'
+          ? failureDirective.isolatePredicate
+          : (r) => Number(r.javaVersion ?? 17) <= maxFailedJdk;
+      isolatedLegacyRepos = floodTargets.filter(excludePredicate);
+      floodTargets = floodTargets.filter((r) => !excludePredicate(r));
+      break;
+    }
+
+    // Automatic isolated legacy-JDK split when ONLY 1 legacy (<17) canary failed while >= 2 modern (>=17) canaries passed!
+    const failedWithMeta = canaryResults
+      .map((res, idx) => ({ res, meta: cohort.canaries[idx] }))
+      .filter((x) => x.res?.passed === false || x.res?.ok === false);
+    const passedModern = canaryResults
+      .map((res, idx) => ({ res, meta: cohort.canaries[idx] }))
+      .filter((x) => x.res?.passed !== false && x.res?.ok !== false && Number(x.meta?.javaVersion ?? 17) >= 17);
+
+    if (
+      !failureDirective &&
+      failedWithMeta.length === 1 &&
+      Number(failedWithMeta[0].meta?.javaVersion ?? 17) < 17 &&
+      passedModern.length >= 2
+    ) {
+      splitCohort = true;
+      const legacyCutoff = Number(failedWithMeta[0].meta.javaVersion);
+      isolatedLegacyRepos = floodTargets.filter((r) => Number(r.javaVersion ?? 17) <= legacyCutoff);
+      floodTargets = floodTargets.filter((r) => Number(r.javaVersion ?? 17) > legacyCutoff);
+      break;
+    }
+
+    // Circuit-break fleet flood — DO NOT burn 195 JVM builds on a broken parent!
+    circuitBroken = true;
+    floodTargets = [];
+    break;
+  }
+
+  await preWarmPromise;
+
+  const floodResults =
+    !circuitBroken && floodTargets.length > 0
+      ? await runPoolBounded(floodTargets, maxConcurrency, (r) =>
+          execFlood(r, { stage: 'FLOOD_RELEASE', distilledCodemod: appliedCodemod })
+        )
+      : [];
+
+  const canaryPassed = canaryResults.filter((r) => r?.passed !== false && r?.ok !== false).length;
+  return {
+    cohortId: cohort.cohortId,
+    parentKey: cohort.parentKey,
+    parentVersion: cohort.parentVersion,
+    mode: circuitBroken ? 'CIRCUIT_BROKEN' : splitCohort ? 'CANARY_SPLIT_COHORT' : 'CANARY_FLOOD_RELEASED',
+    circuitBroken,
+    splitCohort,
+    appliedCodemod,
+    failureDirective,
+    canaryResults,
+    floodResults,
+    isolatedLegacyRepos,
+    canaryCertificate: {
+      parentKey: cohort.parentKey,
+      parentVersion: cohort.parentVersion,
+      canariesTested: cohort.canaries.map((c, idx) => ({
+        appName: c.appName,
+        repoUrl: c.repoUrl,
+        reason: c.canaryReason,
+        javaVersion: c.javaVersion,
+        passed: canaryResults[idx]?.passed !== false && canaryResults[idx]?.ok !== false
+      })),
+      totalCanaries: canaryResults.length,
+      passedCanaries: canaryPassed,
+      passRatePct: canaryResults.length > 0 ? Math.round((canaryPassed / canaryResults.length) * 100) : 100,
+      floodReleasedCount: floodResults.length,
+      isolatedLegacyCount: isolatedLegacyRepos.length,
+      verifiedAt: new Date().toISOString()
+    }
+  };
+}
+

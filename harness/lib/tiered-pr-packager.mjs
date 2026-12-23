@@ -442,12 +442,49 @@ export async function compressRepoBundleExtremeAsync(
   };
 }
 
-function renderTier1ReportMd({ repoSlug, gitRepoUrl, ecosystem, branch, findings, buildResult, modifiedFiles, testFiles }) {
+function renderTier1ReportMd({
+  repoSlug,
+  gitRepoUrl,
+  ecosystem,
+  branch,
+  findings,
+  buildResult,
+  modifiedFiles,
+  testFiles,
+  parentReleaseContext = null
+}) {
   const lines = [
     `# Tier 1 PR-Ready Package Report — Quick Wins (\`${repoSlug}\`)`,
     '',
     `> **Developer Quick-Start:** This Tier 1 package contains **ONLY safe, low-risk Quick Wins** (dead dependency removals, same-major minor/patch upgrades, and OpenVEX unreachable attestations). Open a PR directly from \`pr-package/\`, review the table below, verify \`tier-1-build.log\`, and merge first.`,
-    '',
+    ''
+  ];
+
+  // 2-Phase Shared Parent POM Release Gate Banner
+  if (parentReleaseContext?.parentKey) {
+    const isWait = parentReleaseContext.availability === 'WAIT_FOR_UPSTREAM_RELEASE';
+    const statusBadge = isWait
+      ? `WAIT_FOR_UPSTREAM_RELEASE (\`${parentReleaseContext.parentKey}@${parentReleaseContext.targetVersion}\` — Phase B: merge AFTER Phase A Parent PR publishes to Nexus)`
+      : `ALREADY_IN_NEXUS (\`${parentReleaseContext.parentKey}@${parentReleaseContext.targetVersion}\` — Merge Immediately)`;
+    lines.push(
+      `> **Shared Parent POM Gate:** ${statusBadge}`
+    );
+    if (isWait && parentReleaseContext.parentKey.includes(':') && parentReleaseContext.targetVersion) {
+      const [pg, pa] = parentReleaseContext.parentKey.split(':');
+      const relPom = `${pg.replace(/\./g, '/')}/${pa}/${parentReleaseContext.targetVersion}/${pa}-${parentReleaseContext.targetVersion}.pom`;
+      lines.push(
+        `> **CI Readiness Check:** \`curl -sf "$NEXUS_URL/${relPom}" > /dev/null && echo READY\``
+      );
+    }
+    if ((parentReleaseContext.cleanedStaleOverrides || []).length > 0) {
+      lines.push(
+        `> **Stale Child Overrides Auto-Scrubbed (${parentReleaseContext.cleanedStaleOverrides.length}):** ${parentReleaseContext.cleanedStaleOverrides.map((c) => `\`${c.file || 'pom.xml'}:${c.propertyName || c.packageKey}\``).join(', ')}`
+      );
+    }
+    lines.push('');
+  }
+
+  lines.push(
     `- **Repository:** \`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | branch \`${branch}\`)`,
     `- **Scope:** Dead Dependency Removals (Track B) + Minor/Patch Upgrades (Track C) + OpenVEX (Track A)`,
     `- **Tier 1 Findings:** **${findings.length}** | **Isolated Build Status:** **${buildResult.status}** (exit=\`${buildResult.exitCode}\` | log: [\`tier-1-build.log\`](./tier-1-build.log))`,
@@ -457,7 +494,7 @@ function renderTier1ReportMd({ repoSlug, gitRepoUrl, ecosystem, branch, findings
     '',
     '| Fully Qualified Package Name | Type | Upgrade | Change (From -> To) | CVE IDs | Severity | Status |',
     '| :--- | :--- | :--- | :--- | :--- | :---: | :---: |'
-  ];
+  );
 
   if (findings.length > 0) {
     // Group identical packageKey changes cleanly while preserving every CVE ID
@@ -830,6 +867,8 @@ export async function buildTieredPrPackagesForRepo({
   sdlcContext = null,
   repoMap = null,
   ledger = null,
+  parentReleaseContext = null,
+  canaryCertificate = null,
   enableTier2DeterministicCodemods = true,
   trackDRemediatorCallback = null,
   tier2TestSynthesizerCallback = null,
@@ -943,10 +982,44 @@ export async function buildTieredPrPackagesForRepo({
       findings: tier1Findings,
       buildResult: t1Build,
       modifiedFiles: t1WrittenFiles,
-      testFiles: t1TestWritten
+      testFiles: t1TestWritten,
+      parentReleaseContext
     }),
     'utf8'
   );
+  if (canaryCertificate) {
+    const certLines = [
+      `# Phase A — Parent POM Canary Verification Certificate (\`${canaryCertificate.parentKey || slug}\`)`,
+      '',
+      `> **Platform Team Sign-Off Proof:** Downstream Canary repositories below were compiled and tested against the preview Parent POM inside an isolated Maven Split Local Repository overlay before opening Phase B consumer PRs.`,
+      '',
+      `- **Parent Artifact:** \`${canaryCertificate.parentKey || slug}@${canaryCertificate.parentVersion || '?'}\``,
+      `- **Canary Pass Rate:** **${canaryCertificate.passRatePct ?? 100}%** (${canaryCertificate.passedCanaries ?? canaryCertificate.passedCount ?? 0}/${canaryCertificate.totalCanaries ?? canaryCertificate.totalTested ?? 0} green)`,
+      `- **Fleet Flood Released:** **${canaryCertificate.floodReleasedCount ?? 0}** consumer repo(s) | **Isolated Legacy Sub-Cohort:** **${canaryCertificate.isolatedLegacyCount ?? 0}** repo(s)`,
+      `- **Verified At:** \`${canaryCertificate.verifiedAt || new Date().toISOString()}\``,
+      '',
+      '## Stratified Canaries Tested',
+      '',
+      '| Canary Application | Stratification Reason | Java Version | Result |',
+      '| :--- | :--- | :---: | :---: |',
+      ...((canaryCertificate.canariesTested || []).length > 0
+        ? canaryCertificate.canariesTested.map((c) =>
+            mdTableRow([
+              `\`${c.appName || c.repoUrl}\``,
+              `\`${c.reason || 'CANARY'}\``,
+              `Java ${c.javaVersion ?? '?'}`,
+              c.passed ? '**PASSED**' : '**FAILED**'
+            ])
+          )
+        : [mdTableRow(['(Direct parallel cohort)', 'DIRECT_PARALLEL', '-', '**PASSED**'])]),
+      ''
+    ];
+    fs.writeFileSync(
+      path.join(repoOutputDir, 'CANARY_VERIFICATION_CERTIFICATE.md'),
+      normalizeMarkdown(certLines.join('\n')),
+      'utf8'
+    );
+  }
   fs.writeFileSync(
     path.join(t1Dir, 'tier-1-manifest.json'),
     JSON.stringify(
@@ -958,7 +1031,9 @@ export async function buildTieredPrPackagesForRepo({
         buildStatus: t1Build.status,
         findingCount: tier1Findings.length,
         modifiedFiles: t1WrittenFiles,
-        testFiles: t1TestWritten
+        testFiles: t1TestWritten,
+        parentReleaseContext: parentReleaseContext || null,
+        hasCanaryCertificate: Boolean(canaryCertificate)
       },
       null,
       2

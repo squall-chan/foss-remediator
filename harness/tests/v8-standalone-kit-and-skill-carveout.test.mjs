@@ -222,7 +222,7 @@ test('carveout-4: Internal full-harness .opencode/ remains intact with plugin, o
   assert.ok(fs.existsSync(path.join(ROOT, '.opencode', 'agents', 'foss-remediation-architect.md')));
 });
 
-test('carveout-5: Standalone OpenCode kit workflow & alignment docs cover all 14 Architecture Principles with zero harness leakage', () => {
+test('carveout-5: Standalone OpenCode kit workflow & alignment docs cover all 15 Architecture Principles with zero harness leakage', () => {
   execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'build-packages.mjs')], {
     cwd: ROOT,
     encoding: 'utf8'
@@ -292,8 +292,8 @@ test('carveout-5: Standalone OpenCode kit workflow & alignment docs cover all 14
   const remAgent = fs.readFileSync(remAgentPath, 'utf8');
   const revAgent = fs.readFileSync(revAgentPath, 'utf8');
 
-  // Verify all 14 principles are explicitly mapped in ARCHITECTURE_ALIGNMENT.md
-  for (let i = 1; i <= 14; i++) {
+  // Verify all 15 principles are explicitly mapped in ARCHITECTURE_ALIGNMENT.md
+  for (let i = 1; i <= 15; i++) {
     assert.match(alignMatrix, new RegExp(`\\|\\s*\\*\\*${i}\\*\\*\\s*\\|`), `ARCHITECTURE_ALIGNMENT.md must map Principle #${i}`);
   }
 
@@ -562,6 +562,510 @@ class PolicyLoaderCveTest {
     const csvContent = fs.readFileSync(goodT3.csvPath, 'utf8');
     assert.match(csvContent, /CVE-2024-1111,org\.yaml:snakeyaml,1\.33,TIER_1,MINOR_OR_PATCH_UPGRADE,Track\*,1\.35,,/);
     assert.match(csvContent, /CVE-2025-2222,com\.vendor:ext-only-lib,1\.4\.2,TIER_3,NO_FIX_REMEDIATION_PLAN,Act,,1\.4\.5,https:\/\/central\.sonatype\.com/);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('carveout-7: Distilled lite-scan.mjs supports 1-pass batch mode, N-level Maven parents, 9 ecosystems, call-site anatomy, failure hints & scan cache', async () => {
+  const scriptsDir = path.join(ROOT, 'packages', 'foss-remediator-opencode-kit', '.opencode', 'skills', 'foss-remediator', 'scripts');
+  const { runLiteScan, inventoryRepoLite } = await import(`file:///${path.join(scriptsDir, 'lite-scan.mjs').replace(/\\/g, '/')}`);
+
+  const tmpBase = mkTmp('foss-lite-scan-distilled-');
+  try {
+    // 1. Multi-level Maven chain (grandparent -> parent -> leaf) with Spring Boot 2.7 / Java 11 guard
+    const grandDir = path.join(tmpBase, 'corp-grandparent');
+    const midDir = path.join(tmpBase, 'lob-parent');
+    const appDir = path.join(tmpBase, 'payment-api');
+    fs.mkdirSync(grandDir, { recursive: true });
+    fs.mkdirSync(midDir, { recursive: true });
+    fs.mkdirSync(path.join(appDir, 'src', 'main', 'java', 'com', 'pay'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(grandDir, 'pom.xml'),
+      `<project><modelVersion>4.0.0</modelVersion>
+  <parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>2.7.18</version><relativePath/></parent>
+  <groupId>com.corp</groupId><artifactId>corp-grandparent</artifactId><version>1.0.0</version>
+  <properties><java.version>11</java.version><snakeyaml.version>1.33</snakeyaml.version></properties>
+</project>\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(midDir, 'pom.xml'),
+      `<project><modelVersion>4.0.0</modelVersion>
+  <parent><groupId>com.corp</groupId><artifactId>corp-grandparent</artifactId><version>1.0.0</version><relativePath>../corp-grandparent/pom.xml</relativePath></parent>
+  <groupId>com.corp</groupId><artifactId>lob-parent</artifactId><version>2.0.0</version>
+</project>\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(appDir, 'pom.xml'),
+      `<project><modelVersion>4.0.0</modelVersion>
+  <parent><groupId>com.corp</groupId><artifactId>lob-parent</artifactId><version>2.0.0</version><relativePath>../lob-parent/pom.xml</relativePath></parent>
+  <artifactId>payment-api</artifactId>
+  <dependencies>
+    <dependency><groupId>org.yaml</groupId><artifactId>snakeyaml</artifactId><version>\${snakeyaml.version}</version></dependency>
+  </dependencies>
+</project>\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(appDir, 'src', 'main', 'java', 'com', 'pay', 'PolicyController.java'),
+      `package com.pay;
+import org.yaml.snakeyaml.Yaml;
+public class PolicyController {
+  @PostMapping("/api/v1/policy")
+  public Object parsePolicy(String rawYaml) {
+    try {
+      Object parsed = new Yaml().load(rawYaml);
+      return parsed.toString();
+    } catch (IllegalArgumentException ex) {
+      throw ex;
+    }
+  }
+}\n`,
+      'utf8'
+    );
+
+    // 1-pass multi-CVE batch mode with scan-cache.json
+    const triagePath = path.join(appDir, '.foss-remediator', 'triage.json');
+    fs.mkdirSync(path.dirname(triagePath), { recursive: true });
+    fs.writeFileSync(
+      triagePath,
+      JSON.stringify({ findings: [{ cveId: 'CVE-2022-1471', packageKey: 'org.yaml:snakeyaml' }] }),
+      'utf8'
+    );
+
+    const scan1 = runLiteScan({ repoDir: appDir, triageJsonPath: triagePath });
+    assert.equal(scan1.inventory.ecosystem, 'java-maven');
+    assert.ok(scan1.inventory.parentInfo.parentChainLocal.length >= 3, 'Must resolve N-level Maven parent chain');
+    assert.equal(scan1.inventory.parentInfo.legacyBoot2Guard, true, 'Must activate Spring Boot 2.x / JDK < 17 compatibility guard');
+    assert.ok(scan1.batchReachability.byPackage['org.yaml:snakeyaml'], 'Batch mode must populate per-package reachability');
+
+    const r = scan1.batchReachability.byPackage['org.yaml:snakeyaml'];
+    assert.equal(r.reachabilityVerdict, 'REACHABLE_DIRECT');
+    assert.ok(r.reachingEndpoints.some((ep) => ep.includes('/api/v1/policy')), 'Must extract reaching REST endpoint');
+    assert.ok(r.majorUpgradeFailureHints.some((h) => /SafeConstructor|LoaderOptions/i.test(h)), 'Must include curated SnakeYAML Track D failure hints');
+    assert.ok(r.blastScore > 0, 'Must compute structural blast score');
+    const callHit = r.codeMatches.find((m) => m.returnBinding === 'parsed');
+    assert.ok(callHit, 'Must extract return-value binding variable');
+    assert.ok(callHit.enclosingMethod && /parsePolicy/.test(callHit.enclosingMethod), 'Must capture enclosing method');
+    assert.ok(callHit.downstreamReturnUsage.some((u) => u.includes('parsed.toString()')), 'Must capture downstream return usage');
+    assert.ok(fs.existsSync(path.join(appDir, '.foss-remediator', 'scan-cache.json')), 'Must persist local scan-cache.json');
+
+    // Second run hits scan cache cleanly
+    const scan2 = runLiteScan({ repoDir: appDir, triageJsonPath: triagePath });
+    assert.ok(scan2.cacheStats.cacheHits >= 1, 'Repeated scan must reuse scan-cache.json hits');
+
+    // 2. Verify non-Maven ecosystems (Gradle, Ruby, PHP, Python pyproject.toml)
+    const gradleDir = path.join(tmpBase, 'gradle-app');
+    fs.mkdirSync(gradleDir, { recursive: true });
+    fs.writeFileSync(path.join(gradleDir, 'build.gradle'), "dependencies { implementation 'com.fasterxml.jackson.core:jackson-databind:2.15.2' }\n", 'utf8');
+    const gInv = inventoryRepoLite(gradleDir);
+    assert.equal(gInv.ecosystem, 'java-gradle');
+    assert.ok(gInv.components.some((c) => c.packageKey === 'com.fasterxml.jackson.core:jackson-databind' && c.installedVersion === '2.15.2'));
+
+    const rubyDir = path.join(tmpBase, 'ruby-app');
+    fs.mkdirSync(rubyDir, { recursive: true });
+    fs.writeFileSync(path.join(rubyDir, 'Gemfile'), "gem 'rails', '7.1.3'\n", 'utf8');
+    const rbInv = inventoryRepoLite(rubyDir);
+    assert.equal(rbInv.ecosystem, 'ruby-bundler');
+    assert.ok(rbInv.components.some((c) => c.packageKey === 'rails' && c.installedVersion === '7.1.3'));
+
+    const phpDir = path.join(tmpBase, 'php-app');
+    fs.mkdirSync(phpDir, { recursive: true });
+    fs.writeFileSync(path.join(phpDir, 'composer.json'), JSON.stringify({ require: { 'laravel/framework': '^10.48.0' } }), 'utf8');
+    const phpInv = inventoryRepoLite(phpDir);
+    assert.equal(phpInv.ecosystem, 'php-composer');
+    assert.ok(phpInv.components.some((c) => c.packageKey === 'laravel/framework'));
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('carveout-8: Distilled lite-triage.mjs supports Trivy/CycloneDX/SARIF, parallel multi-Nexus, >=90d EOL rejection & 72h cooldown with KEV bypass', async () => {
+  const scriptsDir = path.join(ROOT, 'packages', 'foss-remediator-opencode-kit', '.opencode', 'skills', 'foss-remediator', 'scripts');
+  const { runLiteTriage, extractScaRowsFromJson, collectInternalNexusUrls } = await import(
+    `file:///${path.join(scriptsDir, 'lite-triage.mjs').replace(/\\/g, '/')}`
+  );
+
+  const tmpBase = mkTmp('foss-lite-triage-distilled-');
+  try {
+    // 1. Multi-format SCA JSON parsers (Trivy, CycloneDX, SARIF)
+    const trivyRows = extractScaRowsFromJson({
+      Results: [{ Vulnerabilities: [{ VulnerabilityID: 'CVE-2024-9001', PkgName: 'django', InstalledVersion: '4.2.1', FixedVersion: '4.2.10', Severity: 'HIGH' }] }]
+    });
+    assert.equal(trivyRows.length, 1);
+    assert.equal(trivyRows[0].cveId, 'CVE-2024-9001');
+    assert.equal(trivyRows[0].internalFixedVersions[0], '4.2.10');
+
+    const cdxRows = extractScaRowsFromJson({
+      bomFormat: 'CycloneDX',
+      components: [{ 'bom-ref': 'pkg:npm/axios@0.27.2', name: 'axios', version: '0.27.2' }],
+      vulnerabilities: [{ id: 'CVE-2023-45857', affects: [{ ref: 'pkg:npm/axios@0.27.2' }] }]
+    });
+    assert.equal(cdxRows.length, 1);
+    assert.equal(cdxRows[0].packageKey, 'axios');
+
+    const sarifRows = extractScaRowsFromJson({
+      runs: [{ results: [{ ruleId: 'CVE-2024-9002', message: { text: 'lodash@4.17.20 vulnerable' } }] }]
+    });
+    assert.equal(sarifRows.length, 1);
+    assert.equal(sarifRows[0].cveId, 'CVE-2024-9002');
+
+    // 2. Auto-discover internal URLs from .npmrc (excluding public registry.npmjs.org)
+    fs.writeFileSync(
+      path.join(tmpBase, '.npmrc'),
+      'registry=https://nexus.corp.local/repository/npm-group/\n@public:registry=https://registry.npmjs.org/\n',
+      'utf8'
+    );
+    const urls = collectInternalNexusUrls({ repoDir: tmpBase, env: {} });
+    assert.ok(urls.includes('https://nexus.corp.local/repository/npm-group'));
+    assert.equal(urls.some((u) => u.includes('npmjs.org')), false);
+
+    // 3. Enforce >=90d EOL rejection AND 72h release-age cooldown (with KEV auto-bypass)
+    const nowIso = new Date().toISOString();
+    const oldIso = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    const soonEolDate = new Date(Date.now() + 20 * 86_400_000).toISOString().slice(0, 10);
+    const safeEolDate = new Date(Date.now() + 365 * 86_400_000).toISOString().slice(0, 10);
+
+    const res = await runLiteTriage({
+      repoDir: tmpBase,
+      ecosystem: 'node-npm',
+      nexusUrls: ['https://nexus.corp.local/repository/npm-group'],
+      concurrency: 4,
+      rows: [
+        // Non-KEV candidate published 0h ago -> blocked by 72h cooldown; falls back to 10d-old candidate
+        { cveId: 'CVE-2025-4001', packageKey: 'fresh-lib', installedVersion: '1.0.0', internalFixedVersions: ['1.0.1'], severity: 'HIGH' },
+        // Active KEV candidate published 0h ago -> bypasses 72h cooldown!
+        { cveId: 'CVE-2025-4002', packageKey: 'kev-lib', installedVersion: '1.0.0', internalFixedVersions: ['1.0.2'], severity: 'CRITICAL', kev: true },
+        // Imminent EOL (<90d) 2.x rejected -> picks safe 3.x!
+        { cveId: 'CVE-2025-4003', packageKey: 'django', installedVersion: '2.2.1', internalFixedVersions: ['2.2.28'], severity: 'HIGH' }
+      ],
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.includes('endoflife.date/api/django.json')) {
+          return { ok: true, status: 200, json: async () => [{ cycle: '2.2', eol: soonEolDate }, { cycle: '4.2', eol: safeEolDate }] };
+        }
+        if (u.includes('/fresh-lib')) {
+          return { ok: true, status: 200, json: async () => ({ versions: { '1.0.1': {}, '1.0.2': {} }, time: { '1.0.1': oldIso, '1.0.2': nowIso } }) };
+        }
+        if (u.includes('/kev-lib')) {
+          return { ok: true, status: 200, json: async () => ({ versions: { '1.0.2': {} }, time: { '1.0.2': nowIso } }) };
+        }
+        if (u.includes('/django')) {
+          return { ok: true, status: 200, json: async () => ({ versions: { '2.2.28': {}, '4.2.10': {} }, time: { '2.2.28': oldIso, '4.2.10': oldIso } }) };
+        }
+        return { ok: false, status: 404, text: async () => '', json: async () => ({}) };
+      }
+    });
+
+    const fFresh = res.findings.find((f) => f.cveId === 'CVE-2025-4001');
+    const fKev = res.findings.find((f) => f.cveId === 'CVE-2025-4002');
+    const fEol = res.findings.find((f) => f.cveId === 'CVE-2025-4003');
+    assert.equal(fFresh.selectedVersion, '1.0.1', 'Must skip <72h version 1.0.2 and select mature 1.0.1');
+    assert.ok(fFresh.cooldownBlocked.some((c) => c.version === '1.0.2'), 'Must record cooldown-blocked candidate');
+    assert.equal(fKev.selectedVersion, '1.0.2', 'Active KEV must bypass 72h release cooldown');
+    assert.equal(fEol.selectedVersion, '4.2.10', 'Must reject <90d EOL 2.2.28 and select EOL-safe 4.2.10');
+    assert.ok(fEol.rejectedImminentEol.some((e) => e.version === '2.2.28'), 'Must record rejected imminent-EOL version');
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('carveout-9: Distilled lite-remediate.mjs enforces baseline seal, applies Tier-1 bumps at 0 tokens, and refuses external-only & <parent> edits', async () => {
+  const scriptsDir = path.join(ROOT, 'packages', 'foss-remediator-opencode-kit', '.opencode', 'skills', 'foss-remediator', 'scripts');
+  const { applyTier1RemediationsLite } = await import(`file:///${path.join(scriptsDir, 'lite-remediate.mjs').replace(/\\/g, '/')}`);
+  const { sealBaselineTests } = await import(`file:///${path.join(scriptsDir, 'lite-gate.mjs').replace(/\\/g, '/')}`);
+
+  const tmpBase = mkTmp('foss-lite-remediate-');
+  try {
+    fs.mkdirSync(path.join(tmpBase, 'src', 'test'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpBase, 'pom.xml'),
+      `<project><modelVersion>4.0.0</modelVersion>
+  <parent><groupId>com.corp</groupId><artifactId>bank-parent</artifactId><version>3.0.0</version></parent>
+  <artifactId>demo</artifactId>
+  <dependencies>
+    <dependency><groupId>org.yaml</groupId><artifactId>snakeyaml</artifactId><version>1.33</version></dependency>
+    <dependency><groupId>commons-collections</groupId><artifactId>commons-collections</artifactId><version>3.2.1</version></dependency>
+  </dependencies>
+</project>\n`,
+      'utf8'
+    );
+    const testRel = 'src/test/BaseTest.java';
+    fs.writeFileSync(path.join(tmpBase, testRel), 'class BaseTest {}\n', 'utf8');
+
+    const findings = [
+      { cveId: 'CVE-1', ecosystem: 'java-maven', packageKey: 'org.yaml:snakeyaml', installedVersion: '1.33', selectedVersion: '1.35', tier: 'TIER_1', track: 'MINOR_OR_PATCH_UPGRADE', externalFixRecordOnly: false },
+      { cveId: 'CVE-2', ecosystem: 'java-maven', packageKey: 'commons-collections:commons-collections', installedVersion: '3.2.1', selectedVersion: null, tier: 'TIER_1', track: 'DEAD_DEPENDENCY_REMOVAL', externalFixRecordOnly: false },
+      { cveId: 'CVE-3', ecosystem: 'java-maven', packageKey: 'com.corp:bank-parent', installedVersion: '3.0.0', selectedVersion: '3.0.5', tier: 'TIER_1', track: 'MINOR_OR_PATCH_UPGRADE', externalFixRecordOnly: false },
+      { cveId: 'CVE-4', ecosystem: 'java-maven', packageKey: 'com.ext:only', installedVersion: '1.0.0', selectedVersion: null, externalFixVersion: '1.0.9', tier: 'TIER_3', track: 'NO_FIX_REMEDIATION_PLAN', externalFixRecordOnly: true }
+    ];
+
+    // 1. Unsealed repo MUST be refused (GR-001)
+    const unsealedRes = applyTier1RemediationsLite({ repoDir: tmpBase, findings });
+    assert.equal(unsealedRes.ok, false);
+    assert.equal(unsealedRes.ruleId, 'GR-001');
+
+    // 2. Seal baseline test -> Tier-1 quick wins apply cleanly; <parent> & external-only refused
+    assert.equal(sealBaselineTests(tmpBase, [testRel]).ok, true);
+    const okRes = applyTier1RemediationsLite({ repoDir: tmpBase, findings });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.appliedCount, 2);
+    assert.equal(okRes.syntaxChecked, true);
+    assert.ok(okRes.skipped.some((s) => s.reason === 'PARENT_EDIT_REQUIRES_EXPLICIT_PLAN'));
+    assert.ok(okRes.skipped.some((s) => s.reason === 'EXTERNAL_RECORD_ONLY_FORBIDDEN'));
+
+    const updatedPom = fs.readFileSync(path.join(tmpBase, 'pom.xml'), 'utf8');
+    assert.match(updatedPom, /<version>1\.35<\/version>/);
+    assert.doesNotMatch(updatedPom, /commons-collections/);
+    assert.match(updatedPom, /<version>3\.0\.0<\/version>/, '<parent> must remain untouched');
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('carveout-10: Distilled lite-gate.mjs supports streaming 403 early-abort, env sanitization, syntax-check, P12 mutate-check, untracked GR-005 & verify-all', async () => {
+  const scriptsDir = path.join(ROOT, 'packages', 'foss-remediator-opencode-kit', '.opencode', 'skills', 'foss-remediator', 'scripts');
+  const {
+    auditTestsLite,
+    checkBlastRadiusLite,
+    mutateCheckLite,
+    sealBaselineTests,
+    syntaxCheckLite,
+    verifyAllLite,
+    verifyBuildLiteAsync
+  } = await import(`file:///${path.join(scriptsDir, 'lite-gate.mjs').replace(/\\/g, '/')}`);
+
+  const tmpBase = mkTmp('foss-lite-gate-distilled-');
+  try {
+    fs.mkdirSync(path.join(tmpBase, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(tmpBase, 'tests'), { recursive: true });
+    fs.writeFileSync(path.join(tmpBase, 'src', 'calc.mjs'), 'export function doubleVal(x) {\n  return x * 2;\n}\n', 'utf8');
+    const testRel = 'tests/calc.test.mjs';
+    fs.writeFileSync(
+      path.join(tmpBase, testRel),
+      `/*
+ * CVE: CVE-2025-0001 (calc 1.0 -> 1.1)
+ * Call-Site: src/calc.mjs:2 -> doubleVal -> x * 2
+ * Return-Contract: Returns numeric doubled value
+ * Failure-Mode: Arithmetic drift
+ * Principles: P1, P2, P3, P12
+ * Rationale: Guarantees calculation contract holds after upgrade
+ */
+import assert from 'node:assert/strict';
+import { doubleVal } from '../src/calc.mjs';
+assert.equal(doubleVal(4), 8);
+console.log('ℹ tests 1');
+`,
+      'utf8'
+    );
+
+    const git = (args) => execFileSync('git', args, { cwd: tmpBase, encoding: 'utf8' });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 'dev@example.com']);
+    git(['config', 'user.name', 'Dev']);
+    git(['add', '-A']);
+    git(['commit', '-m', 'init']);
+
+    // 1. Streaming early-abort on Nexus 403 quarantine (must abort well under 4s even if cmd would sleep 30s!)
+    const t0 = Date.now();
+    const qRes = await verifyBuildLiteAsync(tmpBase, {
+      cmd: `node -e "console.error('HTTP 403 Forbidden: quarantined by policy'); setTimeout(() => {}, 30000)"`,
+      tier: '1'
+    });
+    const elapsed = Date.now() - t0;
+    assert.equal(qRes.ok, false);
+    assert.equal(qRes.status, 'QUARANTINE_BLOCKED');
+    assert.equal(qRes.abortedEarly, true);
+    assert.ok(elapsed < 5000, `Streaming 403 early-abort must finish quickly (took ${elapsed}ms)`);
+
+    // 2. Sanitized env strips secrets (GR-004)
+    process.env.TEST_DUMMY_API_TOKEN = 'super-secret-value-123';
+    try {
+      const envRes = await verifyBuildLiteAsync(tmpBase, {
+        cmd: `node -e "console.log('Tests run: 1'); console.log('LEAK=' + (process.env.TEST_DUMMY_API_TOKEN || 'CLEAN'))"`,
+        tier: '1'
+      });
+      assert.equal(envRes.ok, true);
+      assert.match(envRes.tailExcerpt, /LEAK=CLEAN/, 'GR-004 build env sanitization must strip *_TOKEN variables');
+    } finally {
+      delete process.env.TEST_DUMMY_API_TOKEN;
+    }
+
+    // 3. Sub-second syntax-check detects broken XML
+    fs.writeFileSync(path.join(tmpBase, 'broken.xml'), '<project><dependencies></project>', 'utf8');
+    assert.equal(syntaxCheckLite(tmpBase, ['broken.xml']).ok, false);
+    fs.rmSync(path.join(tmpBase, 'broken.xml'));
+
+    // 4. Expanded audit-tests: exempt Spring Boot contextLoads() and catch PHP createMock
+    const sbTest = 'tests/ContextTest.java';
+    fs.writeFileSync(
+      path.join(tmpBase, sbTest),
+      `// CVE: CVE-1\n// Call-Site: App\n// Return-Contract: ctx\n// Failure-Mode: boot\n// Principles: P1\n// Rationale: ok\n@Test void contextLoads() {}\n`,
+      'utf8'
+    );
+    assert.equal(auditTestsLite(tmpBase, [sbTest]).ok, true, 'Spring Boot contextLoads() must be exempted from EMPTY_TEST_BODY');
+    fs.rmSync(path.join(tmpBase, sbTest));
+
+    const phpBad = 'tests/PhpMockTest.php';
+    fs.writeFileSync(
+      path.join(tmpBase, phpBad),
+      `// CVE: CVE-1\n// Call-Site: App\n// Return-Contract: r\n// Failure-Mode: f\n// Principles: P2\n// Rationale: r\n$m = $this->createMock(GuzzleClient::class);\n`,
+      'utf8'
+    );
+    assert.equal(auditTestsLite(tmpBase, [phpBad], { forbiddenMocks: ['GuzzleClient'] }).ok, false, 'Must detect PHP createMock target library mock');
+    fs.rmSync(path.join(tmpBase, phpBad));
+
+    // 5. Automated P12 mutate-check kills mutant and restores byte-exact original file
+    const origBytes = fs.readFileSync(path.join(tmpBase, 'src', 'calc.mjs'));
+    const mutRes = await mutateCheckLite(tmpBase, {
+      file: 'src/calc.mjs',
+      line: 2,
+      cmd: `node "${path.join(tmpBase, testRel)}"`
+    });
+    assert.equal(mutRes.ok, true);
+    assert.equal(mutRes.killed, true);
+    assert.equal(mutRes.byteExactRestored, true);
+    assert.deepEqual(fs.readFileSync(path.join(tmpBase, 'src', 'calc.mjs')), origBytes);
+
+    // 6. Untracked non-test files count toward GR-005 blast radius
+    for (let i = 1; i <= 6; i++) {
+      fs.writeFileSync(path.join(tmpBase, 'src', `extra${i}.mjs`), 'export const v = 1;\n', 'utf8');
+    }
+    const untrackedBlast = checkBlastRadiusLite(tmpBase, { baseRef: 'HEAD', cveCount: 1 });
+    assert.equal(untrackedBlast.ok, false, '6 untracked non-test files must trigger GR-005');
+    for (let i = 1; i <= 6; i++) fs.rmSync(path.join(tmpBase, 'src', `extra${i}.mjs`));
+
+    // 7. 1-command verify-all writes ci-gate-tier1.{json,md}
+    assert.equal(sealBaselineTests(tmpBase, [testRel]).ok, true);
+    const allRes = await verifyAllLite(tmpBase, {
+      tier: '1',
+      baseRef: 'HEAD',
+      cmd: `node "${path.join(tmpBase, testRel)}"`,
+      testFiles: [testRel],
+      mutateFile: 'src/calc.mjs',
+      mutateLine: 2
+    });
+    assert.equal(allRes.ok, true);
+    assert.ok(fs.existsSync(allRes.jsonPath));
+    assert.ok(fs.existsSync(allRes.mdPath));
+    assert.ok(fs.existsSync(path.join(tmpBase, '.foss-remediator', 'local-memory.json')));
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('carveout-11: Distilled lite-package.mjs emits cumulative Tier 2 PR_DESCRIPTION with gate-json, guide, manifest.sha256, OpenVEX v0.2.0 & pure-Node tar.gz', async () => {
+  const scriptsDir = path.join(ROOT, 'packages', 'foss-remediator-opencode-kit', '.opencode', 'skills', 'foss-remediator', 'scripts');
+  const { exportTierLite, emitOpenVexLite, archiveWorkspaceLite } = await import(
+    `file:///${path.join(scriptsDir, 'lite-package.mjs').replace(/\\/g, '/')}`
+  );
+
+  const tmpBase = mkTmp('foss-lite-pkg-distilled-');
+  const repoDir = path.join(tmpBase, 'svc-a');
+  const outRoot = path.join(tmpBase, 'workspace', 'svc-a');
+  try {
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.writeFileSync(path.join(repoDir, 'pom.xml'), '<project><version>1.0.0</version></project>\n', 'utf8');
+    const git = (args) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8' });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 'dev@example.com']);
+    git(['config', 'user.name', 'Dev']);
+    git(['add', '-A']);
+    git(['commit', '-m', 'base']);
+
+    fs.writeFileSync(path.join(repoDir, 'pom.xml'), '<project><version>2.0.0</version></project>\n', 'utf8');
+    git(['add', 'pom.xml']);
+    git(['commit', '-m', 't2']);
+
+    const triagePath = path.join(repoDir, '.foss-remediator', 'triage.json');
+    const gatePath = path.join(repoDir, '.foss-remediator', 'ci-gate-tier2.json');
+    fs.mkdirSync(path.dirname(triagePath), { recursive: true });
+    fs.writeFileSync(
+      triagePath,
+      JSON.stringify({
+        findings: [
+          { cveId: 'CVE-2024-1', packageKey: 'org.a:minor-lib', ecosystem: 'java-maven', installedVersion: '1.0.0', selectedVersion: '1.0.5', tier: 'TIER_1', track: 'MINOR_OR_PATCH_UPGRADE', ssvc: 'Attend' },
+          { cveId: 'CVE-2024-2', packageKey: 'org.b:major-lib', ecosystem: 'java-maven', installedVersion: '1.0.0', selectedVersion: '2.0.0', tier: 'TIER_2', track: 'MAJOR_UPGRADE', ssvc: 'Act' }
+        ]
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      gatePath,
+      JSON.stringify({
+        ok: true,
+        gates: [{ id: 'CI-GATE-02', name: 'Real Native Build', status: 'PASS', detail: 'VERIFIED (testsExecuted=9)' }]
+      }),
+      'utf8'
+    );
+
+    // 1. Export Tier 2 with --gate-json -> cumulative Tier 1 + Tier 2 rows + guide + manifest.sha256
+    const exp = exportTierLite({ repoDir, tier: '2', baseRef: 'HEAD~1', outRoot, triageJsonPath: triagePath, gateJsonPath: gatePath });
+    assert.equal(exp.ok, true);
+    assert.equal(exp.gateAttached, true);
+    const prDesc = fs.readFileSync(exp.prDescriptionPath, 'utf8');
+    assert.match(prDesc, /TIER_1 \(Included\)/);
+    assert.match(prDesc, /TIER_2 \(Track D\)/);
+    assert.match(prDesc, /VERIFIED \(testsExecuted=9\)/);
+    assert.ok(fs.existsSync(exp.guidePath));
+    assert.ok(fs.existsSync(exp.manifestPath));
+
+    // 2. emit-vex produces valid OpenVEX v0.2.0 JSON
+    const vexPath = path.join(outRoot, 'tier-2-track-d-major', 'openvex.json');
+    const vex = emitOpenVexLite({ cveId: 'CVE-2024-99', packageKey: 'org.unused:lib', outPath: vexPath });
+    assert.equal(vex.ok, true);
+    assert.equal(vex.openvex['@context'], 'https://openvex.dev/ns/v0.2.0');
+    assert.equal(vex.openvex.statements[0].status, 'not_affected');
+    assert.ok(fs.existsSync(vexPath));
+
+    // 3. Pure-Node POSIX USTAR .tar.gz fallback works cleanly and removes original folder
+    const arch = archiveWorkspaceLite({ workspaceDir: outRoot, forcePureNode: true });
+    assert.equal(arch.ok, true);
+    assert.equal(arch.method, 'pure-node-ustar-gzip-level9');
+    assert.ok(fs.existsSync(arch.archivePath));
+    assert.ok(fs.existsSync(arch.sha256Path));
+    assert.equal(fs.existsSync(outRoot), false);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('carveout-12: Distilled lite-install.mjs handles OpenCode v1 singular vs. v2 plural layouts and preserves user opencode.json', async () => {
+  const scriptsDir = path.join(ROOT, 'packages', 'foss-remediator-opencode-kit', '.opencode', 'skills', 'foss-remediator', 'scripts');
+  const { installOpenCodeKitLite } = await import(`file:///${path.join(scriptsDir, 'lite-install.mjs').replace(/\\/g, '/')}`);
+
+  const tmpBase = mkTmp('foss-lite-install-');
+  try {
+    // 1. Global OpenCode v1 install -> singular agent/ & command/, preserves custom key, 0 plugins
+    const v1Home = path.join(tmpBase, 'oc-v1-home');
+    fs.mkdirSync(v1Home, { recursive: true });
+    fs.writeFileSync(path.join(v1Home, 'opencode.json'), JSON.stringify({ theme: 'nord', permissions: [] }), 'utf8');
+
+    const v1Res = installOpenCodeKitLite({ mode: 'global', opencodeVersion: 'v1', configHome: v1Home });
+    assert.equal(v1Res.ok, true);
+    assert.equal(v1Res.opencodeLayout, 'v1-singular');
+    assert.equal(v1Res.pluginsInstalled, 0);
+    assert.ok(fs.existsSync(path.join(v1Home, 'agent', 'foss-orchestrator.md')));
+    assert.ok(fs.existsSync(path.join(v1Home, 'command', 'foss-run.md')));
+    assert.ok(fs.existsSync(path.join(v1Home, 'skills', 'foss-remediator', 'scripts', 'lite-remediate.mjs')));
+    const mergedV1 = JSON.parse(fs.readFileSync(path.join(v1Home, 'opencode.json'), 'utf8'));
+    assert.equal(mergedV1.theme, 'nord', 'Must preserve existing user opencode.json keys');
+    assert.ok(mergedV1.permissions.some((p) => p.effect === 'deny' && String(p.resource).includes('-DskipTests')));
+
+    // 2. Project OpenCode v2 install -> plural agents/ & commands/ + .git/info/exclude
+    const projDir = path.join(tmpBase, 'target-proj');
+    fs.mkdirSync(path.join(projDir, '.git', 'info'), { recursive: true });
+    const v2Res = installOpenCodeKitLite({ mode: 'project', opencodeVersion: 'v2', targetRepo: projDir });
+    assert.equal(v2Res.ok, true);
+    assert.equal(v2Res.opencodeLayout, 'v2-plural');
+    assert.equal(v2Res.pluginsInstalled, 0);
+    assert.ok(fs.existsSync(path.join(projDir, '.opencode', 'agents', 'foss-orchestrator.md')));
+    assert.ok(fs.existsSync(path.join(projDir, '.opencode', 'commands', 'foss-run.md')));
+    const excl = fs.readFileSync(path.join(projDir, '.git', 'info', 'exclude'), 'utf8');
+    assert.match(excl, /\.foss-remediator\//);
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }

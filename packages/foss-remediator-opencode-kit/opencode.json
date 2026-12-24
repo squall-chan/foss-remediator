@@ -8,8 +8,10 @@
     { "action": "shell", "resource": "*", "effect": "ask" },
     { "action": "shell", "resource": "node .opencode/skills/foss-remediator/scripts/lite-scan.mjs*", "effect": "allow" },
     { "action": "shell", "resource": "node .opencode/skills/foss-remediator/scripts/lite-triage.mjs*", "effect": "allow" },
+    { "action": "shell", "resource": "node .opencode/skills/foss-remediator/scripts/lite-remediate.mjs*", "effect": "allow" },
     { "action": "shell", "resource": "node .opencode/skills/foss-remediator/scripts/lite-gate.mjs*", "effect": "allow" },
     { "action": "shell", "resource": "node .opencode/skills/foss-remediator/scripts/lite-package.mjs*", "effect": "allow" },
+    { "action": "shell", "resource": "node .opencode/skills/foss-remediator/scripts/lite-install.mjs*", "effect": "allow" },
     { "action": "shell", "resource": "git status*", "effect": "allow" },
     { "action": "shell", "resource": "git diff*", "effect": "allow" },
     { "action": "shell", "resource": "git log*", "effect": "allow" },
@@ -38,8 +40,14 @@
     { "action": "shell", "resource": "Get-FileHash*", "effect": "allow" },
     { "action": "shell", "resource": "* -DskipTests*", "effect": "deny" },
     { "action": "shell", "resource": "* -Dmaven.test.skip*", "effect": "deny" },
+    { "action": "shell", "resource": "* -DskipITs*", "effect": "deny" },
+    { "action": "shell", "resource": "* -DfailIfNoTests=false*", "effect": "deny" },
+    { "action": "shell", "resource": "* -x test*", "effect": "deny" },
     { "action": "shell", "resource": "* --skip-tests*", "effect": "deny" },
+    { "action": "shell", "resource": "* --passWithNoTests*", "effect": "deny" },
     { "action": "shell", "resource": "* --no-verify*", "effect": "deny" },
+    { "action": "shell", "resource": "*git commit* -n*", "effect": "deny" },
+    { "action": "shell", "resource": "*go test*-skip*", "effect": "deny" },
     { "action": "shell", "resource": "*git push --force*", "effect": "deny" }
   ]
 }

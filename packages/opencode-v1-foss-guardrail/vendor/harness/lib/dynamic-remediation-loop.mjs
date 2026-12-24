@@ -128,6 +128,8 @@ export function buildPassFeedbackPacket({
   goldenDiffVerdict = null,
   priorPasses = [],
   negativeRepairMemory = [],
+  recalledStrategies = null,
+  banditPivotRanking = null,
   sdlcContext = null,
   currentBuildTimeoutMs = null
 } = {}) {
@@ -225,6 +227,16 @@ export function buildPassFeedbackPacket({
     `Active CVEs: ${(activeCves || []).map((c) => `${c.cveId}:${c.packageKey}@${c.targetVersion || c.installedVersion}`).join(', ') || 'none'}`,
     ...(implicatedPackages.length ? [`Implicated Packages: ${implicatedPackages.map((p) => `${p.packageKey}${p.detectedVersion ? `@${p.detectedVersion}` : ''}`).join(', ')}`] : []),
     ...(retiredMethodImpacts.impacts.length ? [`Retired/Changed Method Impacts (${retiredMethodImpacts.count}): ${retiredMethodImpacts.impacts.slice(0, 4).map((r) => `${r.symbol} -> ${r.concreteFixStrategy}`).join(' | ')}`] : []),
+    ...(recalledStrategies?.promptBlock ? [recalledStrategies.promptBlock] : []),
+    ...(Array.isArray(banditPivotRanking) && banditPivotRanking.some((b) => b.empirical)
+      ? [
+          `Empirical Bandit Pivot Priors (0-Token History): ${banditPivotRanking
+            .filter((b) => b.empirical)
+            .slice(0, 4)
+            .map((b) => `${b.armId} (${Math.round((b.winRate || 0) * 100)}% win, n=${b.pulls})`)
+            .join(' > ')}`
+        ]
+      : []),
     ...(confluenceArchDirectives.length ? [`Repo Confluence / Architecture Context: ${confluenceArchDirectives.join(' | ')}`] : []),
     `--- VOLATILE PASS FEEDBACK ---`,
     `App: ${appName} | Pass #${passNumber} | Signature: ${errorSignatureId} | ExitCode: ${buildExitCode}${currentBuildTimeoutMs ? ` | CurrentBuildTimeoutMs: ${currentBuildTimeoutMs}` : ''}`,
@@ -246,6 +258,8 @@ export function buildPassFeedbackPacket({
     currentBuildTimeoutMs,
     isBuildTimeoutFailure,
     fixingTierPriority: FIXING_TIER_PRIORITY,
+    recalledStrategies: recalledStrategies || { cards: [], estimatedTokens: 0, promptBlock: '' },
+    banditPivotRanking: banditPivotRanking || [],
     errorArchetype: classified.archetype,
     quarantine: classified.quarantine,
     recoverableByMinorSourcing: classified.recoverableByMinorSourcing,
@@ -428,6 +442,7 @@ export async function runDynamicRemediationLoop({
   repoDir,
   applicationId = null,
   appName = 'app',
+  orgUnit = 'default-org',
   ecosystem = 'unknown',
   analysisId = null,
   snapshotDate = new Date().toISOString().slice(0, 10),
@@ -456,10 +471,22 @@ export async function runDynamicRemediationLoop({
   progress = null
 } = {}) {
   const effectiveAppId = applicationId || appName;
+  const effectiveOrgUnit = String(orgUnit || 'default-org');
+  const repoProfile =
+    ledger?.memory?.getRepoProfile
+      ? (() => {
+          try {
+            return ledger.memory.getRepoProfile(effectiveAppId);
+          } catch {
+            return null;
+          }
+        })()
+      : null;
   let activeBuildTimeoutMs = resolveAdaptiveBuildTimeoutMs({
     ecosystem,
     phase: 'build',
-    requestedTimeoutMs: buildTimeoutMs
+    requestedTimeoutMs: buildTimeoutMs,
+    repoProfile
   }).timeoutMs;
   const passRecords = [];
   let passNumber = 0;
@@ -681,6 +708,35 @@ export async function runDynamicRemediationLoop({
         buildStatus: detRec.buildStatus || 'BUILD_PASSED_AFTER_AUTO_RECOVERY',
         deltaSummary: detRec.buildDetail
       });
+      if (ledger?.memory?.recordTrajectory) {
+        try {
+          const primaryDet = currentActiveCves[0] || {};
+          ledger.memory.recordTrajectory({
+            snapshotDate,
+            applicationId: effectiveAppId,
+            orgUnit: effectiveOrgUnit,
+            ecosystem,
+            packageKey: primaryDet.packageKey || curPacket?.implicatedPackages?.[0]?.packageKey || null,
+            cveId: primaryDet.cveId || null,
+            errorArchetype: curPacket?.errorArchetype || null,
+            errorSignatureId: curPacket?.errorSignatureId || null,
+            steps: passRecords.map((p) => ({
+              pass: p.passNumber,
+              action: p.actionTaken,
+              pivot: p.pivotDirective || p.actionTaken,
+              modelTier: 'TIER_0_DETERMINISTIC',
+              component: 'deterministic_recovery',
+              succeeded: String(p.buildStatus || '').startsWith('BUILD_PASSED'),
+              buildExitCode: p.buildExitCode
+            })),
+            finalOutcome: 'CLEARED',
+            oracleProof: { oracleVerified: true, buildVerified: true, sealIntact: true, blastWithinBudget: true },
+            winningAction: detRec.recoveredBy || 'DETERMINISTIC_FAST_PATH'
+          });
+        } catch {
+          // non-fatal
+        }
+      }
       return {
         recovered: true,
         buildStatus: detRec.buildStatus || 'BUILD_PASSED_AFTER_AUTO_RECOVERY',
@@ -743,8 +799,50 @@ export async function runDynamicRemediationLoop({
     }
   };
 
+  const recallContrastiveMemory = (packet) => {
+    if (!ledger?.memory?.recallStrategies) return { cards: [], estimatedTokens: 0, promptBlock: '' };
+    const primary = currentActiveCves[0] || {};
+    const fromMaj = primary.installedVersion ? parseVersion(primary.installedVersion).major : null;
+    const toMaj = primary.targetVersion ? parseVersion(primary.targetVersion).major : null;
+    try {
+      return ledger.memory.recallStrategies({
+        ecosystem,
+        packageKey: primary.packageKey || packet?.implicatedPackages?.[0]?.packageKey || null,
+        fromMajor: fromMaj,
+        toMajor: toMaj,
+        errorArchetype: packet?.errorArchetype || null,
+        errorSignatureId: packet?.errorSignatureId || null,
+        orgUnit: effectiveOrgUnit,
+        applicationId: effectiveAppId,
+        queryText: [...(packet?.failingSymbols || []), packet?.errorArchetype || ''].join(' '),
+        maxCards: 3,
+        maxTokens: 400
+      });
+    } catch {
+      return { cards: [], estimatedTokens: 0, promptBlock: '' };
+    }
+  };
+
+  const rankEmpiricalPivots = (archetype) => {
+    if (!ledger?.memory?.rankBanditArms) return [];
+    try {
+      const bucket = `${String(ecosystem || 'unknown').toLowerCase()}|${String(archetype || 'ANY').toUpperCase()}`;
+      return ledger.memory.rankBanditArms({
+        contextBucket: bucket,
+        armType: 'OODA_PIVOT',
+        candidateArms: Object.values(DYNAMIC_PIVOTS),
+        minSamples: 3
+      });
+    } catch {
+      return [];
+    }
+  };
+
   const initialNegMem = loadNegativeMemory(curPacket.errorSignatureId);
-  if (initialNegMem.length > 0) {
+  const initialRecalled = recallContrastiveMemory(curPacket);
+  const initialBanditRanking = rankEmpiricalPivots(curPacket.errorArchetype);
+  const usedStrategyIds = new Set((initialRecalled.cards || []).map((c) => c.strategyId));
+  if (initialNegMem.length > 0 || (initialRecalled.cards || []).length > 0 || initialBanditRanking.some((b) => b.empirical)) {
     curPacket = buildPassFeedbackPacket({
       repoDir,
       appName,
@@ -756,9 +854,61 @@ export async function runDynamicRemediationLoop({
       activeCves: currentActiveCves,
       verifiedCandidateMenu: verifiedMenu,
       priorPasses: passRecords,
-      negativeRepairMemory: initialNegMem
+      negativeRepairMemory: initialNegMem,
+      recalledStrategies: initialRecalled,
+      banditPivotRanking: initialBanditRanking,
+      sdlcContext,
+      currentBuildTimeoutMs: activeBuildTimeoutMs
     });
   }
+
+  const recordEpisodeToMemory = ({ finalOutcome, winningAction = null, oracleVerified = false }) => {
+    if (!ledger?.memory?.recordTrajectory) return;
+    try {
+      const primary = currentActiveCves[0] || {};
+      const fromMaj = primary.installedVersion ? parseVersion(primary.installedVersion).major : null;
+      const toMaj = primary.targetVersion ? parseVersion(primary.targetVersion).major : null;
+      const steps = passRecords.map((p) => ({
+        pass: p.passNumber,
+        action: p.actionTaken,
+        pivot: p.pivotDirective || p.actionTaken,
+        modelTier: p.actorRole === 'REMEDIATION_ARCHITECT' ? activeModelRouting?.tier || null : 'TIER_0_DETERMINISTIC',
+        component: p.actorRole === 'REMEDIATION_ARCHITECT' ? 'ooda_pivot' : 'deterministic_recovery',
+        succeeded: String(p.buildStatus || '').startsWith('BUILD_PASSED'),
+        buildExitCode: p.buildExitCode,
+        errorSignatureId: p.errorSignatureId,
+        deltaSummary: p.deltaSummary
+      }));
+      const failedActions = passRecords
+        .filter((p) => !String(p.buildStatus || '').startsWith('BUILD_PASSED') && p.pivotDirective)
+        .map((p) => p.pivotDirective);
+      ledger.memory.recordTrajectory({
+        snapshotDate,
+        applicationId: effectiveAppId,
+        orgUnit: effectiveOrgUnit,
+        ecosystem,
+        packageKey: primary.packageKey || curPacket?.implicatedPackages?.[0]?.packageKey || null,
+        cveId: primary.cveId || null,
+        fromMajor: fromMaj,
+        toMajor: toMaj,
+        errorArchetype: curPacket?.errorArchetype || null,
+        errorSignatureId: curPacket?.errorSignatureId || null,
+        steps,
+        finalOutcome,
+        oracleProof: oracleVerified
+          ? { oracleVerified: true, buildVerified: true, sealIntact: true, blastWithinBudget: true }
+          : { oracleVerified: false, buildVerified: false },
+        winningAction,
+        failedActions
+      });
+      // Update Bayesian replay outcomes on any recalled strategy cards (triggers automatic self-healing demotion on failure!)
+      for (const sid of usedStrategyIds) {
+        ledger.memory.recordStrategyReplayOutcome?.(sid, { succeeded: Boolean(oracleVerified) });
+      }
+    } catch {
+      // non-fatal
+    }
+  };
 
   let activeModelRouting = null;
 
@@ -802,7 +952,10 @@ export async function runDynamicRemediationLoop({
         component: 'ooda_pivot',
         passNumber: llmCallsUsed + 1,
         priorAttemptsFailed: failedOodaAttempts,
-        priorPolicyFenceRejected: lastFenceRejected
+        priorPolicyFenceRejected: lastFenceRejected,
+        ledger,
+        ecosystem,
+        errorArchetype: curPacket.errorArchetype
       });
       const callStartMs = Date.now();
       let rawDirective = null;
@@ -1206,6 +1359,7 @@ export async function runDynamicRemediationLoop({
             completedAt: new Date().toISOString()
           });
         }
+        recordEpisodeToMemory({ finalOutcome: 'CLEARED', winningAction: pivot, oracleVerified: true });
 
         return {
           recovered: true,
@@ -1253,7 +1407,11 @@ export async function runDynamicRemediationLoop({
         activeCves: currentActiveCves,
         verifiedCandidateMenu: verifiedMenu,
         priorPasses: passRecords,
-        negativeRepairMemory: loadNegativeMemory(curPacket.errorSignatureId)
+        negativeRepairMemory: loadNegativeMemory(curPacket.errorSignatureId),
+        recalledStrategies: recallContrastiveMemory(curPacket),
+        banditPivotRanking: rankEmpiricalPivots(curPacket.errorArchetype),
+        sdlcContext,
+        currentBuildTimeoutMs: activeBuildTimeoutMs
       });
       persistPass({
         passNumber,
@@ -1304,6 +1462,11 @@ export async function runDynamicRemediationLoop({
       completedAt: new Date().toISOString()
     });
   }
+  recordEpisodeToMemory({
+    finalOutcome: bestPartialSnapshot || preservedCleanCves.length > 0 ? 'PARTIAL_QUICK_WINS' : 'FAILED',
+    winningAction: null,
+    oracleVerified: false
+  });
 
   return {
     recovered: false,

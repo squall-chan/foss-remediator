@@ -11,6 +11,7 @@ import {
   upsertKnowledgeDoc
 } from './cyber-ontology.mjs';
 import { compareVersions } from '../../lib/sca-normalizer.mjs';
+import { MEMORY_SCOPES, validateMemoryAdmission } from './memory-sanitizer.mjs';
 
 function safeJsonParse(str, fallback = {}) {
   try {
@@ -455,6 +456,18 @@ export function seedSchedulerFromGraph(ledger, entries = [], { snapshotDate = nu
   } catch {
     // non-fatal
   }
+  // Prefer Repo DNA p95 build duration when present for more accurate HEFT critical-path weights
+  try {
+    const dnaRows = db
+      .prepare(`SELECT application_id, build_duration_p95_ms FROM memory_repo_profiles WHERE build_duration_p95_ms > 0`)
+      .all();
+    for (const r of dnaRows) {
+      const prev = avgDurationByAppId.get(r.application_id) || 0;
+      avgDurationByAppId.set(r.application_id, Math.max(prev, Math.round(Number(r.build_duration_p95_ms || 0))));
+    }
+  } catch {
+    // table optional on legacy snapshots
+  }
 
   const outgoingCountByRepo = new Map();
   for (const ed of persistedEdges) {
@@ -564,39 +577,110 @@ export function seedSchedulerFromGraph(ledger, entries = [], { snapshotDate = nu
  * Queries `BUILD_ERROR_SIG` & `VERIFIED_PLAYBOOK` in SQLite FTS5 when a native build fails,
  * surfacing proven fixes from sibling apps that previously resolved the same compiler/linker/Nexus error.
  */
-export function lookupBuildRepairHint(ledger, { ecosystem = null, errorExcerpt = '' } = {}) {
+export function lookupBuildRepairHint(
+  ledger,
+  { ecosystem = null, errorExcerpt = '', packageKey = null, errorArchetype = null, errorSignatureId = null, orgUnit = 'default-org', applicationId = null } = {}
+) {
   const db = ledger?.db || null;
-  if (!db || !errorExcerpt) return [];
+  if (!db || (!errorExcerpt && !errorSignatureId && !packageKey)) return [];
+
+  // 1. Prioritize Bayesian-ranked, self-healing ACTIVE ReasoningBank Strategy Cards (excludes QUARANTINED recipes!)
+  const memoryHints = [];
+  if (ledger?.memory?.recallStrategies) {
+    try {
+      const recalled = ledger.memory.recallStrategies({
+        ecosystem,
+        packageKey,
+        errorArchetype,
+        errorSignatureId,
+        orgUnit,
+        applicationId,
+        queryText: errorExcerpt,
+        maxCards: 2,
+        maxTokens: 320,
+        minConfidence: 0.5
+      });
+      for (const c of recalled.cards || []) {
+        memoryHints.push({
+          docId: c.strategyId,
+          docType: 'MEMORY_STRATEGY',
+          title: c.title,
+          content: `${c.winningPattern}${c.antiPatternWarning ? ` AVOID: ${c.antiPatternWarning}` : ''}${c.executableRecipe ? ` RECOVERY_RECIPE_JSON:${JSON.stringify(c.executableRecipe)}` : ''}`,
+          confidence: c.confidence,
+          strategyId: c.strategyId,
+          executableRecipe: c.executableRecipe || null,
+          antiPatternWarning: c.antiPatternWarning || ''
+        });
+      }
+    } catch {
+      // non-fatal fallback to FTS5 knowledge_docs
+    }
+  }
+
   // Extract meaningful technical tokens (exception/class names, missing symbols, maven/npm errors)
-  const interesting = String(errorExcerpt)
+  const interesting = String(errorExcerpt || '')
     .replace(/[^\w.:-]+/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length >= 4 && !/^(error|failed|build|exit|code|line|file|from|with|that|this)$/i.test(w))
     .slice(0, 8)
     .join(' ');
-  if (!interesting) return [];
+  if (!interesting) return memoryHints.slice(0, 3);
 
   const playbooks = searchKnowledgeIndex(db, { query: interesting, docType: 'VERIFIED_PLAYBOOK', ecosystem, limit: 2 }).results;
   const errSigs = searchKnowledgeIndex(db, { query: interesting, docType: 'BUILD_ERROR_SIG', ecosystem, limit: 2 }).results;
-  return [...errSigs, ...playbooks].slice(0, 3);
+  return [...memoryHints, ...errSigs, ...playbooks].slice(0, 3);
 }
 
 /**
  * Persists a verified build-failure recovery recipe (e.g., companion minor alignment or quarantined
- * transitive unblock proven by a real green build) into `knowledge_docs` (`BUILD_ERROR_SIG`) + FTS5
+ * transitive unblock proven by a real green build) into BOTH `knowledge_docs` (`BUILD_ERROR_SIG`) + FTS5
+ * AND `memory_strategies` (Bayesian confidence + OWASP ASI06 sanitization + auto-demotion lifecycle)
  * so future repositories encountering the same compiler/linker error solve it at 0 LLM tokens.
  */
 export function recordBuildErrorRecoveryRecipe(
   ledger,
-  { signatureId = null, ecosystem = null, errorSignature = '', archetype = 'UNKNOWN', recipe, summaryText = '', summary = '', applicationId = null } = {}
+  {
+    signatureId = null,
+    ecosystem = null,
+    errorSignature = '',
+    archetype = 'UNKNOWN',
+    recipe,
+    summaryText = '',
+    summary = '',
+    applicationId = null,
+    orgUnit = 'default-org',
+    packageKey = null,
+    antiPatternWarning = ''
+  } = {}
 ) {
   const db = ledger?.db || null;
   const resolvedSigId = signatureId || (errorSignature ? String(errorSignature).trim() : null);
   if (!db || !resolvedSigId || !recipe) return null;
   const resolvedSummary = summaryText || summary || '';
+
+  // OWASP ASI06 & GR-004 Admission Gate before persisting to shared FTS5 or ReasoningBank
+  const admission = validateMemoryAdmission({
+    kind: 'POSITIVE_STRATEGY',
+    entry: {
+      title: `Build recovery ${resolvedSigId}: ${recipe.action || 'ALIGN'}`,
+      winningPattern: resolvedSummary || `Apply ${recipe.action || 'ALIGN'}`,
+      antiPatternWarning,
+      packageKey
+    },
+    oracleProof: { oracleVerified: true, buildVerified: true, sealIntact: true, blastWithinBudget: true },
+    scope: MEMORY_SCOPES.ORG_UNIT,
+    orgUnit,
+    applicationId,
+    packageKey
+  });
+  if (!admission.admitted) {
+    return { blocked: true, violations: admission.violations, signatureId: resolvedSigId };
+  }
+
+  const cleanSummary = admission.sanitizedEntry.winningPattern || resolvedSummary;
   const docId = `build-recovery:${ecosystem || 'generic'}:${resolvedSigId}`.toLowerCase();
   const content = [
-    `Verified build-failure recovery [${archetype}] (${resolvedSigId}): ${resolvedSummary}.`,
+    `Verified build-failure recovery [${archetype}] (${resolvedSigId}): ${cleanSummary}.`,
     `Error signature: ${errorSignature || resolvedSigId}.`,
     `RECOVERY_RECIPE_JSON:${JSON.stringify(recipe)}`
   ].join(' ');
@@ -606,7 +690,7 @@ export function recordBuildErrorRecoveryRecipe(
     ecosystem: ecosystem || null,
     weaknessClass: null,
     jurisdiction: null,
-    title: `Build recovery ${resolvedSigId}: ${recipe.action || 'ALIGN'}`,
+    title: admission.sanitizedEntry.title,
     content,
     provenance: {
       source: 'verified-build-recovery-flywheel',
@@ -616,7 +700,30 @@ export function recordBuildErrorRecoveryRecipe(
       buildVerified: true
     }
   });
-  return { docId, signatureId: resolvedSigId };
+
+  // Also reinforce Bayesian ReasoningBank Strategy Card so win/loss & auto-quarantine apply automatically
+  let strategyRes = null;
+  if (ledger?.memory?.upsertStrategyCard) {
+    try {
+      strategyRes = ledger.memory.upsertStrategyCard({
+        ecosystem: ecosystem || 'unknown',
+        packageKey: packageKey || recipe?.packageKey || null,
+        errorArchetype: archetype,
+        errorSignatureId: resolvedSigId,
+        scope: MEMORY_SCOPES.ORG_UNIT,
+        orgUnit: orgUnit || 'default-org',
+        applicationId,
+        title: admission.sanitizedEntry.title,
+        winningPattern: cleanSummary,
+        antiPatternWarning: admission.sanitizedEntry.antiPatternWarning || '',
+        executableRecipe: recipe,
+        oracleProof: { oracleVerified: true, buildVerified: true, sealIntact: true, blastWithinBudget: true }
+      });
+    } catch {
+      // non-fatal
+    }
+  }
+  return { docId, signatureId: resolvedSigId, strategyId: strategyRes?.strategyId || null };
 }
 
 /**

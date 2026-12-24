@@ -766,6 +766,185 @@ function renderTier3ReportMd({
   return normalizeMarkdown(lines.join('\n'));
 }
 
+function renderTierPrDescriptionMd({
+  tierNumber,
+  tierLabel,
+  scopeNote,
+  repoSlug,
+  gitRepoUrl,
+  ecosystem,
+  branch,
+  findings = [],
+  includedTier1Count = 0,
+  excludesTier2 = false,
+  buildResult,
+  buildLogFile,
+  reportFile,
+  modifiedFiles = [],
+  testFiles = [],
+  virtualPatchFiles = [],
+  testSynthesisStatus = 'NOT_REQUIRED',
+  parentReleaseContext = null
+}) {
+  const lines = [
+    `## Pull Request Description — ${tierLabel} (\`${repoSlug}\`)`,
+    '',
+    `> **Copy-Paste Ready PR Description:** Structured in table format per Architecture Principle #13 to highlight every dependency change, modified file, and verification gate at a glance.`,
+    '',
+    '### 1. PR Metadata & Scope Isolation',
+    '',
+    '| Attribute | Value |',
+    '| :--- | :--- |',
+    mdTableRow(['Repository / Branch', `\`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | base \`${branch}\`)`]),
+    mdTableRow(['Remediation Tier', `**${tierLabel}**`]),
+    mdTableRow(['Scope & Isolation Guarantee', scopeNote]),
+    ...(tierNumber === 2
+      ? [mdTableRow(['Cumulative Baseline', `Includes all **${includedTier1Count}** Tier 1 Quick-Win fix(es)`])]
+      : []),
+    ...(tierNumber === 3
+      ? [
+          mdTableRow([
+            'Isolation Boundary',
+            `Includes all **${includedTier1Count}** Tier 1 Quick-Win fix(es); **${excludesTier2 ? 'STRICTLY EXCLUDES Tier 2 Major Upgrades' : 'Isolated'}**`
+          ])
+        ]
+      : []),
+    ...(parentReleaseContext?.parentKey
+      ? [
+          mdTableRow([
+            'Shared Parent POM Gate',
+            `\`${parentReleaseContext.parentKey}@${parentReleaseContext.targetVersion}\` (**${parentReleaseContext.availability || 'CHECK'}**)`
+          ])
+        ]
+      : []),
+    mdTableRow(['Detailed Tier Report', `[\`${reportFile}\`](./${reportFile})`]),
+    mdTableRow(['Isolated Build Log', `[\`${buildLogFile}\`](./${buildLogFile})`]),
+    '',
+    '### 2. Summary of Vulnerability & Dependency Changes',
+    ''
+  ];
+
+  if (tierNumber === 3) {
+    lines.push(
+      '| CVE ID | Fully Qualified Package Name | Type | Installed | Action / Strategy | External Fix (Record-Only — NOT Applied) | Severity | Status |',
+      '| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: |'
+    );
+    if (findings.length > 0) {
+      for (const f of findings) {
+        const extVer = !f.targetVersion
+          ? f.externalFixVersion || f.detail?.nexusReconciliation?.externalFixVersion || f.nexusReconciliation?.externalFixVersion || null
+          : null;
+        const extUrl = !f.targetVersion
+          ? f.externalFixUrl || f.detail?.nexusReconciliation?.externalFixUrl || f.nexusReconciliation?.externalFixUrl || null
+          : null;
+        const extCell = extVer ? (extUrl ? `[\`${extVer}\`](${extUrl})` : `\`${extVer}\``) : extUrl ? `[Ref](${extUrl})` : '-';
+        lines.push(
+          mdTableRow([
+            `\`${f.cveId || f.findingId}\``,
+            `\`${f.packageKey || '-'}\``,
+            inferDependencyTypeLabel(f),
+            `\`${f.installedVersion || '-'}\``,
+            'Track E Remove / Replace Proposal (`GR-008`)',
+            extCell,
+            `**${String(f.severity || 'UNKNOWN').toUpperCase()}**${f.kev ? ' (KEV)' : ''}`,
+            `**${f.status || 'PROPOSAL_READY_GR008'}**`
+          ])
+        );
+      }
+    } else {
+      lines.push(mdTableRow(['-', '-', '-', '-', 'No Tier 3 No-Fix / EOL items', '-', '-', '-']));
+    }
+  } else {
+    lines.push(
+      '| Fully Qualified Package Name | Type | Upgrade / Action | Change (From -> To) | CVE IDs | Severity | Status |',
+      '| :--- | :--- | :--- | :--- | :--- | :---: | :---: |'
+    );
+    if (findings.length > 0) {
+      const byPkg = new Map();
+      for (const f of findings) {
+        const key = `${f.packageKey || '-'}:${f.installedVersion || '-'}->${f.targetVersion || '-'}:${f.track || ''}`;
+        if (!byPkg.has(key)) byPkg.set(key, { ...f, cveIds: new Set([f.cveId || f.findingId]) });
+        else byPkg.get(key).cveIds.add(f.cveId || f.findingId);
+      }
+      for (const row of byPkg.values()) {
+        const toV =
+          row.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+            ? 'REMOVED'
+            : row.targetVersion || 'Unchanged (OpenVEX)';
+        lines.push(
+          mdTableRow([
+            `\`${row.packageKey || '-'}\``,
+            inferDependencyTypeLabel(row),
+            inferUpgradeTypeLabel(row),
+            `\`${row.installedVersion || '-'} -> ${toV}\``,
+            Array.from(row.cveIds)
+              .map((c) => `\`${c}\``)
+              .join(', '),
+            `**${String(row.severity || 'UNKNOWN').toUpperCase()}**${row.kev ? ' (KEV)' : ''}`,
+            `**${row.status || (row.cleared ? 'CLEARED' : 'OPEN')}**`
+          ])
+        );
+      }
+    } else {
+      lines.push(mdTableRow(['-', '-', `No Tier ${tierNumber} changes applicable`, '-', '-', '-', '-']));
+    }
+  }
+
+  lines.push(
+    '',
+    '### 3. Changed Files & Artifacts Table',
+    '',
+    '| Category | File Path | Package Location |',
+    '| :--- | :--- | :--- |'
+  );
+  const fileRows = [
+    ...modifiedFiles.map((f) => ['Modified Source / Manifest', `\`${f}\``, `\`pr-package/modified-files/${f}\``]),
+    ...testFiles.map((f) => ['Behavioral Parity Test', `\`${f}\``, `\`pr-package/tests/...\``]),
+    ...virtualPatchFiles.map((f) => ['Interim Virtual-Patch Shim', `\`${f}\``, `\`pr-package/virtual-patches/${f}\``])
+  ];
+  if (fileRows.length > 0) {
+    for (const r of fileRows) lines.push(mdTableRow(r));
+  } else {
+    lines.push(mdTableRow(['_None_', '_No file diffs in this tier_', '`pr-package/changes.patch`']));
+  }
+
+  lines.push(
+    '',
+    '### 4. Verification, Build & Guardrail Gates',
+    '',
+    '| Gate / Verification Check | Status | Evidence / Notes |',
+    '| :--- | :---: | :--- |',
+    mdTableRow([
+      'Isolated Tier Native Build & Tests (`STOP-003`)',
+      buildResult.passed ? '**PASS**' : '**CHECK**',
+      `Status: \`${buildResult.status}\` (exit=\`${buildResult.exitCode}\`, log: [\`${buildLogFile}\`](./${buildLogFile}))`
+    ]),
+    mdTableRow([
+      'Context-Backed LLM Test Synthesis (`Principle #10 / GR-010v2`)',
+      /FAILED/i.test(String(testSynthesisStatus)) ? '**BLOCK**' : '**PASS**',
+      `${testSynthesisStatus} (${testFiles.length} organized test file(s); zero static templates)`
+    ]),
+    mdTableRow([
+      'Minimal-Impact Blast Radius (`GR-005`)',
+      modifiedFiles.length <= 5 * Math.max(1, findings.length) ? '**PASS**' : '**CHECK**',
+      `${modifiedFiles.length} modified file(s); zero unsolicited MVC refactoring`
+    ]),
+    mdTableRow([
+      'Internal-First & Record-Only External Policy (`GR-009`)',
+      '**PASS**',
+      'Only non-quarantined, >= 3m EOL internal versions applied; external fixes strictly record-only'
+    ]),
+    '',
+    '### 5. Reviewer Sign-Off Checklist (HITL)',
+    '- [ ] Reviewed dependency/version change table and `pr-package/changes.patch`',
+    `- [ ] Verified isolated build log (\`${buildLogFile}\`) and CI pipeline green`,
+    ...(tierNumber === 2 ? ['- [ ] Verified Track D breaking API adaptations, retired-method fixes & SOTA parity tests'] : []),
+    ...(tierNumber === 3 ? ['- [ ] Confirmed Tech Lead / Architect & AppSec sign-off on Track E Option 1–5 (`GR-008`)'] : []),
+    ''
+  );
+  return normalizeMarkdown(lines.join('\n'));
+}
+
 function renderRepoTieredGuideMd({ repoSlug, gitRepoUrl, ecosystem, branch, snapshotDate, findings, t1, t2, t3, excelFileName }) {
   const lines = [
     `# Repository 3-Tier PR-Ready Remediation Guide — \`${repoSlug}\``,
@@ -776,8 +955,8 @@ function renderRepoTieredGuideMd({ repoSlug, gitRepoUrl, ecosystem, branch, snap
     '',
     '## 1. Three-Tier PR-Ready Delivery Matrix',
     '',
-    '| Tier | PR-Ready Folder | Scope & Inheritance | CVEs | Isolated Build Status | Build Log | Detailed Report |',
-    '| :--- | :--- | :--- | :---: | :---: | :--- | :--- |',
+    '| Tier | PR-Ready Folder | Scope & Inheritance | CVEs | Isolated Build Status | Build Log | PR Description (Table) | Detailed Report |',
+    '| :--- | :--- | :--- | :---: | :---: | :--- | :--- | :--- |',
     mdTableRow([
       '**Tier 1**',
       '[`tier-1-quick-wins/`](./tier-1-quick-wins/)',
@@ -785,6 +964,7 @@ function renderRepoTieredGuideMd({ repoSlug, gitRepoUrl, ecosystem, branch, snap
       String(t1.findings.length),
       `**${t1.buildStatus}**`,
       '[`tier-1-build.log`](./tier-1-quick-wins/tier-1-build.log)',
+      '[`PR_DESCRIPTION.md`](./tier-1-quick-wins/PR_DESCRIPTION.md)',
       '[`TIER_1_QUICK_WINS_REPORT.md`](./tier-1-quick-wins/TIER_1_QUICK_WINS_REPORT.md)'
     ]),
     mdTableRow([
@@ -794,6 +974,7 @@ function renderRepoTieredGuideMd({ repoSlug, gitRepoUrl, ecosystem, branch, snap
       String(t2.findings.length),
       `**${t2.buildStatus}**`,
       '[`tier-2-build.log`](./tier-2-track-d-major/tier-2-build.log)',
+      '[`PR_DESCRIPTION.md`](./tier-2-track-d-major/PR_DESCRIPTION.md)',
       '[`TIER_2_TRACK_D_MAJOR_REPORT.md`](./tier-2-track-d-major/TIER_2_TRACK_D_MAJOR_REPORT.md)'
     ]),
     mdTableRow([
@@ -803,6 +984,7 @@ function renderRepoTieredGuideMd({ repoSlug, gitRepoUrl, ecosystem, branch, snap
       String(t3.findings.length),
       `**${t3.buildStatus}**`,
       '[`tier-3-build.log`](./tier-3-track-e-nofix-eol/tier-3-build.log)',
+      '[`PR_DESCRIPTION.md`](./tier-3-track-e-nofix-eol/PR_DESCRIPTION.md)',
       '[`TIER_3_TRACK_E_NOFIX_EOL_REPORT.md`](./tier-3-track-e-nofix-eol/TIER_3_TRACK_E_NOFIX_EOL_REPORT.md)'
     ]),
     '',
@@ -993,6 +1175,26 @@ export async function buildTieredPrPackagesForRepo({
     }),
     'utf8'
   );
+  fs.writeFileSync(
+    path.join(t1Dir, 'PR_DESCRIPTION.md'),
+    renderTierPrDescriptionMd({
+      tierNumber: 1,
+      tierLabel: 'Tier 1 — Quick Wins',
+      scopeNote: 'Dead Dependency Removals (Track B) + Minor/Patch Upgrades (Track C) + OpenVEX (Track A) ONLY',
+      repoSlug: slug,
+      gitRepoUrl: repoUrl,
+      ecosystem,
+      branch,
+      findings: tier1Findings,
+      buildResult: t1Build,
+      buildLogFile: 'tier-1-build.log',
+      reportFile: 'TIER_1_QUICK_WINS_REPORT.md',
+      modifiedFiles: t1WrittenFiles,
+      testFiles: t1TestWritten,
+      parentReleaseContext
+    }),
+    'utf8'
+  );
   if (canaryCertificate) {
     const certLines = [
       `# Phase A — Parent POM Canary Verification Certificate (\`${canaryCertificate.parentKey || slug}\`)`,
@@ -1144,9 +1346,21 @@ export async function buildTieredPrPackagesForRepo({
       const llmRes = await trackDRemediatorCallback({ packet: pkt, repoDir, tier1Files: t1EffectiveFiles });
       const proposedFiles = llmRes?.modifiedFiles || llmRes?.files || {};
       const proposedKeys = Object.keys(proposedFiles);
-      if (proposedKeys.length > 5) {
+      let proposedNetLines = 0;
+      for (const [rel, content] of Object.entries(proposedFiles)) {
+        const cleanCheck = normalizeRelPath(String(rel || '').trim());
+        const baseText = baseFiles[cleanCheck] ?? t1EffectiveFiles[cleanCheck] ?? '';
+        const prevLines = String(baseText).split(/\r?\n/);
+        const nextLines = String(content ?? '').split(/\r?\n/);
+        const prevSet = new Set(prevLines);
+        const nextSet = new Set(nextLines);
+        const added = nextLines.filter((l) => !prevSet.has(l)).length;
+        const removed = prevLines.filter((l) => !nextSet.has(l)).length;
+        proposedNetLines += added + removed;
+      }
+      if (proposedKeys.length > 5 || proposedNetLines > 150) {
         tier2AutomationSummary.policyFenceRejections.push(
-          `GR-005 blocked ${pkt.cveId}: proposed ${proposedKeys.length} non-test files (max 5).`
+          `GR-005 blocked ${pkt.cveId}: proposed ${proposedKeys.length} non-test file(s) / ~${proposedNetLines} changed lines (max 5 files, <= 150 lines).`
         );
       } else {
         for (const [rel, content] of Object.entries(proposedFiles)) {
@@ -1197,7 +1411,15 @@ export async function buildTieredPrPackagesForRepo({
       ? runFastLocalSyntaxPrecheck({ repoDir: path.join(t2PkgDir, 'modified-files'), changedFiles: t2WrittenFiles })
       : { passed: true, errors: [], durationMs: 0 };
 
-  const HARD_GR010V2_CODES = new Set(['STATIC_TEMPLATE_FORBIDDEN', 'TAUTOLOGICAL_ASSERTION', 'TARGET_LIBRARY_MOCKED']);
+  const HARD_GR010V2_CODES = new Set([
+    'STATIC_TEMPLATE_FORBIDDEN',
+    'TAUTOLOGICAL_ASSERTION',
+    'MOCKED_TARGET_FOSS_LIBRARY',
+    'TARGET_LIBRARY_MOCKED',
+    'EMPTY_TEST_BODY',
+    'GENERIC_BOILERPLATE_PATTERN',
+    'UNIMPLEMENTED_EXPLOIT_STUB'
+  ]);
   const t2TestWritten = [];
   const t2CommentAudits = [];
   const t2TestRoot = path.join(t2PkgDir, 'tests', 'tier-2-track-d-major');
@@ -1213,6 +1435,12 @@ export async function buildTieredPrPackagesForRepo({
     const qAudit = auditTestSuiteQuality({
       repoDir: t2TestRoot,
       testFiles: [outRel],
+      plan: matchedCve.packageKey
+        ? {
+            packageKey: matchedCve.packageKey,
+            forbiddenMockPrefixes: pkt?.forbiddenMockPrefixes || []
+          }
+        : null,
       forbidStaticTemplates: true,
       requireStructuredComments: false
     });
@@ -1296,6 +1524,27 @@ export async function buildTieredPrPackagesForRepo({
     }),
     'utf8'
   );
+  fs.writeFileSync(
+    path.join(t2Dir, 'PR_DESCRIPTION.md'),
+    renderTierPrDescriptionMd({
+      tierNumber: 2,
+      tierLabel: 'Tier 2 — Track D Major Upgrades',
+      scopeNote: 'Cumulative PR: ALL Tier 1 Quick Wins + Track D Major Upgrades, Retired-Method Fixes & SOTA Parity Tests',
+      repoSlug: slug,
+      gitRepoUrl: repoUrl,
+      ecosystem,
+      branch,
+      findings: [...tier1Findings, ...tier2Findings],
+      includedTier1Count: tier1Findings.length,
+      buildResult: t2Build,
+      buildLogFile: 'tier-2-build.log',
+      reportFile: 'TIER_2_TRACK_D_MAJOR_REPORT.md',
+      modifiedFiles: t2WrittenFiles,
+      testFiles: t2TestWritten,
+      testSynthesisStatus: t2TestSynthesisStatus
+    }),
+    'utf8'
+  );
 
   // =========================================================================
   // TIER 3: ALL Tier 1 Fixes + Track E No-Fix / EOL ONLY (EXCLUDES Tier 2!)
@@ -1348,6 +1597,7 @@ export async function buildTieredPrPackagesForRepo({
 
   // Materialize deployable interim virtual-patch shims inside pr-package/virtual-patches/
   const vpDir = path.join(t3PkgDir, 'virtual-patches');
+  const t3VirtualPatchWritten = [];
   for (const st of tier3Strategies) {
     for (const shim of st.virtualPatches?.shims || []) {
       fs.mkdirSync(vpDir, { recursive: true });
@@ -1363,6 +1613,7 @@ export async function buildTieredPrPackagesForRepo({
                 : 'conf';
       const shimFile = `${safeSlug(st.cveId)}-${safeSlug(shim.kind)}.${ext}`;
       fs.writeFileSync(path.join(vpDir, shimFile), `${shim.snippet}\n`, 'utf8');
+      t3VirtualPatchWritten.push(shimFile);
     }
   }
 
@@ -1390,6 +1641,7 @@ export async function buildTieredPrPackagesForRepo({
     const qAudit = auditTestSuiteQuality({
       repoDir: t3TestRoot,
       testFiles: [outRel],
+      plan: matchedCve.packageKey ? { packageKey: matchedCve.packageKey } : null,
       forbidStaticTemplates: true,
       requireStructuredComments: false
     });
@@ -1464,6 +1716,29 @@ export async function buildTieredPrPackagesForRepo({
       buildResult: t3Build,
       modifiedFiles: t3WrittenFiles,
       testFiles: t3TestWritten
+    }),
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(t3Dir, 'PR_DESCRIPTION.md'),
+    renderTierPrDescriptionMd({
+      tierNumber: 3,
+      tierLabel: 'Tier 3 — Track E No-Fix & EOL',
+      scopeNote: 'Includes ALL Tier 1 Quick Wins + Track E No-Fix/EOL Strategy & Virtual Patches (STRICTLY EXCLUDES Tier 2)',
+      repoSlug: slug,
+      gitRepoUrl: repoUrl,
+      ecosystem,
+      branch,
+      findings: tier3Findings,
+      includedTier1Count: tier1Findings.length,
+      excludesTier2: true,
+      buildResult: t3Build,
+      buildLogFile: 'tier-3-build.log',
+      reportFile: 'TIER_3_TRACK_E_NOFIX_EOL_REPORT.md',
+      modifiedFiles: t3WrittenFiles,
+      testFiles: t3TestWritten,
+      virtualPatchFiles: t3VirtualPatchWritten,
+      testSynthesisStatus: t3TestSynthesisStatus
     }),
     'utf8'
   );

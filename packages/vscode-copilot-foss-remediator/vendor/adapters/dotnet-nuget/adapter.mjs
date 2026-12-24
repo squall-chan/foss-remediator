@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
+import { buildDotnetAcceleration } from '../../harness/lib/build-accelerator.mjs';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
 import { FAST_FAIL_BUILD_ABORT_RE } from '../../harness/lib/nexus-quarantine.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
@@ -118,12 +119,24 @@ export async function reachability(repoDir, finding) {
 
 async function runDotnetTest(
   repoDir,
-  { timeoutMs = null, filter = null, verifyExploits = true, env = null, phase = 'verify', spawnImpl = spawnAsync, signal = null } = {}
+  {
+    timeoutMs = null,
+    filter = null,
+    verifyExploits = true,
+    activeWorkers = 1,
+    noRestore = false,
+    noBuild = false,
+    ephemeralCi = false,
+    env = null,
+    phase = 'verify',
+    spawnImpl = spawnAsync,
+    signal = null
+  } = {}
 ) {
   const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'dotnet-nuget', phase: 'build', requestedTimeoutMs: timeoutMs });
-  const args = ['test', '--nologo', '--verbosity', 'minimal'];
-  if (filter) args.push('--filter', String(filter));
-  const extraEnv = { ...(verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {}), ...(env || {}) };
+  const accel = buildDotnetAcceleration({ repoDir, activeWorkers, noRestore, noBuild, ephemeralCi, filter });
+  const args = accel.args;
+  const extraEnv = { ...accel.extraEnv, ...(verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {}), ...(env || {}) };
   const res = await spawnImpl('dotnet', args, {
     cwd: repoDir,
     env: { ...process.env, ...extraEnv },
@@ -144,9 +157,12 @@ async function runDotnetTest(
   const compactText = (digest.summaryLines || []).join('\n');
   const toolMissing = res.error?.code === 'ENOENT' || /not recognized|ENOENT|cannot find the file/i.test(String(res.error?.message || ''));
   const passed = !toolMissing && !res.error && res.status === 0;
-  const testsRunMatch = combined.match(/Total tests:\s*(\d+)|Passed!\s*-\s*Failed:\s*0,\s*Passed:\s*(\d+)/i);
+  // Support both legacy VSTest (`Total tests: N`, `Passed! - Failed: 0, Passed: N`) and .NET 10 MTP (`total: N`, `succeeded: N`)
+  const testsRunMatch = combined.match(/Total tests:\s*(\d+)|Passed!\s*-\s*Failed:\s*0,\s*Passed:\s*(\d+)|\btotal:\s*(\d+),\s*failed:\s*0,\s*succeeded:\s*(\d+)/i);
   // STOP-003 (Principle #8): NEVER fabricate testsExecuted=1 when dotnet test reports 0 tests!
-  const testsExecuted = testsRunMatch ? Number(testsRunMatch[1] || testsRunMatch[2] || 0) : 0;
+  const testsExecuted = testsRunMatch
+    ? Number(testsRunMatch[1] || testsRunMatch[2] || testsRunMatch[4] || testsRunMatch[3] || 0)
+    : 0;
   const compiled = passed || (!toolMissing && !/Build FAILED|error CS\d+/i.test(combined));
   return {
     passed: passed && testsExecuted > 0,

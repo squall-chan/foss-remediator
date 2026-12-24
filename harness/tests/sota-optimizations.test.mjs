@@ -31,20 +31,25 @@ function mkTmp(prefix) {
 }
 
 test('SOTA-1: spawnAsync runs child processes truly concurrently without blocking the Node.js event loop', async () => {
-  const sleepScript = 'setTimeout(() => process.stdout.write("done"), 260)';
+  const sleepScript = 'const s = Date.now(); setTimeout(() => process.stdout.write(JSON.stringify({ s, e: Date.now() })), 320)';
+  const runTimed = async () => {
+    const st = Date.now();
+    const res = await spawnAsync(process.execPath, ['-e', sleepScript]);
+    return { ...res, wallMs: Date.now() - st };
+  };
   const t0 = Date.now();
-  const results = await Promise.all([
-    spawnAsync(process.execPath, ['-e', sleepScript]),
-    spawnAsync(process.execPath, ['-e', sleepScript]),
-    spawnAsync(process.execPath, ['-e', sleepScript])
-  ]);
+  const results = await Promise.all([runTimed(), runTimed(), runTimed()]);
   const elapsed = Date.now() - t0;
-  for (const r of results) {
+  const spans = results.map((r) => {
     assert.equal(r.status, 0);
-    assert.equal(r.stdout, 'done');
-  }
-  // 3 x 260ms = 780ms+ (plus process startup) if serialized; parallel finishes well under 680ms even under heavy test load
-  assert.ok(elapsed < 680, `Expected parallel async execution < 680ms, got ${elapsed}ms`);
+    return JSON.parse(r.stdout);
+  });
+  const sumChildMs = results.reduce((acc, r) => acc + r.wallMs, 0);
+  const maxStart = Math.max(...spans.map((x) => x.s));
+  const minEnd = Math.min(...spans.map((x) => x.e));
+  // Proves all 3 child processes genuinely overlapped in flight AND beat serial sum by > 30% (immune to CI/Windows startup jitter)
+  assert.ok(maxStart < minEnd, `Expected overlapping concurrent intervals (maxStart=${maxStart} < minEnd=${minEnd})`);
+  assert.ok(elapsed < sumChildMs * 0.75, `Expected parallel wall time (${elapsed}ms) < 75% of serial sum (${sumChildMs}ms)`);
 });
 
 test('SOTA-2: Event-driven DAG scheduler eliminates Wave-0 straggler barriers and speculatively pre-acquires downstream repos', async () => {

@@ -105,6 +105,7 @@ export function resolveAdaptiveBuildTimeoutMs({
   moduleCount = 1,
   repoFileCount = 0,
   historicalDurationMs = 0,
+  repoProfile = null,
   requestedTimeoutMs = null,
   env = process.env
 } = {}) {
@@ -135,11 +136,16 @@ export function resolveAdaptiveBuildTimeoutMs({
   const largeRepoBonus = Number(repoFileCount || 0) > 250 ? 300_000 : 0;
   const historicalFloor =
     Number(historicalDurationMs || 0) > 0 ? Math.round(Number(historicalDurationMs) * 2.5) : 0;
+  // Repo DNA empirical p95 build duration floor (eliminates Day 2+ false timeouts on slow legacy repos!)
+  const repoDnaFloor =
+    Number(repoProfile?.buildDurationP95Ms || 0) > 0
+      ? Math.round(Number(repoProfile.buildDurationP95Ms) * 1.6)
+      : 0;
 
-  const timeoutMs = Math.min(hardMax, Math.max(base + extraModulesBonus + largeRepoBonus, historicalFloor));
+  const timeoutMs = Math.min(hardMax, Math.max(base + extraModulesBonus + largeRepoBonus, historicalFloor, repoDnaFloor));
   const idleTimeoutMs = Math.min(timeoutMs, Math.max(300_000, Math.round(timeoutMs * 0.5)));
   const maxTimeoutMs = Math.min(hardMax, Math.max(timeoutMs * 2, DEFAULT_BUILD_TIMEOUTS_MS.hardMax));
-  return { timeoutMs, idleTimeoutMs, maxTimeoutMs };
+  return { timeoutMs, idleTimeoutMs, maxTimeoutMs, repoDnaFloorMs: repoDnaFloor };
 }
 
 /**

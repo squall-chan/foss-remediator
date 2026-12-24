@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 /**
  * Universal Global Installer for the Polyglot FOSS Remediator:
- *   --target opencode-v2 (default) : Portable Skill + OpenCode v2.5+ deterministic guardrail plugin
- *   --target opencode-v1           : Portable Skill + OpenCode v1.19.x (@opencode-ai/plugin) guardrail plugin + MCP
- *   --target vscode-copilot        : Global Copilot Skill, Hooks (GR-001..GR-009), Agents, Prompts, + VS Code User mcp.json
- *   --target all                   : Installs OpenCode v2 + VS Code GitHub Copilot globally
- *   --skill-only                   : Installs only the portable agentskills.io Skill
+ *   --target opencode-v2 (default) : Portable Skill + OpenCode v2.5+ deterministic guardrail plugin (SKIPS v1 & Copilot)
+ *   --target opencode-v1           : Portable Skill + OpenCode v1.19.x (@opencode-ai/plugin) guardrail plugin (SKIPS v2 & Copilot)
+ *   --target vscode-copilot        : Global Copilot Skill, Hooks (GR-001..GR-009), Agents, Prompts, + VS Code User mcp.json (SKIPS OpenCode v1/v2)
+ *   --target all                   : Installs OpenCode v2.5+ + VS Code GitHub Copilot globally (SKIPS OpenCode v1)
+ *   --target all-v1                : Installs OpenCode v1.19.x + VS Code GitHub Copilot globally (SKIPS OpenCode v2)
+ *   --skill-only                   : Installs only the portable agentskills.io Skill (SKIPS all platform plugins)
  *   --copilot-workspace <repoDir>  : Optional team-shared workspace install (.vscode/mcp.json + .github/*)
+ *
+ * IMPORTANT COMPATIBILITY GUARD:
+ *   OpenCode v1 (v1.19.x) CANNOT use OpenCode v2 plugins (packages/opencode-foss-guardrail / @opencode/plugin).
+ *   This installer explicitly skips incompatible packages and cleans any stale cross-version plugin entry!
  *
  * Installs ONCE globally on a developer workstation or CI runner — ZERO files added to target app repos.
  */
@@ -105,7 +110,14 @@ function upsertVsCodeMcpJson(mcpJsonPath, mcpServerScriptPath) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
+const VALID_TARGETS = new Set(['opencode-v2', 'opencode-v1', 'vscode-copilot', 'all', 'all-v1']);
 const target = String(opts.target || 'opencode-v2').toLowerCase();
+if (!opts['skill-only'] && !VALID_TARGETS.has(target)) {
+  console.error(
+    `Invalid --target "${target}". Supported targets: opencode-v1 (OpenCode v1.19.x), opencode-v2 (OpenCode v2.5+), vscode-copilot, all (v2 + Copilot), all-v1 (v1 + Copilot).`
+  );
+  process.exit(1);
+}
 const configHome = path.resolve(opts['config-home'] || process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'));
 const opencodeConfigDir = path.join(configHome, 'opencode');
 const copilotHome = path.resolve(opts['copilot-home'] || path.join(os.homedir(), '.copilot'));
@@ -137,11 +149,41 @@ const result = {
   copilotInstalled: false,
   copilotHome: null,
   vscodeMcpJsonPath: null,
-  copilotWorkspaceInstalled: null
+  copilotWorkspaceInstalled: null,
+  skippedIncompatiblePackages: [],
+  cleanedIncompatibleArtifacts: []
 };
 
-const installOpenCode = ['opencode-v2', 'opencode-v1', 'all'].includes(target) || Boolean(opts['skill-only']);
-const installCopilot = ['vscode-copilot', 'all'].includes(target) || Boolean(opts['copilot-workspace']);
+const installOpenCodeV2 = !opts['skill-only'] && (target === 'opencode-v2' || target === 'all');
+const installOpenCodeV1 = !opts['skill-only'] && (target === 'opencode-v1' || target === 'all-v1');
+const installOpenCode = installOpenCodeV2 || installOpenCodeV1 || Boolean(opts['skill-only']);
+const installCopilot = !opts['skill-only'] && (['vscode-copilot', 'all', 'all-v1'].includes(target) || Boolean(opts['copilot-workspace']));
+
+// Record explicitly skipped incompatible packages so coding agents never attempt to install them manually
+if (!installOpenCodeV2) {
+  result.skippedIncompatiblePackages.push({
+    package: 'packages/opencode-foss-guardrail',
+    reason:
+      target === 'opencode-v1' || target === 'all-v1'
+        ? 'OpenCode v2.5+ ONLY (@opencode/plugin) — INCOMPATIBLE with OpenCode v1.19.x; skipped intentionally.'
+        : `Target "${target}" does not use OpenCode v2.5+ plugins.`
+  });
+}
+if (!installOpenCodeV1) {
+  result.skippedIncompatiblePackages.push({
+    package: 'packages/opencode-v1-foss-guardrail',
+    reason:
+      target === 'opencode-v2' || target === 'all'
+        ? 'OpenCode v1.19.x ONLY (@opencode-ai/plugin) — INCOMPATIBLE with OpenCode v2.5+; skipped intentionally.'
+        : `Target "${target}" does not use OpenCode v1.19.x plugins.`
+  });
+}
+if (!installCopilot) {
+  result.skippedIncompatiblePackages.push({
+    package: 'packages/vscode-copilot-foss-remediator',
+    reason: `VS Code GitHub Copilot ONLY — incompatible with target "${target}"; skipped intentionally.`
+  });
+}
 
 // 1. Install Pure-Markdown External Skills + Private Cyber Core Harness
 if (installOpenCode) {
@@ -166,8 +208,16 @@ if (opts['agents-skills-dir']) {
   copyDir(skillSrc, result.agentsSkillDir);
 }
 
-// 2. OpenCode v2.5+ Global Plugin
-if (!opts['skill-only'] && (target === 'opencode-v2' || target === 'all')) {
+// 2. OpenCode v2.5+ Global Plugin (auto-cleans incompatible OpenCode v1 plugin artifacts if present!)
+if (installOpenCodeV2) {
+  const staleV1Ext = path.join(opencodeConfigDir, 'extensions', 'opencode-v1-foss-guardrail');
+  const staleV1Entry = path.join(opencodeConfigDir, 'plugin', 'foss-guardrail.ts');
+  for (const stale of [staleV1Ext, staleV1Entry]) {
+    if (fs.existsSync(stale)) {
+      fs.rmSync(stale, { recursive: true, force: true });
+      result.cleanedIncompatibleArtifacts.push(stale);
+    }
+  }
   const extDir = path.join(opencodeConfigDir, 'extensions', 'opencode-foss-guardrail');
   copyDir(pluginV2Src, extDir);
   const pluginDir = path.join(opencodeConfigDir, 'plugins');
@@ -193,6 +243,13 @@ if (!opts['skill-only'] && (target === 'opencode-v2' || target === 'all')) {
 
   const cfgPath = result.opencodeJsonPath;
   const cfg = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, 'utf8')) : { $schema: 'https://opencode.ai/config.json' };
+  if (Array.isArray(cfg.plugin)) {
+    const filtered = cfg.plugin.filter((u) => !/opencode-v1-foss-guardrail|\/plugin\/foss-guardrail\.ts/i.test(String(u)));
+    if (filtered.length !== cfg.plugin.length) {
+      result.cleanedIncompatibleArtifacts.push('opencode.json:plugin[v1]');
+      cfg.plugin = filtered;
+    }
+  }
   const existingPerms = Array.isArray(cfg.permissions) ? cfg.permissions : [];
   const requiredDeny = [
     { action: 'shell', resource: '* -DskipTests*', effect: 'deny' },
@@ -215,7 +272,16 @@ if (!opts['skill-only'] && (target === 'opencode-v2' || target === 'all')) {
 }
 
 // 3. OpenCode v1.19.x Global Plugin (@opencode-ai/plugin + MCP server + plugin[] registration)
-if (!opts['skill-only'] && target === 'opencode-v1') {
+// Auto-cleans incompatible OpenCode v2 plugin artifacts so OpenCode v1 never crashes loading a v2 plugin!
+if (installOpenCodeV1) {
+  const staleV2Ext = path.join(opencodeConfigDir, 'extensions', 'opencode-foss-guardrail');
+  const staleV2Entry = path.join(opencodeConfigDir, 'plugins', 'foss-guardrail.ts');
+  for (const stale of [staleV2Ext, staleV2Entry]) {
+    if (fs.existsSync(stale)) {
+      fs.rmSync(stale, { recursive: true, force: true });
+      result.cleanedIncompatibleArtifacts.push(stale);
+    }
+  }
   const extDir = path.join(opencodeConfigDir, 'extensions', 'opencode-v1-foss-guardrail');
   copyDir(pluginV1Src, extDir);
   const pluginDir = path.join(opencodeConfigDir, 'plugin');
@@ -245,6 +311,19 @@ if (!opts['skill-only'] && target === 'opencode-v1') {
   const pluginArr = Array.isArray(cfg.plugin) ? cfg.plugin : [];
   if (!pluginArr.includes(pluginUri)) pluginArr.push(pluginUri);
   cfg.plugin = pluginArr;
+  const existingPermsV1 = Array.isArray(cfg.permissions) ? cfg.permissions : [];
+  const requiredDenyV1 = [
+    { action: 'shell', resource: '* -DskipTests*', effect: 'deny' },
+    { action: 'shell', resource: '* -Dmaven.test.skip*', effect: 'deny' },
+    { action: 'shell', resource: '* --no-verify*', effect: 'deny' },
+    { action: 'shell', resource: '*git push --force*', effect: 'deny' }
+  ];
+  for (const rule of requiredDenyV1) {
+    if (!existingPermsV1.some((p) => p.action === rule.action && p.resource === rule.resource && p.effect === rule.effect)) {
+      existingPermsV1.push(rule);
+    }
+  }
+  cfg.permissions = existingPermsV1;
 
   // Register ONLY native v1 plugin tools by default (eliminates 18-tool double registration / ~2,327 tok/turn savings!).
   // Pass `--use-mcp` to also register the stdio MCP server transport if your environment runs without plugin tools.

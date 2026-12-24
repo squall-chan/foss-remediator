@@ -981,3 +981,268 @@ public class Service {
   assert.equal(liteRes.findings[0].tier, 'TIER_1');
   assert.equal(liteRes.findings[0].externalFixRecordOnly, false);
 });
+
+test('p0-9: Triage captures & records full Sonatype IQ advisory in SQLite and ONLY triggers external reliable lookup when latest internal versions cannot meet the advisory minimum requirement', async () => {
+  const iqReportWithAdvisories = {
+    reportHtmlUrl: 'https://iq.corp.internal/ui/links/application/advisory-app/report/rep-90',
+    components: [
+      {
+        componentIdentifier: { format: 'maven', coordinates: { groupId: 'com.vendor', artifactId: 'major-lib', version: '2.1.0' } },
+        securityData: {
+          securityIssues: [
+            {
+              reference: 'CVE-2026-2001',
+              source: 'sonatype',
+              severity: 9.1,
+              cwe: 'CWE-502',
+              url: 'https://ossindex.sonatype.org/vulnerability/CVE-2026-2001',
+              summary: 'Unsafe deserialization in major-lib before 3.0.0',
+              explanation: 'Versions prior to 3.0.0 deserialize untrusted payloads without allowlist validation.',
+              recommendation: 'Upgrade to version 3.0.0 or later to remediate this RCE.',
+              vulnerableVersionRange: '[2.0.0,3.0.0)'
+            }
+          ]
+        }
+      },
+      {
+        componentIdentifier: { format: 'maven', coordinates: { groupId: 'com.vendor', artifactId: 'lagging-lib', version: '2.1.0' } },
+        securityData: {
+          securityIssues: [
+            {
+              reference: 'CVE-2026-2002',
+              source: 'OSSINDEX',
+              severity: 8.4,
+              cwe: 'CWE-22',
+              url: 'https://ossindex.sonatype.org/vulnerability/CVE-2026-2002',
+              summary: 'Path traversal in lagging-lib archive extraction',
+              recommendation: 'Fixed in version 2.5.0; update to 2.5.0 or higher.',
+              vulnerableVersionRange: '[2.0.0,2.5.0)'
+            }
+          ]
+        }
+      }
+    ]
+  };
+
+  // 1. Verify full advisory capture & prose/range minimum fix extraction
+  const detMajor = extractCveDetailsFromIqReport(iqReportWithAdvisories, { cveId: 'CVE-2026-2001', packageKey: 'com.vendor:major-lib' });
+  assert.equal(detMajor.found, true);
+  assert.equal(detMajor.iqMinFixVersion, '3.0.0');
+  assert.equal(detMajor.advisory.source, 'sonatype');
+  assert.equal(detMajor.advisory.advisoryUrl, 'https://ossindex.sonatype.org/vulnerability/CVE-2026-2001');
+  assert.match(detMajor.advisory.summary, /Unsafe deserialization/);
+  assert.equal(detMajor.advisory.vulnerableVersionRange, '[2.0.0,3.0.0)');
+
+  // 2. End-to-end daily scan + SQLite persistence with allowLiveAdvisory: true:
+  //    - major-lib: internal Nexus has 3.0.5 >= 3.0.0 -> ZERO external OSV/NVD/Maven Central calls!
+  //    - lagging-lib: internal Nexus only has 2.3.0 < 2.5.0 (404 for 2.5.0) -> triggers external reliable lookup (2.5.2, RECORD-ONLY)!
+  const repoDir = makeTmpDir('foss-p0-9-repo-');
+  const workRoot = makeTmpDir('foss-p0-9-work-');
+  const dataDir = makeTmpDir('foss-p0-9-ledger-');
+  const outDir = makeTmpDir('foss-p0-9-out-');
+  fs.mkdirSync(path.join(repoDir, 'src', 'main', 'java', 'com', 'bank'), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, 'pom.xml'),
+    `<project><modelVersion>4.0.0</modelVersion><groupId>com.bank</groupId><artifactId>advisory-app</artifactId><version>1.0.0</version>
+  <dependencies>
+    <dependency><groupId>com.vendor</groupId><artifactId>major-lib</artifactId><version>2.1.0</version></dependency>
+    <dependency><groupId>com.vendor</groupId><artifactId>lagging-lib</artifactId><version>2.1.0</version></dependency>
+  </dependencies>
+</project>\n`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(repoDir, 'src', 'main', 'java', 'com', 'bank', 'App.java'),
+    `package com.bank;
+import com.vendor.majorlib.MajorClient;
+import com.vendor.lagginglib.ArchiveHelper;
+public class App {
+  public String run(String s) { return new MajorClient().exec(s) + new ArchiveHelper().extract(s); }
+}\n`,
+    'utf8'
+  );
+  fs.writeFileSync(
+    path.join(repoDir, 'Agent.md'),
+    `# App Config\n- sonatype_iq_server_url: https://iq.corp.internal\n- nexus_urls: https://nexus-hk.internal/repo\n`,
+    'utf8'
+  );
+
+  const jsonResp = (obj) => {
+    const raw = JSON.stringify(obj);
+    return { ok: true, status: 200, json: async () => obj, text: async () => raw };
+  };
+  const externalCalls = [];
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (/api\.osv\.dev|services\.nvd\.nist\.gov|repo1\.maven\.org|api\.first\.org/i.test(u)) {
+      externalCalls.push(u);
+      if (u.includes('repo1.maven.org') && u.includes('lagging-lib')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '<metadata><versioning><versions><version>2.1.0</version><version>2.5.0</version><version>2.5.2</version></versions></versioning></metadata>'
+        };
+      }
+      if (u.includes('api.osv.dev/v1/vulns/CVE-2026-2002')) {
+        return jsonResp({
+          id: 'CVE-2026-2002',
+          affected: [{ package: { ecosystem: 'Maven', name: 'com.vendor:lagging-lib' }, ranges: [{ events: [{ fixed: '2.5.0' }] }] }]
+        });
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }
+    if (u.includes('iq.corp.internal/api/v2/applications') && !u.includes('/reports/')) {
+      return jsonResp({ applications: [{ id: 'int-90', publicId: 'advisory-app', name: 'advisory-app' }] });
+    }
+    if (u.includes('iq.corp.internal/api/v2/reports/applications/int-90')) {
+      return jsonResp([
+        {
+          stage: 'build',
+          evaluationDate: new Date().toISOString(),
+          reportDataUrl: 'api/v2/applications/advisory-app/reports/rep-90/raw',
+          reportHtmlUrl: 'ui/links/application/advisory-app/report/rep-90'
+        }
+      ]);
+    }
+    if (u.includes('iq.corp.internal/api/v2/applications/advisory-app/reports/rep-90/raw')) {
+      return jsonResp(iqReportWithAdvisories);
+    }
+    if (u.includes('iq.corp.internal/api/v2/components/remediation')) {
+      return jsonResp({ remediation: { versionChanges: [] } });
+    }
+    if (u.includes('nexus-hk.internal') && u.includes('major-lib') && u.includes('maven-metadata.xml')) {
+      return { ok: true, status: 200, text: async () => '<metadata><versioning><versions><version>2.1.0</version><version>3.0.5</version></versions></versioning></metadata>' };
+    }
+    if (u.includes('nexus-hk.internal') && u.includes('lagging-lib') && u.includes('maven-metadata.xml')) {
+      return { ok: true, status: 200, text: async () => '<metadata><versioning><versions><version>2.1.0</version><version>2.3.0</version></versions></versioning></metadata>' };
+    }
+    return { ok: false, status: 404, text: async () => '' };
+  };
+
+  const scanRes = await runDailyCyberOrgScan({
+    apps: [{ applicationId: 'advisory-app', appName: 'advisory-app', repoUrl: 'https://github.internal/org/advisory-app', branch: 'main' }],
+    repoMap: { 'advisory-app': repoDir },
+    dataDir,
+    outDir,
+    workRoot,
+    snapshotDate: '2026-12-24',
+    offline: false,
+    allowLiveAdvisory: true,
+    skipBuildExec: true,
+    verifyBuild: false,
+    showProgress: false,
+    enableWatchdog: false,
+    iqScanExecutor: async () => {
+      throw new Error('REST discovery should have succeeded without CLM build fallback in p0-9');
+    },
+    iqFetchImpl: mockFetch,
+    nexusFetchImpl: mockFetch,
+    advisoryFetchImpl: mockFetch
+  });
+
+  assert.equal(scanRes.apps.length, 1);
+  // CRITICAL GATE CHECK: ZERO external calls for `CVE-2026-2001` / `major-lib` because internal 3.0.5 >= IQ advisory min 3.0.0!
+  assert.equal(
+    externalCalls.some((u) => u.includes('CVE-2026-2001') || u.includes('major-lib')),
+    false,
+    `Must NEVER call external reliable sources when latest internal version (3.0.5) already meets IQ advisory min (3.0.0). Calls: ${externalCalls.join(', ')}`
+  );
+  // External lookup MUST have run for `lagging-lib` because internal latest 2.3.0 < IQ advisory min 2.5.0!
+  assert.equal(
+    externalCalls.some((u) => u.includes('CVE-2026-2002') || u.includes('lagging-lib')),
+    true,
+    'Must trigger external reliable lookup when latest internal version (2.3.0) cannot meet IQ advisory min (2.5.0)'
+  );
+
+  // Verify SQLite `v_latest_app_findings` recorded full IQ advisory + internal-vs-advisory comparison!
+  const ledger = openCyberLedger(dataDir, { readonly: true });
+  try {
+    const rows = ledger.db
+      .prepare(
+        `SELECT finding_id, target_version, iq_min_fix_version, iq_advisory_source, iq_advisory_url,
+                iq_advisory_summary, iq_vulnerable_version_range, internal_latest_version,
+                internal_meets_advisory_min, external_fix_version, external_fix_url, external_fix_record_only
+         FROM v_latest_app_findings
+         WHERE application_id = 'advisory-app'
+         ORDER BY finding_id`
+      )
+      .all();
+    const rMajor = rows.find((r) => r.finding_id === 'CVE-2026-2001');
+    const rLag = rows.find((r) => r.finding_id === 'CVE-2026-2002');
+
+    assert.ok(rMajor);
+    assert.equal(rMajor.iq_min_fix_version, '3.0.0');
+    assert.equal(rMajor.iq_advisory_source, 'sonatype');
+    assert.equal(rMajor.iq_advisory_url, 'https://ossindex.sonatype.org/vulnerability/CVE-2026-2001');
+    assert.match(rMajor.iq_advisory_summary, /Unsafe deserialization/);
+    assert.equal(rMajor.iq_vulnerable_version_range, '[2.0.0,3.0.0)');
+    assert.equal(rMajor.internal_latest_version, '3.0.5');
+    assert.equal(rMajor.internal_meets_advisory_min, 1);
+    assert.equal(rMajor.target_version, '3.0.5');
+    assert.equal(rMajor.external_fix_version, null);
+    assert.equal(rMajor.external_fix_record_only, 0);
+
+    assert.ok(rLag);
+    assert.equal(rLag.iq_min_fix_version, '2.5.0');
+    assert.equal(rLag.iq_advisory_source, 'OSSINDEX');
+    assert.equal(rLag.iq_advisory_url, 'https://ossindex.sonatype.org/vulnerability/CVE-2026-2002');
+    assert.equal(rLag.iq_vulnerable_version_range, '[2.0.0,2.5.0)');
+    assert.equal(rLag.internal_latest_version, '2.3.0');
+    assert.equal(rLag.internal_meets_advisory_min, 0);
+    assert.equal(rLag.target_version, null, 'External-only fix must NEVER become target_version');
+    assert.equal(rLag.external_fix_version, '2.5.2');
+    assert.equal(rLag.external_fix_url, 'https://central.sonatype.com/artifact/com.vendor/lagging-lib/2.5.2');
+    assert.equal(rLag.external_fix_record_only, 1);
+  } finally {
+    ledger.close();
+  }
+
+  // 3. Standalone OpenCode kit `lite-triage.mjs` parity check
+  const liteTriageMod = await import(
+    `file:///${path
+      .resolve('packages/foss-remediator-opencode-kit/.opencode/skills/foss-remediator/scripts/lite-triage.mjs')
+      .replace(/\\/g, '/')}`
+  );
+  const liteRows = liteTriageMod.extractIqExportRows(iqReportWithAdvisories);
+  const liteExtCalls = [];
+  const liteOut = await liteTriageMod.runLiteTriage({
+    ecosystem: 'java-maven',
+    nexusUrls: ['https://nexus-hk.internal/repo'],
+    rows: liteRows,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes('api.osv.dev')) {
+        liteExtCalls.push(u);
+        if (u.includes('CVE-2026-2002')) {
+          return jsonResp({
+            affected: [{ package: { ecosystem: 'Maven', name: 'com.vendor:lagging-lib' }, ranges: [{ events: [{ fixed: '2.5.0' }] }] }]
+          });
+        }
+        return { ok: false, status: 404, json: async () => null };
+      }
+      if (u.includes('major-lib') && u.includes('maven-metadata.xml')) {
+        return { ok: true, status: 200, text: async () => '<metadata><versioning><versions><version>2.1.0</version><version>3.0.5</version></versions></versioning></metadata>' };
+      }
+      if (u.includes('lagging-lib') && u.includes('maven-metadata.xml')) {
+        return { ok: true, status: 200, text: async () => '<metadata><versioning><versions><version>2.1.0</version><version>2.3.0</version></versions></versioning></metadata>' };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    }
+  });
+  assert.equal(liteExtCalls.some((u) => u.includes('CVE-2026-2001')), false, 'lite-triage must skip OSV when internal 3.0.5 meets IQ min 3.0.0');
+  assert.equal(liteExtCalls.some((u) => u.includes('CVE-2026-2002')), true, 'lite-triage must query OSV when internal 2.3.0 < IQ min 2.5.0');
+  const lMajor = liteOut.findings.find((f) => f.cveId === 'CVE-2026-2001');
+  const lLag = liteOut.findings.find((f) => f.cveId === 'CVE-2026-2002');
+  assert.equal(lMajor.iqAdvisory.advisoryUrl, 'https://ossindex.sonatype.org/vulnerability/CVE-2026-2001');
+  assert.equal(lMajor.internalLatestVersion, '3.0.5');
+  assert.equal(lMajor.internalMeetsAdvisoryMin, true);
+  assert.equal(lMajor.externalLookupTriggered, false);
+  assert.equal(lMajor.selectedVersion, '3.0.5');
+  assert.equal(lLag.iqAdvisory.vulnerableVersionRange, '[2.0.0,2.5.0)');
+  assert.equal(lLag.internalLatestVersion, '2.3.0');
+  assert.equal(lLag.internalMeetsAdvisoryMin, false);
+  assert.equal(lLag.externalLookupTriggered, true);
+  assert.equal(lLag.selectedVersion, null);
+  assert.equal(lLag.externalFixVersion, '2.5.0');
+  assert.equal(lLag.externalFixRecordOnly, true);
+});

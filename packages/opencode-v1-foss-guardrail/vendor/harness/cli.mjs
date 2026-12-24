@@ -64,6 +64,7 @@ import {
   generateDashboardFromSqlite
 } from './lib/dashboard-generator.mjs';
 import { reconcileSqliteSchema } from './lib/sqlite-schema-reconciler.mjs';
+import { applySotaSqlitePragmas } from './lib/sqlite-optimizer.mjs';
 import { draftGroundedGovernanceBrief } from './lib/governance-brief-drafter.mjs';
 import { classifyAndPlanPrReviewThreads } from './lib/pr-review-resolver.mjs';
 import { buildPortfolioExecutionPlan } from './lib/portfolio-scheduler.mjs';
@@ -107,6 +108,12 @@ import {
   checkOntologyDrift,
   runOntologyBootstrap
 } from './core/intelligence/ontology-bootstrap.mjs';
+import { runSleepConsolidation } from './core/intelligence/memory-consolidator.mjs';
+import {
+  computeConstitutionalFingerprint,
+  harvestAnonymizedEvalFixtures,
+  runOfflineRsiEvolution
+} from './core/intelligence/rsi-evolver.mjs';
 import {
   auditTestSuiteQuality,
   evaluateTestConfidence,
@@ -2206,6 +2213,7 @@ Usage:
 
     if (action === 'schema-check') {
       const db = new DatabaseSync(targetDbPath, { readOnly: true });
+      applySotaSqlitePragmas(db, { readonly: true });
       try {
         const res = await reconcileSqliteSchema(db, {
           dbPath: targetDbPath,
@@ -2325,6 +2333,75 @@ Usage:
     throw new Error(`Unknown dashboard action: ${action}. Use generate | export | serve | context | validate-html | presets | schema-check | map-value-streams.`);
   }
 
+  if (cmd === 'memory') {
+    const action = String(positional[0] || 'stats').toLowerCase();
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const readonly = action === 'stats' || action === 'leaderboard' || action === 'repo-profile';
+    const ledger = openCyberLedger(storeDir, { readonly, dbPath: explicitDbPath });
+    try {
+      if (action === 'stats') {
+        printJson(ledger.memory.getMemoryStats());
+      } else if (action === 'leaderboard') {
+        printJson({
+          strategies: ledger.memory.getStrategyLeaderboard({
+            limit: Number(opts.limit || 20),
+            scope: opts.scope || null,
+            status: opts.status || null
+          })
+        });
+      } else if (action === 'repo-profile') {
+        const appId = opts.app || opts['application-id'] || positional[1];
+        if (!appId) throw new Error('memory repo-profile requires --app <applicationId>');
+        printJson(ledger.memory.getRepoProfile(appId) || { found: false, applicationId: appId });
+      } else if (action === 'consolidate') {
+        const res = await runSleepConsolidation(ledger, {
+          maxEpisodes: Number(opts['max-episodes'] || 200),
+          promoteGlobalThreshold: Number(opts['promote-threshold'] || 2)
+        });
+        printJson(res);
+      } else {
+        throw new Error(`Unknown memory action: ${action}. Use stats | leaderboard | repo-profile | consolidate.`);
+      }
+    } finally {
+      ledger.close();
+    }
+    return;
+  }
+
+  if (cmd === 'rsi') {
+    const action = String(positional[0] || 'evolve').toLowerCase();
+    const repoRoot = path.resolve(opts.repo || process.cwd());
+    if (action === 'constitutional-check') {
+      printJson(computeConstitutionalFingerprint(repoRoot));
+      return;
+    }
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const ledger = storeDir || explicitDbPath ? openCyberLedger(storeDir, { readonly: false, dbPath: explicitDbPath }) : null;
+    try {
+      if (action === 'harvest-evals') {
+        if (!ledger) throw new Error('rsi harvest-evals requires --store or --db-path');
+        const outDir = path.resolve(opts.out || path.join(repoRoot, 'evals', 'harvested'));
+        printJson(harvestAnonymizedEvalFixtures({ ledger, outDir, maxFixtures: Number(opts.limit || 25) }));
+      } else if (action === 'evolve') {
+        const outDir = path.resolve(opts.out || path.join(repoRoot, '.foss-remediator', 'rsi-proposals'));
+        const res = await runOfflineRsiEvolution({
+          repoRoot,
+          ledger,
+          outDir,
+          harvestedOutDir: opts['harvest-dir'] ? path.resolve(opts['harvest-dir']) : null
+        });
+        printJson(res);
+      } else {
+        throw new Error(`Unknown rsi action: ${action}. Use evolve | harvest-evals | constitutional-check.`);
+      }
+    } finally {
+      ledger?.close?.();
+    }
+    return;
+  }
+
   if (cmd === 'eval') {
     const { runOfflineModelEvalSuite } = await import('../evals/foss-eval-runner.mjs');
     const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
@@ -2339,6 +2416,36 @@ Usage:
       if (!evalRes.promoted) process.exitCode = 1;
     } finally {
       ledger?.close?.();
+    }
+    return;
+  }
+
+  if (cmd === 'db-optimize' || cmd === 'db-health') {
+    const storeDir = opts.store || opts['data-dir'] ? path.resolve(opts.store || opts['data-dir']) : null;
+    const explicitDbPath = opts['db-path'] ? path.resolve(opts['db-path']) : null;
+    const isReadonly = cmd === 'db-health';
+    const ledger = openCyberLedger(storeDir, { readonly: isReadonly, dbPath: explicitDbPath });
+    try {
+      const maintenance =
+        cmd === 'db-optimize'
+          ? ledger.optimizeDatabase({
+              fullAnalyze: Boolean(opts.analyze ?? true),
+              walCheckpoint: Boolean(opts.checkpoint),
+              checkpointMode: opts['checkpoint-mode'] || 'PASSIVE',
+              incrementalVacuumPages: Number(opts['vacuum-pages'] || 0)
+            })
+          : null;
+      const health = ledger.inspectDatabaseHealth({
+        snapshotDate: opts.date || null,
+        taskType: opts.task || 'foss-remediation'
+      });
+      printJson({
+        command: cmd,
+        ...(maintenance ? { maintenance } : {}),
+        health
+      });
+    } finally {
+      ledger.close();
     }
     return;
   }

@@ -8,7 +8,7 @@
 
 A **self-contained, drop-in AI engineering kit for OpenCode** that enables any application squad to triage, test, remediate, verify, and package FOSS vulnerability fixes directly in their developer environment — with **zero server setup, zero database, zero plugins, zero external npm packages, and zero files committed into application repositories**.
 
-It combines a **5-agent specialist roster** with **4 zero-dependency Node.js CLI helpers** (`lite-scan`, `lite-triage`, `lite-gate`, `lite-package`) to enforce **all 14 regulated FOSS remediation engineering principles** on every repository while offloading repetitive parsing, sealing, auditing, and packaging from LLM tokens into deterministic local checks.
+It combines a **5-agent specialist roster** with **6 zero-dependency Node.js CLI helpers** (`lite-scan`, `lite-triage`, `lite-remediate`, `lite-gate`, `lite-package`, `lite-install`) to enforce **all 15 regulated FOSS remediation engineering principles** on every repository while offloading repetitive parsing, parallel registry probing, Tier-1 manifest bumping, sealing, auditing, `P12` mutation checks, and packaging from LLM tokens into deterministic local checks.
 
 ---
 
@@ -21,7 +21,7 @@ It combines a **5-agent specialist roster** with **4 zero-dependency Node.js CLI
 | **3. High-Confidence Context-Backed Tests (`GR-010v2`)** | **Zero static templates.** AI synthesizes repo-specific tests grounded in exact `±12`-line call sites, return-value contracts, and major-upgrade failure modes (keeping the upgraded FOSS library 100% real while mocking only external I/O), verified deterministically by `lite-gate.mjs` for **6-tag developer rationale comments**, `P12` call-site mutant kills, and SHA-256 baseline sealing (`GR-002`). |
 | **4. Internal-First Governance & Zero External-Fix Leakage** | Queries internal Sonatype IQ first (REST API → automatic live `clm-maven-plugin:evaluate` / `nexus-iq-cli` fallback) and treats internal Nexus as golden source (Confluence = SOP only). Rejects `< 3`-month EOL versions (`GR-009`), honors `npm --ignore-scripts` + 72h cooldown (KEV bypass), and **ONLY records** external upstream fix versions + clickable URLs when no internal fix exists — **never applying unapproved external versions**. |
 | **5. Developer-Ready 3-Tier PR Delivery (`/workspace/{repoSlug}`)** | Automatically separates remediation into **Tier 1 (Quick Wins — ship immediately)**, **Tier 2 (Major Upgrades — cumulative `T1+D` + retired-method fixes)**, and **Tier 3 (No-Fix/EOL — `T1` only, strictly excluding `T2`, paused for human sign-off under `GR-008`)**, paired with a fresh read-only **60-second `EXECUTIVE_REVIEW_BRIEF.md`** for fast PR & CAB approval. |
-| **6. Computation-First Efficiency With Zero Ops Overhead** | Offloads repetitive repo scanning, `±12`-line snippet slicing, triage routing, SHA-256 sealing, test auditing, blast-radius counting, build verification, and 3-tier archive packaging to 4 zero-dependency Node.js scripts — reducing LLM token spend dramatically while deploying in 2 minutes with zero servers to maintain. |
+| **6. Computation-First Efficiency With Zero Ops Overhead** | Offloads 1-pass multi-CVE scanning, N-level Maven parent analysis, parallel multi-Nexus triage, 0-token Tier-1 manifest bumping, SHA-256 sealing, test auditing, `P12` mutation checks, sanitized streaming builds (`< 2s` 403 abort), and 3-tier archive packaging to 6 zero-dependency Node.js scripts — reducing LLM token spend dramatically while deploying in 2 minutes across OpenCode v1 & v2 with zero servers to maintain. |
 
 ---
 
@@ -33,7 +33,7 @@ This repository is intentionally engineered as a **lightweight, zero-infrastruct
 | :--- | :--- |
 | **Deployment Time** | **2 minutes** (`git clone` + copy to OpenCode config; requires only OpenCode + Node.js `>= 20`) |
 | **Execution Model** | **Sequential single-repository execution** (1 repository & 1 tier pass at a time; order shared Parent POM repos first when batching multiple repos) |
-| **Engineering & Audit Rigor** | **14 / 14 Architecture Principles enforced** across 9+ ecosystems (Maven, Gradle, Node, Python, Go, .NET, Rust, Ruby, PHP) |
+| **Engineering & Audit Rigor** | **15 / 15 Architecture Principles enforced** across 9+ ecosystems (Maven, Gradle, Node, Python, Go, .NET, Rust, Ruby, PHP) including SOTA build-speed optimization |
 | **Guardrail Enforcement** | Deterministic `lite-gate.mjs` CLI checks + `opencode.json` shell denies + independent read-only `@foss-review-summarizer` + 2-command human pre-merge sign-off |
 | **Deliverables** | Per-repo isolated 3-tier PR bundles (`/workspace/{repoSlug}`), separate per-tier build logs, Markdown + CSV CVE breakdowns, verified compressed archives, and 1-page `EXECUTIVE_REVIEW_BRIEF.md` |
 

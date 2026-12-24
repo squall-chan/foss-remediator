@@ -59,6 +59,7 @@ import {
 import { createIqDiscoveryCoordinator } from './sonatype-iq-scanner.mjs';
 import { loadSdlcContext } from './sdlc-context.mjs';
 import { openCyberLedger, renderAppVulnerabilityBreakdownMarkdown, renderExecutiveKpiMarkdown } from './ledger-store.mjs';
+import { applySotaSqlitePragmas } from './sqlite-optimizer.mjs';
 import {
   buildDashboardGenerationPacket,
   extractRichSqliteDashboardContext,
@@ -461,7 +462,10 @@ export const FOSS_TOOL_SCHEMAS = [
             'schema-reconcile-packet',
             'apply-schema-reconciliation',
             'dashboard-context',
-            'dashboard-generate'
+            'dashboard-generate',
+            'memory-stats',
+            'strategy-leaderboard',
+            'db-health'
           ]
         },
         dataDir: { type: 'string', description: 'Path to mounted persistent Cyber Ledger data directory (or CYBER_DATA_DIR / FOSS_DATA_DIR)' },
@@ -701,7 +705,10 @@ export const PROPRIETARY_CORE_ONLY_ACTIONS = Object.freeze({
     'analysis-search',
     'pass-history',
     'schema-reconcile-packet',
-    'apply-schema-reconciliation'
+    'apply-schema-reconciliation',
+    'memory-stats',
+    'strategy-leaderboard',
+    'db-health'
   ])
 });
 
@@ -729,13 +736,13 @@ const ROLE_ACTION_ALLOWLIST = {
     foss_state: new Set(['status']),
     foss_sca: new Set(['advisory-lookup', 'nexus-check', 'iq-query', 'rescan']),
     foss_impact: new Set(['analyze', 'reachability-packet', 'verify-reachability-dossier', 'track-e-blueprint']),
-    foss_query: new Set(['agent-context', 'method-exposure', 'analysis-search', 'pass-history', 'bom-leverage', 'blast-graph', 'simulate-upgrade', 'search-knowledge'])
+    foss_query: new Set(['agent-context', 'method-exposure', 'analysis-search', 'pass-history', 'bom-leverage', 'blast-graph', 'simulate-upgrade', 'search-knowledge', 'memory-stats', 'strategy-leaderboard'])
   },
   'remediation-architect': {
     foss_state: new Set(['status']),
     foss_sca: new Set(['advisory-lookup', 'nexus-check', 'iq-query', 'rescan']),
     foss_impact: new Set(['analyze', 'reachability-packet', 'verify-reachability-dossier', 'track-e-blueprint']),
-    foss_query: new Set(['agent-context', 'method-exposure', 'analysis-search', 'pass-history', 'bom-leverage', 'blast-graph', 'simulate-upgrade', 'search-knowledge'])
+    foss_query: new Set(['agent-context', 'method-exposure', 'analysis-search', 'pass-history', 'bom-leverage', 'blast-graph', 'simulate-upgrade', 'search-knowledge', 'memory-stats', 'strategy-leaderboard'])
   },
   reviewer: {
     foss_state: new Set(['status']),
@@ -2626,6 +2633,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
       if (input.action === 'schema-reconcile-packet' || input.action === 'apply-schema-reconciliation') {
         const targetDb = explicitDbPath || ledger.dbPath;
         const roDb = new DatabaseSync(targetDb, { readOnly: true });
+        applySotaSqlitePragmas(roDb, { readonly: true });
         try {
           const explicitPlan =
             input.action === 'apply-schema-reconciliation' && input.planJson
@@ -2640,6 +2648,24 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         } finally {
           roDb.close();
         }
+      }
+      if (input.action === 'memory-stats') {
+        return ledger.memory.getMemoryStats();
+      }
+      if (input.action === 'strategy-leaderboard') {
+        return {
+          strategies: ledger.memory.getStrategyLeaderboard({
+            limit: Number(input.limit || 20),
+            scope: input.scope || null,
+            status: input.status || null
+          })
+        };
+      }
+      if (input.action === 'db-health') {
+        return ledger.inspectDatabaseHealth({
+          snapshotDate: input.snapshotDate || null,
+          taskType
+        });
       }
       if (input.action === 'dashboard-context') {
         const targetDb = explicitDbPath || ledger.dbPath;

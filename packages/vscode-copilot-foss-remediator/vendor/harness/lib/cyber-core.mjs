@@ -7,6 +7,7 @@ import { parseOrgRepoCatalogFile } from './csv-intake.mjs';
 import { execFileAsync } from './exec-async.mjs';
 import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import { openCyberLedger, resolveLedgerPaths } from './ledger-store.mjs';
+import { runSleepConsolidation } from '../core/intelligence/memory-consolidator.mjs';
 import { buildExecutiveDashboardData, exportExecutiveDashboardHtml } from './executive-dashboard.mjs';
 import { exportExecutivePortfolioExcel } from './excel-exporter.mjs';
 import { resolveEffectivePomChain } from './maven-bom-resolver.mjs';
@@ -280,7 +281,17 @@ function decorateFossAppResult(workerRes, { appEntry, iqResolved, discovery, com
         iqReportUrl: c.sonatypeIqReport || matchedRow?.sonatypeIqReport || resolvedIqReportUrl || null,
         iqMinFixVersion: c.iqMinFixVersion || matchedRow?.iqMinFixVersion || c.detail?.nexusReconciliation?.iqMinFixVersion || null,
         iqMinSameMajorFixVersion: c.iqMinSameMajorFixVersion || matchedRow?.iqMinSameMajorFixVersion || c.detail?.nexusReconciliation?.iqMinSameMajorFixVersion || null,
-        iqRecommendedVersions: c.iqRecommendedVersions || matchedRow?.iqDetail?.remediationVersions || null,
+        iqRecommendedVersions: c.iqRecommendedVersions || matchedRow?.iqDetail?.recommendedVersions || matchedRow?.iqDetail?.remediationVersions || null,
+        iqAdvisory: c.iqAdvisory || matchedRow?.iqAdvisory || matchedRow?.iqDetail?.advisory || c.detail?.nexusReconciliation?.iqAdvisory || null,
+        internalLatestVersion: c.internalLatestVersion || c.detail?.nexusReconciliation?.latestInternalVersion || null,
+        internalMeetsAdvisoryMin:
+          c.internalMeetsAdvisoryMin != null
+            ? Boolean(c.internalMeetsAdvisoryMin)
+            : c.detail?.nexusReconciliation?.internalMeetsAdvisoryRequirement != null
+              ? Boolean(c.detail.nexusReconciliation.internalMeetsAdvisoryRequirement)
+              : null,
+        externalLookupTriggered: Boolean(c.externalLookupTriggered || c.detail?.nexusReconciliation?.externalLookupTriggered),
+        externalLookupReason: c.externalLookupReason || c.detail?.nexusReconciliation?.externalLookupReason || null,
         externalFixVersion: c.externalFixVersion || null,
         externalFixUrl: c.externalFixUrl || null,
         externalFixRecordOnly: Boolean(c.externalFixRecordOnly),
@@ -1655,12 +1666,21 @@ export async function runDailyCyberOrgScan({
     await flushCoalescedHttpWakes({ wakeDir: effectiveWakeDir });
     await Promise.allSettled(pendingWakePromises);
 
+    // Level-2 Memory Sleep Consolidation (async post-run contrastive pairing, global FOSS promotion & decay hygiene)
+    let memoryConsolidation = null;
+    try {
+      memoryConsolidation = await runSleepConsolidation(ledger, { maxEpisodes: 200 });
+    } catch {
+      memoryConsolidation = null;
+    }
+
     return {
       runId: resolvedRunId,
       workflowId: resolvedWorkflowId,
       snapshotDate,
       prevSnapshotDate: finalized.prevSnapshotDate,
       taskId: driver.id,
+      memoryConsolidation,
       equippedSkills: equippedSkills.map((s) => ({
         name: s.name,
         cyberTask: s.cyberTask,

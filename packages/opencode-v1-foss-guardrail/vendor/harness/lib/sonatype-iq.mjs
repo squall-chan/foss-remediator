@@ -550,23 +550,35 @@ function parseVersionFromRangeExpr(expr) {
   return out;
 }
 
+export function extractVersionsFromAdvisoryText(text) {
+  const out = [];
+  const raw = String(text || '');
+  if (!raw) return out;
+  const patterns = [
+    /(?:fixed\s+in|patched\s+in|upgrade\s+to|update\s+to|minimum\s+(?:fix|safe|fixed|remediation)(?:\s+version)?|remediat(?:e|ed)\s+(?:in|to|by))\s*(?:version\s*)?[v:]?\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)/gi,
+    /\bversions?\s*(?:>=|at\s+least)\s*v?([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)/gi,
+    /\bversion\s*<\s*v?([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)/gi
+  ];
+  for (const re of patterns) {
+    for (const m of raw.matchAll(re)) {
+      const cleaned = m[1].replace(/[.,;:)]+$/, '').trim();
+      if (isConcreteVersion(cleaned)) out.push(cleaned);
+    }
+  }
+  return Array.from(new Set(out));
+}
+
 function extractFixedVersionsFromPolicyViolations(violations = []) {
   const out = [];
-  const scanText = (text) => {
-    if (!text) return;
-    for (const m of String(text).matchAll(/(?:fixed\s+in|upgrade\s+to|minimum\s+fix(?:\s+version)?|remediat(?:e|ed)\s+(?:in|to))\s*(?:version\s*)?[v:]?\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)/gi)) {
-      out.push(m[1].trim());
-    }
-  };
   for (const v of violations || []) {
-    scanText([v?.reason, v?.explanation, v?.remediation, v?.summary].filter(Boolean).join(' '));
+    out.push(...extractVersionsFromAdvisoryText([v?.reason, v?.explanation, v?.remediation, v?.summary].filter(Boolean).join(' ')));
     for (const con of v?.constraints || []) {
       for (const cond of con?.conditions || []) {
-        scanText([cond?.conditionSummary, cond?.conditionReason].filter(Boolean).join(' '));
+        out.push(...extractVersionsFromAdvisoryText([cond?.conditionSummary, cond?.conditionReason].filter(Boolean).join(' ')));
       }
     }
   }
-  return out;
+  return Array.from(new Set(out));
 }
 
 export function computeMinFixVersions(candidates = [], installedVersion = null) {
@@ -615,6 +627,21 @@ function extractFixedVersionsFromSecurityIssue(issue) {
   pushVal(issue.vulnerableVersionRange);
   pushVal(issue.versionRange);
   pushVal(issue.versionRanges);
+  pushVal(issue.condition);
+  for (const prose of [
+    issue.recommendation,
+    issue.recommendationMarkdown,
+    issue.remediationNote,
+    issue.remediationSummary,
+    issue.explanation,
+    issue.explanationMarkdown,
+    issue.description,
+    issue.summary,
+    issue.advisory,
+    issue.advisoryText
+  ]) {
+    if (prose) versions.push(...extractVersionsFromAdvisoryText(prose));
+  }
   if (issue.remediation) {
     for (const vc of issue.remediation.versionChanges || issue.remediation.suggestedVersionChanges || []) {
       const targetComp = vc?.data?.component || vc?.component || {};
@@ -717,6 +744,71 @@ function extractPolicyViolations(comp, targetCveUpper) {
 }
 
 /**
+ * Captures the complete structured Sonatype IQ security advisory metadata from a report issue
+ * (source, advisory URL, summary/description, explanation, recommendation, vulnerable version range,
+ * CWE, CVSS/vector, and extracted minimum fix requirement) so every triage decision is grounded
+ * and persisted in SQLite & reports.
+ */
+export function extractIqAdvisoryFromIssue(
+  issue = null,
+  { comp = null, violations = [], remediation = null, reportUrl = null, cveId = null } = {}
+) {
+  const iss = issue && typeof issue === 'object' ? issue : {};
+  const idCandidates = [cveId, iss.cve, iss.cveId, iss.reference, iss.id]
+    .filter(Boolean)
+    .map((x) => String(x).trim().toUpperCase());
+  const resolvedCveId = idCandidates.find((id) => /^CVE-\d{4}-\d+/.test(id)) || idCandidates[0] || null;
+  const reference = iss.reference || iss.id || resolvedCveId || null;
+  const source = iss.source || 'sonatype-iq';
+  const advisoryUrl =
+    iss.url || iss.advisoryUrl || iss.referenceUrl || iss.externalUrl || iss.sourceUrl || null;
+  const rawSummary = iss.summary || iss.title || iss.description || null;
+  const rawExplanation = iss.explanation || iss.explanationMarkdown || iss.advisory || iss.advisoryText || null;
+  const rawRecommendation =
+    iss.recommendation || iss.recommendationMarkdown || iss.remediationNote || iss.remediationSummary || null;
+  const policyRemText = (violations || [])
+    .flatMap((v) => [v?.remediation, v?.reason, ...(Array.isArray(v?.reasons) ? v.reasons : [])])
+    .filter(Boolean)
+    .join('; ');
+  const recommendation = rawRecommendation || (policyRemText ? policyRemText : null);
+  const detection = iss.detection || iss.detectionMarkdown || null;
+  const vulnerableVersionRange =
+    iss.vulnerableVersionRange ||
+    iss.versionRange ||
+    iss.condition ||
+    (Array.isArray(iss.versionRanges) ? iss.versionRanges.join(', ') : null) ||
+    null;
+  const cvss = iss.severity != null && Number.isFinite(Number(iss.severity)) ? Number(iss.severity) : null;
+  const severity = mapCvssOrThreatToSeverity(cvss, iss.threatCategory);
+  const { packageKey, version } = comp ? componentKeyAndVersion(comp) : { packageKey: null, version: null };
+
+  return {
+    cveId: resolvedCveId,
+    reference: reference ? String(reference) : null,
+    source: String(source),
+    packageKey: packageKey || null,
+    installedVersion: version || null,
+    advisoryUrl: advisoryUrl ? String(advisoryUrl).trim() : null,
+    summary: rawSummary ? String(rawSummary).replace(/\s+/g, ' ').trim().slice(0, 600) : null,
+    explanation: rawExplanation ? String(rawExplanation).replace(/\s+/g, ' ').trim().slice(0, 800) : null,
+    recommendation: recommendation ? String(recommendation).replace(/\s+/g, ' ').trim().slice(0, 600) : null,
+    detection: detection ? String(detection).replace(/\s+/g, ' ').trim().slice(0, 400) : null,
+    vulnerableVersionRange: vulnerableVersionRange ? String(vulnerableVersionRange).trim() : null,
+    cwe: iss.cwe || (Array.isArray(iss.cweIds) ? iss.cweIds[0] : null) || null,
+    cvss,
+    cvssVector: iss.cvssVector || iss.vector || null,
+    severity: severity || null,
+    threatCategory: iss.threatCategory || null,
+    status: iss.status || null,
+    researchType: iss.researchType || null,
+    minFixVersion: remediation?.minFixVersion || null,
+    minSameMajorFixVersion: remediation?.minSameMajorFixVersion || null,
+    fixedVersions: Array.isArray(remediation?.allCandidates) ? remediation.allCandidates : [],
+    reportUrl: reportUrl || null
+  };
+}
+
+/**
  * Extracts CVE-specific intelligence from a Sonatype IQ report JSON object
  * (supports `/raw`, `/policy`, merged reports, and component remediation payloads).
  */
@@ -747,6 +839,14 @@ export function extractCveDetailsFromIqReport(iqJson, { cveId, packageKey = null
 
     if (matchedIssue || violationMentionsCve || (!targetCve && pkgMatches)) {
       const remediation = extractRemediationVersions(comp, matchedIssue, version);
+      const effectiveReportUrl = reportUrl || iqJson?.reportHtmlUrl || null;
+      const advisory = extractIqAdvisoryFromIssue(matchedIssue, {
+        comp,
+        violations: [...violations, ...(comp?.policyViolations || [])],
+        remediation,
+        reportUrl: effectiveReportUrl,
+        cveId: targetCve
+      });
       const cvss = matchedIssue?.severity != null ? Number(matchedIssue.severity) : null;
       const severity = mapCvssOrThreatToSeverity(cvss, matchedIssue?.threatCategory);
       const depData = comp?.dependencyData || {};
@@ -756,7 +856,7 @@ export function extractCveDetailsFromIqReport(iqJson, { cveId, packageKey = null
       const detail = {
         found: true,
         cveId: targetCve || matchedIssue?.reference || null,
-        source: matchedIssue?.source || 'sonatype-iq',
+        source: advisory.source,
         packageKey: compPkg,
         purl,
         installedVersion: version,
@@ -764,16 +864,17 @@ export function extractCveDetailsFromIqReport(iqJson, { cveId, packageKey = null
         iqMinSameMajorFixVersion: remediation.minSameMajorFixVersion || null,
         severity,
         cvss: Number.isFinite(cvss) ? cvss : null,
-        cvssVector: matchedIssue?.cvssVector || null,
-        cwe: matchedIssue?.cwe || null,
-        status: matchedIssue?.status || null,
-        advisoryUrl: matchedIssue?.url || null,
+        cvssVector: advisory.cvssVector,
+        cwe: advisory.cwe,
+        status: advisory.status,
+        advisoryUrl: advisory.advisoryUrl,
+        advisory,
         directDependency,
         pathnames: Array.isArray(comp?.pathnames) ? comp.pathnames : [],
         parentComponentPurls: Array.isArray(depData.parentComponentPurls) ? depData.parentComponentPurls : [],
         policyViolations: violations,
         recommendedVersions: remediation,
-        reportUrl: reportUrl || iqJson?.reportHtmlUrl || null
+        reportUrl: effectiveReportUrl
       };
       // When caller specifies packageKey and multiple components share the same CVE ID,
       // prefer the exact package match instead of returning the first component's remediation!
@@ -907,6 +1008,7 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
       iqMinFixVersion: detail.iqMinFixVersion || detail.recommendedVersions?.minFixVersion || row.iqMinFixVersion || null,
       iqMinSameMajorFixVersion:
         detail.iqMinSameMajorFixVersion || detail.recommendedVersions?.minSameMajorFixVersion || row.iqMinSameMajorFixVersion || null,
+      iqAdvisory: detail.advisory || row.iqAdvisory || null,
       ...(mergedFixed.length > 0 && !row.triageSource ? { triageSource: 'INTERNAL_SONATYPE_IQ' } : {}),
       severity: row.severity || detail.severity,
       cvss: row.cvss ?? detail.cvss,

@@ -1,14 +1,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /**
- * Proprietary Core Intelligence (Operational Cyber Ontology + Delta-Edge Knowledge Graph)
- * leakage signatures. External shareable thin skills (`packages/foss-remediator-skill/`,
- * `packages/skills/*`) MUST NEVER contain any of these proprietary identifiers, schemas,
- * algorithms, data filenames, or internal CLI/MCP subcommands.
+ * Proprietary Core Intelligence (Operational Cyber Ontology + Delta-Edge Knowledge Graph +
+ * Dual-Loop Trajectory Memory & Bounded RSI) leakage signatures. External shareable thin skills
+ * (`packages/foss-remediator-skill/`, `packages/skills/*`) MUST NEVER contain any of these
+ * proprietary identifiers, schemas, algorithms, data filenames, or internal CLI/MCP subcommands.
  */
 export const PROPRIETARY_CORE_LEAK_PATTERNS = [
-  { id: 'PROP-MODULE', re: /\b(?:cyber-ontology|analysis-store|graph-advisor|ontology-bootstrap|core\/intelligence)\b/i },
+  {
+    id: 'PROP-MODULE',
+    re: /\b(?:cyber-ontology|analysis-store|graph-advisor|ontology-bootstrap|memory-store|memory-sanitizer|memory-consolidator|rsi-evolver|sqlite-optimizer|core\/intelligence)\b/i
+  },
   { id: 'PROP-DATA', re: /\b(?:ontology-core\.json|ontology-certified\.json|ontology-bootstrap-draft\.json|regulatory-packs\.json)\b/i },
   {
     id: 'PROP-ONTOLOGY-CMD',
@@ -16,11 +20,11 @@ export const PROPRIETARY_CORE_LEAK_PATTERNS = [
   },
   {
     id: 'PROP-GRAPH-CMD',
-    re: /\b(?:bom-leverage|blast-graph|toxic-combos|canary-plan|endpoint-exposure|simulate-upgrade|regulatory-posture|search-knowledge|agent-context|method-exposure|analysis-search|pass-history)\b/i
+    re: /\b(?:bom-leverage|blast-graph|toxic-combos|canary-plan|endpoint-exposure|simulate-upgrade|regulatory-posture|search-knowledge|agent-context|method-exposure|analysis-search|pass-history|memory-stats|strategy-leaderboard|db-health)\b/i
   },
   {
     id: 'PROP-SCHEMA-TABLE',
-    re: /\b(?:graph_nodes|graph_edges_current|graph_edge_history|ontology_class_closure|entity_aliases|knowledge_fts|analysis_call_sites|analysis_remediation_passes|v_agent_architect_context|v_org_library_method_exposure|parent_bom_cohorts|v_parent_bom_fleet_leverage)\b/i
+    re: /\b(?:graph_nodes|graph_edges_current|graph_edge_history|ontology_class_closure|entity_aliases|knowledge_fts|analysis_call_sites|analysis_remediation_passes|v_agent_architect_context|v_org_library_method_exposure|parent_bom_cohorts|v_parent_bom_fleet_leverage|memory_trajectories|memory_strategies|memory_repo_profiles|memory_bandit_stats|rsi_evolution_runs|task_latest_snapshots)\b/i
   },
   {
     id: 'PROP-CONCEPT',
@@ -125,7 +129,7 @@ const STANDALONE_LITE_SCRIPT_PRIVATE_API_PATTERNS = [
   { id: 'KIT-LITE-NO-SQLITE', re: /\b(?:node:sqlite|better-sqlite3|DatabaseSync|foss-ledger\.sqlite|code-graph\.sqlite)\b/i },
   {
     id: 'KIT-LITE-NO-PRIVATE-ENGINE',
-    re: /\b(?:portfolio-scheduler|portfolio-orchestrator|cyber-core|mcp-server|executive-dashboard|excel-exporter|opencode-v1-wakeup|maven-bom-resolver|tiered-pr-packager|dynamic-remediation-loop|build-failure-recovery|scheduler-watchdog)\b/i
+    re: /\b(?:portfolio-scheduler|portfolio-orchestrator|cyber-core|mcp-server|executive-dashboard|excel-exporter|opencode-v1-wakeup|maven-bom-resolver|tiered-pr-packager|dynamic-remediation-loop|build-failure-recovery|scheduler-watchdog|memory-store|memory-sanitizer|memory-consolidator|rsi-evolver|sqlite-optimizer)\b/i
   }
 ];
 const STANDALONE_MCP_TOOL_PATTERNS = [
@@ -289,4 +293,38 @@ export function assertStandaloneOpenCodeKitSafe(kitDir) {
     const summary = issues.map((v) => `${v.file}:${v.line} [${v.ruleId}] "${v.match}"`).join('; ');
     throw new Error(`STANDALONE OPENCODE KIT VALIDATION FAILED in ${kitDir}: ${summary}`);
   }
+}
+
+// CLI Entrypoint: running `node scripts/ip-boundary-check.mjs` executes full IP boundary verification!
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const skillDir = path.join(rootDir, 'packages', 'foss-remediator-skill');
+  const extraSkillsDir = path.join(rootDir, 'packages', 'skills');
+  const kitDir = path.join(rootDir, 'packages', 'foss-remediator-opencode-kit');
+  const coreDir = path.join(rootDir, 'packages', 'cyber-core-harness');
+
+  assertPureMarkdownDir(skillDir);
+  assertNoProprietaryCoreLeakage(skillDir);
+  if (fs.existsSync(extraSkillsDir)) {
+    assertPureMarkdownDir(extraSkillsDir);
+    assertNoProprietaryCoreLeakage(extraSkillsDir);
+  }
+  assertStandaloneOpenCodeKitSafe(kitDir);
+  if (fs.existsSync(coreDir)) {
+    assertCoreIntelligencePresent(coreDir);
+  }
+  process.stdout.write(
+    JSON.stringify(
+      {
+        ok: true,
+        checked: {
+          pureMarkdownSkills: [skillDir, extraSkillsDir].filter((d) => fs.existsSync(d)),
+          standaloneOpenCodeKit: kitDir,
+          privateCoreHarness: fs.existsSync(coreDir) ? coreDir : null
+        }
+      },
+      null,
+      2
+    ) + '\n'
+  );
 }

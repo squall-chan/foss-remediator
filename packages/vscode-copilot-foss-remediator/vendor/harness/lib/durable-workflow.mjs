@@ -108,8 +108,14 @@ export function initDurableWorkflowSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_durable_steps_lease ON durable_steps (status, lease_expires_at) WHERE status = 'RUNNING';
     CREATE INDEX IF NOT EXISTS idx_durable_wf_started ON durable_workflows (task_type, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_dlq_status_date ON dead_letter_queue (status, snapshot_date, task_type);
+    CREATE INDEX IF NOT EXISTS idx_dlq_pending
+      ON dead_letter_queue (snapshot_date DESC, task_type, failure_pattern)
+      WHERE status = 'PENDING_TRIAGE';
     CREATE INDEX IF NOT EXISTS idx_dlq_app ON dead_letter_queue (application_id, task_type);
     CREATE INDEX IF NOT EXISTS idx_wake_events_pending ON wake_events (acked_at, created_at);
+    CREATE INDEX IF NOT EXISTS idx_wake_events_unacked
+      ON wake_events (created_at ASC, priority)
+      WHERE acked_at IS NULL;
   `);
 }
 

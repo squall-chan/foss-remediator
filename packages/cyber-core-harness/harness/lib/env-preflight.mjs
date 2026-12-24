@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { detectAdapter } from './adapter-loader.mjs';
+import { detectWindowsDevDrive, hasExecutableOnPath } from './build-accelerator.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { getStateDir } from './state-machine.mjs';
 
@@ -89,7 +90,7 @@ function ecosystemPrepSteps(ecosystem, repoDir) {
         'npm config set registry https://<your-nexus-or-npmjs>/repository/npm-group/',
         isWin ? '$env:NODE_EXTRA_CA_CERTS = "C:\\certs\\corporate-root-ca.pem"' : 'export NODE_EXTRA_CA_CERTS=/etc/ssl/certs/corporate-root-ca.pem',
         '# 3. Pre-install dependencies and verify baseline test & build while registry access is active',
-        'npm install --no-audit --no-fund',
+        'npm install --ignore-scripts --no-audit --no-fund',
         'npm test'
       ]
     };
@@ -169,6 +170,50 @@ export async function runEnvPreflight(repoDir, { writeGuide = true } = {}) {
   const nodeProbe = probeCommand('node', ['-v']);
   const ecoSpec = ecosystemPrepSteps(det.ecosystem, absDir);
 
+  const devDrive = detectWindowsDevDrive(absDir);
+  const acceleratorChecks = [];
+  if (det.ecosystem === 'java-maven') {
+    const hasMvnd = hasExecutableOnPath('mvnd');
+    acceleratorChecks.push({
+      name: 'SOTA Accelerator: Maven Daemon (mvnd)',
+      status: hasMvnd ? 'PASS' : 'TIP',
+      detail: hasMvnd ? 'mvnd detected (persistent JVM active)' : 'Optional: install mvnd for 30-60% faster repeated Maven runs'
+    });
+  } else if (det.ecosystem === 'node-npm') {
+    const hasPnpm = hasExecutableOnPath('pnpm');
+    const hasTsgo = hasExecutableOnPath('tsgo');
+    acceleratorChecks.push({
+      name: 'SOTA Accelerator: pnpm / tsgo',
+      status: hasPnpm || hasTsgo ? 'PASS' : 'TIP',
+      detail: `pnpm=${hasPnpm ? 'ready' : 'not installed'}, tsgo=${hasTsgo ? 'ready' : 'not installed'} (NODE_COMPILE_CACHE enabled automatically)`
+    });
+  } else if (det.ecosystem === 'python-pip') {
+    const hasUv = hasExecutableOnPath('uv');
+    acceleratorChecks.push({
+      name: 'SOTA Accelerator: uv (Rust package manager)',
+      status: hasUv ? 'PASS' : 'TIP',
+      detail: hasUv ? 'uv detected (10-100x faster dependency sync)' : 'Optional: install uv & pytest-xdist for 3-100x faster Python loops'
+    });
+  } else if (det.ecosystem === 'rust-cargo') {
+    const hasSccache = hasExecutableOnPath('sccache');
+    const hasNextest = hasExecutableOnPath('cargo-nextest');
+    const hasFastLinker = hasExecutableOnPath('mold') || hasExecutableOnPath('lld') || hasExecutableOnPath('ld.lld');
+    acceleratorChecks.push({
+      name: 'SOTA Accelerator: sccache / mold-lld / cargo-nextest',
+      status: hasSccache && hasNextest ? 'PASS' : 'TIP',
+      detail: `sccache=${hasSccache ? 'ready' : 'missing'}, fast-linker=${hasFastLinker ? 'ready' : 'missing'}, cargo-nextest=${hasNextest ? 'ready' : 'missing'}`
+    });
+  }
+  if (devDrive.applicable) {
+    acceleratorChecks.push({
+      name: `Windows Storage I/O (${devDrive.driveLetter}: ${devDrive.fsType})`,
+      status: devDrive.isDevDrive ? 'PASS' : 'TIP',
+      detail: devDrive.isDevDrive
+        ? 'Windows Dev Drive (ReFS) detected — optimal Defender Performance Mode & block cloning active'
+        : 'Running on NTFS — consider a Windows 11 Dev Drive (ReFS) for FOSS_SCRATCH_DIR & package caches (25-40% faster I/O)'
+    });
+  }
+
   const checks = [
     { name: 'Node.js (Remediator Harness)', status: nodeProbe.available ? 'PASS' : 'MISSING', detail: nodeProbe.version || 'Install Node.js >= 20' },
     { name: 'Git CLI', status: gitProbe.available ? 'PASS' : 'MISSING', detail: gitProbe.version || 'Install Git >= 2.30' },
@@ -182,6 +227,7 @@ export async function runEnvPreflight(repoDir, { writeGuide = true } = {}) {
       status: cc.ready ? 'PASS' : 'PREP_NEEDED',
       detail: cc.ready ? `Ready (${cc.detail})` : `Run dependency pre-warm step (${cc.detail})`
     })),
+    ...acceleratorChecks,
     {
       name: 'Enterprise Catalog Overlay (FOSS_CATALOG_DIR)',
       status: process.env.FOSS_CATALOG_DIR && fs.existsSync(process.env.FOSS_CATALOG_DIR) ? 'PASS' : 'DEFAULT',

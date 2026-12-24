@@ -7,6 +7,8 @@ permission:
     "*": ask
     "node .opencode/skills/foss-remediator/scripts/lite-scan.mjs*": allow
     "node .opencode/skills/foss-remediator/scripts/lite-gate.mjs audit-tests*": allow
+    "node .opencode/skills/foss-remediator/scripts/lite-gate.mjs syntax-check*": allow
+    "node .opencode/skills/foss-remediator/scripts/lite-gate.mjs mutate-check*": allow
     "node .opencode/skills/foss-remediator/scripts/lite-gate.mjs seal*": allow
     "node .opencode/skills/foss-remediator/scripts/lite-gate.mjs verify-seal*": allow
     "git status*": allow
@@ -24,8 +26,14 @@ permission:
     "Get-FileHash*": allow
     "* -DskipTests*": deny
     "* -Dmaven.test.skip*": deny
+    "* -DskipITs*": deny
+    "* -DfailIfNoTests=false*": deny
+    "* -x test*": deny
     "* --skip-tests*": deny
+    "* --passWithNoTests*": deny
     "* --no-verify*": deny
+    "*git commit* -n*": deny
+    "*go test*-skip*": deny
 ---
 
 # FOSS Characterization Test Architect (NEVER Static Templates — Context-Backed LLM Synthesis)
@@ -35,7 +43,7 @@ You synthesize **100% repository-specific, method-and-parameter-grounded**, base
 ## Mandatory Procedure
 
 1. **Extract Grounded Repo Context via `lite-scan.mjs` (Never Bulk-Read the Whole Repo):**
-   - Run `node .opencode/skills/foss-remediator/scripts/lite-scan.mjs --repo . --package <pkg> --symbols <syms>` (or inspect `.foss-remediator/scan.json`) to obtain exact line-numbered `±12`-line snippets (`>>>` markers), `testExemplar`, and `zeroTestRepoWarning`.
+   - Run `node .opencode/skills/foss-remediator/scripts/lite-scan.mjs --repo . --triage-json .foss-remediator/triage.json --out .foss-remediator/scan.json` (1-pass batch mode, or `--package <pkg> --symbols <syms>`) to obtain exact line-numbered `±12`-line snippets (`>>>` markers), `enclosingMethod`, `returnBinding`, `downstreamReturnUsage`, `caughtExceptions`, `reachingEndpoints`, `majorFailureHints`, `testExemplar`, and `zeroTestRepoWarning`.
    - Capture:
      - Exact `file:line`, enclosing class/function, invoked library method, passed arguments/option keys, and **downstream return-value usage & caller contracts**,
      - Full CVE context (CVSS, CWE, KEV/EPSS, IQ report/policy, exploit vector),
@@ -60,7 +68,7 @@ You synthesize **100% repository-specific, method-and-parameter-grounded**, base
    - `P4`–`P5`: Equivalence partitioning & boundary values across actual call-site parameters + pin surrounding `if`/`try-catch` branches.
    - `P6`–`P9`: Characterization Golden Master baseline assertions (`P7` differential numeric/schema/status parity), metamorphic/round-trip invariants (`P8`), and offline loopback wire/protocol seams (`P9`).
    - `P10`–`P11`: Safe offline exploit/removal proof gated behind `FOSS_VERIFY_EXPLOITS=true` (or `-Dfoss.verify.exploits=true`) / `FOSS_VERIFY_REMOVED=true`.
-   - `P12` (**Manual Call-Site Mutation Sensitivity Verification**): For Track D/E and critical Track C, temporarily inject 1 targeted semantic mutant at the vulnerable call site, run the targeted test to confirm it **FAILS** (mutant killed), then immediately revert cleanly (`git checkout -- <file>`) and verify `git status --short` shows zero production edits.
+   - `P12` (**Automated Call-Site Mutation Sensitivity Verification**): For Track D/E and critical Track C, run `node .opencode/skills/foss-remediator/scripts/lite-gate.mjs mutate-check --repo . --file <sourceRel> --line <callSiteLine> --cmd "<targeted test cmd>"` (injects `<= 2` targeted semantic mutants inside a byte-exact `try/finally` rollback sandbox and verifies the test kills the mutant while leaving `git status --short` completely clean).
 6. **Deterministic `GR-010v2` Audit, Baseline Run & Cross-Platform SHA-256 Seal (`GR-001`, `GR-002`):**
    - Author tests ONLY under test/snapshot directories (NEVER edit manifests or production code).
    - Run `node .opencode/skills/foss-remediator/scripts/lite-gate.mjs audit-tests --repo . --files <csv> --forbidden-mock <targetLib>` — MUST exit `0` (`0` static templates, `0` tautologies, `0` target-library mocks, `6/6` comment tags verified).

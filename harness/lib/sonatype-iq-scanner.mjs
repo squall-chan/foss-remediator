@@ -10,7 +10,13 @@ import {
   spawnAsyncWithRetry
 } from './resilience.mjs';
 import { getStateDir } from './state-machine.mjs';
-import { computeMinFixVersions, fetchSonatypeIqReport, parseSonatypeIqRef } from './sonatype-iq.mjs';
+import {
+  computeMinFixVersions,
+  extractIqAdvisoryFromIssue,
+  extractVersionsFromAdvisoryText,
+  fetchSonatypeIqReport,
+  parseSonatypeIqRef
+} from './sonatype-iq.mjs';
 
 function buildIqAuthHeaders(env = process.env) {
   const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
@@ -206,6 +212,21 @@ function extractIqRemediationVersions(remediationObj, issue = null, { installedV
     pushIssueVal(issue.vulnerableVersionRange);
     pushIssueVal(issue.versionRange);
     pushIssueVal(issue.versionRanges);
+    pushIssueVal(issue.condition);
+    for (const prose of [
+      issue.recommendation,
+      issue.recommendationMarkdown,
+      issue.remediationNote,
+      issue.remediationSummary,
+      issue.explanation,
+      issue.explanationMarkdown,
+      issue.description,
+      issue.summary,
+      issue.advisory,
+      issue.advisoryText
+    ]) {
+      if (prose) versions.push(...extractVersionsFromAdvisoryText(prose));
+    }
     if (issue.remediation) {
       for (const vc of issue.remediation.versionChanges || issue.remediation.suggestedVersionChanges || []) {
         const iv = extractVersionFromChangeItem(vc);
@@ -213,17 +234,11 @@ function extractIqRemediationVersions(remediationObj, issue = null, { installedV
       }
     }
   }
-  const scanViolationText = (text) => {
-    if (!text) return;
-    for (const m of String(text).matchAll(/(?:fixed\s+in|upgrade\s+to|minimum\s+fix(?:\s+version)?|remediat(?:e|ed)\s+(?:in|to))\s*(?:version\s*)?[v:]?\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)/gi)) {
-      versions.push(m[1].trim());
-    }
-  };
   for (const v of violations || []) {
-    scanViolationText([v?.reason, v?.explanation, v?.remediation, v?.summary].filter(Boolean).join(' '));
+    versions.push(...extractVersionsFromAdvisoryText([v?.reason, v?.explanation, v?.remediation, v?.summary].filter(Boolean).join(' ')));
     for (const con of v?.constraints || []) {
       for (const cond of con?.conditions || []) {
-        scanViolationText([cond?.conditionSummary, cond?.conditionReason].filter(Boolean).join(' '));
+        versions.push(...extractVersionsFromAdvisoryText([cond?.conditionSummary, cond?.conditionReason].filter(Boolean).join(' ')));
       }
     }
   }
@@ -545,6 +560,18 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
           : String(issue.threatCategory || 'HIGH').toUpperCase();
 
       const policyHit = packageKey ? policyActionByPkg.get(packageKey.toLowerCase()) || null : null;
+      const effectiveReportUrl = reportUrl || reportData.reportHtmlUrl || reportData.reportDataUrl || null;
+      const iqAdvisory = extractIqAdvisoryFromIssue(issue, {
+        comp,
+        violations: [...(comp.policyViolations || []), ...(comp.violations || []), ...(policyHit ? [policyHit] : [])],
+        remediation: {
+          minFixVersion: iqRem.minFixVersion || null,
+          minSameMajorFixVersion: iqRem.minSameMajorFixVersion || null,
+          allCandidates: iqRem.fixedVersions
+        },
+        reportUrl: effectiveReportUrl,
+        cveId
+      });
 
       findings.push({
         repoUrl,
@@ -557,16 +584,19 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
         fixedVersions: iqRem.fixedVersions,
         iqMinFixVersion: iqRem.minFixVersion || null,
         iqMinSameMajorFixVersion: iqRem.minSameMajorFixVersion || null,
+        iqAdvisory,
         triageSource: 'INTERNAL_SONATYPE_IQ',
         severity: sevLabel,
         cvss,
         scanner: 'SONATYPE-IQ-BUILD',
-        sonatypeIqReport: reportUrl || reportData.reportHtmlUrl || reportData.reportDataUrl || null,
+        sonatypeIqReport: effectiveReportUrl,
         iqPolicyAction: policyHit?.action || null,
         iqDetail: {
-          cwe: issue.cwe || null,
+          cwe: iqAdvisory.cwe,
           cvss,
-          cvssVector: issue.vector || null,
+          cvssVector: iqAdvisory.cvssVector,
+          advisoryUrl: iqAdvisory.advisoryUrl,
+          advisory: iqAdvisory,
           directDependency: comp.dependencyData?.directDependency ?? null,
           pathnames: comp.pathnames || [],
           iqMinFixVersion: iqRem.minFixVersion || null,

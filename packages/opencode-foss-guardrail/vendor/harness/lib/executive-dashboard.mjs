@@ -19,6 +19,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { classifyRemediationTier } from './excel-exporter.mjs';
 import { classifyFindingEffortAndBlocker, EFFORT_TIERS } from './executive-metrics.mjs';
+import { applySotaSqlitePragmas } from './sqlite-optimizer.mjs';
 import { readReconciledLedgerSnapshot } from './sqlite-schema-reconciler.mjs';
 
 /**
@@ -187,7 +188,8 @@ function aggregateDashboardModel({
   valueStreamOverlay = [],
   ragThresholds = DEFAULT_RAG_THRESHOLDS,
   filterValueStream = null,
-  parentBomCohorts = []
+  parentBomCohorts = [],
+  memoryIntelligence = null
 } = {}) {
   const overlay = buildValueStreamOverlayIndex(valueStreamOverlay);
   const appMetaById = new Map();
@@ -688,6 +690,7 @@ function aggregateDashboardModel({
     trendHistory,
     blockers,
     parentBomCohorts: Array.isArray(parentBomCohorts) ? parentBomCohorts : [],
+    memoryIntelligence: memoryIntelligence || null,
     applications: scopedApps,
     findings: scopedFindings
   };
@@ -721,55 +724,101 @@ export async function buildExecutiveDashboardData(
     schemaReasonerCallback
   });
   let parentBomCohorts = [];
+  let memoryIntelligence = null;
   if (typeof dbOrPath === 'string' && fs.existsSync(dbOrPath)) {
     try {
       const { DatabaseSync } = await import('node:sqlite');
       const rdb = new DatabaseSync(dbOrPath, { readOnly: true });
+      applySotaSqlitePragmas(rdb, { readonly: true });
       try {
-        const hasCohortTbl = rdb
-          .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'parent_bom_cohorts'`)
-          .get();
-        if (hasCohortTbl) {
-          const targetDt =
-            snap.snapshotDate ||
-            rdb.prepare(`SELECT MAX(snapshot_date) AS d FROM parent_bom_cohorts`).get()?.d ||
-            null;
-          let rows = targetDt
-            ? rdb
+        try {
+          const hasMemView = rdb
+            .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'v_memory_health_summary'`)
+            .get();
+          if (hasMemView) {
+            const m = rdb.prepare(`SELECT * FROM v_memory_health_summary`).get() || {};
+            let cm = null;
+            const hasCodemods = rdb
+              .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'verified_codemods'`)
+              .get();
+            if (hasCodemods) {
+              const cmCols = new Set(rdb.prepare(`PRAGMA table_info(verified_codemods)`).all().map((c) => c.name));
+              const statusExpr = cmCols.has('status') ? `COALESCE(status, 'ACTIVE')` : `'ACTIVE'`;
+              const hitsExpr = cmCols.has('hit_count') ? `COALESCE(SUM(hit_count), 0)` : `0`;
+              cm = rdb
                 .prepare(
-                  `SELECT * FROM parent_bom_cohorts WHERE snapshot_date = ? ORDER BY affected_repos_count DESC, subsumed_cves_count DESC`
+                  `SELECT COUNT(*) AS total,
+                          SUM(CASE WHEN ${statusExpr} = 'ACTIVE' THEN 1 ELSE 0 END) AS active,
+                          SUM(CASE WHEN ${statusExpr} = 'QUARANTINED' THEN 1 ELSE 0 END) AS quarantined,
+                          ${hitsExpr} AS total_hits
+                   FROM verified_codemods`
                 )
-                .all(targetDt)
-            : [];
-          if (rows.length === 0) {
-            const latestCohortDt = rdb.prepare(`SELECT MAX(snapshot_date) AS d FROM parent_bom_cohorts`).get()?.d || null;
-            if (latestCohortDt) {
-              rows = rdb
-                .prepare(
-                  `SELECT * FROM parent_bom_cohorts WHERE snapshot_date = ? ORDER BY affected_repos_count DESC, subsumed_cves_count DESC`
-                )
-                .all(latestCohortDt);
+                .get();
             }
+            memoryIntelligence = {
+              totalTrajectories: Number(m.total_trajectories || 0),
+              verifiedTrajectories: Number(m.verified_trajectories || 0),
+              activeStrategies: Number(m.active_strategies || 0),
+              quarantinedStrategies: Number(m.quarantined_strategies || 0),
+              trackedRepoProfiles: Number(m.tracked_repo_profiles || 0),
+              banditObservations: Number(m.total_bandit_observations || 0),
+              paretoRsiProposals: Number(m.pareto_rsi_proposals || 0),
+              activeCodemods: Number(cm?.active || 0),
+              quarantinedCodemods: Number(cm?.quarantined || 0),
+              codemodHits: Number(cm?.total_hits || 0)
+            };
           }
-          parentBomCohorts = rows.map((r) => ({
-            parentKey: r.parent_key,
-            installedVersion: r.installed_version,
-            recommendedVersion: r.recommended_version,
-            availability: r.availability,
-            scmRepoUrl: r.scm_repo_url,
-            affectedReposCount: Number(r.affected_repos_count || 0),
-            subsumedCvesCount: Number(r.subsumed_cves_count || 0),
-            criticalHighCleared: Number(r.critical_high_cleared || 0),
-            staleOverridesCleaned: Number(r.stale_overrides_cleaned || 0),
-            canaryPassRatePct: r.canary_pass_rate_pct != null ? Number(r.canary_pass_rate_pct) : null,
-            leverageMultiplier: Number(r.leverage_multiplier || 1)
-          }));
+        } catch {
+          // Non-fatal on older schemas without memory views
+        }
+        try {
+          const hasCohortTbl = rdb
+            .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'parent_bom_cohorts'`)
+            .get();
+          if (hasCohortTbl) {
+            const targetDt =
+              snap.snapshotDate ||
+              rdb.prepare(`SELECT MAX(snapshot_date) AS d FROM parent_bom_cohorts`).get()?.d ||
+              null;
+            let rows = targetDt
+              ? rdb
+                  .prepare(
+                    `SELECT * FROM parent_bom_cohorts WHERE snapshot_date = ? ORDER BY affected_repos_count DESC, subsumed_cves_count DESC`
+                  )
+                  .all(targetDt)
+              : [];
+            if (rows.length === 0) {
+              const latestCohortDt = rdb.prepare(`SELECT MAX(snapshot_date) AS d FROM parent_bom_cohorts`).get()?.d || null;
+              if (latestCohortDt) {
+                rows = rdb
+                  .prepare(
+                    `SELECT * FROM parent_bom_cohorts WHERE snapshot_date = ? ORDER BY affected_repos_count DESC, subsumed_cves_count DESC`
+                  )
+                  .all(latestCohortDt);
+              }
+            }
+            parentBomCohorts = rows.map((r) => ({
+              parentKey: r.parent_key,
+              installedVersion: r.installed_version,
+              recommendedVersion: r.recommended_version,
+              availability: r.availability,
+              scmRepoUrl: r.scm_repo_url,
+              affectedReposCount: Number(r.affected_repos_count || 0),
+              subsumedCvesCount: Number(r.subsumed_cves_count || 0),
+              criticalHighCleared: Number(r.critical_high_cleared || 0),
+              staleOverridesCleaned: Number(r.stale_overrides_cleaned || 0),
+              canaryPassRatePct: r.canary_pass_rate_pct != null ? Number(r.canary_pass_rate_pct) : null,
+              leverageMultiplier: Number(r.leverage_multiplier || 1)
+            }));
+          }
+        } catch {
+          // Non-fatal on foreign/older schemas without parent_bom_cohorts
         }
       } finally {
         rdb.close();
       }
     } catch {
-      // Non-fatal on foreign/older SQLite schemas without parent_bom_cohorts
+      // Non-fatal if DB cannot be opened
     }
   }
   return aggregateDashboardModel({
@@ -785,7 +834,8 @@ export async function buildExecutiveDashboardData(
     valueStreamOverlay: overlayEntries,
     ragThresholds: effectiveRagThresholds,
     filterValueStream,
-    parentBomCohorts
+    parentBomCohorts,
+    memoryIntelligence
   });
 }
 

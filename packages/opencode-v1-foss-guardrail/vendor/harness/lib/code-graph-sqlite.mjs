@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { getEcosystemProfile } from './adapter-loader.mjs';
 import { stripCommentsByStyle } from './generic-adapter.mjs';
 import { expandToEnclosingBlock, estimateTokens } from './repo-map.mjs';
+import { applySotaSqlitePragmas, runSqliteMaintenance } from './sqlite-optimizer.mjs';
 import { getStateDir, normalizeRelPath } from './state-machine.mjs';
 
 const IGNORE_DIRS = new Set([
@@ -1331,13 +1332,13 @@ export function getCodeGraphDbPath(repoDir) {
 }
 
 export function initCodeGraphSchema(db) {
+  applySotaSqlitePragmas(db, {
+    readonly: false,
+    cacheSizeKiB: 32768,
+    mmapSizeBytes: 134217728,
+    busyTimeoutMs: 15000
+  });
   db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = NORMAL;
-    PRAGMA foreign_keys = ON;
-    PRAGMA temp_store = MEMORY;
-    PRAGMA cache_size = -32000;
-
     CREATE TABLE IF NOT EXISTS code_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -1451,14 +1452,16 @@ export function initCodeGraphSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_cg_sym_file ON code_symbols(file_id, kind);
     CREATE INDEX IF NOT EXISTS idx_cg_sym_name ON code_symbols(name, kind);
     CREATE INDEX IF NOT EXISTS idx_cg_sym_fqcn ON code_symbols(fqcn);
+    CREATE INDEX IF NOT EXISTS idx_cg_sym_endpoint ON code_symbols(endpoint, file_id) WHERE endpoint IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_cg_params_sym ON symbol_params(symbol_id, position);
     CREATE INDEX IF NOT EXISTS idx_cg_imp_file ON file_imports(file_id);
     CREATE INDEX IF NOT EXISTS idx_cg_imp_pkg ON file_imports(package_hint, file_id);
     CREATE INDEX IF NOT EXISTS idx_cg_lcs_file ON library_call_sites(file_id);
     CREATE INDEX IF NOT EXISTS idx_cg_lcs_pkg ON library_call_sites(package_hint, library_method);
+    CREATE INDEX IF NOT EXISTS idx_cg_lcs_pkg_file_cover ON library_call_sites(package_hint, file_id, enclosing_symbol_id, library_method, line);
     CREATE INDEX IF NOT EXISTS idx_cg_lcs_enc ON library_call_sites(enclosing_symbol_id);
-    CREATE INDEX IF NOT EXISTS idx_cg_edges_src ON code_edges(src_symbol_id, edge_type);
-    CREATE INDEX IF NOT EXISTS idx_cg_edges_dst ON code_edges(dst_symbol_id, edge_type);
+    CREATE INDEX IF NOT EXISTS idx_cg_edges_src ON code_edges(src_symbol_id, edge_type, dst_symbol_id);
+    CREATE INDEX IF NOT EXISTS idx_cg_edges_dst ON code_edges(dst_symbol_id, edge_type, src_symbol_id);
     CREATE INDEX IF NOT EXISTS idx_cg_dto_file ON dto_fields(file_id);
     CREATE INDEX IF NOT EXISTS idx_cg_dto_cls ON dto_fields(dto_class);
     CREATE INDEX IF NOT EXISTS idx_cg_di_file ON di_collaborators(file_id);
@@ -1486,7 +1489,6 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
 
   const db = new DatabaseSync(dbPath);
   try {
-    db.exec('PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY;');
     initCodeGraphSchema(db);
 
     const extraIgnore = new Set(activeProfile?.ignoreDirs || []);
@@ -1525,7 +1527,7 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
     const changedFileIds = [];
 
     if (deletedRows.length > 0 || candidateFiles.length > 0) {
-    db.exec('BEGIN');
+    db.exec('BEGIN IMMEDIATE;');
     try {
       // Remove deleted files cleanly (CASCADE removes their symbols, params, imports, call sites & edges)
       const delFileStmt = db.prepare('DELETE FROM code_files WHERE file_id = ?');
@@ -1773,6 +1775,7 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
       db.exec('ROLLBACK');
       throw err;
     }
+    runSqliteMaintenance(db, { readonly: false, fullAnalyze: filesAddedOrUpdated >= 10 });
     }
 
     const stats = {
@@ -1820,11 +1823,7 @@ export function queryMethodParamContext(
 
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    try {
-      db.exec('PRAGMA busy_timeout = 5000;');
-    } catch {
-      // ignore
-    }
+    applySotaSqlitePragmas(db, { readonly: true, cacheSizeKiB: 32768, mmapSizeBytes: 134217728, busyTimeoutMs: 15000 });
     const pkgTokens = new Set();
     for (const p of importPrefixes || []) {
       const clean = String(p || '').trim().toLowerCase();
@@ -2117,11 +2116,7 @@ export function queryCodeGraphBySymbol(repoDir, { query, limit = 10, ecosystem =
 
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    try {
-      db.exec('PRAGMA busy_timeout = 5000;');
-    } catch {
-      // ignore
-    }
+    applySotaSqlitePragmas(db, { readonly: true, cacheSizeKiB: 32768, mmapSizeBytes: 134217728, busyTimeoutMs: 15000 });
     const tokens = clean
       .split(/\s+/)
       .filter((t) => t.length >= 2)
@@ -2256,7 +2251,6 @@ export function importScipJsonToCodeGraph(repoDir, scipInput, { ecosystem = 'unk
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   try {
-    db.exec('PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY;');
     initCodeGraphSchema(db);
 
     const scipTool =

@@ -2,7 +2,7 @@
 
 Execute every phase of the FOSS remediation methodology end-to-end using the built-in zero-dependency helpers (`scripts/lite-*.mjs`) and standard developer CLI tools (`git`, `rg`/`grep`, ecosystem build tools, `curl`, `sha256sum`, `tar`). Every phase of the FOSS remediation methodology runs end-to-end with standard developer CLI tools (`git`, `rg`/`grep`, ecosystem build tools, `curl`, `sha256sum`, `tar`).
 
-> **Design Profile:** Runs sequentially per repository with zero external runtime dependencies, combining built-in zero-dependency Node.js CLI helpers (`scripts/lite-*.mjs`), `opencode.json` shell safety denies, and strict agent verification across all 14 Architecture Principles.
+> **Design Profile:** Runs sequentially per repository with zero external runtime dependencies, combining built-in zero-dependency Node.js CLI helpers (`scripts/lite-*.mjs`), `opencode.json` shell safety denies, SOTA polyglot build-speed flags, and strict agent verification across all 15 Architecture Principles.
 
 ---
 
@@ -83,21 +83,21 @@ Even without an automation engine, **NEVER waste LLM context bulk-reading entire
      ```
      Harvest the generated `iq-eval-result.json` / `target/sonatype-clm/*.json` and the printed IQ report URL from Maven stdout.
    - **Non-Maven Ecosystems:** Run `nexus-iq-cli -s "$SONATYPE_IQ_URL" -i "<applicationId>" -t build -r .foss-remediator/iq-eval-result.json .`
-3. **Step C — Zero-Loss Sonatype IQ Minimum Fix & Tier 1 Minor-Fix Extraction:**
-   - Extract **ALL** IQ remediation fields (`next-non-failing`, `next-no-violations`, `next-no-security-violations`, `next-*-with-dependencies`, `suggestedVersionChanges`, `packageUrl`-only version changes, per-issue `minFixVersion` / `fixedVersions` / `vulnerableVersionRange`, and policy violation remediation text) and explicitly record the canonical **minimum fix version (`iqMinFixVersion`)** per `(cveId, packageKey)` finding.
+3. **Step C — Full Sonatype IQ Advisory Capture & Minimum Fix Extraction:**
+   - Capture and record the **full Sonatype IQ security advisory** (`source`, `advisoryUrl`, `summary`/`description`, `explanation`, `recommendation`, `vulnerableVersionRange`) and extract canonical **`iqMinFixVersion`** from **ALL** IQ signals (`next-non-failing`, `next-no-violations`, `next-no-security-violations`, `next-*-with-dependencies`, `suggestedVersionChanges`, `packageUrl`-only version changes, per-issue `minFixVersion`/`fixedVersions`/`vulnerableVersionRange`/`condition`, advisory recommendation prose, and policy violation text).
    - Backfill any `installedVersion: managed` Maven component from `.foss-remediator/effective-pom.xml` **before** track classification so same-major minor/patch fixes are **never** misrouted out of Tier 1!
    - **NEVER falsely report "no-fix internal"** when Sonatype IQ already reported an EOL-safe internal minimum fix version that is NOT quarantined and NOT confirmed absent across ALL configured internal Nexus servers.
    - Deduplicate by `(cveId, packageKey)` (never by `cveId` alone, because one CVE can affect multiple sibling artifacts).
-   - Consult external reliable sources (OSV.dev `https://api.osv.dev/v1/query`, NVD, CISA KEV, FIRST EPSS) ONLY when IQ is unavailable (`> 10s`), truly has no internal minimum fix version, or suggests only a higher-major jump where a same-major minor fix may still exist in internal Nexus.
+   - Query internal Nexus/Artifactory **FIRST** and consult external reliable sources (OSV.dev `https://api.osv.dev/v1/query`, NVD, CISA KEV, FIRST EPSS) **ONLY** when the latest non-quarantined EOL-safe versions from internal CANNOT meet the minimum requirement from the advisory report (or IQ is unavailable / gave no minimum fix).
 
-### 1.3 Multi-Nexus Golden Source + Zero False No-Fix Guard + Strict Record-Only External Fix Version & URL
+### 1.3 Multi-Nexus Golden Source + Internal-Latest-vs-Advisory-Min Gate + Record-Only External Fix
 
 1. **Internal Nexus / Artifactory Is the Golden Source** (Confluence / wikis are SOP & architecture guidance only — never treat wiki version tables as authoritative):
-   - Check ALL configured internal Nexus/Artifactory registries (`Agent.md` URLs, `pom.xml` `<repositories>`, `~/.m2/settings.xml`, `.npmrc`, `pip.conf`) first, falling back from empty or pagination-truncated REST searches to `maven-metadata.xml` (matching Maven qualifiers like `.Final` / `.RELEASE`) and excluding any version quarantined by Nexus Firewall (`403` / policy block).
-   - Never let an empty unindexed REST search or partially unreachable Nexus server wipe a verified Sonatype IQ minimum fix (`iqMinFixVersion`); verify exact coordinates directly across all internal Nexus servers first and preserve the IQ minimum fix unless confirmed `404` absent or `403` quarantined everywhere internally.
-2. **Strict Record-Only External Fix Rule (ONLY When Truly No Internal Minimum Fix Version Exists):**
-   - **Skip external fix lookup** whenever internal Sonatype IQ or internal Nexus/Artifactory already provides a non-quarantined EOL-safe minimum fix version!
-   - **ONLY when TRULY NO non-quarantined minimum fix version exists internally** (no internal IQ/Nexus fix, or confirmed `404` absent / `403` quarantined across ALL configured internal Nexus servers) **AND** a confirmed upstream fix version floor exists (never fabricate an external fix for an unpatched or zero-fix EOL CVE!):
+   - Check ALL configured internal Nexus/Artifactory registries (`Agent.md` URLs, `pom.xml` `<repositories>`, `~/.m2/settings.xml`, `.npmrc`, `pip.conf`) **FIRST**, falling back from empty or pagination-truncated REST searches to `maven-metadata.xml` (matching Maven qualifiers like `.Final` / `.RELEASE`) and excluding any version quarantined by Nexus Firewall (`403` / policy block).
+   - Compare the **latest non-quarantined EOL-safe internal version** against the advisory minimum requirement (`iqMinFixVersion`). Never let an empty unindexed REST search or partially unreachable Nexus server wipe a verified Sonatype IQ minimum fix; verify exact coordinates directly across all internal Nexus servers first and preserve the IQ minimum fix unless confirmed `404` absent or `403` quarantined everywhere internally.
+2. **Strict Record-Only External Fix Rule (ONLY When Latest Internal Versions Cannot Meet the Advisory Minimum Requirement):**
+   - **Skip all external lookups** whenever the latest non-quarantined EOL-safe versions from internal Nexus/Artifactory ALREADY meet the minimum requirement from the Sonatype IQ advisory report (`internalLatestVersion >= iqMinFixVersion`)!
+   - **ONLY when the latest versions from internal CANNOT meet the minimum requirement from the advisory report** (`internalLatestVersion < iqMinFixVersion`, internal latest is imminent-EOL / `403` quarantined / `404` absent across ALL configured internal Nexus servers, or IQ provided no minimum fix) **AND** a confirmed upstream fix version floor exists (never fabricate an external fix for an unpatched or zero-fix EOL CVE!):
      - Best-effort look up the fixed version on reliable public upstream sources (**OSV.dev**, **NVD**, **GitHub Advisories**, **Maven Central** `central.sonatype.com`, **npmjs.com**, **pypi.org**, **pkg.go.dev**, **nuget.org**, **crates.io**, **rubygems.org**, **packagist.org**) and double-check that exact version across every configured internal Nexus server (promoting it back to internal if found!).
      - **RECORD ONLY** both `External Fix Version (Record-Only)` and clickable `External Fix URL (Record-Only)` in `TIER_3_TRACK_E_NOFIX_EOL_REPORT.md` and `{repoSlug}-cve-breakdown.md`/`.csv`.
      - **NEVER apply an external-only fix version to target repository manifests or source code!** Route the CVE to Track E / Tier 3 so platform/security teams can mirror/unblock it in internal Nexus first.
@@ -179,8 +179,18 @@ Commit your sealed baseline tests on a clean checkpoint branch `foss-baseline/<t
    - Branch directly from **`foss-tier1/<ts>`** (NEVER from `foss-tier2/<ts>`) so Tier 3 contains ALL Tier 1 fixes and **ZERO** Tier 2 major changes!
    - For Track E (No-Fix / EOL / External-Fix Record-Only): **do NOT edit production code** unless explicit human approval (`GR-008`) is granted. Add only Tier 3 wire-contract seam tests / removal-proof tests and detailed context-specific Remove/Replace proposals (with `External Fix Version (Record-Only)` + clickable `External Fix URL (Record-Only)` where found), run the build (`tier-3-build.log`), and export into `tier-3-track-e-nofix-eol/pr-package/`.
 
-### 3.2 Generous Activity-Aware Build Timeouts & Dynamic OODA Pivot Loop
+### 3.2 SOTA Build-Speed Optimization (Principle #15), Generous Timeouts & Dynamic OODA Pivot Loop
 
+- **6 Universal Build-Speed Accelerators (100% `GR-003` & `STOP-003` Safe):**
+  - **Work Avoidance & Two-Phase Warmup-Then-Offline:** Avoid blind `clean` during inner OODA iterations (use `clean` only when removing dead deps/classes or changing resources); after warming dependencies once, run repeated verification passes offline (`-o`, `--offline`, `--prefer-offline`, `--no-restore --no-build`, `uv sync --offline`).
+  - **Fast Inner OODA -> Full Certification Gate:** Use targeted module/test slices during OODA repair loops (`-pl :mod -am`, `pytest --lf -x`, `go test ./pkg/...`, `cargo nextest run -p crate`, `dotnet test --filter`) while **ALWAYS** running the full test suite (`testsExecuted >= 1`) before marking any tier `prReady`.
+  - **Ecosystem Fast Flags (Zero Test-Skipping):**
+    - **Maven:** Prefer `mvnd` (if compatible), `MAVEN_OPTS="-XX:+TieredCompilation -XX:TieredStopAtLevel=1"`, `-B -ntp -nsu -T 1C -Daether.connector.basic.threads=16 -Daether.syncContext.named.factory=rwlock-local` (solo) or `file-lock` (multi-JVM), `-DreuseForks=true`, and `-Dcheckstyle.skip=true -Dspotbugs.skip=true -Dpmd.skip=true` on inner OODA trials only.
+    - **Gradle 8/9:** `--configuration-cache --build-cache --parallel --watch-fs` (avoid `clean`, keep warm daemon across Tier 1/2/3 passes).
+    - **Node / TS:** `pnpm install --frozen-lockfile --prefer-offline --ignore-scripts` (or `npm ci --prefer-offline --no-audit --no-fund --ignore-scripts`), `NODE_COMPILE_CACHE`, `tsgo` / `tsc --incremental`, Vitest/Jest `--maxWorkers`.
+    - **Python:** **`uv`** (`uv sync --frozen --offline`, 10–100× over `pip`) + reused `.venv` + `pytest -n auto --dist=worksteal`.
+    - **Go / Rust / .NET / Ruby / PHP:** Go `GOCACHE` + Go 1.25 `GOMAXPROCS` + `go test -p <N>`; Rust `RUSTC_WRAPPER=sccache` + `CARGO_INCREMENTAL=0` + `mold`/`lld` + `cargo-nextest`; .NET 3-phase `restore --locked-mode` -> `build --no-restore` -> `test --no-build --no-restore` + `DOTNET_CLI_TELEMETRY_OPTOUT=1`; Ruby `Bootsnap` + `RUBY_YJIT_ENABLE=1`; PHP `composer --prefer-dist --optimize-autoloader --no-scripts` + `ParaTest` + OPcache CLI.
+  - **Fast Host I/O:** Run builds on Windows 11 Dev Drive (ReFS + Defender Performance Mode) or VM-local Linux `OverlayFS`/`ext4`/`tmpfs` rather than slow cross-boundary VM host mounts (`9p`/`drvfs`/`smb`).
 - **Generous Timeouts:** Allow `15–30+` minutes for slow enterprise Maven/Gradle/Rust/multi-module builds — never kill a healthy streaming build prematurely.
 - **Fail Fast on Auth/Quarantine:** Stop retrying immediately if build logs show Nexus `403` quarantine or `401` auth failures; log the quarantined coordinate and route to Track E/quarantine escalation without burning retries.
 - **Dynamic OODA Pivot (Max 3 Bounded Attempts Before Rollback):** When a build/test pass fails, send the exact compiler/test excerpt to `@foss-remediation-architect` for one typed pivot:
@@ -207,23 +217,26 @@ Before marking ANY tier `prReady`, verify **all 9 checks** manually (never claim
 
 ---
 
-## Phase 5 & Phase 6 — 3-Tier PR-Ready Delivery (`/workspace/{repoSlug}`), Independent Audit & Archive Cleanup
+## Phase 5 & Phase 6 — 3-Tier PR-Ready Delivery (`/workspace/{repoSlug}`), Table-Format PR Descriptions, Independent Audit & Archive Cleanup
 
-Organize per-repository deliverables cleanly with reports and isolated build logs placed **outside** each `pr-package/` folder:
+Organize per-repository deliverables cleanly with reports, **copy-paste-ready table-format `PR_DESCRIPTION.md` files** (Principle #13 — always use GFM Markdown tables to highlight dependency changes, modified/test files, blast radius, and build/test verification gates), and isolated build logs placed **outside** each `pr-package/` folder:
 
 ```text
 /workspace/{repoSlug}/
 ├── {repoSlug}-cve-breakdown.md                  # Full CVE ID breakdown table (plus .csv with External Fix Record-Only columns)
 ├── EXECUTIVE_REVIEW_BRIEF.md                    # 1-page skeptical audit from @foss-review-summarizer (Track D/E or blastScore > 4)
 ├── tier-1-quick-wins/
+│   ├── PR_DESCRIPTION.md                        # Mandatory GFM table-format PR description highlighting all Tier 1 changes & build gates
 │   ├── TIER_1_QUICK_WINS_REPORT.md              # Required table: FQN | Type | Upgrade (Minor/Removal) | Change (from -> to) | CVE IDs
 │   ├── tier-1-build.log                         # Isolated Tier 1 real build + test log
 │   └── pr-package/                              # changes.patch + modified-files/ + tests/tier-1-quick-wins/
 ├── tier-2-track-d-major/
+│   ├── PR_DESCRIPTION.md                        # Mandatory GFM table-format PR description highlighting Tier 1 + Track D major changes
 │   ├── TIER_2_TRACK_D_MAJOR_REPORT.md           # Tier 1 + Track D call-site context, failure modes, retired-method fixes & test rationale
 │   ├── tier-2-build.log                         # Isolated Tier 2 real build + test log
 │   └── pr-package/                              # Cumulative (Tier 1 + Track D) changes.patch + modified-files/ + tests/tier-2-track-d-major/
 └── tier-3-track-e-nofix-eol/
+    ├── PR_DESCRIPTION.md                        # Mandatory GFM table-format PR description highlighting Tier 1 + Track E / Record-Only External Fixes
     ├── TIER_3_TRACK_E_NOFIX_EOL_REPORT.md       # Tier 1 ONLY (NO Tier 2) + Track E context-specific Remove/Replace + External Fix (Record-Only) URL
     ├── tier-3-build.log                         # Isolated Tier 3 real build + test log
     └── pr-package/                              # Tier 1 + Track E seam tests/proposals (strictly excluding Tier 2)

@@ -2033,6 +2033,7 @@ export async function discoverUpgradedParentCandidate({
   eolCatalog = null,
   enforceCooldown = true,
   minReleaseAgeHours = 72,
+  isKev = false,
   referenceDate = null,
   fetchImpl = globalThis.fetch,
   nexusQueryFn = null,
@@ -2084,7 +2085,7 @@ export async function discoverUpgradedParentCandidate({
         return false;
       }
       const pubIso = versionTs[v];
-      if (enforceCooldown && pubIso) {
+      if (enforceCooldown && !isKev && pubIso) {
         const pubMs = Date.parse(pubIso);
         const ageHours = Number.isNaN(pubMs) ? null : (nowMs - pubMs) / (1000 * 60 * 60);
         if (ageHours !== null && ageHours < minReleaseAgeHours) {

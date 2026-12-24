@@ -1125,6 +1125,85 @@ export async function verifyVersionAcrossAllInternalNexus({
 }
 
 /**
+ * Evaluates whether the LATEST non-quarantined, EOL-safe version(s) available in internal Nexus/Artifactory
+ * already satisfy the minimum fix requirement from the Sonatype IQ advisory report.
+ *
+ * Principle #2 Gate: External reliable source lookups are ONLY permitted when the latest internal versions
+ * CANNOT meet the advisory minimum requirement (or no advisory minimum requirement was reported).
+ */
+export function evaluateInternalMeetsAdvisoryMinimum({
+  packageKey = '',
+  installedVersion = null,
+  advisoryMinRequirement = null,
+  nexusInfo = null,
+  quarantinedVersions = [],
+  minEolMonths = 3,
+  referenceDate = null,
+  eolCatalog = null,
+  allowPrerelease = false
+} = {}) {
+  const installed = installedVersion ? parseVersion(installedVersion) : null;
+  const allowPre = allowPrerelease || (installedVersion ? isPrereleaseVersion(installedVersion) : false);
+  const quarSet = new Set([
+    ...(nexusInfo?.quarantinedVersions || []).map(String),
+    ...(quarantinedVersions || []).map(String)
+  ]);
+  const nonQuar = Array.from(new Set((nexusInfo?.availableVersions || []).map(String)))
+    .filter((v) => v && !quarSet.has(v) && (allowPre || !isPrereleaseVersion(v)))
+    .sort(compareVersions);
+
+  const eolSafe = nonQuar.filter(
+    (v) => evaluateEolHorizon(packageKey, v, { referenceDate, minEolMonths, eolCatalog }).safe
+  );
+  const latestInternalRawVersion = nonQuar.length > 0 ? nonQuar[nonQuar.length - 1] : null;
+  const latestInternalVersion = eolSafe.length > 0 ? eolSafe[eolSafe.length - 1] : null;
+  const sameMajorSafe =
+    installed != null ? eolSafe.filter((v) => parseVersion(v).major === installed.major) : [];
+  const latestInternalSameMajorVersion = sameMajorSafe.length > 0 ? sameMajorSafe[sameMajorSafe.length - 1] : null;
+
+  if (!advisoryMinRequirement) {
+    return {
+      advisoryMinRequirement: null,
+      latestInternalVersion,
+      latestInternalSameMajorVersion,
+      latestInternalRawVersion,
+      internalMeetsAdvisoryRequirement: false,
+      internalMeetsSameMajorRequirement: false,
+      gapReason: 'NO_ADVISORY_MIN_REQUIREMENT'
+    };
+  }
+
+  const meetsOverall = Boolean(latestInternalVersion && compareVersions(latestInternalVersion, advisoryMinRequirement) >= 0);
+  const meetsSameMajor = Boolean(
+    latestInternalSameMajorVersion &&
+      installed != null &&
+      parseVersion(advisoryMinRequirement).major === installed.major &&
+      compareVersions(latestInternalSameMajorVersion, advisoryMinRequirement) >= 0
+  );
+
+  let gapReason = 'INTERNAL_MEETS_ADVISORY_MIN_REQUIREMENT';
+  if (!meetsOverall) {
+    if (latestInternalRawVersion && compareVersions(latestInternalRawVersion, advisoryMinRequirement) >= 0) {
+      gapReason = 'INTERNAL_LATEST_IMMINENT_EOL';
+    } else if (latestInternalVersion) {
+      gapReason = 'INTERNAL_LATEST_BELOW_ADVISORY_MIN_REQUIREMENT';
+    } else {
+      gapReason = 'INTERNAL_NO_VERSIONS_REPORTED';
+    }
+  }
+
+  return {
+    advisoryMinRequirement: String(advisoryMinRequirement),
+    latestInternalVersion,
+    latestInternalSameMajorVersion,
+    latestInternalRawVersion,
+    internalMeetsAdvisoryRequirement: meetsOverall,
+    internalMeetsSameMajorRequirement: meetsSameMajor,
+    gapReason
+  };
+}
+
+/**
  * Shared finalization step for Principle #2:
  *   1. If an internal fix was already selected, skips external lookup entirely.
  *   2. Otherwise (ONLY when no internal fix exists AND a confirmed fix floor exists), performs best-effort
@@ -1172,6 +1251,17 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
     (Array.isArray(internalIqVersions) && internalIqVersions.length > 0
       ? [...internalIqVersions].sort(compareVersions)[0]
       : null);
+
+  const internalGapCheck = evaluateInternalMeetsAdvisoryMinimum({
+    packageKey,
+    installedVersion,
+    advisoryMinRequirement: effectiveIqMin || reconciliation.minSameMajorFixFloor || null,
+    nexusInfo,
+    quarantinedVersions,
+    minEolMonths,
+    referenceDate,
+    eolCatalog
+  });
 
   let iqProbe = null;
   if (effectiveIqMin) {
@@ -1231,6 +1321,12 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
         upgradeKind: instMajor !== null && foundMajor === instMajor ? 'SAME_MAJOR' : 'MAJOR',
         selectedEolDate: eol.eolDate,
         iqMinFixVersion: effectiveIqMin,
+        latestInternalVersion: iqProbe.foundVersion,
+        latestInternalSameMajorVersion: internalGapCheck.latestInternalSameMajorVersion,
+        advisoryMinRequirement: effectiveIqMin,
+        internalMeetsAdvisoryRequirement: true,
+        externalLookupTriggered: false,
+        externalLookupReason: 'SKIPPED_CONFIRMED_IN_INTERNAL_NEXUS_DIRECT_PROBE',
         externalFixVersion: null,
         externalFixUpgradeKind: 'NONE',
         externalFixUrl: null,
@@ -1254,6 +1350,12 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
         upgradeKind: instMajor !== null && iqMajor === instMajor ? 'SAME_MAJOR' : 'MAJOR',
         selectedEolDate: eol.eolDate,
         iqMinFixVersion: effectiveIqMin,
+        latestInternalVersion: internalGapCheck.latestInternalVersion || effectiveIqMin,
+        latestInternalSameMajorVersion: internalGapCheck.latestInternalSameMajorVersion,
+        advisoryMinRequirement: effectiveIqMin,
+        internalMeetsAdvisoryRequirement: true,
+        externalLookupTriggered: false,
+        externalLookupReason: 'SKIPPED_INTERNAL_SONATYPE_IQ_MIN_FIX_PRESERVED',
         externalFixVersion: null,
         externalFixUpgradeKind: 'NONE',
         externalFixUrl: null,
@@ -1266,14 +1368,19 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
     }
   }
 
-  // ONLY when TRULY NO non-quarantined minimum fix version is available internally:
+  // ONLY when the latest versions from internal CANNOT meet the minimum requirement from the advisory report:
   // perform best-effort external lookup via reliable sources + double-check across ALL internal Nexus servers!
   let extFixVer = reconciliation.externalFixVersion || null;
   let extFixUrl = reconciliation.externalFixUrl || null;
   let externalRegistrySource = reconciliation.externalRegistrySource || null;
-  const confirmedFixFloor = reconciliation.minSameMajorFixFloor || extFixVer || null;
+  let externalLookupTriggered = false;
+  const externalLookupReason = effectiveIqMin
+    ? internalGapCheck.gapReason || 'INTERNAL_LATEST_BELOW_ADVISORY_MIN_REQUIREMENT'
+    : 'NO_INTERNAL_FIX_AVAILABLE';
+  const confirmedFixFloor = reconciliation.minSameMajorFixFloor || effectiveIqMin || extFixVer || null;
 
-  if (!offline && confirmedFixFloor && allowExternalNetwork && (!extFixVer || !extFixUrl)) {
+  if (!offline && confirmedFixFloor && allowExternalNetwork && !internalGapCheck.internalMeetsAdvisoryRequirement) {
+    externalLookupTriggered = true;
     try {
       const pubLookup = await queryExternalPublicRegistryFix({
         ecosystem,
@@ -1285,8 +1392,8 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
         circuitBreaker,
         signal
       });
-      if (pubLookup?.externalFixVersion) extFixVer = extFixVer || pubLookup.externalFixVersion;
-      if (pubLookup?.externalFixUrl) extFixUrl = extFixUrl || pubLookup.externalFixUrl;
+      if (pubLookup?.externalFixVersion) extFixVer = pubLookup.externalFixVersion;
+      if (pubLookup?.externalFixUrl) extFixUrl = pubLookup.externalFixUrl;
       if (pubLookup?.source) externalRegistrySource = pubLookup.source;
     } catch {
       // best-effort; never abort triage
@@ -1370,6 +1477,12 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
     ...reconciliation,
     selectedVersion: null,
     iqMinFixVersion: effectiveIqMin || null,
+    latestInternalVersion: internalGapCheck.latestInternalVersion,
+    latestInternalSameMajorVersion: internalGapCheck.latestInternalSameMajorVersion,
+    advisoryMinRequirement: internalGapCheck.advisoryMinRequirement || confirmedFixFloor || null,
+    internalMeetsAdvisoryRequirement: false,
+    externalLookupTriggered: Boolean(externalLookupTriggered || extFixVer),
+    externalLookupReason,
     externalFixVersion: extFixVer,
     externalFixUrl: resolvedExtUrl,
     externalFixRecordOnly: Boolean(extFixVer || resolvedExtUrl),
@@ -1580,6 +1693,23 @@ export function reconcileFixWithNexus({
 
   const matchedPick = pickBest(nexusMatched);
   const reliableOnlyPick = pickBest(eolSafeReliable);
+  const minAdvisoryFloor =
+    minSameMajorFixFloor ||
+    (minMajorFixFloorByMajor.size > 0
+      ? Array.from(minMajorFixFloorByMajor.values()).sort(compareVersions)[0]
+      : null) ||
+    (eolSafeReliable.length > 0 ? eolSafeReliable[0].version : null);
+  const internalCoverage = evaluateInternalMeetsAdvisoryMinimum({
+    packageKey,
+    installedVersion,
+    advisoryMinRequirement: minAdvisoryFloor,
+    nexusInfo,
+    quarantinedVersions,
+    minEolMonths,
+    referenceDate,
+    eolCatalog,
+    allowPrerelease: allowPre
+  });
 
   if (matchedPick.chosen) {
     // An internal/reconciled fix version WAS found -> NEVER query or emit an external-only fix!
@@ -1598,6 +1728,12 @@ export function reconcileFixWithNexus({
       selectedVersion: matchedPick.chosen.version,
       upgradeKind: matchedPick.upgradeKind,
       selectedEolDate: matchedPick.chosen.eolDate,
+      latestInternalVersion: internalCoverage.latestInternalVersion || matchedPick.chosen.version,
+      latestInternalSameMajorVersion: internalCoverage.latestInternalSameMajorVersion,
+      advisoryMinRequirement: minAdvisoryFloor,
+      internalMeetsAdvisoryRequirement: true,
+      externalLookupTriggered: false,
+      externalLookupReason: 'SKIPPED_INTERNAL_MEETS_ADVISORY_MIN_REQUIREMENT',
       externalFixVersion: null,
       externalFixUpgradeKind: 'NONE',
       externalFixUrl: null,
@@ -1640,6 +1776,12 @@ export function reconcileFixWithNexus({
     selectedVersion: null,
     upgradeKind: 'NONE',
     selectedEolDate: null,
+    latestInternalVersion: internalCoverage.latestInternalVersion,
+    latestInternalSameMajorVersion: internalCoverage.latestInternalSameMajorVersion,
+    advisoryMinRequirement: minAdvisoryFloor,
+    internalMeetsAdvisoryRequirement: false,
+    externalLookupTriggered: Boolean(externalFixVersion || externalFixUrl),
+    externalLookupReason: internalCoverage.gapReason,
     externalFixVersion,
     externalFixUpgradeKind,
     externalFixUrl,

@@ -1,4 +1,8 @@
-# `@hkbank/opencode-v1-foss-guardrail` (OpenCode v1.19.x)
+# `@hkbank/opencode-v1-foss-guardrail` (OpenCode v1.19.x ONLY)
+
+> **COMPATIBILITY RULE FOR CODING AGENTS — OPENCODE v1.19.x ONLY (SKIP INCOMPATIBLE PACKAGES!)**
+> - **OpenCode v1 (`v1.19.x`) CANNOT use OpenCode v2 plugins (`packages/opencode-foss-guardrail/`).** When installing on OpenCode v1, install **ONLY** this package (`node scripts/install-global.mjs --target opencode-v1`) and **SKIP `packages/opencode-foss-guardrail/` (v2 ONLY)** and **`packages/vscode-copilot-foss-remediator/` (VS Code Copilot ONLY)**.
+> - If you are running **OpenCode v2 (`v2.5+`)**, **SKIP this package** and install `packages/opencode-foss-guardrail/` via `node scripts/install-global.mjs --target opencode-v2` instead.
 
 Native **OpenCode v1.19.x** plugin (`@opencode-ai/plugin`) providing:
 1. Deterministic banking guardrails (`GR-001`..`GR-009` via `tool.execute.before` / `tool.execute.after`), tamper-evident JSONL audit logging, and all 8 polyglot `foss_*` tools (plus stdio MCP fallback) with **zero files inside target application repositories**.

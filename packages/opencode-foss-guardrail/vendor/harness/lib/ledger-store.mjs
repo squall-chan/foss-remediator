@@ -12,6 +12,12 @@ import {
   initDurableWorkflowSchema
 } from './durable-workflow.mjs';
 import { estimateInvocationCostUsd, MODEL_TIERS } from './inference-router.mjs';
+import {
+  applySotaSqlitePragmas,
+  createPreparedStatementCache,
+  inspectSqliteHealth,
+  runSqliteMaintenance
+} from './sqlite-optimizer.mjs';
 import { repairCanonicalSchemaDriftSync } from './sqlite-schema-reconciler.mjs';
 import { evaluateCisaSsvcDecision } from './ssvc-prioritizer.mjs';
 import {
@@ -45,6 +51,14 @@ import {
   createStructuredAnalysisStore,
   initStructuredAnalysisSchema
 } from '../core/intelligence/analysis-store.mjs';
+import {
+  createMemoryStore,
+  initMemoryAndRsiSchema
+} from '../core/intelligence/memory-store.mjs';
+import {
+  MEMORY_SCOPES,
+  validateMemoryAdmission
+} from '../core/intelligence/memory-sanitizer.mjs';
 import {
   queryEndpointExposure,
   selectCanaryCohortPlan,
@@ -254,6 +268,12 @@ function buildSingleAppBreakdown(app, { includeFindings = true } = {}) {
             targetVersion: f.targetVersion || null,
             iqMinFixVersion: f.iqMinFixVersion || null,
             iqMinSameMajorFixVersion: f.iqMinSameMajorFixVersion || null,
+            iqAdvisorySource: f.iqAdvisorySource || f.iqAdvisory?.source || null,
+            iqAdvisoryUrl: f.iqAdvisoryUrl || f.iqAdvisory?.advisoryUrl || null,
+            iqAdvisorySummary: f.iqAdvisorySummary || f.iqAdvisory?.summary || null,
+            iqVulnerableVersionRange: f.iqVulnerableVersionRange || f.iqAdvisory?.vulnerableVersionRange || null,
+            internalLatestVersion: f.internalLatestVersion || null,
+            internalMeetsAdvisoryMin: f.internalMeetsAdvisoryMin != null ? Boolean(f.internalMeetsAdvisoryMin) : null,
             externalFixVersion: f.externalFixVersion || null,
             externalFixUrl: f.externalFixUrl || null,
             externalFixRecordOnly: Boolean(f.externalFixRecordOnly),
@@ -400,18 +420,11 @@ function ensureColumn(db, tableName, colName, colDef) {
   }
 }
 
-const LEDGER_SCHEMA_VERSION = 10;
+const LEDGER_SCHEMA_VERSION = 13;
 
 function initSchema(db, { sqliteStrategy = null } = {}) {
-  const preferJournal = sqliteStrategy?.preferJournalMode === 'DELETE' ? 'DELETE' : 'WAL';
-  const mmapSize = sqliteStrategy?.disableMmap ? 0 : 268435456;
+  applySotaSqlitePragmas(db, { readonly: false, sqliteStrategy });
   db.exec(`
-    PRAGMA journal_mode = ${preferJournal};
-    PRAGMA synchronous = NORMAL;
-    PRAGMA busy_timeout = 5000;
-    PRAGMA temp_store = MEMORY;
-    PRAGMA cache_size = -64000;
-    PRAGMA mmap_size = ${mmapSize};
 
     CREATE TABLE IF NOT EXISTS runs (
       run_id TEXT PRIMARY KEY,
@@ -529,9 +542,22 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
     CREATE INDEX IF NOT EXISTS idx_repo_bundles_date ON repo_evidence_bundles (snapshot_date, task_type);
   `);
 
-  // Backward-compatible additive migrations so every scanned report field & IQ report URL is persisted in structured form!
+  // Backward-compatible additive migrations so even stripped legacy v1-v12 DBs heal cleanly!
+  ensureColumn(db, 'applications', 'subpath', 'TEXT');
+  ensureColumn(db, 'applications', 'default_branch', "TEXT DEFAULT 'main'");
+  ensureColumn(db, 'applications', 'owner_team', 'TEXT');
+  ensureColumn(db, 'applications', 'iq_server_url', 'TEXT');
   ensureColumn(db, 'applications', 'latest_iq_report_url', 'TEXT');
+  ensureColumn(db, 'applications', 'tier', 'INTEGER DEFAULT 2');
 
+  ensureColumn(db, 'app_snapshots', 'commit_sha', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'discovery_source', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'iq_report_id', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'iq_report_url', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'build_exit_code', 'INTEGER');
+  ensureColumn(db, 'app_snapshots', 'build_log_path', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'review_report_path', 'TEXT');
+  ensureColumn(db, 'app_snapshots', 'duration_ms', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'app_snapshots', 'post_iq_report_url', 'TEXT');
   ensureColumn(db, 'app_snapshots', 'evidence_bundle_dir', 'TEXT');
   ensureColumn(db, 'app_snapshots', 'build_evidence_json', 'TEXT');
@@ -542,10 +568,22 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
   ensureColumn(db, 'app_snapshots', 'quarantine_info_json', 'TEXT');
   ensureColumn(db, 'app_snapshots', 'structured_report_json', 'TEXT');
 
+  ensureColumn(db, 'findings', 'cvss', 'REAL');
+  ensureColumn(db, 'findings', 'epss', 'REAL');
+  ensureColumn(db, 'findings', 'reachability', 'TEXT');
+  ensureColumn(db, 'findings', 'iq_policy_action', 'TEXT');
+  ensureColumn(db, 'findings', 'evidence_path', 'TEXT');
   ensureColumn(db, 'findings', 'iq_report_url', 'TEXT');
   ensureColumn(db, 'findings', 'iq_min_fix_version', 'TEXT');
   ensureColumn(db, 'findings', 'iq_min_same_major_fix_version', 'TEXT');
   ensureColumn(db, 'findings', 'iq_recommended_versions_json', 'TEXT');
+  ensureColumn(db, 'findings', 'iq_advisory_source', 'TEXT');
+  ensureColumn(db, 'findings', 'iq_advisory_url', 'TEXT');
+  ensureColumn(db, 'findings', 'iq_advisory_summary', 'TEXT');
+  ensureColumn(db, 'findings', 'iq_vulnerable_version_range', 'TEXT');
+  ensureColumn(db, 'findings', 'iq_advisory_json', 'TEXT');
+  ensureColumn(db, 'findings', 'internal_latest_version', 'TEXT');
+  ensureColumn(db, 'findings', 'internal_meets_advisory_min', 'INTEGER');
   ensureColumn(db, 'findings', 'external_fix_version', 'TEXT');
   ensureColumn(db, 'findings', 'external_fix_url', 'TEXT');
   ensureColumn(db, 'findings', 'external_fix_record_only', 'INTEGER NOT NULL DEFAULT 0');
@@ -564,7 +602,106 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
   ensureColumn(db, 'findings', 'ssvc_decision', 'TEXT');
   ensureColumn(db, 'findings', 'detail_json', 'TEXT');
 
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_findings_iq_min_fix ON findings (snapshot_date, task_type, iq_min_fix_version);`);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_findings_iq_min_fix ON findings (snapshot_date, task_type, iq_min_fix_version);
+
+    -- SOTA v10 (Schema v13): Materialized WITHOUT ROWID Latest-Snapshot Pointer Table + ACID Triggers
+    -- Eliminates O(history) GROUP BY scans in v_latest_app_findings & v_latest_app_vulnerability_breakdown!
+    CREATE TABLE IF NOT EXISTS task_latest_snapshots (
+      task_type TEXT PRIMARY KEY,
+      latest_snapshot_date TEXT NOT NULL,
+      latest_run_id TEXT,
+      updated_at TEXT NOT NULL
+    ) WITHOUT ROWID;
+
+    INSERT INTO task_latest_snapshots (task_type, latest_snapshot_date, latest_run_id, updated_at)
+    SELECT task_type, MAX(snapshot_date), MAX(run_id), datetime('now')
+    FROM app_snapshots
+    GROUP BY task_type
+    ON CONFLICT(task_type) DO UPDATE SET
+      latest_snapshot_date = excluded.latest_snapshot_date,
+      latest_run_id = excluded.latest_run_id,
+      updated_at = excluded.updated_at;
+
+    DROP TRIGGER IF EXISTS trg_app_snapshots_latest_ai;
+    DROP TRIGGER IF EXISTS trg_app_snapshots_latest_au;
+    DROP TRIGGER IF EXISTS trg_app_snapshots_latest_ad;
+
+    CREATE TRIGGER trg_app_snapshots_latest_ai
+    AFTER INSERT ON app_snapshots
+    BEGIN
+      INSERT INTO task_latest_snapshots (task_type, latest_snapshot_date, latest_run_id, updated_at)
+      VALUES (NEW.task_type, NEW.snapshot_date, NEW.run_id, datetime('now'))
+      ON CONFLICT(task_type) DO UPDATE SET
+        latest_snapshot_date = CASE
+          WHEN excluded.latest_snapshot_date >= task_latest_snapshots.latest_snapshot_date
+          THEN excluded.latest_snapshot_date
+          ELSE task_latest_snapshots.latest_snapshot_date
+        END,
+        latest_run_id = CASE
+          WHEN excluded.latest_snapshot_date >= task_latest_snapshots.latest_snapshot_date
+          THEN excluded.latest_run_id
+          ELSE task_latest_snapshots.latest_run_id
+        END,
+        updated_at = datetime('now');
+    END;
+
+    CREATE TRIGGER trg_app_snapshots_latest_au
+    AFTER UPDATE OF snapshot_date, task_type, run_id ON app_snapshots
+    BEGIN
+      INSERT INTO task_latest_snapshots (task_type, latest_snapshot_date, latest_run_id, updated_at)
+      VALUES (NEW.task_type, NEW.snapshot_date, NEW.run_id, datetime('now'))
+      ON CONFLICT(task_type) DO UPDATE SET
+        latest_snapshot_date = CASE
+          WHEN excluded.latest_snapshot_date >= task_latest_snapshots.latest_snapshot_date
+          THEN excluded.latest_snapshot_date
+          ELSE task_latest_snapshots.latest_snapshot_date
+        END,
+        latest_run_id = CASE
+          WHEN excluded.latest_snapshot_date >= task_latest_snapshots.latest_snapshot_date
+          THEN excluded.latest_run_id
+          ELSE task_latest_snapshots.latest_run_id
+        END,
+        updated_at = datetime('now');
+    END;
+
+    CREATE TRIGGER trg_app_snapshots_latest_ad
+    AFTER DELETE ON app_snapshots
+    BEGIN
+      DELETE FROM task_latest_snapshots WHERE task_type = OLD.task_type;
+      INSERT INTO task_latest_snapshots (task_type, latest_snapshot_date, latest_run_id, updated_at)
+      SELECT OLD.task_type, MAX(snapshot_date), MAX(run_id), datetime('now')
+      FROM app_snapshots
+      WHERE task_type = OLD.task_type
+      HAVING MAX(snapshot_date) IS NOT NULL;
+    END;
+
+    -- SOTA Expression Indexes (makes case-insensitive LOWER()/UPPER() lookups 100% SARGable!)
+    CREATE INDEX IF NOT EXISTS idx_apps_id_lower ON applications (LOWER(application_id));
+    CREATE INDEX IF NOT EXISTS idx_apps_repo_lower ON applications (LOWER(git_repo_url));
+    CREATE INDEX IF NOT EXISTS idx_apps_org_lower ON applications (LOWER(COALESCE(org_unit, '')), application_id);
+    CREATE INDEX IF NOT EXISTS idx_app_snap_date_task_app_lower ON app_snapshots (snapshot_date, task_type, LOWER(application_id));
+    CREATE INDEX IF NOT EXISTS idx_app_snap_task_app_lower_date ON app_snapshots (task_type, LOWER(application_id), snapshot_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_findings_date_task_app_lower ON findings (snapshot_date, task_type, LOWER(application_id), cleared);
+    CREATE INDEX IF NOT EXISTS idx_findings_date_task_id_upper ON findings (snapshot_date, task_type, UPPER(finding_id), cleared);
+    CREATE INDEX IF NOT EXISTS idx_findings_pkg_lower ON findings (snapshot_date, task_type, LOWER(package_key));
+    CREATE INDEX IF NOT EXISTS idx_daily_diffs_date_task_app_lower ON daily_diffs (snapshot_date, task_type, LOWER(application_id), diff_type);
+    CREATE INDEX IF NOT EXISTS idx_repo_bundles_date_task_slug_lower ON repo_evidence_bundles (snapshot_date, task_type, LOWER(repo_slug));
+
+    -- SOTA Partial (Filtered) Indexes for High-Selectivity Urgent Triage & Gap Queries
+    CREATE INDEX IF NOT EXISTS idx_findings_open_hot
+      ON findings (snapshot_date, task_type, application_id, severity, kev, track)
+      WHERE cleared = 0;
+    CREATE INDEX IF NOT EXISTS idx_findings_kev_open
+      ON findings (snapshot_date, task_type, application_id, finding_id)
+      WHERE kev = 1 AND cleared = 0;
+    CREATE INDEX IF NOT EXISTS idx_findings_external_only
+      ON findings (snapshot_date, task_type, application_id, package_key, external_fix_version)
+      WHERE external_fix_record_only = 1;
+    CREATE INDEX IF NOT EXISTS idx_findings_advisory_gap
+      ON findings (snapshot_date, task_type, application_id, package_key, iq_min_fix_version, internal_latest_version)
+      WHERE internal_meets_advisory_min = 0;
+  `);
 
   // Native SQLite views for instant 1-line SQL querying of per-application vulnerability breakdowns & IQ report URLs
   db.exec(`
@@ -626,16 +763,64 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
      AND f.application_id = s.application_id
     GROUP BY s.snapshot_date, s.task_type, s.application_id;
 
+    -- SOTA Pushdown View: Joins task_latest_snapshots BEFORE GROUP BY so SQLite seeks ONLY
+    -- the latest snapshot_date directly via B-tree / covering index (eliminates full-history co-routine scan!)
     CREATE VIEW v_latest_app_vulnerability_breakdown AS
-    SELECT b.*
-    FROM v_app_vulnerability_breakdown b
-    INNER JOIN (
-      SELECT task_type, MAX(snapshot_date) AS max_date
-      FROM app_snapshots
-      GROUP BY task_type
-    ) latest
-      ON latest.task_type = b.task_type
-     AND latest.max_date = b.snapshot_date;
+    SELECT
+      s.snapshot_date,
+      s.task_type,
+      s.application_id,
+      COALESCE(a.app_name, s.application_id) AS app_name,
+      a.git_repo_url,
+      a.subpath,
+      COALESCE(a.ecosystem, 'unknown') AS ecosystem,
+      a.org_unit,
+      a.owner_team,
+      a.iq_server_url,
+      s.commit_sha,
+      s.discovery_source,
+      s.iq_report_id,
+      COALESCE(s.iq_report_url, a.latest_iq_report_url) AS iq_report_url,
+      s.post_iq_report_url,
+      s.build_status,
+      s.build_verified,
+      s.evidence_bundle_dir,
+      s.review_report_path,
+      s.total_findings,
+      s.cleared_findings,
+      (s.total_findings - s.cleared_findings) AS open_findings,
+      s.open_critical,
+      s.open_high,
+      s.open_medium,
+      s.open_low,
+      COALESCE(SUM(CASE WHEN UPPER(f.severity) = 'CRITICAL' THEN 1 ELSE 0 END), 0) AS total_critical,
+      COALESCE(SUM(CASE WHEN UPPER(f.severity) = 'HIGH' THEN 1 ELSE 0 END), 0) AS total_high,
+      COALESCE(SUM(CASE WHEN UPPER(f.severity) = 'MEDIUM' THEN 1 ELSE 0 END), 0) AS total_medium,
+      COALESCE(SUM(CASE WHEN UPPER(f.severity) = 'LOW' THEN 1 ELSE 0 END), 0) AS total_low,
+      COALESCE(SUM(CASE WHEN f.kev = 1 THEN 1 ELSE 0 END), 0) AS kev_total,
+      COALESCE(SUM(CASE WHEN f.kev = 1 AND f.cleared = 0 THEN 1 ELSE 0 END), 0) AS kev_open,
+      COALESCE(SUM(CASE WHEN f.track = 'DEAD_DEPENDENCY_REMOVAL' THEN 1 ELSE 0 END), 0) AS track_dead_removal,
+      COALESCE(SUM(CASE WHEN f.track = 'MINOR_OR_PATCH_UPGRADE' THEN 1 ELSE 0 END), 0) AS track_minor_upgrade,
+      COALESCE(SUM(CASE WHEN f.track = 'OPENVEX_NOT_AFFECTED' THEN 1 ELSE 0 END), 0) AS track_openvex,
+      COALESCE(SUM(CASE WHEN f.track = 'MAJOR_UPGRADE_DEEP_DIVE' THEN 1 ELSE 0 END), 0) AS track_major_upgrade,
+      COALESCE(SUM(CASE WHEN f.track = 'NO_FIX_REMEDIATION_PLAN' THEN 1 ELSE 0 END), 0) AS track_no_fix,
+      COALESCE(SUM(CASE WHEN UPPER(COALESCE(f.blast_risk_tier, '')) = 'CRITICAL' THEN 1 ELSE 0 END), 0) AS blast_critical,
+      COALESCE(SUM(CASE WHEN UPPER(COALESCE(f.blast_risk_tier, '')) = 'HIGH' THEN 1 ELSE 0 END), 0) AS blast_high,
+      COALESCE(SUM(CASE WHEN UPPER(COALESCE(f.blast_risk_tier, '')) = 'MEDIUM' THEN 1 ELSE 0 END), 0) AS blast_medium,
+      COALESCE(SUM(CASE WHEN UPPER(COALESCE(f.blast_risk_tier, '')) = 'LOW' THEN 1 ELSE 0 END), 0) AS blast_low,
+      COALESCE(SUM(CASE WHEN f.pr_ready = 1 THEN 1 ELSE 0 END), 0) AS pr_ready_count,
+      MAX(f.cvss) AS max_cvss,
+      COALESCE(MAX(f.age_days), 0) AS max_age_days
+    FROM task_latest_snapshots latest
+    INNER JOIN app_snapshots s
+      ON s.task_type = latest.task_type
+     AND s.snapshot_date = latest.latest_snapshot_date
+    LEFT JOIN applications a ON a.application_id = s.application_id
+    LEFT JOIN findings f
+      ON f.snapshot_date = s.snapshot_date
+     AND f.task_type = s.task_type
+     AND f.application_id = s.application_id
+    GROUP BY s.snapshot_date, s.task_type, s.application_id;
 
     CREATE VIEW v_latest_app_findings AS
     SELECT
@@ -654,6 +839,12 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
       f.target_version,
       f.iq_min_fix_version,
       f.iq_min_same_major_fix_version,
+      f.iq_advisory_source,
+      f.iq_advisory_url,
+      f.iq_advisory_summary,
+      f.iq_vulnerable_version_range,
+      f.internal_latest_version,
+      f.internal_meets_advisory_min,
       f.external_fix_version,
       f.external_fix_url,
       f.external_fix_record_only,
@@ -685,13 +876,9 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
       s.build_verified,
       s.evidence_bundle_dir
     FROM findings f
-    INNER JOIN (
-      SELECT task_type, MAX(snapshot_date) AS max_date
-      FROM app_snapshots
-      GROUP BY task_type
-    ) latest
+    INNER JOIN task_latest_snapshots latest
       ON latest.task_type = f.task_type
-     AND latest.max_date = f.snapshot_date
+     AND latest.latest_snapshot_date = f.snapshot_date
     LEFT JOIN applications a ON a.application_id = f.application_id
     LEFT JOIN app_snapshots s
       ON s.snapshot_date = f.snapshot_date
@@ -962,6 +1149,15 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
   `);
 
   initExecutiveMetricsSchema(db, ensureColumn);
+
+  // SOTA Covering Indexes (created AFTER initExecutiveMetricsSchema adds telemetry columns so
+  // v_app_vulnerability_breakdown, v_executive_portfolio_kpis, queryTrend & resume checks run index-only!)
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_findings_breakdown_cover
+      ON findings (snapshot_date, task_type, application_id, cleared, severity, kev, track, blast_risk_tier, pr_ready, cvss, age_days, subsumed_by_parent, effort_tier, estimated_dev_hours, quarantined);
+    CREATE INDEX IF NOT EXISTS idx_app_snapshots_kpi_cover
+      ON app_snapshots (task_type, snapshot_date DESC, application_id, build_verified, total_findings, cleared_findings, open_critical, open_high, open_medium, open_low, duration_ms, llm_tokens_total, estimated_cost_usd, cas_hit, build_status);
+  `);
 }
 
 /**
@@ -1065,42 +1261,68 @@ export function openCyberLedger(
     }
   };
   let ontologyHydration = null;
-  if (!readonly) {
-    const preferJournal = sqliteStrategy?.preferJournalMode === 'DELETE' ? 'DELETE' : 'WAL';
-    const mmapSize = sqliteStrategy?.disableMmap ? 0 : 268435456;
-    db.exec(`
-      PRAGMA journal_mode = ${preferJournal};
-      PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -64000;
-      PRAGMA mmap_size = ${mmapSize};
-    `);
-    const currentSchemaVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version || 0);
-    const hasCoreOntologyTable = Boolean(
-      db.prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='ontology_classes'`).get()
-    );
-    if (currentSchemaVersion < LEDGER_SCHEMA_VERSION || !hasCoreOntologyTable) {
-      initSchema(db, { sqliteStrategy });
-      initOntologyAndGraphSchema(db);
-      initStructuredAnalysisSchema(db, { disableMmap: Boolean(sqliteStrategy?.disableMmap) });
-      initDurableWorkflowSchema(db);
-      db.exec(`PRAGMA user_version = ${LEDGER_SCHEMA_VERSION};`);
+  let stmtCache = null;
+  let hasTaskLatestTable = false;
+  let durable = null;
+  let analysis = null;
+  let memory = null;
+  try {
+    if (!readonly) {
+      applySotaSqlitePragmas(db, { readonly: false, sqliteStrategy });
+      const currentSchemaVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version || 0);
+      const hasCoreOntologyTable = Boolean(
+        db.prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='ontology_classes'`).get()
+      );
+      const hasMemoryTable = Boolean(
+        db.prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='memory_trajectories'`).get()
+      );
+      const hasLatestPointerTable = Boolean(
+        db.prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='task_latest_snapshots'`).get()
+      );
+      if (currentSchemaVersion < LEDGER_SCHEMA_VERSION || !hasCoreOntologyTable || !hasMemoryTable || !hasLatestPointerTable) {
+        initSchema(db, { sqliteStrategy });
+        initOntologyAndGraphSchema(db);
+        initStructuredAnalysisSchema(db, { disableMmap: Boolean(sqliteStrategy?.disableMmap) });
+        initDurableWorkflowSchema(db);
+        initMemoryAndRsiSchema(db);
+        db.exec(`PRAGMA user_version = ${LEDGER_SCHEMA_VERSION};`);
+        runSqliteMaintenance(db, { readonly: false, fullAnalyze: false });
+      } else {
+        // Tier-0 0-token self-healing: repair any missing canonical column drift even if user_version is current
+        repairCanonicalSchemaDriftSync(db);
+      }
+      ontologyHydration = hydrateOntologyFromMountedDir(db, finalOntologyDir, { readonly: false });
     } else {
-      // Tier-0 0-token self-healing: repair any missing canonical column drift even if user_version is current
-      repairCanonicalSchemaDriftSync(db);
+      applySotaSqlitePragmas(db, { readonly: true, sqliteStrategy });
     }
-    ontologyHydration = hydrateOntologyFromMountedDir(db, finalOntologyDir, { readonly: false });
-  } else {
+    stmtCache = createPreparedStatementCache(db, { maxEntries: 256 });
+    hasTaskLatestTable = Boolean(
+      db.prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='task_latest_snapshots'`).get()
+    );
+    durable = createDurableWorkflowStore(db);
+    analysis = createStructuredAnalysisStore(db);
+    memory = createMemoryStore(db);
+  } catch (initErr) {
     try {
-      db.exec('PRAGMA busy_timeout = 5000;');
-      if (sqliteStrategy?.disableMmap) db.exec('PRAGMA mmap_size = 0;');
+      db.close();
     } catch {
-      // ignore on read-only
+      // ignore close error during init rollback
     }
+    throw initErr;
   }
-  const durable = createDurableWorkflowStore(db);
-  const analysis = createStructuredAnalysisStore(db);
+  const resolveLatestSnapshotDate = (taskType = 'foss-remediation') => {
+    if (hasTaskLatestTable) {
+      const ptr = stmtCache
+        .prepare(`SELECT latest_snapshot_date AS d FROM task_latest_snapshots WHERE task_type = ?`)
+        .get(taskType);
+      if (ptr?.d) return ptr.d;
+    }
+    return (
+      stmtCache
+        .prepare(`SELECT MAX(snapshot_date) AS d FROM app_snapshots WHERE task_type = ?`)
+        .get(taskType)?.d || null
+    );
+  };
 
   const promoteFileToLatest = (srcPath, dstPath, fallbackContent) => {
     try {
@@ -1141,9 +1363,9 @@ export function openCyberLedger(
 
     const appCols = includeBlobs
       ? `s.*, a.app_name, a.git_repo_url, a.subpath, a.default_branch, a.ecosystem, a.org_unit, a.owner_team, a.iq_server_url, a.latest_iq_report_url`
-      : `s.snapshot_date, s.task_type, s.application_id, s.run_id, s.commit_sha, s.discovery_source, s.iq_report_id, s.iq_report_url, s.post_iq_report_url, s.build_status, s.build_verified, s.build_exit_code, s.build_log_path, s.review_report_path, s.evidence_bundle_dir, s.total_findings, s.cleared_findings, s.open_critical, s.open_high, s.open_medium, s.open_low, s.duration_ms, a.app_name, a.git_repo_url, a.subpath, a.default_branch, a.ecosystem, a.org_unit, a.owner_team, a.iq_server_url, a.latest_iq_report_url`;
+      : `s.snapshot_date, s.task_type, s.application_id, s.run_id, s.commit_sha, s.discovery_source, s.iq_report_id, s.iq_report_url, s.post_iq_report_url, s.iq_summary_json, s.build_status, s.build_verified, s.build_exit_code, s.build_log_path, s.review_report_path, s.evidence_bundle_dir, s.total_findings, s.cleared_findings, s.open_critical, s.open_high, s.open_medium, s.open_low, s.duration_ms, a.app_name, a.git_repo_url, a.subpath, a.default_branch, a.ecosystem, a.org_unit, a.owner_team, a.iq_server_url, a.latest_iq_report_url`;
 
-    const appRows = db
+    const appRows = stmtCache
       .prepare(
         `SELECT ${appCols}
          FROM app_snapshots s
@@ -1167,9 +1389,9 @@ export function openCyberLedger(
     }
     const fCols = includeBlobs
       ? '*'
-      : `application_id, finding_id, resource_key, package_key, installed_version, target_version, iq_min_fix_version, iq_min_same_major_fix_version, external_fix_version, external_fix_url, external_fix_record_only, severity, cvss, kev, epss, cwe, reachability, track, status, cleared, pr_ready, first_seen_date, age_days, iq_policy_action, iq_report_url, blast_risk_tier, blast_score, confidence_score, advisory_status, nexus_status, recommended_action, plain_english_summary, evidence_path, deep_dive_path, proposal_path, vex_path`;
+      : `application_id, finding_id, resource_key, package_key, installed_version, target_version, iq_min_fix_version, iq_min_same_major_fix_version, iq_advisory_source, iq_advisory_url, iq_advisory_summary, iq_vulnerable_version_range, internal_latest_version, internal_meets_advisory_min, external_fix_version, external_fix_url, external_fix_record_only, severity, cvss, kev, epss, cwe, ssvc_decision, reachability, track, status, cleared, pr_ready, first_seen_date, age_days, iq_policy_action, iq_report_url, blast_risk_tier, blast_score, confidence_score, advisory_status, nexus_status, recommended_action, plain_english_summary, evidence_path, deep_dive_path, proposal_path, vex_path`;
 
-    const allFindingRows = db
+    const allFindingRows = stmtCache
       .prepare(`SELECT ${fCols} FROM findings WHERE ${fConds.join(' AND ')} ORDER BY application_id, finding_id, resource_key`)
       .all(...fParams);
 
@@ -1185,7 +1407,7 @@ export function openCyberLedger(
 
     return appRows.map((row) => {
       const fRows = findingsByApp.get(row.application_id) || [];
-      const iqSummaryObj = includeBlobs ? safeJsonParse(row.iq_summary_json, null) : null;
+      const iqSummaryObj = safeJsonParse(row.iq_summary_json, null);
       const postScanObj = includeBlobs ? safeJsonParse(row.post_scan_json, null) : null;
       const effectiveIqReportUrl =
         row.iq_report_url ||
@@ -1246,6 +1468,13 @@ export function openCyberLedger(
           iqMinFixVersion: f.iq_min_fix_version || null,
           iqMinSameMajorFixVersion: f.iq_min_same_major_fix_version || null,
           iqRecommendedVersions: includeBlobs ? safeJsonParse(f.iq_recommended_versions_json, null) : null,
+          iqAdvisorySource: f.iq_advisory_source || null,
+          iqAdvisoryUrl: f.iq_advisory_url || null,
+          iqAdvisorySummary: f.iq_advisory_summary || null,
+          iqVulnerableVersionRange: f.iq_vulnerable_version_range || null,
+          iqAdvisory: includeBlobs ? safeJsonParse(f.iq_advisory_json, null) : null,
+          internalLatestVersion: f.internal_latest_version || null,
+          internalMeetsAdvisoryMin: f.internal_meets_advisory_min != null ? Boolean(f.internal_meets_advisory_min) : null,
           externalFixVersion: f.external_fix_version || null,
           externalFixUrl: f.external_fix_url || null,
           externalFixRecordOnly: Boolean(f.external_fix_record_only),
@@ -1288,7 +1517,89 @@ export function openCyberLedger(
     ontologyDir: finalOntologyDir,
     ontologyHydration,
     durable,
+    memory,
+    stmtCache,
     db,
+
+    /**
+     * Runs incremental SQLite query-planner optimization (`PRAGMA optimize`), optional full `ANALYZE`,
+     * WAL checkpoint, and incremental vacuum for sustained sub-millisecond query performance.
+     */
+    optimizeDatabase({ fullAnalyze = false, walCheckpoint = false, checkpointMode = 'PASSIVE', incrementalVacuumPages = 0 } = {}) {
+      return runSqliteMaintenance(db, {
+        readonly,
+        fullAnalyze,
+        walCheckpoint,
+        checkpointMode,
+        incrementalVacuumPages
+      });
+    },
+
+    /**
+     * Inspects SQLite engine tuning, index/trigger inventory, `sqlite_stat1` status, prepared-statement
+     * cache hit rate, and verifies `EXPLAIN QUERY PLAN` across all canonical hot queries.
+     */
+    inspectDatabaseHealth({ snapshotDate = null, taskType = 'foss-remediation' } = {}) {
+      const probeDate = snapshotDate || resolveLatestSnapshotDate(taskType) || '2026-01-01';
+      const canonicalQueries = [
+        {
+          name: 'latest_pointer_lookup',
+          sql: 'SELECT latest_snapshot_date FROM task_latest_snapshots WHERE task_type = ?',
+          params: [taskType]
+        },
+        {
+          name: 'v_latest_app_findings',
+          sql: 'SELECT finding_id, package_key, severity FROM v_latest_app_findings WHERE task_type = ? LIMIT 50',
+          params: [taskType]
+        },
+        {
+          name: 'v_latest_app_vulnerability_breakdown',
+          sql: 'SELECT application_id, open_critical, open_high FROM v_latest_app_vulnerability_breakdown WHERE task_type = ?',
+          params: [taskType]
+        },
+        {
+          name: 'findings_by_app_case_insensitive',
+          sql: 'SELECT finding_id, severity, track FROM findings WHERE snapshot_date = ? AND task_type = ? AND LOWER(application_id) = LOWER(?)',
+          params: [probeDate, taskType, 'app-1']
+        },
+        {
+          name: 'findings_by_cve_case_insensitive',
+          sql: 'SELECT application_id, package_key FROM findings WHERE snapshot_date = ? AND task_type = ? AND UPPER(finding_id) = UPPER(?)',
+          params: [probeDate, taskType, 'CVE-2026-0001']
+        },
+        {
+          name: 'findings_open_kev_partial',
+          sql: 'SELECT application_id, finding_id FROM findings WHERE snapshot_date = ? AND task_type = ? AND kev = 1 AND cleared = 0',
+          params: [probeDate, taskType]
+        },
+        {
+          name: 'findings_external_record_only_partial',
+          sql: 'SELECT application_id, package_key, external_fix_version FROM findings WHERE snapshot_date = ? AND task_type = ? AND external_fix_record_only = 1',
+          params: [probeDate, taskType]
+        },
+        {
+          name: 'findings_advisory_gap_partial',
+          sql: 'SELECT application_id, package_key, iq_min_fix_version FROM findings WHERE snapshot_date = ? AND task_type = ? AND internal_meets_advisory_min = 0',
+          params: [probeDate, taskType]
+        },
+        {
+          name: 'app_snapshots_kpi_covering',
+          sql: 'SELECT snapshot_date, COUNT(*), SUM(build_verified), SUM(open_critical) FROM app_snapshots WHERE task_type = ? GROUP BY snapshot_date',
+          params: [taskType]
+        },
+        {
+          name: 'memory_strategies_active_partial',
+          sql: "SELECT strategy_id, title FROM memory_strategies WHERE context_fingerprint = ? AND status = 'ACTIVE' AND scope = 'ORG_UNIT' AND scope_key = ?",
+          params: ['fp-demo', 'default-org']
+        }
+      ];
+      return {
+        dbPath: finalDbPath,
+        readonly,
+        preparedStmtCache: stmtCache.stats(),
+        ...inspectSqliteHealth(db, { canonicalQueries })
+      };
+    },
 
     /**
      * Crash-safe `--resume` lookup: returns application_ids already persisted in SQLite WAL for
@@ -1296,7 +1607,7 @@ export function openCyberLedger(
      */
     getCompletedAppIdsForDate({ snapshotDate, taskType = 'foss-remediation' } = {}) {
       if (!snapshotDate) return new Set();
-      const rows = db
+      const rows = stmtCache
         .prepare(
           `SELECT application_id FROM app_snapshots
            WHERE snapshot_date = ? AND task_type = ?
@@ -1307,6 +1618,10 @@ export function openCyberLedger(
     },
 
     close() {
+      if (!readonly) {
+        runSqliteMaintenance(db, { readonly: false, fullAnalyze: false });
+      }
+      stmtCache.clear();
       syncStagedDbToMounted();
       try {
         db.close();
@@ -1545,8 +1860,10 @@ export function openCyberLedger(
            subsumed_by_parent, effort_tier, estimated_dev_hours, quarantined, blocker_category,
            ssvc_decision,
            iq_min_fix_version, iq_min_same_major_fix_version, iq_recommended_versions_json,
-           external_fix_version, external_fix_url, external_fix_record_only, internal_nexus_exhaustion_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           external_fix_version, external_fix_url, external_fix_record_only, internal_nexus_exhaustion_json,
+           iq_advisory_source, iq_advisory_url, iq_advisory_summary, iq_vulnerable_version_range,
+           iq_advisory_json, internal_latest_version, internal_meets_advisory_min
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
       for (const f of findings) {
@@ -1642,7 +1959,20 @@ export function openCyberLedger(
             : 0,
           f.internalNexusExhaustion || f.detail?.nexusReconciliation?.internalNexusExhaustion
             ? JSON.stringify(f.internalNexusExhaustion || f.detail?.nexusReconciliation?.internalNexusExhaustion)
-            : null
+            : null,
+          (f.iqAdvisory || f.iqDetail?.advisory || f.detail?.nexusReconciliation?.iqAdvisory)?.source || f.iqAdvisorySource || null,
+          (f.iqAdvisory || f.iqDetail?.advisory || f.detail?.nexusReconciliation?.iqAdvisory)?.advisoryUrl || f.iqAdvisoryUrl || f.iqDetail?.advisoryUrl || null,
+          (f.iqAdvisory || f.iqDetail?.advisory || f.detail?.nexusReconciliation?.iqAdvisory)?.summary || f.iqAdvisorySummary || null,
+          (f.iqAdvisory || f.iqDetail?.advisory || f.detail?.nexusReconciliation?.iqAdvisory)?.vulnerableVersionRange || f.iqVulnerableVersionRange || null,
+          (f.iqAdvisory || f.iqDetail?.advisory || f.detail?.nexusReconciliation?.iqAdvisory)
+            ? JSON.stringify(f.iqAdvisory || f.iqDetail?.advisory || f.detail?.nexusReconciliation?.iqAdvisory)
+            : null,
+          f.internalLatestVersion || f.detail?.nexusReconciliation?.latestInternalVersion || null,
+          f.internalMeetsAdvisoryMin != null
+            ? (f.internalMeetsAdvisoryMin ? 1 : 0)
+            : f.detail?.nexusReconciliation?.internalMeetsAdvisoryRequirement != null
+              ? (f.detail.nexusReconciliation.internalMeetsAdvisoryRequirement ? 1 : 0)
+              : null
         );
       }
 
@@ -2016,6 +2346,9 @@ export function openCyberLedger(
         throw err;
       }
 
+      // Refresh incremental SQLite planner statistics after full daily snapshot commit
+      runSqliteMaintenance(db, { readonly: false, fullAnalyze: false });
+
       // Build immutable daily snapshot document grouped by application_id
       const snapshotDoc = {
         schemaVersion: '2.0.0',
@@ -2130,10 +2463,7 @@ export function openCyberLedger(
      * Read-only query: latest vulnerabilities grouped by application_id.
      */
     queryLatestByApp({ taskType = 'foss-remediation', applicationId = null, orgUnit = null, minSeverity = null, onlyOpen = false } = {}) {
-      const latestRow = db
-        .prepare(`SELECT MAX(snapshot_date) AS latest_date FROM app_snapshots WHERE task_type = ?`)
-        .get(taskType);
-      const latestDate = latestRow?.latest_date || null;
+      const latestDate = resolveLatestSnapshotDate(taskType);
       if (!latestDate) return { snapshotDate: null, taskType, applications: [] };
 
       let apps = getAppSnapshotWithFindings(latestDate, taskType, { applicationId, orgUnit, onlyOpen });
@@ -2161,10 +2491,7 @@ export function openCyberLedger(
       onlyOpen = false,
       includeFindings = true
     } = {}) {
-      const targetDate =
-        snapshotDate ||
-        db.prepare(`SELECT MAX(snapshot_date) AS d FROM app_snapshots WHERE task_type = ?`).get(taskType)?.d ||
-        null;
+      const targetDate = snapshotDate || resolveLatestSnapshotDate(taskType);
       if (!targetDate) {
         return {
           snapshotDate: null,
@@ -2189,7 +2516,13 @@ export function openCyberLedger(
         };
       }
 
-      let apps = getAppSnapshotWithFindings(targetDate, taskType);
+      // Project slim non-blob columns & push `onlyOpen` down to SQLite `idx_findings_open_hot`!
+      let apps = getAppSnapshotWithFindings(targetDate, taskType, {
+        applicationId: null,
+        orgUnit: orgUnit || null,
+        onlyOpen: Boolean(onlyOpen),
+        includeBlobs: false
+      });
       if (applicationId) {
         const needle = String(applicationId).trim().toLowerCase();
         apps = apps.filter(
@@ -2287,10 +2620,7 @@ export function openCyberLedger(
      * Read-only query: daily diff between snapshotDate and its predecessor (or two explicit dates).
      */
     queryDailyDiff({ snapshotDate = null, compareDate = null, taskType = 'foss-remediation', applicationId = null, diffType = null } = {}) {
-      const targetDate =
-        snapshotDate ||
-        db.prepare(`SELECT MAX(snapshot_date) AS d FROM app_snapshots WHERE task_type = ?`).get(taskType)?.d ||
-        null;
+      const targetDate = snapshotDate || resolveLatestSnapshotDate(taskType);
       if (!targetDate) return { snapshotDate: null, diffs: [] };
 
       if (compareDate) {
@@ -2396,12 +2726,9 @@ export function openCyberLedger(
      * Read-only query: instant cross-org blast search for a CVE or finding ID ("Which apps have CVE-X today?").
      */
     searchFindingAcrossOrg({ findingId, snapshotDate = null, taskType = 'foss-remediation', onlyOpen = true } = {}) {
-      const targetDate =
-        snapshotDate ||
-        db.prepare(`SELECT MAX(snapshot_date) AS d FROM app_snapshots WHERE task_type = ?`).get(taskType)?.d ||
-        null;
+      const targetDate = snapshotDate || resolveLatestSnapshotDate(taskType);
       if (!targetDate || !findingId) return { snapshotDate: targetDate, findingId, matches: [] };
-      const rows = db
+      const rows = stmtCache
         .prepare(
           `SELECT f.*, a.app_name, a.git_repo_url, a.org_unit, a.owner_team, s.build_status, s.build_verified,
                   s.iq_report_url AS app_iq_report_url, s.post_iq_report_url
@@ -2726,24 +3053,46 @@ export function openCyberLedger(
       return queryExecutiveKpiReport(db, opts);
     },
 
-    // Wave 3 (B-OPT): Cross-pass & cross-repo Negative Repair Memory (DO NOT RETRY failed versions/actions)
+    // Wave 3 + Schema v11: Context-Scoped, TTL-Bounded, ASI06-Sanitized Negative Repair Memory
     recordNegativeRepairAttempt({
       snapshotDate = new Date().toISOString().slice(0, 10),
       applicationId = null,
+      orgUnit = null,
       ecosystem = 'unknown',
       errorSignatureId,
+      contextFingerprint = null,
       packageKey = null,
       attemptedVersion = null,
       attemptedAction = 'UNKNOWN',
       rejectionReason = '',
-      outcomeType = 'BUILD_FAILED'
+      outcomeType = 'BUILD_FAILED',
+      ttlDays = null
     } = {}) {
       if (!errorSignatureId) return { recorded: false };
-      const now = new Date().toISOString();
+      const admission = validateMemoryAdmission({
+        kind: 'NEGATIVE_MEMORY',
+        entry: { rejectionReason, packageKey, applicationId, orgUnit },
+        scope: MEMORY_SCOPES.ORG_UNIT,
+        orgUnit,
+        applicationId,
+        packageKey
+      });
+      if (!admission.admitted) {
+        return { recorded: false, blocked: true, violations: admission.violations };
+      }
+
+      const now = new Date();
+      const nowIsoStr = now.toISOString();
       const pkg = packageKey ? String(packageKey).trim() : null;
       const ver = attemptedVersion ? String(attemptedVersion).trim() : null;
       const act = String(attemptedAction || 'UNKNOWN').trim();
-      const reason = String(rejectionReason || '').slice(0, 500);
+      const reason = String(admission.sanitizedEntry.rejectionReason || '').slice(0, 500);
+      const isTransientInfra = /\b(?:503|502|504|429|timeout|timed?\s*out|econnreset|etimedout|enotfound|socket\s+hang\s+up|temporarily\s+unavailable)\b/i.test(
+        `${outcomeType} ${reason}`
+      );
+      const effectiveTtlDays = ttlDays != null ? Math.max(1, Number(ttlDays)) : isTransientInfra ? 1 : 30;
+      const expiresAt = new Date(now.getTime() + effectiveTtlDays * 86_400_000).toISOString();
+
       const existing = db
         .prepare(
           `SELECT id FROM negative_repair_memory
@@ -2752,24 +3101,34 @@ export function openCyberLedger(
              AND COALESCE(package_key, '') = COALESCE(?, '')
              AND COALESCE(attempted_version, '') = COALESCE(?, '')
              AND attempted_action = ?
+             AND COALESCE(context_fingerprint, '') = COALESCE(?, '')
            LIMIT 1`
         )
-        .get(String(errorSignatureId), String(ecosystem || 'unknown'), pkg, ver, act);
+        .get(
+          String(errorSignatureId),
+          String(ecosystem || 'unknown'),
+          pkg,
+          ver,
+          act,
+          contextFingerprint ? String(contextFingerprint) : null
+        );
       if (existing) {
         db.prepare(
           `UPDATE negative_repair_memory
-           SET rejection_reason = ?, outcome_type = ?, created_at = ?
+           SET rejection_reason = ?, outcome_type = ?, ttl_days = ?, expires_at = ?,
+               is_transient_infra = ?, org_unit = COALESCE(?, org_unit), created_at = ?
            WHERE id = ?`
-        ).run(reason, String(outcomeType || 'BUILD_FAILED'), now, existing.id);
-        return { recorded: true, updated: true, id: existing.id };
+        ).run(reason, String(outcomeType || 'BUILD_FAILED'), effectiveTtlDays, expiresAt, isTransientInfra ? 1 : 0, orgUnit ? String(orgUnit) : null, nowIsoStr, existing.id);
+        return { recorded: true, updated: true, id: existing.id, expiresAt, isTransientInfra };
       }
       const res = db
         .prepare(
           `INSERT INTO negative_repair_memory (
              snapshot_date, application_id, ecosystem, error_signature_id,
              package_key, attempted_version, attempted_action, rejection_reason,
-             outcome_type, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             outcome_type, context_fingerprint, org_unit, ttl_days, expires_at,
+             is_transient_infra, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           String(snapshotDate),
@@ -2781,14 +3140,32 @@ export function openCyberLedger(
           act,
           reason,
           String(outcomeType || 'BUILD_FAILED'),
-          now
+          contextFingerprint ? String(contextFingerprint) : null,
+          orgUnit ? String(orgUnit) : null,
+          effectiveTtlDays,
+          expiresAt,
+          isTransientInfra ? 1 : 0,
+          nowIsoStr
         );
-      return { recorded: true, updated: false, id: Number(res.lastInsertRowid) };
+      return { recorded: true, updated: false, id: Number(res.lastInsertRowid), expiresAt, isTransientInfra };
     },
 
-    listNegativeRepairMemory({ errorSignatureId = null, ecosystem = null, packageKey = null, limit = 12 } = {}) {
+    listNegativeRepairMemory({
+      errorSignatureId = null,
+      ecosystem = null,
+      packageKey = null,
+      contextFingerprint = null,
+      orgUnit = null,
+      includeExpired = false,
+      nowIso = new Date().toISOString(),
+      limit = 12
+    } = {}) {
       const clauses = [];
       const params = [];
+      if (!includeExpired) {
+        clauses.push('(expires_at IS NULL OR expires_at >= ?)');
+        params.push(String(nowIso));
+      }
       if (errorSignatureId) {
         clauses.push('error_signature_id = ?');
         params.push(String(errorSignatureId));
@@ -2801,12 +3178,21 @@ export function openCyberLedger(
         clauses.push('LOWER(package_key) = LOWER(?)');
         params.push(String(packageKey));
       }
+      if (contextFingerprint) {
+        clauses.push('(context_fingerprint IS NULL OR context_fingerprint = ?)');
+        params.push(String(contextFingerprint));
+      }
+      if (orgUnit) {
+        clauses.push('(org_unit IS NULL OR org_unit = ?)');
+        params.push(String(orgUnit));
+      }
       const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
       const rows = db
         .prepare(
           `SELECT id, snapshot_date, application_id, ecosystem, error_signature_id,
                   package_key, attempted_version, attempted_action, rejection_reason,
-                  outcome_type, created_at
+                  outcome_type, context_fingerprint, org_unit, ttl_days, expires_at,
+                  is_transient_infra, created_at
            FROM negative_repair_memory
            ${where}
            ORDER BY id DESC
@@ -2824,6 +3210,11 @@ export function openCyberLedger(
         attemptedAction: r.attempted_action,
         rejectionReason: r.rejection_reason,
         outcomeType: r.outcome_type,
+        contextFingerprint: r.context_fingerprint || null,
+        orgUnit: r.org_unit || null,
+        ttlDays: r.ttl_days ?? 30,
+        expiresAt: r.expires_at || null,
+        isTransientInfra: Boolean(r.is_transient_infra),
         createdAt: r.created_at
       }));
     },
@@ -2995,20 +3386,24 @@ export function openCyberLedger(
       return { saved: true, ruleId: String(ruleId) };
     },
 
-    findVerifiedCodemod({ ecosystem, packageKey, fromMajor, toMajor } = {}) {
+    findVerifiedCodemod({ ecosystem, packageKey, fromMajor, toMajor, nowIso = new Date().toISOString() } = {}) {
       if (!ecosystem || !packageKey) return null;
       const row = db
         .prepare(
           `SELECT * FROM verified_codemods
-           WHERE ecosystem = ? AND package_key = ? AND from_major = ? AND to_major = ? AND replay_verified = 1
-           ORDER BY hit_count DESC, updated_at DESC
+           WHERE ecosystem = ? AND package_key = ? AND from_major = ? AND to_major = ?
+             AND replay_verified = 1
+             AND COALESCE(status, 'ACTIVE') NOT IN ('QUARANTINED', 'RETIRED')
+             AND (valid_until IS NULL OR valid_until >= ?)
+           ORDER BY (CAST(hit_count + 1 AS REAL) / (hit_count + COALESCE(failure_count, 0) + 2)) DESC, hit_count DESC, updated_at DESC
            LIMIT 1`
         )
         .get(
           String(ecosystem).toLowerCase(),
           String(packageKey).toLowerCase(),
           Number(fromMajor) || 0,
-          Number(toMajor) || 0
+          Number(toMajor) || 0,
+          String(nowIso)
         );
       if (!row) return null;
       return {
@@ -3024,17 +3419,20 @@ export function openCyberLedger(
         cveId: row.cve_id,
         rationale: row.rationale,
         hitCount: row.hit_count,
+        failureCount: row.failure_count || 0,
+        consecutiveFailures: row.consecutive_failures || 0,
+        status: row.status || 'ACTIVE',
         createdAt: row.created_at,
         updatedAt: row.updated_at
       };
     },
 
     incrementCodemodHitCount(ruleId) {
-      if (!ruleId) return;
-      db.prepare(`UPDATE verified_codemods SET hit_count = hit_count + 1, updated_at = ? WHERE rule_id = ?`).run(
-        new Date().toISOString(),
-        String(ruleId)
-      );
+      return memory.recordCodemodOutcome(ruleId, { succeeded: true });
+    },
+
+    recordCodemodOutcome(ruleId, { succeeded = true } = {}) {
+      return memory.recordCodemodOutcome(ruleId, { succeeded });
     },
 
     listVerifiedCodemods({ ecosystem = null, limit = 50 } = {}) {
@@ -3466,12 +3864,7 @@ export function openCyberLedger(
      * Reports `hasValueStreamData: false` cleanly when no `value_stream` is populated yet.
      */
     queryValueStreamStatus({ snapshotDate = null, taskType = 'foss-remediation' } = {}) {
-      const targetDate =
-        snapshotDate ||
-        db
-          .prepare(`SELECT MAX(snapshot_date) AS d FROM app_snapshots WHERE task_type = ?`)
-          .get(taskType)?.d ||
-        null;
+      const targetDate = snapshotDate || resolveLatestSnapshotDate(taskType);
       if (!targetDate) {
         return { snapshotDate: null, taskType, hasValueStreamData: false, valueStreams: [] };
       }
@@ -3562,7 +3955,7 @@ export function openCyberLedger(
           updated_at = excluded.updated_at
       `);
       let recorded = 0;
-      db.exec('BEGIN;');
+      db.exec('BEGIN IMMEDIATE;');
       try {
         for (const c of cohorts) {
           if (!c?.parentKey) continue;

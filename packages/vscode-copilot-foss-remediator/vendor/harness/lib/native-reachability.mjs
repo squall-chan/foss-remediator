@@ -79,7 +79,9 @@ const RESOLVED_GRAPH_SOURCES = new Set([
   'pipdeptree',
   'poetry.lock',
   'go.sum',
+  'go-sum-lockfile',
   'Cargo.lock',
+  'cargo-lockfile',
   'Gemfile.lock',
   'composer.lock'
 ]);

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import { buildMavenAcceleration } from '../../harness/lib/build-accelerator.mjs';
 import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
 import {
   collectReactorPomFiles,
@@ -84,66 +85,24 @@ export function buildParallelMavenFlags(
     allowParallelReactor = true,
     localRepoPrefix = null,
     skipQualityPlugins = false,
+    offline = false,
+    reuseForks = true,
     isMvnd = false
   } = {}
 ) {
-  const extra = [];
   const hasFlag = (needle) => args.some((a) => String(a).includes(needle));
-  if (!args.includes('-B') && !args.includes('--batch-mode')) extra.push('-B');
-  if (!args.includes('-ntp') && !args.includes('--no-transfer-progress')) extra.push('-ntp');
-  if (!args.includes('-nsu') && !args.includes('--no-snapshot-updates')) extra.push('-nsu');
-
-  if (!hasFlag('aether.syncContext')) {
-    extra.push('-Daether.syncContext.named.factory=file-lock');
-  }
-  if (!hasFlag('aether.connector.basic.threads')) {
-    extra.push('-Daether.connector.basic.threads=16');
-  }
-  if (!hasFlag('aether.metadataResolver.threads')) {
-    extra.push('-Daether.metadataResolver.threads=16');
-  }
-  if (!hasFlag('aether.connector.connectTimeout')) {
-    extra.push('-Daether.connector.connectTimeout=15000');
-  }
-  if (!hasFlag('aether.transport.http.requestTimeout')) {
-    extra.push('-Daether.transport.http.requestTimeout=45000');
-    extra.push('-Daether.connector.http.requestTimeout=45000');
-  }
-  if (!hasFlag('aether.transport.http.retryHandler.count')) {
-    extra.push('-Daether.transport.http.retryHandler.count=1');
-    extra.push('-Daether.connector.http.retryHandler.count=1');
-  }
-  if (!hasFlag('aether.enhancedLocalRepository.split')) {
-    extra.push('-Daether.enhancedLocalRepository.split=true');
-    extra.push('-Daether.enhancedLocalRepository.splitLocal=true');
-    extra.push('-Daether.enhancedLocalRepository.splitRemote=true');
-  }
+  const accel = buildMavenAcceleration({
+    args,
+    activeWorkers,
+    offline,
+    reuseForks,
+    skipQualityPlugins,
+    isMultiModule: allowParallelReactor && hasPomModules(repoDir),
+    isMvnd
+  });
+  const extra = [...accel.extraFlags];
   if (localRepoPrefix && !hasFlag('aether.enhancedLocalRepository.localPrefix')) {
     extra.push(`-Daether.enhancedLocalRepository.localPrefix=${localRepoPrefix}`);
-  }
-  if (skipQualityPlugins) {
-    extra.push(
-      '-Dcheckstyle.skip=true',
-      '-Dspotbugs.skip=true',
-      '-Dpmd.skip=true',
-      '-Djacoco.skip=true',
-      '-Dmaven.javadoc.skip=true',
-      '-DskipITs=true'
-    );
-  }
-
-  // Never pass -T to dependency:tree (interleaves stdout and breaks parser!); cap threads by activeWorkers!
-  const isDepTree = args.some((a) => String(a).includes('dependency:tree'));
-  if (
-    allowParallelReactor &&
-    !isDepTree &&
-    !isMvnd &&
-    !args.includes('-T') &&
-    !args.some((a) => String(a).startsWith('-T')) &&
-    hasPomModules(repoDir)
-  ) {
-    const budget = computePerWorkerThreadBudget({ activeWorkers });
-    extra.push('-T', String(budget));
   }
   return [...extra, ...args];
 }
@@ -159,6 +118,8 @@ async function runMaven(
     allowParallelReactor = true,
     localRepoPrefix = null,
     skipQualityPlugins = false,
+    offline = false,
+    reuseForks = true,
     fastFailOnQuarantine = true
   } = {}
 ) {
@@ -168,16 +129,28 @@ async function runMaven(
     requestedTimeoutMs: timeoutMs
   });
   const { exe, isMvnd } = resolveMavenExecutable(repoDir);
+  const accel = buildMavenAcceleration({
+    args,
+    activeWorkers,
+    offline,
+    reuseForks,
+    skipQualityPlugins,
+    isMultiModule: allowParallelReactor && hasPomModules(repoDir),
+    isMvnd
+  });
   const fullArgs = buildParallelMavenFlags(repoDir, args, {
     activeWorkers,
     allowParallelReactor,
     localRepoPrefix,
     skipQualityPlugins,
+    offline,
+    reuseForks,
     isMvnd
   });
   const isWinCmd = process.platform === 'win32' && exe.toLowerCase().endsWith('.cmd');
   const spawnOpts = {
     cwd: repoDir,
+    env: Object.keys(accel.extraEnv).length > 0 ? { ...process.env, ...accel.extraEnv } : process.env,
     maxBuffer: 15 * 1024 * 1024,
     signal,
     timeoutMs: adaptive.timeoutMs,
@@ -1250,6 +1223,8 @@ export async function verify(
     clean = false,
     compileOnly = false,
     skipQualityPlugins = false,
+    offline = false,
+    reuseForks = true,
     installPomOverlay = false,
     localRepoPrefix = null,
     activeWorkers = 1,
@@ -1289,7 +1264,9 @@ export async function verify(
     timeoutMs,
     activeWorkers,
     localRepoPrefix,
-    skipQualityPlugins
+    skipQualityPlugins,
+    offline,
+    reuseForks
   });
   const combinedOut = `${run.stdout || ''}\n${run.stderr || ''}\n${run.digest?.summaryLines?.join('\n') || ''}`;
   const testsRunMatches = Array.from(combinedOut.matchAll(/Tests run:\s*(\d+)/gi));

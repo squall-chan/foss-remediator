@@ -646,7 +646,7 @@ export function evaluateSessionCompletion(repoDir) {
         issues.push({
           ruleId: 'GR-005',
           severity: 'BLOCK',
-          message: `Blast-radius limit exceeded: ${(br.violations || []).join('; ') || `${br.nonTestFileCount} non-test files, ${br.netNonTestLines} net lines`}`
+          message: `Blast-radius limit exceeded: ${(br.violations || []).join('; ') || `${br.nonTestFiles?.length ?? 0} non-test files, ${br.netChangedLines ?? 0} net lines`}`
         });
       }
     }

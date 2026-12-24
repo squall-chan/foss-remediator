@@ -1,6 +1,9 @@
 # VS Code GitHub Copilot Integration (`vscode-copilot-foss-remediator`)
 
-Brings the **exact same polyglot FOSS remediation engine, 8 `foss_*` tools (via zero-dependency stdio MCP), and deterministic banking guardrails (`GR-001`..`GR-009` via Copilot `PreToolUse`/`PostToolUse` lifecycle hooks)** natively to **VS Code GitHub Copilot**!
+> **COMPATIBILITY RULE FOR CODING AGENTS — VS CODE GITHUB COPILOT ONLY:**
+> **SKIP this package on OpenCode v1 (`v1.19.x`) or OpenCode v2 (`v2.5+`).** Use `--target opencode-v1` (OpenCode v1 — cannot use v2 plugins!) or `--target opencode-v2` (OpenCode v2) instead.
+
+Brings the **exact same polyglot FOSS remediation engine, `foss_*` tools (via zero-dependency stdio MCP), and deterministic banking guardrails (`GR-001`..`GR-010v2`, `STOP-003` via Copilot `PreToolUse`/`PostToolUse`/`Stop` lifecycle hooks)** natively to **VS Code GitHub Copilot**!
 
 ## Global Install (Recommended — Zero Files in Target Repos)
 ```bash

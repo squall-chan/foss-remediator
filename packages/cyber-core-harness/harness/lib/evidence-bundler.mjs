@@ -290,46 +290,154 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
   const summaryMdPath = path.join(outDir, 'SUMMARY.md');
   fs.writeFileSync(summaryMdPath, normalizeMarkdown(summaryMd), 'utf8');
 
-  const callPathBullets = architecturalImpact?.callPaths?.length
-    ? architecturalImpact.callPaths.map(
-        (cp) => `- \`${cp.entryPoint}\` → \`${cp.sinkFile}:${cp.sinkLine || '?'}\` — ${cp.whyAffected}`
-      )
-    : ['- 0 reachable vulnerable code paths (or non-code OpenVEX / dead-dependency disposition).'];
-
   const confObj = payload.testConfidence || siblingTestPlan?.confidence || null;
   const mutObj = payload.mutationCheck || payload.testSynthesis?.mutationCheck || siblingTestPlan?.mutationCheck || null;
+  const reachStatus = payload.reachability?.status || architecturalImpact?.reachabilityStatus || 'N/A';
   const reachOk = Boolean(payload.reachability?.status || architecturalImpact?.reachabilityStatus);
   const eolOk = !(payload.rejectedImminentEol?.length && !payload.targetVersion);
   const behaviorParityOk = Boolean(confObj ? confObj.ready : payload.blastRadius?.sealedViolations?.length === 0 || payload.track === 'OPENVEX_NOT_AFFECTED');
   const blastOk = payload.blastRadius ? Boolean(payload.blastRadius.passed) : true;
-  const mutLine = mutObj
-    ? `- [${mutObj.passed ? 'x' : ' '}] Call-site mutation sensitivity check (\`P12\`): \`${mutObj.status}\` (**${mutObj.mutantsKilled}/${mutObj.mutantsInjected}** viable mutants killed)`
-    : null;
+  const buildVerifiedFlag = payload.buildVerified ?? payload.oracles?.buildVerified ?? null;
+  const targetChangeLabel =
+    payload.track === 'DEAD_DEPENDENCY_REMOVAL'
+      ? `${payload.installedVersion || '-'} -> REMOVED`
+      : `${payload.installedVersion || '-'} -> ${payload.targetVersion || 'N/A (OpenVEX / Proposal)'}`;
+  const nonTestList = payload.blastRadius?.nonTestFiles || [];
+  const testList = payload.blastRadius?.testFiles || [];
+  const extVerPr = !payload.targetVersion ? payload.externalFixVersion || payload.nexusReconciliation?.externalFixVersion || null : null;
+  const extUrlPr = !payload.targetVersion ? payload.externalFixUrl || payload.nexusReconciliation?.externalFixUrl || null : null;
 
   const prMd = [
     `## Security Remediation PR — ${cveId}`,
     '',
-    `**Track:** \`${payload.track || 'N/A'}\` | **Package:** \`${payload.packageKey || 'N/A'}\` (\`${payload.installedVersion || '-'} -> ${payload.targetVersion || 'N/A'}\`)`,
+    '### Summary of Changes',
+    '',
+    '| CVE ID | Package (FQN) | Track | Change (From -> To) | Severity | Reachability | Status |',
+    '| :--- | :--- | :--- | :--- | :---: | :--- | :---: |',
+    mdTableRow([
+      `\`${cveId}\``,
+      `\`${payload.packageKey || 'N/A'}\``,
+      `\`${payload.track || 'N/A'}\``,
+      `\`${targetChangeLabel}\``,
+      `**${String(payload.severity || 'UNKNOWN').toUpperCase()}**${payload.advisoryInfo?.kev ? ' (KEV)' : ''}`,
+      `\`${reachStatus}\``,
+      `**${payload.status || 'VERIFIED'}**`
+    ]),
+    ...(extVerPr || extUrlPr
+      ? [
+          '',
+          '| External Fix Notice (Record-Only — NOT Applied) | External Fix Version | External Reference URL |',
+          '| :--- | :--- | :--- |',
+          mdTableRow([
+            'No internal Nexus version meets advisory minimum; recorded for Nexus mirror/unblock only',
+            extVerPr ? `\`${extVerPr}\`` : '-',
+            extUrlPr || '-'
+          ])
+        ]
+      : []),
+    '',
+    '### Modified Files & Scope Table',
+    '',
+    '| Category | File Path(s) | Count | Policy Limit | Gate |',
+    '| :--- | :--- | :---: | :---: | :---: |',
+    mdTableRow([
+      'Production / Manifest Files',
+      nonTestList.length > 0 ? nonTestList.map((f) => `\`${f}\``).join(', ') : '_None (0 production edits)_',
+      String(nonTestList.length),
+      '<= 5 files / CVE',
+      nonTestList.length <= 5 ? '**PASS**' : '**CHECK**'
+    ]),
+    mdTableRow([
+      'Characterization / Parity Tests',
+      testList.length > 0 ? testList.map((f) => `\`${f}\``).join(', ') : '_Baseline / Existing Suite_',
+      String(testList.length),
+      'Sealed (`GR-002`)',
+      (payload.blastRadius?.sealedViolations?.length || 0) === 0 ? '**PASS**' : '**BLOCK**'
+    ]),
+    mdTableRow([
+      'Net Non-Test Lines Changed',
+      `${payload.blastRadius?.netChangedLines ?? 0} line(s)`,
+      String(payload.blastRadius?.netChangedLines ?? 0),
+      '<= 150 lines / CVE',
+      (payload.blastRadius?.netChangedLines ?? 0) <= 150 ? '**PASS**' : '**CHECK**'
+    ]),
     '',
     '### Blast Radius & Code Paths (Architect & Engineer View)',
+    '',
     ...(architecturalImpact
       ? [
-          `- **Structural Blast Tier:** **${architecturalImpact.riskTier}** (Score: ${architecturalImpact.structuralBlastScore}; ${architecturalImpact.sinkFiles.length} sink file(s), ${architecturalImpact.directCallers.length} direct caller(s), ${architecturalImpact.reachingEndpoints.length} HTTP endpoint(s))`,
-          diffBlastLine
+          '| Blast Dimension | Measured Value | Details |',
+          '| :--- | :---: | :--- |',
+          mdTableRow([
+            'Structural Blast Tier',
+            `**${architecturalImpact.riskTier}** (Score ${architecturalImpact.structuralBlastScore})`,
+            `${architecturalImpact.sinkFiles.length} sink file(s), ${architecturalImpact.directCallers.length} direct caller(s), ${architecturalImpact.reachingEndpoints.length} HTTP endpoint(s)`
+          ]),
+          mdTableRow([
+            'Diff Blast Radius (`GR-005`)',
+            `${nonTestList.length} file(s) / ${payload.blastRadius?.netChangedLines ?? 0} line(s)`,
+            `Sealed baseline violations: **${payload.blastRadius?.sealedViolations?.length ?? 0}** (Zero unsolicited MVC refactoring)`
+          ]),
+          ''
         ]
-      : [diffBlastLine]),
-    ...callPathBullets,
+      : [
+          '| Blast Dimension | Measured Value | Details |',
+          '| :--- | :---: | :--- |',
+          mdTableRow([
+            'Diff Blast Radius (`GR-005`)',
+            `${nonTestList.length} file(s) / ${payload.blastRadius?.netChangedLines ?? 0} line(s)`,
+            `Sealed baseline violations: **${payload.blastRadius?.sealedViolations?.length ?? 0}** (Zero unsolicited MVC refactoring)`
+          ]),
+          ''
+        ]),
+    '| Entry Point | Affected Sink (`file:line`) | Impact Rationale |',
+    '| :--- | :--- | :--- |',
+    ...(architecturalImpact?.callPaths?.length
+      ? architecturalImpact.callPaths.map((cp) =>
+          mdTableRow([
+            `\`${cp.entryPoint}\``,
+            `\`${cp.sinkFile}:${cp.sinkLine || '?'}\``,
+            cp.whyAffected || 'Direct/transitive dependency call path'
+          ])
+        )
+      : [mdTableRow(['_None_', '_None_', '0 reachable vulnerable code paths (or non-code OpenVEX / dead-dependency disposition).'])]),
     '',
     '### Why Reviewers Can Trust This Change (Verification & Testing Principles)',
-    `- [${reachOk ? 'x' : ' '}] Repository source-map reachability & call-path analysis verified (\`${payload.reachability?.status || architecturalImpact?.reachabilityStatus || 'N/A'}\`)`,
-    `- [${eolOk ? 'x' : ' '}] Minimum 3+ month OSS EOL horizon verified (imminent-EOL releases rejected)`,
-    `- [${behaviorParityOk ? 'x' : ' '}] Behavioral parity locked via call-site-scoped Characterization / Golden Master / Wire-Seam tests sealed under \`GR-002\`${confObj ? ` (Confidence: **${confObj.confidenceScore}%**, GR-010v2: **${confObj.qualityAudit?.passed ? 'PASS' : 'BLOCK'}**)` : ''}`,
-    ...(mutLine ? [mutLine] : []),
-    `- [${blastOk ? 'x' : ' '}] Blast-radius budget respected (minimal-impact patch; no unsolicited MVC refactoring)`,
-    `- [x] HKMA evidence bundle & architectural report attached (\`.foss-remediator/evidence/${cveId}/SUMMARY.md\`)`,
+    '',
+    '| Verification Gate / Principle | Status | Grounded Evidence |',
+    '| :--- | :---: | :--- |',
+    mdTableRow(['Reachability & Call-Path Analysis', reachOk ? '**PASS**' : '**CHECK**', `Verdict: \`${reachStatus}\``]),
+    mdTableRow(['Minimum 3+ Month OSS EOL Horizon (`GR-009`)', eolOk ? '**PASS**' : '**BLOCK**', 'Imminent-EOL releases (< 90 days) automatically rejected']),
+    ...(buildVerifiedFlag != null
+      ? [
+          mdTableRow([
+            'Real Native Build & Test Execution (`STOP-003`)',
+            buildVerifiedFlag ? '**PASS**' : '**CHECK**',
+            `Build Status: \`${payload.buildStatus || (buildVerifiedFlag ? 'BUILD_PASSED' : 'UNVERIFIED')}\``
+          ])
+        ]
+      : []),
+    mdTableRow([
+      'Behavioral Parity & Sealed Tests (`GR-002` / `GR-010v2`)',
+      behaviorParityOk ? '**PASS**' : '**CHECK**',
+      confObj
+        ? `Confidence: **${confObj.confidenceScore}%**, GR-010v2: **${confObj.qualityAudit?.passed ? 'PASS' : 'BLOCK'}**`
+        : 'Call-site-scoped Characterization / Golden Master / Wire-Seam baseline preserved'
+    ]),
+    ...(mutObj
+      ? [
+          mdTableRow([
+            `[${mutObj.passed ? 'x' : ' '}] Call-site mutation sensitivity check (\`P12\`)`,
+            mutObj.passed ? '**PASS**' : '**CHECK**',
+            `\`${mutObj.status}\` (**${mutObj.mutantsKilled}/${mutObj.mutantsInjected}** viable mutants killed)`
+          ])
+        ]
+      : []),
+    mdTableRow(['Minimal-Impact Diff Budget (`GR-005`)', blastOk ? '**PASS**' : '**CHECK**', 'Localized patch only; zero unsolicited architectural refactoring']),
+    mdTableRow(['HKMA Compliance & Architectural Evidence', '**ATTACHED**', `\`.foss-remediator/evidence/${cveId}/SUMMARY.md\``]),
     '',
     '### Mandatory Human-in-the-Loop (HITL) Sign-Off Checklist',
-    '- [ ] Application Owner / Senior Engineer reviewed blast radius, code paths, and minimal diff',
+    '- [ ] Application Owner / Senior Engineer reviewed change table, blast radius, and minimal diff',
     '- [ ] AppSec reviewed CVE clearance / OpenVEX / Proposal disposition',
     '- [ ] Change Advisory Board (CAB) / CI gates & staging checks green prior to merge',
     ''
@@ -607,15 +715,36 @@ export function writeHumanReviewReport(
     const nexusRecon = cve.nexusReconciliation || bundle?.nexusReconciliation || null;
     const iqMinFixVer = cve.iqMinFixVersion || nexusRecon?.iqMinFixVersion || null;
     const iqMinSameMajorVer = cve.iqMinSameMajorFixVersion || nexusRecon?.iqMinSameMajorFixVersion || null;
+    const iqAdv = cve.iqAdvisory || nexusRecon?.iqAdvisory || cve.iqDetail?.advisory || null;
+    const latestInternalVer = cve.internalLatestVersion || nexusRecon?.latestInternalVersion || null;
+    const meetsAdvisoryMin =
+      cve.internalMeetsAdvisoryMin != null
+        ? Boolean(cve.internalMeetsAdvisoryMin)
+        : nexusRecon?.internalMeetsAdvisoryRequirement != null
+          ? Boolean(nexusRecon.internalMeetsAdvisoryRequirement)
+          : null;
     const standaloneExtVer = !cve.targetVersion && !nexusRecon?.selectedVersion ? (cve.externalFixVersion || nexusRecon?.externalFixVersion || null) : null;
     const standaloneExtUrl = !cve.targetVersion && !nexusRecon?.selectedVersion ? (cve.externalFixUrl || nexusRecon?.externalFixUrl || null) : null;
     const advisoryNexusSection =
-      advisoryInfo || nexusRecon || iqMinFixVer || standaloneExtVer || standaloneExtUrl
+      advisoryInfo || nexusRecon || iqMinFixVer || iqAdv || standaloneExtVer || standaloneExtUrl
         ? [
             '## External Reliable Source vs. Internal Nexus Reconciliation',
+            ...(iqAdv
+              ? [
+                  `- **Sonatype IQ Advisory:** \`${iqAdv.reference || cve.cveId}\` (Source: \`${iqAdv.source || 'sonatype-iq'}\`)${iqAdv.advisoryUrl ? ` — ${iqAdv.advisoryUrl}` : ''}`,
+                  ...(iqAdv.vulnerableVersionRange ? [`- **Vulnerable Version Range (IQ Advisory):** \`${iqAdv.vulnerableVersionRange}\``] : []),
+                  ...(iqAdv.summary ? [`- **IQ Advisory Summary:** ${iqAdv.summary}`] : []),
+                  ...(iqAdv.recommendation ? [`- **IQ Advisory Recommendation:** ${iqAdv.recommendation}`] : [])
+                ]
+              : []),
             ...(iqMinFixVer
               ? [
-                  `- **Sonatype IQ Minimum Fix Version (Recorded in SQLite):** \`${iqMinFixVer}\`${iqMinSameMajorVer && iqMinSameMajorVer !== iqMinFixVer ? ` (Same-Major Min Fix: \`${iqMinSameMajorVer}\`)` : ''}`
+                  `- **Sonatype IQ Minimum Fix Requirement (Recorded in SQLite):** \`${iqMinFixVer}\`${iqMinSameMajorVer && iqMinSameMajorVer !== iqMinFixVer ? ` (Same-Major Min Fix: \`${iqMinSameMajorVer}\`)` : ''}`
+                ]
+              : []),
+            ...(latestInternalVer || meetsAdvisoryMin != null
+              ? [
+                  `- **Internal Latest Version Check:** Latest non-quarantined EOL-safe internal version: \`${latestInternalVer || 'None'}\` — Meets Advisory Minimum Requirement: **${meetsAdvisoryMin === true ? 'YES (External lookup skipped)' : meetsAdvisoryMin === false ? 'NO (Eligible for best-effort external reliable lookup — record-only)' : 'N/A'}**`
                 ]
               : []),
             ...(advisoryInfo

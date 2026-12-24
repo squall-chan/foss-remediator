@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from './aci-logger.mjs';
+import { buildGenericToolchainAcceleration } from './build-accelerator.mjs';
 import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from './exec-async.mjs';
 import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import { FAST_FAIL_BUILD_ABORT_RE } from './nexus-quarantine.mjs';
@@ -289,12 +290,17 @@ function parseManifestInventory(repoDir, profile, manifests) {
   return components;
 }
 
-async function runShellCommand(repoDir, cmdLine, { phase = 'generic-cmd', ecosystem = 'default', env = {}, signal = null, timeoutMs = null } = {}) {
+async function runShellCommand(
+  repoDir,
+  cmdLine,
+  { phase = 'generic-cmd', ecosystem = 'default', env = {}, activeWorkers = 1, offline = false, signal = null, timeoutMs = null } = {}
+) {
   const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem, phase: 'build', requestedTimeoutMs: timeoutMs });
+  const accel = buildGenericToolchainAcceleration({ ecosystem, cmdLine, repoDir, activeWorkers, offline });
   const isWin = process.platform === 'win32';
   const spawnOpts = {
     cwd: repoDir,
-    env: { DOTNET_CLI_TELEMETRY_OPTOUT: '1', ...process.env, ...env },
+    env: { ...accel.extraEnv, ...process.env, ...env },
     maxBuffer: 15 * 1024 * 1024,
     signal,
     timeoutMs: adaptive.timeoutMs,
@@ -303,8 +309,8 @@ async function runShellCommand(repoDir, cmdLine, { phase = 'generic-cmd', ecosys
     abortOnOutputPattern: FAST_FAIL_BUILD_ABORT_RE
   };
   const res = isWin
-    ? await spawnAsync('cmd.exe', ['/d', '/c', cmdLine], spawnOpts)
-    : await spawnAsync('/bin/sh', ['-c', cmdLine], spawnOpts);
+    ? await spawnAsync('cmd.exe', ['/d', '/c', accel.cmdLine], spawnOpts)
+    : await spawnAsync('/bin/sh', ['-c', accel.cmdLine], spawnOpts);
   const digest = compactToolOutput({
     logDir: path.join(getStateDir(repoDir), 'logs'),
     phase,
@@ -454,7 +460,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       };
     },
 
-    async characterize(repoDir, { signal = null, timeoutMs = null } = {}) {
+    async characterize(repoDir, { activeWorkers = 1, offline = false, signal = null, timeoutMs = null } = {}) {
       const cmd = profile.commands?.test;
       if (!cmd) {
         return {
@@ -465,7 +471,7 @@ export function createGenericAdapter(ecosystemId, profile) {
           message: 'No test command configured in ecosystem profile — static verification alone is not allowed.'
         };
       }
-      const res = await runShellCommand(repoDir, cmd, { phase: 'characterize', ecosystem: ecosystemId, signal, timeoutMs });
+      const res = await runShellCommand(repoDir, cmd, { phase: 'characterize', ecosystem: ecosystemId, activeWorkers, offline, signal, timeoutMs });
       return { passed: res.exitCode === 0, exitCode: res.exitCode, logPath: res.digest.logPath, digest: res.compactText };
     },
 
@@ -524,7 +530,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
     },
 
-    async verify(repoDir, { verifyExploits = true, signal = null, timeoutMs = null } = {}) {
+    async verify(repoDir, { verifyExploits = true, activeWorkers = 1, offline = false, signal = null, timeoutMs = null } = {}) {
       const buildCmd = profile.commands?.build || null;
       const testCmd = profile.commands?.test || null;
       if (!buildCmd && !testCmd) {
@@ -541,7 +547,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
       // Execute test command (which compiles & tests in Go/Rust/.NET/Gradle) when distinct from compile-only buildCmd
       const primaryCmd = testCmd || buildCmd;
-      const res = await runShellCommand(repoDir, primaryCmd, { phase: 'verify', ecosystem: ecosystemId, env, signal, timeoutMs });
+      const res = await runShellCommand(repoDir, primaryCmd, { phase: 'verify', ecosystem: ecosystemId, env, activeWorkers, offline, signal, timeoutMs });
       // Require >= 1 actual exploit/removal proof test in repo before asserting exploitBlocked: true
       let hasExploitProofTest = false;
       if (verifyExploits && res.exitCode === 0) {

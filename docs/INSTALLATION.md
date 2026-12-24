@@ -35,6 +35,17 @@ Also check that the normal build tool for your app works on your machine:
 
 ## Step 2: Download & Install Once
 
+> **CRITICAL FOR CODING AGENTS — SKIP INCOMPATIBLE PACKAGES (READ BEFORE INSTALLING!):**
+> **OpenCode v1 (`v1.19.x`) CANNOT use plugins built for OpenCode v2 (`packages/opencode-foss-guardrail/`, `@opencode/plugin` `^2.5.0`)**, and **OpenCode v2 (`v2.5+`) CANNOT use OpenCode v1 plugins (`packages/opencode-v1-foss-guardrail/`, `@opencode-ai/plugin`)**.
+> Always check `opencode --version` first, install **ONLY** the single matching target, and **explicitly SKIP incompatible packages**:
+>
+> | Active Coding Agent | Install Command / Package to Use | Incompatible Packages — **MUST SKIP** |
+> | :--- | :--- | :--- |
+> | **OpenCode v1.19.x** | `node scripts/install-global.mjs --target opencode-v1` (`packages/opencode-v1-foss-guardrail/`) | **SKIP `packages/opencode-foss-guardrail/` (v2 ONLY — incompatible!)**, `--target opencode-v2`, `--target all`, and `packages/vscode-copilot-foss-remediator/` |
+> | **OpenCode v2.5+** | `node scripts/install-global.mjs --target opencode-v2` (`packages/opencode-foss-guardrail/`) | **SKIP `packages/opencode-v1-foss-guardrail/` (v1 ONLY — incompatible!)** and `packages/vscode-copilot-foss-remediator/` |
+> | **VS Code GitHub Copilot** | `node scripts/install-global.mjs --target vscode-copilot` (`packages/vscode-copilot-foss-remediator/`) | **SKIP `packages/opencode-foss-guardrail/`** and **`packages/opencode-v1-foss-guardrail/`** |
+> | **Claude Code / Cursor / Codex** | `node scripts/install-global.mjs --skill-only --agents-skills-dir ~/.agents/skills` | **SKIP all OpenCode & VS Code Copilot plugin packages** |
+
 ### Option A — Windows (PowerShell)
 
 ```powershell
@@ -43,11 +54,12 @@ git clone https://github.com/squall-chan/foss-remediator.git
 Set-Location foss-remediator
 npm run build:packages
 
-# 2. Pick ONE install target for the coding agent you use:
-node scripts/install-global.mjs --target opencode-v2     # OpenCode v2.5+ (Recommended)
-node scripts/install-global.mjs --target opencode-v1     # OpenCode v1.19.x
-node scripts/install-global.mjs --target vscode-copilot  # VS Code GitHub Copilot
-node scripts/install-global.mjs --target all             # Both OpenCode v2 + VS Code Copilot
+# 2. Check your OpenCode version if using OpenCode (`opencode --version`), then pick ONE matching target:
+node scripts/install-global.mjs --target opencode-v1     # OpenCode v1.19.x ONLY (skips incompatible v2 plugin!)
+node scripts/install-global.mjs --target opencode-v2     # OpenCode v2.5+ ONLY (skips incompatible v1 plugin!)
+node scripts/install-global.mjs --target vscode-copilot  # VS Code GitHub Copilot ONLY
+node scripts/install-global.mjs --target all             # OpenCode v2.5+ + VS Code Copilot (NOT for OpenCode v1!)
+node scripts/install-global.mjs --target all-v1          # OpenCode v1.19.x + VS Code Copilot
 ```
 
 ### Option B — macOS / Linux (Bash / Zsh)
@@ -58,11 +70,12 @@ git clone https://github.com/squall-chan/foss-remediator.git
 cd foss-remediator
 npm run build:packages
 
-# 2. Pick ONE install target for the coding agent you use:
-node scripts/install-global.mjs --target opencode-v2     # OpenCode v2.5+ (Recommended)
-node scripts/install-global.mjs --target opencode-v1     # OpenCode v1.19.x
-node scripts/install-global.mjs --target vscode-copilot  # VS Code GitHub Copilot
-node scripts/install-global.mjs --target all             # Both OpenCode v2 + VS Code Copilot
+# 2. Check your OpenCode version if using OpenCode (`opencode --version`), then pick ONE matching target:
+node scripts/install-global.mjs --target opencode-v1     # OpenCode v1.19.x ONLY (skips incompatible v2 plugin!)
+node scripts/install-global.mjs --target opencode-v2     # OpenCode v2.5+ ONLY (skips incompatible v1 plugin!)
+node scripts/install-global.mjs --target vscode-copilot  # VS Code GitHub Copilot ONLY
+node scripts/install-global.mjs --target all             # OpenCode v2.5+ + VS Code Copilot (NOT for OpenCode v1!)
+node scripts/install-global.mjs --target all-v1          # OpenCode v1.19.x + VS Code Copilot
 ```
 
 ### Option C — Just Verify Everything Works Locally (Optional, 15 Seconds)
@@ -100,6 +113,18 @@ You should see all **234+ automated tests pass** with `0` failures.
 | `FOSS_RESERVE_RATIO` | `0.10` (10%) | CPU/RAM reserve headroom ratio for eager adaptive concurrency (`--reserve-ratio`) |
 
 *(Security Defaults in v6.0: Untrusted target repo builds automatically run with sanitized subprocess environments stripping VCS/LLM/cloud/IQ secrets, `npm install` lockfile syncs pass `--ignore-scripts` by default, and Nexus version selection enforces a 72-hour release-age cooldown with automatic CISA KEV bypass.)*
+
+### Optional High-Speed Build & Host I/O Tuning (Principle #15 — All 9 Toolchains)
+
+To achieve **3×–15× faster builds** across workstations, Hyper-V VMs, and CI runners without weakening `GR-003` or `STOP-003` (see [`docs/research/2026-12-24-sota-polyglot-toolchain-build-optimization.md`](research/2026-12-24-sota-polyglot-toolchain-build-optimization.md)):
+
+| Host / Ecosystem | Recommended High-Speed Setup |
+| :--- | :--- |
+| **Windows 11 / Self-Hosted Runners** | Place `FOSS_SCRATCH_DIR` and package caches (`.m2`, `PNPM_STORE_PATH`, `UV_CACHE_DIR`, `GOCACHE`, `NUGET_PACKAGES`, `CARGO_HOME`) on a **Windows Dev Drive (ReFS + Defender Performance Mode)** for 25–40% faster clone/install/build I/O. |
+| **Hyper-V VMs / WSL2 / Docker** | Keep `--work-root` / `FOSS_SCRATCH_DIR` on VM-local `OverlayFS`/`ext4`/`xfs` (`/var/tmp`, auto-detected by `runtime-context.mjs`) instead of slow host mounts (`9p`/`drvfs`/`cifs`/`virtiofs`); use a persistent Git bare mirror pool (`--mirror-dir`). |
+| **Java / Maven & Gradle** | Install **`mvnd`** (`FOSS_USE_MVND=auto`) and set `MAVEN_OPTS="-XX:+TieredCompilation -XX:TieredStopAtLevel=1"` for short Maven driver runs; enable Gradle `--configuration-cache --build-cache --parallel --watch-fs` and cache `~/.gradle/{caches,wrapper}`. |
+| **Node / TS & Python** | Export `NODE_COMPILE_CACHE` + `PNPM_STORE_PATH` (`pnpm --frozen-lockfile --prefer-offline --ignore-scripts`); install **`uv`** (`UV_CACHE_DIR`, 10–100× over `pip`) and **`pytest-xdist`** (`-n <budget> --dist=worksteal`). |
+| **Go, Rust, .NET, Ruby, PHP** | Persist `GOCACHE`/`GOMODCACHE` (Go 1.25+ auto-tracks cgroups); install **`sccache`** (`RUSTC_WRAPPER=sccache` + `CARGO_INCREMENTAL=0`), **`mold`/`lld`**, and **`cargo-nextest`** for Rust; set `DOTNET_CLI_TELEMETRY_OPTOUT=1` + `NUGET_PACKAGES` (.NET 9/10 MTP); enable `RUBY_YJIT_ENABLE=1` + `Bootsnap` (Ruby) and `ParaTest` + OPcache CLI (PHP). |
 
 ---
 

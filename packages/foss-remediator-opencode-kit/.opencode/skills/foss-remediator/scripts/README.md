@@ -1,36 +1,43 @@
 # Built-In Zero-Dependency CLI Helpers
 
-This directory ships **4 lightweight, zero-dependency, single-repo Node.js (`>= 20`) CLI helpers** (plus shared `lite-utils.mjs`) so deterministic scanning, triage, guardrail checks, and 3-tier PR packaging run at **`0` extra LLM tokens** with zero external npm dependencies, zero database, and zero plugins.
+This directory ships **6 lightweight, zero-dependency, single-repo Node.js (`>= 20`) CLI helpers** (plus shared `lite-utils.mjs`) so deterministic scanning, parallel internal registry triage, Tier-1 manifest remediation, guardrail/mutation verification, 3-tier PR packaging, and OpenCode v1/v2 installation run at **`0` extra LLM tokens** with zero external npm dependencies, zero database, and zero plugins.
 
 ## Script Reference
 
 | Script | Phase | What It Automates Deterministically (`0` Extra LLM Tokens) | Scope & Notes |
 | :--- | :---: | :--- | :--- |
-| **`lite-scan.mjs`** | Phase 0 / 1 / 1.5 | Auto-detects 9 ecosystems, parses manifests + 1–2 level local Maven `<parent>` / `<modules>`, scans Layer 1–3 fail-closed reachability (source + XML/YAML/SPI + dynamic guards), extracts `±12`-line call-site snippets (`>>>` markers) & 1 test exemplar. | Single-repo stateless scan; flags multi-level external corporate parents for `./mvnw help:effective-pom`. |
-| **`lite-triage.mjs`** | Phase 1 | Reads local SCA CSV / Sonatype IQ exported JSON, extracts canonical `iqMinFixVersion` / `iqMinSameMajorFixVersion` from all IQ signals, backfills Maven `managed` versions from `lite-scan.mjs`, checks **ALL** configured internal `--nexus-urls` / `NEXUS_URLS` / `Agent.md` / `pom.xml` registries, **never falsely reports "no-fix internal"** when an internal IQ minimum fix is not quarantined/confirmed-absent everywhere, and **ONLY when truly no internal minimum fix exists** queries OSV.dev + double-checks that exact version across every internal Nexus server before strictly recording `externalFixVersion` + clickable `externalFixUrl` (`externalFixRecordOnly: true`) + `internalNexusExhaustion` proof. | Single-repo sequential execution across all configured internal Nexus URLs; supports `--offline` for air-gapped networks. |
-| **`lite-gate.mjs`** | Phase 2 / 3 / 4 | Cross-platform (Windows/macOS/Linux) `seal` & `verify-seal` (`GR-002`), `audit-tests` (`GR-010v2` static-template/tautology/target-mock/`6`-tag comment checks), `check-blast` (`GR-005` `<=5` files / `<=150` lines + corporate `<parent>` detachment guard + zero external-only fix guard), and `verify-build` (`GR-003` skip-flag block, `20m` timeout, `tier-*-build.log`, Nexus `403`/`401` detection, `STOP-003` `testsExecuted >= 1`). | On-demand CLI checks; pair with `opencode.json` shell denies and pre-merge reviewer check. |
-| **`lite-package.mjs`** | Phase 5 | Exports isolated `tier-1-quick-wins/`, `tier-2-track-d-major/`, `tier-3-track-e-nofix-eol/` bundles (`changes.patch`, `modified-files/`, tier `tests/`, outside `TIER_*.md`, separate `tier-*-build.log`, `{repoSlug}-cve-breakdown.md`/`.csv`), verifies Tier 3 does not descend from Tier 2, and runs verified `tar.xz`/`tar.gz` + `.sha256` archive cleanup. | Emits Markdown + CSV reports and verified compressed archives locally. |
+| **`lite-scan.mjs`** | Phase 0 / 1 / 1.5 | Auto-detects & parses all **9 ecosystems** (Maven, Gradle, Node/npm + `package-lock.json`, Python `requirements.txt` + `pyproject.toml`, Go, .NET, Rust, Ruby, PHP), resolves **N-level Maven `<parent>` chains** (up to 12 levels via `<relativePath>` + local `~/.m2/repository` + recursive `<modules>` + `${revision}` + Spring Boot 2.x/JDK `< 17` guard), runs **1-pass multi-CVE batch scanning** (`--triage-json` / `--packages`) with `.foss-remediator/scan-cache.json`, and extracts call-site anatomy (`enclosingMethod`, `returnBinding`, `downstreamReturnUsage`, `caughtExceptions`, `reachingEndpoints`, 1-hop `directCallers`, structural `blastScore`, `±12`-line snippets, `testExemplar`, and curated Track D failure-mode hints). | Single-repo scan; flags unresolved external corporate parents for `./mvnw help:effective-pom`. |
+| **`lite-triage.mjs`** | Phase 1 | Parses Sonatype IQ JSON, CSV, **Trivy JSON, OSV-Scanner JSON, CycloneDX SBOM JSON, and SARIF JSON**; captures full Sonatype IQ security advisories (`cwe`, `cvss`, `cvssVector`, `advisoryUrl`, `recommendation`, `iqMinFixVersion`); backfills Maven `managed` versions from `lite-scan.mjs`; probes **ALL** configured & discovered internal Nexus/Artifactory registries (`--nexus-urls`, `NEXUS_URLS`, `Agent.md`, `pom.xml`, `.npmrc`, `pip.conf`) concurrently with single-flight deduplication; enforces real **`>= 90d` OSS EOL (`endoflife.date`, 24h cache)** + **72h release-age cooldown (KEV auto-bypass)**; and **ONLY when latest internal versions cannot meet the advisory minimum** queries OSV.dev + double-checks every internal Nexus server before recording `externalFixVersion` + clickable `externalFixUrl` (`externalFixRecordOnly: true`, never applied). | Bounded concurrency (`--concurrency 6`); supports `--offline`, `--no-eol`, and `--no-cooldown`. |
+| **`lite-remediate.mjs`** | Phase 3 | Deterministic `0`-token **Tier-1 Quick-Win manifest bumper** for Maven `pom.xml` (root + local `<modules>`), npm `package.json`, pip `requirements.txt`, Go `go.mod`, Rust `Cargo.toml`, and .NET `*.csproj`. Hard-refuses unless `.foss-remediator/baseline-seal.sha256` verifies intact (`GR-001`/`GR-002`), refuses `externalFixRecordOnly` items, refuses `<parent>` edits, applies only Tier-1 Track B removals & Track C minor/patch bumps, and runs instant post-edit syntax verification with atomic rollback on parse error. | Supports `--dry-run`; Track D Major & Track E always stay under LLM/HITL control. |
+| **`lite-gate.mjs`** | Phase 2 / 3 / 4 | Cross-platform `seal` / `verify-seal` (`GR-002`), `audit-tests` (`GR-010v2` with comment stripping, Spring Boot `contextLoads` exemption, 8-ecosystem target-library mock detection, and `6`-tag comment checks), `check-blast` (`GR-005` counting both tracked diffs and untracked non-test files + corporate `<parent>` & external-only guards), sub-second `syntax-check`, automated **`mutate-check` (`P12` byte-exact `try/finally` rollback)**, streaming **`verify-build`** (sanitized env `GR-004`, `< 2s` Nexus `403`/`401` early-abort, local-memory adaptive rolling idle timeout, `GR-003`, `STOP-003`), and 1-command **`verify-all`** (`CI-GATE-01`..`09` -> `.foss-remediator/ci-gate-tier<N>.{json,md}`). | Pair with `opencode.json` shell denies and `@foss-review-summarizer`. |
+| **`lite-package.mjs`** | Phase 5 | `export-tier`: exports isolated `tier-1-quick-wins/`, `tier-2-track-d-major/`, `tier-3-track-e-nofix-eol/` PR bundles (`changes.patch`, `modified-files/`, tier `tests/`, cumulative Tier 1+2 table-format `PR_DESCRIPTION.md` enriched with `--gate-json`, outside `TIER_*.md` & `tier-*-build.log`, top-level `REPO_TIERED_REMEDIATION_GUIDE.md`, `manifest.sha256`, `{repoSlug}-cve-breakdown.md`/`.csv`, strict `--tier2-ref` Tier 3 exclusion); `emit-vex`: standards-compliant **OpenVEX v0.2.0** JSON; `archive`: verified `tar.xz` -> `tar.gz` -> pure-Node POSIX USTAR `.tar.gz` fallback + `.sha256` cleanup. | 100% cross-platform including Windows hosts without native `tar`. |
+| **`lite-install.mjs`** | Setup | Cross-version **OpenCode v1 (`agent/`/`command/`) vs. v2 (`agents/`/`commands/`)** installer (`--mode global|project`, `--opencode-version auto|v1|v2`), non-destructively merging `opencode.json` safety rules and updating `.git/info/exclude` for project installs with `0` plugins installed. | Safe on Windows, macOS, and Linux (`--dry-run` supported). |
 
 ## Quick Copy-Paste Commands
 
 ```bash
 SCRIPTS=".opencode/skills/foss-remediator/scripts"
 
-# Phase 1: Scan repo, extract ±12-line call-site snippets & detect external parents
-node "$SCRIPTS/lite-scan.mjs" --repo . --package org.yaml:snakeyaml --symbols Yaml,load --out .foss-remediator/scan.json
+# Setup: Install globally for OpenCode v1 or v2 (auto-detected, zero plugins)
+node "$SCRIPTS/lite-install.mjs" --mode global --opencode-version auto
 
-# Phase 1: Triage SCA CSV or IQ JSON (internal-first; record-only external fix when no internal fix exists)
-node "$SCRIPTS/lite-triage.mjs" --input iq-report.json --ecosystem java-maven --scan-json .foss-remediator/scan.json --nexus-url "$NEXUS_URL" --out .foss-remediator/triage.json
+# Phase 1: Triage SCA / IQ / Trivy / CycloneDX / SARIF report (parallel multi-Nexus + EOL + cooldown)
+node "$SCRIPTS/lite-triage.mjs" --input iq-report.json --repo . --ecosystem java-maven --nexus-urls "$NEXUS_URLS" --out .foss-remediator/triage.json
 
-# Phase 2: Audit LLM-generated tests (GR-010v2) & seal baseline tests (GR-002)
+# Phase 1 / 1.5: 1-pass multi-CVE repo scan (N-level Maven parents + call-site anatomy + failure hints)
+node "$SCRIPTS/lite-scan.mjs" --repo . --triage-json .foss-remediator/triage.json --out .foss-remediator/scan.json
+
+# Phase 2: Audit LLM-generated tests (GR-010v2), run P12 mutant check & seal baseline tests (GR-002)
 node "$SCRIPTS/lite-gate.mjs" audit-tests --repo . --files src/test/java/PolicyLoaderCveTest.java --forbidden-mock snakeyaml
+node "$SCRIPTS/lite-gate.mjs" mutate-check --repo . --file src/main/java/PolicyLoader.java --line 44 --cmd "./mvnw test -Dtest=PolicyLoaderCveTest"
 node "$SCRIPTS/lite-gate.mjs" seal --repo . --files src/test/java/PolicyLoaderCveTest.java
 
-# Phase 3-4: Verify real build (STOP-003), blast radius (GR-005), seal (GR-002) & external-fix provenance
-node "$SCRIPTS/lite-gate.mjs" verify-build --repo . --tier 1 --cmd "./mvnw test" --log /workspace/my-app/tier-1-quick-wins/tier-1-build.log
-node "$SCRIPTS/lite-gate.mjs" check-blast --repo . --base foss-baseline --cves 1 --triage-json .foss-remediator/triage.json
+# Phase 3-4: Apply Tier-1 Quick Wins deterministically (0 tokens) & run 1-command CI-GATE-01..09 verification
+node "$SCRIPTS/lite-remediate.mjs" --repo . --triage-json .foss-remediator/triage.json
+node "$SCRIPTS/lite-gate.mjs" verify-all --repo . --tier 1 --base foss-baseline --cmd "./mvnw test" --files src/test/java/PolicyLoaderCveTest.java --triage-json .foss-remediator/triage.json --forbidden-mock snakeyaml
 
-# Phase 5: Export 3-tier PR bundle & verified archive cleanup
-node "$SCRIPTS/lite-package.mjs" export-tier --repo . --tier 1 --base foss-baseline --out-root /workspace/my-app --triage-json .foss-remediator/triage.json --build-log /workspace/my-app/tier-1-quick-wins/tier-1-build.log
+# Phase 5: Emit OpenVEX (Track A), export 3-tier PR bundle & run verified archive cleanup
+node "$SCRIPTS/lite-package.mjs" emit-vex --cve CVE-2024-0001 --package org.example:unused --out /workspace/my-app/tier-1-quick-wins/openvex.json
+node "$SCRIPTS/lite-package.mjs" export-tier --repo . --tier 1 --base foss-baseline --out-root /workspace/my-app --triage-json .foss-remediator/triage.json --gate-json .foss-remediator/ci-gate-tier1.json --build-log .foss-remediator/tier-1-build.log
 node "$SCRIPTS/lite-package.mjs" archive --workspace-dir /workspace/my-app
 ```

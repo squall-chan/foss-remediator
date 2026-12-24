@@ -94,6 +94,10 @@ export function selectModelForTask({
   isWatchdogAnomaly = false,
   isCodemodDistillation = false,
   forceTier = null,
+  ledger = null,
+  ecosystem = null,
+  errorArchetype = null,
+  minBanditSamples = 5,
   env = process.env
 } = {}) {
   const normalizedComponent = String(component || 'ooda_pivot').trim().toLowerCase();
@@ -102,6 +106,7 @@ export function selectModelForTask({
   let tier = baseTier;
   let escalated = false;
   let escalationReason = null;
+  let banditDecision = null;
 
   if (forceTier && MODEL_TIERS[forceTier]) {
     tier = MODEL_TIERS[forceTier];
@@ -134,6 +139,44 @@ export function selectModelForTask({
         ? 'ESCALATE_ON_POLICY_FENCE_REJECTION'
         : `ESCALATE_ON_PASS_${Math.max(2, Number(passNumber) || 2)}`;
     }
+  } else if (ledger?.memory?.getBanditStats && Number(passNumber) === 1) {
+    // Level-2 0-Token Contextual Bandit Prior (Pass 1):
+    // Skip doomed Pass-1 attempts when empirical win rate < 25% (n >= minBanditSamples),
+    // or promote Tier-1 fast model when empirically proven >= 92% win rate!
+    try {
+      const bucket = `${normalizedComponent}|${String(ecosystem || 'unknown').toLowerCase()}|${String(errorArchetype || 'ANY').toUpperCase()}`;
+      const stats = ledger.memory.getBanditStats({ contextBucket: bucket, armType: 'MODEL_TIER' });
+      const byTier = new Map(stats.map((s) => [s.armId, s]));
+      const baseStat = byTier.get(baseTier);
+      const tier1Stat = byTier.get(MODEL_TIERS.TIER_1_FAST);
+      const tier3Stat = byTier.get(MODEL_TIERS.TIER_3_FRONTIER);
+      const minN = Math.max(3, Number(minBanditSamples) || 5);
+
+      if (
+        baseTier === MODEL_TIERS.TIER_2_MID &&
+        baseStat &&
+        baseStat.pulls >= minN &&
+        baseStat.winRate < 0.25 &&
+        (!tier3Stat || tier3Stat.pulls < minN || tier3Stat.winRate > baseStat.winRate)
+      ) {
+        tier = MODEL_TIERS.TIER_3_FRONTIER;
+        escalated = true;
+        escalationReason = `BANDIT_SKIP_DOOMED_PASS1(${baseTier}_win=${Math.round(baseStat.winRate * 100)}%_n=${baseStat.pulls})`;
+        banditDecision = { bucket, action: 'SKIP_DOOMED_PASS1', baseWinRate: baseStat.winRate, pulls: baseStat.pulls };
+      } else if (
+        baseTier === MODEL_TIERS.TIER_2_MID &&
+        tier1Stat &&
+        tier1Stat.pulls >= minN &&
+        tier1Stat.winRate >= 0.92
+      ) {
+        tier = MODEL_TIERS.TIER_1_FAST;
+        escalated = false;
+        escalationReason = `BANDIT_FAST_TIER_VERIFIED(TIER_1_win=${Math.round(tier1Stat.winRate * 100)}%_n=${tier1Stat.pulls})`;
+        banditDecision = { bucket, action: 'PROMOTE_FAST_TIER', tier1WinRate: tier1Stat.winRate, pulls: tier1Stat.pulls };
+      }
+    } catch {
+      // non-fatal fallback to static baseTier
+    }
   }
 
   const model = resolveModelNameForTier(tier, env);
@@ -146,6 +189,7 @@ export function selectModelForTask({
     model,
     escalated,
     escalationReason,
+    banditDecision,
     passNumber: Number(passNumber) || 1,
     estimatedUnitRatesUsd: { ...rates }
   };

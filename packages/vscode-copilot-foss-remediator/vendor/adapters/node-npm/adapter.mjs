@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import { buildNodeAcceleration } from '../../harness/lib/build-accelerator.mjs';
 import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
 import { FAST_FAIL_BUILD_ABORT_RE } from '../../harness/lib/nexus-quarantine.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
@@ -50,15 +51,12 @@ function resolveNodePkgManager(repoDir) {
   return { bin: isWin ? 'npm.cmd' : 'npm', isWinCmd: isWin };
 }
 
-async function runNpm(repoDir, args, { phase = 'npm', env = {}, signal = null, timeoutMs = null } = {}) {
+async function runNpm(repoDir, args, { phase = 'npm', env = {}, activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
   const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'node-npm', phase: 'build', requestedTimeoutMs: timeoutMs });
   const { bin, isWinCmd } = resolveNodePkgManager(repoDir);
+  const accel = buildNodeAcceleration({ activeWorkers });
   const mergedEnv = {
-    npm_config_audit: 'false',
-    npm_config_fund: 'false',
-    npm_config_prefer_offline: 'true',
-    npm_config_fetch_retries: '1',
-    npm_config_fetch_timeout: '30000',
+    ...accel.extraEnv,
     ...process.env,
     ...env
   };
@@ -307,11 +305,11 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   };
 }
 
-export async function characterize(repoDir, { signal = null, timeoutMs = null } = {}) {
+export async function characterize(repoDir, { activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
   if (!pkg.scripts?.test) {
     if (pkg.scripts?.build) {
-      const bRun = await runNpm(repoDir, ['run', 'build'], { phase: 'characterize-build', signal, timeoutMs });
+      const bRun = await runNpm(repoDir, ['run', 'build'], { phase: 'characterize-build', activeWorkers, signal, timeoutMs });
       return { passed: bRun.exitCode === 0, exitCode: bRun.exitCode, realBuildExecuted: true, blueprint: true, logPath: bRun.digest.logPath, digest: bRun.compactText };
     }
     return {
@@ -322,8 +320,8 @@ export async function characterize(repoDir, { signal = null, timeoutMs = null } 
       message: 'No npm test/build script defined; add Vitest/Jest characterization tests before sealing baseline (STOP-003).'
     };
   }
-  const testArgs = /\bvitest\b/i.test(String(pkg.scripts.test)) ? ['test', '--', '--run'] : ['test'];
-  const run = await runNpm(repoDir, testArgs, { phase: 'characterize', signal, timeoutMs });
+  const { testArgs } = buildNodeAcceleration({ testScript: pkg.scripts.test, activeWorkers });
+  const run = await runNpm(repoDir, testArgs, { phase: 'characterize', activeWorkers, signal, timeoutMs });
   return { passed: run.exitCode === 0, exitCode: run.exitCode, realBuildExecuted: true, logPath: run.digest.logPath, digest: run.compactText };
 }
 
@@ -373,6 +371,7 @@ export async function verify(
     verifyExploits = true,
     syncLockfile = false,
     allowInstallScripts = false,
+    activeWorkers = 1,
     signal = null,
     timeoutMs = null,
     runNpmImpl = null
@@ -414,8 +413,8 @@ export async function verify(
   }
   let testRun = null;
   if (pkg.scripts?.test) {
-    const testArgs = /\bvitest\b/i.test(String(pkg.scripts.test)) ? ['test', '--', '--run'] : ['test'];
-    testRun = await npmRunner(repoDir, testArgs, { phase: 'verify-test', env, signal, timeoutMs });
+    const { testArgs } = buildNodeAcceleration({ testScript: pkg.scripts.test, activeWorkers });
+    testRun = await npmRunner(repoDir, testArgs, { phase: 'verify-test', env, activeWorkers, signal, timeoutMs });
   }
   let buildOk = true;
   let buildLog = null;
@@ -423,7 +422,7 @@ export async function verify(
   let buildExit = 0;
   // Fail-fast: skip `npm run build` if unit tests already failed (saves 15–60s on broken trials!)
   if (pkg.scripts?.build && (!testRun || testRun.exitCode === 0)) {
-    const buildRun = await npmRunner(repoDir, ['run', 'build'], { phase: 'verify-build', env, signal, timeoutMs });
+    const buildRun = await npmRunner(repoDir, ['run', 'build'], { phase: 'verify-build', env, activeWorkers, signal, timeoutMs });
     buildOk = buildRun.exitCode === 0;
     buildLog = buildRun.digest.logPath;
     buildDigest = buildRun.compactText;

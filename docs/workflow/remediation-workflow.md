@@ -95,7 +95,7 @@ Before remediating in a restricted corporate workstation or sandbox, verify the 
 - **Checklist Before Phase 1:**
   1. Confirm the detected runtime (`java`, `node`/`npm`, `python`/`.venv`, `go`, `cargo`, `dotnet`) shows **`PASS`** in `.foss-remediator/ENV_PREPARATION_GUIDE.md`.
   2. Configure corporate TLS Root CA certificates (`NODE_EXTRA_CA_CERTS`, `PIP_CERT`, `SSL_CERT_FILE`, or JDK `cacerts`) and internal Nexus/Artifactory mirrors (`~/.m2/settings.xml`, `.npmrc`, `pip.conf`).
-  3. Pre-warm baseline dependencies and verify the untouched repo passes existing smoke tests while mirror/internet access is available.
+  3. Pre-warm baseline dependencies and verify the untouched repo passes existing smoke tests while mirror/internet access is available (then leverage **Principle #15** fast-I/O scratch storage — Windows Dev Drive ReFS or VM-local OverlayFS/ext4 — shared toolchain caches, and two-phase warmup-then-offline verification).
   4. Review discovered `Agent.md` / `AGENTS.md` / Confluence SDLC directives (branch naming, Jira/CAB ticket IDs, release windows). See [docs/INSTALLATION.md](../INSTALLATION.md) for copy-paste setup commands.
 
 ---
@@ -227,8 +227,9 @@ https://github.internal/digital-channels/hk-remittance-portal,CVE-2021-23337,hk-
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs verify --target .
   node ~/.agents/skills/foss-remediator/scripts/cli.mjs rescan --target . --cve <CVE-ID>
   ```
-- **Minimal-Impact & 4-Oracle Rules:**
+- **Minimal-Impact, SOTA Build Acceleration (Principle #15) & 4-Oracle Rules:**
   - Saves a clean baseline checkpoint before editing; enforces diff budget (`<= 5` non-test files, `<= 150` net lines, `GR-005`) and `>= 3`-month EOL (`GR-009`).
+  - **2-Stage Fast Inner OODA -> Full Certification Gate (100% `GR-003`/`STOP-003` Safe):** During inner OODA repair trials, use incremental targeted builds with hierarchical thread budgeting (`floor(cores / activeWorkers)`), pre-warmed offline flags (`-o`/`--offline`/`--prefer-offline`/`--no-restore`), and native toolchain accelerators (`mvnd`, `MAVEN_OPTS="-XX:+TieredCompilation -XX:TieredStopAtLevel=1"`, `rwlock-local` solo vs. `file-lock` multi-JVM, Surefire `reuseForks=true`, Gradle `--configuration-cache --build-cache`, `pnpm`/`NODE_COMPILE_CACHE`/`tsgo`, `uv` + `pytest-xdist --dist=worksteal`, `GOCACHE`/Go 1.25 `GOMAXPROCS`, `sccache` + `CARGO_INCREMENTAL=0` + `mold` + `cargo-nextest`, `.NET 9/10` decoupled `restore -> build --no-restore -> test --no-build --no-restore` + MTP, `Bootsnap`/YJIT, `ParaTest`/OPcache CLI; see [SOTA Build Optimization Research](../research/2026-12-24-sota-polyglot-toolchain-build-optimization.md)). **Always run the full repository test suite (`testsExecuted >= 1`) before marking any tier `prReady`.**
   - **All 4 Oracles Must Pass:** (1) Clean Build & Regression Tests (no `-DskipTests`/`--no-verify`, `GR-003`), (2) Golden Master Behavioral Parity (`diff = 0`), (3) Offline Exploit/Clean-Removal Proof, (4) Read-Only Post-Fix SCA Rescan.
   - **Bounded Repair Loop:** At most **3 bounded repair attempts** before automatic checkpoint rollback and escalation to a Track E proposal.
 

@@ -31,10 +31,10 @@ function runInSavepoint(db, spName, fn) {
  * 5 pre-aggregated `v_agent_*` / `v_org_library_method_exposure` semantic context views.
  */
 export function initStructuredAnalysisSchema(db, { disableMmap = false } = {}) {
-  const mmapSize = disableMmap ? 0 : 268435456;
+  const mmapSize = disableMmap || process.platform === 'win32' ? 0 : 268435456;
   db.exec(`
     PRAGMA temp_store = MEMORY;
-    PRAGMA cache_size = -64000;
+    PRAGMA cache_size = -65536;
     PRAGMA mmap_size = ${mmapSize};
 
     -- 1. Provenance & Reproducibility Metadata Envelope
@@ -223,6 +223,8 @@ export function initStructuredAnalysisSchema(db, { disableMmap = false } = {}) {
     -- Covering Composite Indexes & Leading analysis_id FK Indexes (for fast v_agent_* view joins!)
     CREATE INDEX IF NOT EXISTS idx_ar_app_date ON analysis_runs(application_id, snapshot_date DESC, status);
     CREATE INDEX IF NOT EXISTS idx_acs_analysis ON analysis_call_sites(analysis_id, cve_id);
+    CREATE INDEX IF NOT EXISTS idx_acs_analysis_agg_cover
+      ON analysis_call_sites(analysis_id, cve_id, package_key, library_class, library_method);
     CREATE INDEX IF NOT EXISTS idx_ard_analysis ON analysis_reachability_dossiers(analysis_id, cve_id);
     CREATE INDEX IF NOT EXISTS idx_aib_analysis ON analysis_impact_blueprints(analysis_id, cve_id);
     CREATE INDEX IF NOT EXISTS idx_atc_analysis ON analysis_test_contracts(analysis_id, cve_id, site_id);

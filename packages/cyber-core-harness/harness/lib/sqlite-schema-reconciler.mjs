@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
+import { applySotaSqlitePragmas } from './sqlite-optimizer.mjs';
 
 const SAFE_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const FORBIDDEN_SQL_RE = /\b(DROP|DELETE|TRUNCATE|UPDATE|INSERT|REPLACE|ALTER|CREATE|ATTACH|DETACH|PRAGMA|VACUUM|TRIGGER)\b|;|--|\/\*/i;
@@ -92,6 +93,12 @@ export const CANONICAL_LEDGER_SCHEMA = Object.freeze({
       target_version: { sqlType: 'TEXT', defaultLiteral: 'NULL', synonyms: ['target_version', 'fixed_version', 'to_version', 'recommended_version'] },
       iq_min_fix_version: { sqlType: 'TEXT', defaultLiteral: 'NULL', synonyms: ['iq_min_fix_version', 'min_fix_version', 'iq_minimum_fix_version', 'minimum_fix_version'] },
       iq_min_same_major_fix_version: { sqlType: 'TEXT', defaultLiteral: 'NULL', synonyms: ['iq_min_same_major_fix_version', 'min_same_major_fix_version'] },
+      iq_advisory_source: { sqlType: 'TEXT', defaultLiteral: 'NULL', synonyms: ['iq_advisory_source', 'advisory_source'] },
+      iq_advisory_url: { sqlType: 'TEXT', defaultLiteral: 'NULL', synonyms: ['iq_advisory_url', 'advisory_url'] },
+      iq_advisory_summary: { sqlType: 'TEXT', defaultLiteral: 'NULL', synonyms: ['iq_advisory_summary', 'advisory_summary'] },
+      iq_vulnerable_version_range: { sqlType: 'TEXT', defaultLiteral: 'NULL', synonyms: ['iq_vulnerable_version_range', 'vulnerable_version_range'] },
+      internal_latest_version: { sqlType: 'TEXT', defaultLiteral: 'NULL', synonyms: ['internal_latest_version', 'latest_internal_version'] },
+      internal_meets_advisory_min: { sqlType: 'INTEGER', defaultLiteral: 'NULL', synonyms: ['internal_meets_advisory_min'] },
       external_fix_version: { sqlType: 'TEXT', defaultLiteral: 'NULL', synonyms: ['external_fix_version', 'ext_fix_version', 'upstream_fix_version'] },
       external_fix_url: { sqlType: 'TEXT', defaultLiteral: 'NULL', synonyms: ['external_fix_url', 'ext_fix_url', 'upstream_fix_url'] },
       external_fix_record_only: { sqlType: 'INTEGER', defaultLiteral: '0', synonyms: ['external_fix_record_only', 'record_only_external_fix'] },
@@ -1080,7 +1087,8 @@ export async function readReconciledLedgerSnapshot(
     taskType = 'foss-remediation',
     readonly = true,
     explicitPlan = null,
-    schemaReasonerCallback = null
+    schemaReasonerCallback = null,
+    includeAllHistoricalFindings = false
   } = {}
 ) {
   let db = dbOrPath;
@@ -1089,6 +1097,7 @@ export async function readReconciledLedgerSnapshot(
   if (typeof dbOrPath === 'string') {
     dbPath = path.resolve(dbOrPath);
     db = new DatabaseSync(dbPath, { readOnly: readonly });
+    applySotaSqlitePragmas(db, { readonly });
     owned = true;
   }
 
@@ -1101,11 +1110,12 @@ export async function readReconciledLedgerSnapshot(
     });
     const plan = rec.plan;
 
-    const queryTable = (tbl) => {
+    const queryTable = (tbl, whereClause = '', params = []) => {
       const sql = plan ? compileReconciledSelectSql(plan, tbl) : null;
       if (!sql) return [];
       try {
-        return db.prepare(sql).all();
+        const finalSql = whereClause ? `${sql} WHERE ${whereClause}` : sql;
+        return params.length > 0 ? db.prepare(finalSql).all(...params) : db.prepare(finalSql).all();
       } catch {
         return [];
       }
@@ -1113,14 +1123,43 @@ export async function readReconciledLedgerSnapshot(
 
     let applications = queryTable('applications');
     let appSnapshots = queryTable('app_snapshots');
-    let findings = queryTable('findings');
     const runs = queryTable('runs');
 
-    // Filter by taskType ONLY when canonical/present values actually vary
-    const hasTaskFilter = appSnapshots.some((s) => s.task_type === taskType) || findings.some((f) => f.task_type === taskType);
-    if (hasTaskFilter) {
+    // Filter appSnapshots by taskType ONLY when canonical/present values actually vary
+    const hasAppSnapTaskFilter = appSnapshots.some((s) => s.task_type === taskType);
+    if (hasAppSnapTaskFilter) {
       appSnapshots = appSnapshots.filter((s) => !s.task_type || s.task_type === taskType);
-      findings = findings.filter((f) => !f.task_type || f.task_type === taskType);
+    }
+
+    // SOTA Predicate Pushdown: on canonical multi-day ledgers, resolve active snapshotDate from
+    // `appSnapshots` first and push `WHERE "snapshot_date" = ?` directly to SQLite's covering B-tree
+    // index so multi-month ledgers do NOT load 365 days of historical `findings` rows into RAM!
+    const snapDateSet = new Set(
+      appSnapshots.map((s) => String(s.snapshot_date || '').slice(0, 10)).filter(Boolean)
+    );
+    const snapAvailableDates = Array.from(snapDateSet).sort();
+    const canPushdownFindings =
+      !includeAllHistoricalFindings &&
+      rec.topology === 'CANONICAL_LEDGER' &&
+      snapAvailableDates.length > 0 &&
+      plan?.tableMappings?.findings === 'findings';
+
+    let findings = [];
+    let resolvedDateFromPushdown = null;
+    if (canPushdownFindings) {
+      resolvedDateFromPushdown =
+        snapshotDate && snapAvailableDates.includes(snapshotDate)
+          ? snapshotDate
+          : snapAvailableDates[snapAvailableDates.length - 1];
+      const pushWhere = hasAppSnapTaskFilter ? `"snapshot_date" = ? AND "task_type" = ?` : `"snapshot_date" = ?`;
+      const pushParams = hasAppSnapTaskFilter ? [resolvedDateFromPushdown, taskType] : [resolvedDateFromPushdown];
+      findings = queryTable('findings', pushWhere, pushParams);
+    } else {
+      findings = queryTable('findings');
+      const hasTaskFilter = hasAppSnapTaskFilter || findings.some((f) => f.task_type === taskType);
+      if (hasTaskFilter) {
+        findings = findings.filter((f) => !f.task_type || f.task_type === taskType);
+      }
     }
 
     // Flat single-table synthesis: derive `applications` and `appSnapshots` deterministically via grouping!
@@ -1189,9 +1228,10 @@ export async function readReconciledLedgerSnapshot(
     ]);
     const availableDates = Array.from(dateSet).sort();
     const resolvedDate =
-      snapshotDate && availableDates.includes(snapshotDate)
+      resolvedDateFromPushdown ||
+      (snapshotDate && availableDates.includes(snapshotDate)
         ? snapshotDate
-        : availableDates[availableDates.length - 1] || new Date().toISOString().slice(0, 10);
+        : availableDates[availableDates.length - 1] || new Date().toISOString().slice(0, 10));
 
     return {
       snapshotDate: resolvedDate,

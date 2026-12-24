@@ -32,7 +32,8 @@ import { evaluateCisaSsvcDecision } from './ssvc-prioritizer.mjs';
 import { buildCycloneDx16WithCdxaAndVex, emitInTotoDsseAttestation } from './attestation-emitter.mjs';
 import { acquireRepo, acquireRepoAsync, slugifyRepoUrl } from './repo-manager.mjs';
 import { buildRepoMap, createRepoScanContext, queryDependencySlice } from './repo-map.mjs';
-import { execFileAsync } from './exec-async.mjs';
+import { execFileAsync, resolveAdaptiveBuildTimeoutMs } from './exec-async.mjs';
+import { runSleepConsolidation } from '../core/intelligence/memory-consolidator.mjs';
 import {
   buildPlaybookKey,
   computeAppCasKey,
@@ -54,6 +55,7 @@ import { lookupReliableCveFix, lookupReliableCveFixesBatch } from './advisory-lo
 import {
   buildExternalPackageUrl,
   discoverInternalRegistryUrls,
+  evaluateInternalMeetsAdvisoryMinimum,
   finalizeExternalFixWithAllNexusDoubleCheck,
   queryExternalPublicRegistryFix,
   queryNexusAvailableVersions,
@@ -240,6 +242,7 @@ export async function runAppBuildAndPatchPhase({
   ledger = null,
   runId = null,
   applicationId = null,
+  orgUnit = null,
   tier = 2,
   commitSha = null,
   workspaceOutputRoot = null,
@@ -263,6 +266,25 @@ export async function runAppBuildAndPatchPhase({
   const repoMap = buildRepoMap(repoDir, { ecosystem: det.ecosystem, profile: det.profile });
   const scanContext = createRepoScanContext(repoDir, repoMap);
   const inv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
+  const repoDnaProfile =
+    ledger?.memory?.getRepoProfile
+      ? (() => {
+          try {
+            return ledger.memory.getRepoProfile(applicationId || appName);
+          } catch {
+            return null;
+          }
+        })()
+      : null;
+  const adaptiveBaseTimeoutMs = resolveAdaptiveBuildTimeoutMs({
+    ecosystem: det.ecosystem,
+    phase: 'build',
+    requestedTimeoutMs: buildTimeoutMs,
+    moduleCount: (inv?.bomGraph?.modules?.length || 0) + 1,
+    repoFileCount: repoMap?.summary?.totalFiles || 0,
+    repoProfile: repoDnaProfile
+  }).timeoutMs;
+  const effectiveBuildTimeoutMs = buildTimeoutMs ?? adaptiveBaseTimeoutMs;
 
   // Principle: NEVER rely on static verification alone — default verifyBuild=true attempts real native build & tests
   const effectiveBaselineProbe =
@@ -273,7 +295,7 @@ export async function runAppBuildAndPatchPhase({
           try {
             const c = await det.adapter.characterize(repoDir, {
               signal: probeArgs.signal || signal,
-              timeoutMs: probeArgs.timeoutMs ?? buildTimeoutMs,
+              timeoutMs: probeArgs.timeoutMs ?? effectiveBuildTimeoutMs,
               activeWorkers,
               localRepoPrefix
             });
@@ -310,7 +332,7 @@ export async function runAppBuildAndPatchPhase({
               installPomOverlay: !isTrial && Boolean(hasDownstreamDependents),
               activeWorkers,
               localRepoPrefix,
-              timeoutMs: probeArgs.timeoutMs ?? probeArgs?.recoveryMeta?.timeoutMs ?? buildTimeoutMs,
+              timeoutMs: probeArgs.timeoutMs ?? probeArgs?.recoveryMeta?.timeoutMs ?? effectiveBuildTimeoutMs,
               signal: probeArgs.signal || signal
             });
             const passed = Boolean(v?.compiled !== false && v?.testsPassed);
@@ -444,7 +466,56 @@ export async function runAppBuildAndPatchPhase({
         : Promise.resolve(null)
     ]);
 
-    const effectiveRows = iqEnriched.rows;
+    let effectiveRows = iqEnriched.rows;
+    // Principle #2: In CSV/portfolio mode, if Sonatype IQ REST failed/unreachable and a live CLM/CLI
+    // coordinator + internal IQ server URL exist (and not offline), attempt live clm-maven-plugin:evaluate
+    // build fallback BEFORE failing over to external OSV/NVD!
+    const fallbackIqServerUrl = iqBaseUrl || sdlcContext?.iqServerUrl || null;
+    if (
+      !offline &&
+      !skipBuildExec &&
+      Boolean(iqEnriched.iqSummary?.fallbackActive) &&
+      iqCoordinator &&
+      fallbackIqServerUrl &&
+      typeof iqCoordinator.discoverForApplication === 'function'
+    ) {
+      try {
+        const clmFallback = await iqCoordinator.discoverForApplication({
+          repoDir,
+          applicationId: applicationId || appName,
+          ecosystem: det.ecosystem,
+          iqServerUrl: fallbackIqServerUrl,
+          preferRestDiscovery: false,
+          signal
+        });
+        if (clmFallback?.discovered && Array.isArray(clmFallback.rows) && clmFallback.rows.length > 0) {
+          const clmByKey = new Map(
+            clmFallback.rows.map((r) => [`${String(r.cveId || '').toUpperCase()}::${String(r.packageKey || '').toLowerCase()}`, r])
+          );
+          const clmByCve = new Map(clmFallback.rows.map((r) => [String(r.cveId || '').toUpperCase(), r]));
+          effectiveRows = effectiveRows.map((row) => {
+            const k = `${String(row.cveId || '').toUpperCase()}::${String(row.packageKey || '').toLowerCase()}`;
+            const hit = clmByKey.get(k) || clmByCve.get(String(row.cveId || '').toUpperCase());
+            if (!hit) return row;
+            return {
+              ...row,
+              sonatypeIqReport: hit.sonatypeIqReport || row.sonatypeIqReport,
+              iqMinFixVersion: hit.iqMinFixVersion || row.iqMinFixVersion,
+              iqMinSameMajorFixVersion: hit.iqMinSameMajorFixVersion || row.iqMinSameMajorFixVersion,
+              iqAdvisory: hit.iqAdvisory || row.iqAdvisory,
+              iqDetail: hit.iqDetail || row.iqDetail,
+              recommendedVersions: hit.recommendedVersions || row.recommendedVersions
+            };
+          });
+          if (iqEnriched.iqSummary) {
+            iqEnriched.iqSummary.fallbackActive = false;
+            iqEnriched.iqSummary.clmBuildFallbackUsed = true;
+          }
+        }
+      } catch {
+        // Non-fatal: continue to external failover if CLM build fallback fails
+      }
+    }
     // Auto-failover: if Sonatype IQ is unreachable / timed out (>10s) and strict --offline is NOT forced,
     // automatically search external reliable intel sources (OSV.dev, NVD, CISA KEV, FIRST EPSS)!
     const autoExternalFallback = !offline && Boolean(iqEnriched.iqSummary?.fallbackActive);
@@ -487,17 +558,26 @@ export async function runAppBuildAndPatchPhase({
       {};
 
     const advisoryResults = new Map();
-    const findingsNeedingExternalFallback = [];
-
     const internalIqFixVersionsByCvePkg = new Map();
     const iqMinFixByCvePkg = new Map();
+    const iqAdvisoryByCvePkg = new Map();
+
+    // Step 1A: Capture FULL Sonatype IQ Advisory & Minimum Fix Requirement from IQ reports FIRST
     for (const finding of findings) {
       const srcRow = getSrcRow(finding.cveId, finding.packageKey);
       const iqRecObj = srcRow.iqDetail?.recommendedVersions || finding.iqDetail?.recommendedVersions || null;
+      const capturedIqAdvisory =
+        srcRow.iqAdvisory || srcRow.iqDetail?.advisory || finding.iqAdvisory || finding.iqDetail?.advisory || null;
+      const cvePkgKey = `${finding.cveId}::${String(finding.packageKey || '').toLowerCase()}`;
+      if (capturedIqAdvisory) {
+        iqAdvisoryByCvePkg.set(cvePkgKey, capturedIqAdvisory);
+      }
+
       const isFromInternalIq = Boolean(
         srcRow.triageSource === 'INTERNAL_SONATYPE_IQ' ||
           srcRow.scanner === 'SONATYPE-IQ-BUILD' ||
           srcRow.iqDetail?.found ||
+          capturedIqAdvisory ||
           iqRecObj ||
           srcRow.iqMinFixVersion
       );
@@ -506,8 +586,11 @@ export async function runAppBuildAndPatchPhase({
           [
             ...(Array.isArray(srcRow.fixedVersions) ? srcRow.fixedVersions : []),
             ...(Array.isArray(iqRecObj?.allCandidates) ? iqRecObj.allCandidates : []),
+            ...(Array.isArray(capturedIqAdvisory?.fixedVersions) ? capturedIqAdvisory.fixedVersions : []),
             srcRow.iqMinFixVersion,
             srcRow.iqMinSameMajorFixVersion,
+            capturedIqAdvisory?.minFixVersion,
+            capturedIqAdvisory?.minSameMajorFixVersion,
             iqRecObj?.minFixVersion,
             iqRecObj?.minSameMajorFixVersion,
             iqRecObj?.nextNonFailing,
@@ -521,15 +604,24 @@ export async function runAppBuildAndPatchPhase({
 
       if (iqCandidates.length > 0 && isFromInternalIq) {
         const minInfo = computeMinFixVersions(iqCandidates, finding.installedVersion);
-        const cvePkgKey = `${finding.cveId}::${String(finding.packageKey || '').toLowerCase()}`;
+        const resolvedMin = minInfo.minFixVersion || srcRow.iqMinFixVersion || capturedIqAdvisory?.minFixVersion || iqRecObj?.minFixVersion || null;
+        const resolvedSameMajorMin =
+          minInfo.minSameMajorFixVersion || srcRow.iqMinSameMajorFixVersion || capturedIqAdvisory?.minSameMajorFixVersion || iqRecObj?.minSameMajorFixVersion || null;
         internalIqFixVersionsByCvePkg.set(cvePkgKey, minInfo.sortedCandidates.length > 0 ? minInfo.sortedCandidates : iqCandidates);
         iqMinFixByCvePkg.set(cvePkgKey, {
-          iqMinFixVersion: minInfo.minFixVersion || srcRow.iqMinFixVersion || iqRecObj?.minFixVersion || null,
-          iqMinSameMajorFixVersion: minInfo.minSameMajorFixVersion || srcRow.iqMinSameMajorFixVersion || iqRecObj?.minSameMajorFixVersion || null,
+          iqMinFixVersion: resolvedMin,
+          iqMinSameMajorFixVersion: resolvedSameMajorMin,
           iqRecommendedVersions: iqRecObj
-            ? { ...iqRecObj, minFixVersion: minInfo.minFixVersion, minSameMajorFixVersion: minInfo.minSameMajorFixVersion }
-            : { minFixVersion: minInfo.minFixVersion, minSameMajorFixVersion: minInfo.minSameMajorFixVersion, allCandidates: minInfo.sortedCandidates }
+            ? { ...iqRecObj, minFixVersion: resolvedMin, minSameMajorFixVersion: resolvedSameMajorMin }
+            : { minFixVersion: resolvedMin, minSameMajorFixVersion: resolvedSameMajorMin, allCandidates: minInfo.sortedCandidates }
         });
+        if (capturedIqAdvisory) {
+          iqAdvisoryByCvePkg.set(cvePkgKey, {
+            ...capturedIqAdvisory,
+            minFixVersion: capturedIqAdvisory.minFixVersion || resolvedMin,
+            minSameMajorFixVersion: capturedIqAdvisory.minSameMajorFixVersion || resolvedSameMajorMin
+          });
+        }
         finding.fixedVersions = Array.from(new Set([...(finding.fixedVersions || []), ...iqCandidates]));
         const iqAdv = {
           cveId: finding.cveId,
@@ -537,38 +629,85 @@ export async function runAppBuildAndPatchPhase({
           status: 'INTERNAL_SONATYPE_IQ_VERIFIED',
           sources: ['internal-sonatype-iq'],
           fixedVersions: finding.fixedVersions,
-          iqMinFixVersion: minInfo.minFixVersion || null,
-          summary: `Internal Sonatype IQ remediation guidance (min fix: ${minInfo.minFixVersion || iqCandidates[0]}; candidates: ${iqCandidates.join(', ')})`,
-          severity: srcRow.severity || finding.severity || null,
-          cvss: srcRow.cvss ?? finding.cvss ?? null,
+          iqMinFixVersion: resolvedMin,
+          iqAdvisory: iqAdvisoryByCvePkg.get(cvePkgKey) || null,
+          summary:
+            capturedIqAdvisory?.summary ||
+            `Internal Sonatype IQ advisory guidance (min fix: ${resolvedMin || iqCandidates[0]}; candidates: ${iqCandidates.join(', ')})`,
+          severity: srcRow.severity || capturedIqAdvisory?.severity || finding.severity || null,
+          cvss: srcRow.cvss ?? capturedIqAdvisory?.cvss ?? finding.cvss ?? null,
           kev: Boolean(finding.kev),
           kevSource: 'internal-sonatype-iq',
           epss: finding.epss ?? null,
           epssPercentile: null,
           epssSource: 'internal-sonatype-iq',
-          references: srcRow.sonatypeIqReport ? [srcRow.sonatypeIqReport] : [],
+          references: Array.from(
+            new Set([capturedIqAdvisory?.advisoryUrl, srcRow.sonatypeIqReport].filter(Boolean))
+          ),
           warnings: []
         };
         const advKey = `${finding.cveId}::${finding.packageKey || ''}::${det.ecosystem || ''}`;
         advisoryResults.set(advKey, iqAdv);
         if (!advisoryResults.has(finding.cveId)) advisoryResults.set(finding.cveId, iqAdv);
-
-        // If Sonatype IQ only recommended a higher MAJOR version (e.g. `next-no-violations` jumped major
-        // due to a non-blocking Age/License policy warning on the same-major minor fix), STILL consult
-        // catalog/advisory lookup so any available same-major Tier 1 minor fix is not missed!
-        const hasSameMajorIqFix =
-          isConcreteVersion(finding.installedVersion) &&
-          iqCandidates.some(
-            (v) =>
-              parseVersion(v).major === parseVersion(finding.installedVersion).major &&
-              compareVersions(v, finding.installedVersion) > 0
-          );
-        if (!hasSameMajorIqFix) {
-          findingsNeedingExternalFallback.push(finding);
-        }
-      } else {
-        findingsNeedingExternalFallback.push(finding);
       }
+    }
+
+    // Step 1B: Query ALL configured & repo-discovered internal Nexus / Artifactory registries FIRST
+    // BEFORE deciding whether any finding requires an external reliable-source lookup!
+    const discoveredInternalNexusUrls = offline
+      ? []
+      : discoverInternalRegistryUrls({
+          repoDir,
+          sdlcContext,
+          nexusUrl,
+          nexusUrls
+        });
+
+    const { resultsByKey: nexusResults } = await queryNexusAvailableVersionsBatch(findings, {
+      concurrency: 16,
+      ecosystem: det.ecosystem,
+      nexusUrl: null,
+      nexusUrls: discoveredInternalNexusUrls.length > 0 ? discoveredInternalNexusUrls : null,
+      nexusVersionMap,
+      cacheDir: nexusCacheDir || process.env.NEXUS_VERSION_CACHE_DIR,
+      baseDir: iqBaseDir,
+      circuitBreaker: networkCircuitBreaker,
+      signal,
+      ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {}),
+      cache: nexusCache
+    });
+
+    // Step 1C (Principle #2 Strict Internal-First Gate):
+    // ONLY consult external reliable sources when the latest non-quarantined EOL-safe versions from internal
+    // Nexus CANNOT meet the minimum requirement from the Sonatype IQ advisory report (or IQ gave no minimum fix)!
+    const findingsNeedingExternalFallback = [];
+    for (const finding of findings) {
+      const cvePkgKey = `${finding.cveId}::${String(finding.packageKey || '').toLowerCase()}`;
+      const iqMinMeta = iqMinFixByCvePkg.get(cvePkgKey) || null;
+      const iqMinReq = iqMinMeta?.iqMinFixVersion || null;
+      const nexusKey = `${det.ecosystem || ''}::${String(finding.packageKey || '').toLowerCase()}`;
+      const nInfo = nexusResults.get(nexusKey) || nexusResults.get(String(finding.packageKey || '').toLowerCase()) || null;
+      const sharedQVers = quarantineRegistry?.getQuarantinedVersions?.(det.ecosystem, finding.packageKey) || [];
+
+      if (iqMinReq) {
+        const cov = evaluateInternalMeetsAdvisoryMinimum({
+          packageKey: finding.packageKey,
+          installedVersion: finding.installedVersion,
+          advisoryMinRequirement: iqMinReq,
+          nexusInfo: nInfo,
+          quarantinedVersions: sharedQVers,
+          minEolMonths,
+          referenceDate
+        });
+        // Latest internal Nexus version ALREADY meets the Sonatype IQ advisory minimum requirement -> ZERO external lookup!
+        if (cov.internalMeetsAdvisoryRequirement) continue;
+        // Same-major internal IQ min fix already known & Nexus has no contradicting inventory -> ZERO external lookup!
+        const hasSameMajorIqMin = Boolean(iqMinMeta?.iqMinSameMajorFixVersion);
+        const nexusHasNoInventory = !nInfo?.queried || ((nInfo.availableVersions?.length || 0) === 0 && !nInfo.packageNotFoundInNexus);
+        if (hasSameMajorIqMin && nexusHasNoInventory) continue;
+      }
+
+      findingsNeedingExternalFallback.push(finding);
     }
 
     if (findingsNeedingExternalFallback.length > 0) {
@@ -602,7 +741,9 @@ export async function runAppBuildAndPatchPhase({
       }
     }
 
-    // Backfill any missing packageKey/installedVersion from parallel advisory results BEFORE querying Nexus
+    // Backfill any missing packageKey/installedVersion from fallback advisory results,
+    // and query internal Nexus for any newly-discovered packageKey!
+    const newlyResolvedForNexus = [];
     for (const finding of findings) {
       const advKey = `${finding.cveId}::${finding.packageKey || ''}::${det.ecosystem || ''}`;
       const adv = advisoryResults.get(advKey) || advisoryResults.get(finding.cveId);
@@ -620,37 +761,29 @@ export async function runAppBuildAndPatchPhase({
             const fromParent = managedVersionsLower.get(String(finding.packageKey).toLowerCase()) || null;
             if (fromParent) finding.installedVersion = fromParent;
           }
+          newlyResolvedForNexus.push(finding);
         }
         finding.fixedVersions = Array.from(
           new Set([...(finding.fixedVersions || []), ...(adv.fixedVersions || [])].filter((v) => isConcreteVersion(v)))
         );
       }
     }
-
-    // Step 1B: Discover ALL configured internal Nexus / Artifactory registries (CLI flags + NEXUS_URLS + Agent.md + pom.xml/.npmrc/pip.conf)
-    // and run parallel multi-Nexus triage across every single one!
-    const discoveredInternalNexusUrls = offline
-      ? []
-      : discoverInternalRegistryUrls({
-          repoDir,
-          sdlcContext,
-          nexusUrl,
-          nexusUrls
-        });
-
-    const { resultsByKey: nexusResults } = await queryNexusAvailableVersionsBatch(findings, {
-      concurrency: 16,
-      ecosystem: det.ecosystem,
-      nexusUrl: null,
-      nexusUrls: discoveredInternalNexusUrls.length > 0 ? discoveredInternalNexusUrls : null,
-      nexusVersionMap,
-      cacheDir: nexusCacheDir || process.env.NEXUS_VERSION_CACHE_DIR,
-      baseDir: iqBaseDir,
-      circuitBreaker: networkCircuitBreaker,
-      signal,
-      ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {}),
-      cache: nexusCache
-    });
+    if (newlyResolvedForNexus.length > 0) {
+      const { resultsByKey: extraNexus } = await queryNexusAvailableVersionsBatch(newlyResolvedForNexus, {
+        concurrency: 16,
+        ecosystem: det.ecosystem,
+        nexusUrl: null,
+        nexusUrls: discoveredInternalNexusUrls.length > 0 ? discoveredInternalNexusUrls : null,
+        nexusVersionMap,
+        cacheDir: nexusCacheDir || process.env.NEXUS_VERSION_CACHE_DIR,
+        baseDir: iqBaseDir,
+        circuitBreaker: networkCircuitBreaker,
+        signal,
+        ...(nexusFetchImpl ? { fetchImpl: nexusFetchImpl } : {}),
+        cache: nexusCache
+      });
+      for (const [k, v] of extraNexus.entries()) nexusResults.set(k, v);
+    }
 
     return {
       sdlcContext,
@@ -662,6 +795,7 @@ export async function runAppBuildAndPatchPhase({
       getSrcRow,
       internalIqFixVersionsByCvePkg,
       iqMinFixByCvePkg,
+      iqAdvisoryByCvePkg,
       advisoryResults,
       nexusResults,
       discoveredInternalNexusUrls,
@@ -682,6 +816,7 @@ export async function runAppBuildAndPatchPhase({
     getSrcRow,
     internalIqFixVersionsByCvePkg,
     iqMinFixByCvePkg,
+    iqAdvisoryByCvePkg,
     advisoryResults,
     nexusResults,
     discoveredInternalNexusUrls,
@@ -783,6 +918,7 @@ export async function runAppBuildAndPatchPhase({
       iqMinSameMajorFixVersion: null,
       iqRecommendedVersions: null
     };
+    const capturedIqAdvisory = iqAdvisoryByCvePkg.get(cvePkgLookupKey) || advisoryInfo?.iqAdvisory || srcRowForGraph?.iqAdvisory || null;
     const nexusConfiguredForRun = Boolean(
       discoveredInternalNexusUrls.length > 0 ||
         (nexusVersionMap && Object.keys(nexusVersionMap).length > 0)
@@ -841,12 +977,13 @@ export async function runAppBuildAndPatchPhase({
       });
     }
 
-    if (nexusReconciliation && (iqMinMeta.iqMinFixVersion || iqMinMeta.iqMinSameMajorFixVersion || iqMinMeta.iqRecommendedVersions)) {
+    if (nexusReconciliation && (iqMinMeta.iqMinFixVersion || iqMinMeta.iqMinSameMajorFixVersion || iqMinMeta.iqRecommendedVersions || capturedIqAdvisory)) {
       nexusReconciliation = {
         ...nexusReconciliation,
-        iqMinFixVersion: nexusReconciliation.iqMinFixVersion || iqMinMeta.iqMinFixVersion || null,
-        iqMinSameMajorFixVersion: nexusReconciliation.iqMinSameMajorFixVersion || iqMinMeta.iqMinSameMajorFixVersion || null,
-        iqRecommendedVersions: iqMinMeta.iqRecommendedVersions || nexusReconciliation.iqRecommendedVersions || null
+        iqMinFixVersion: nexusReconciliation.iqMinFixVersion || iqMinMeta.iqMinFixVersion || capturedIqAdvisory?.minFixVersion || null,
+        iqMinSameMajorFixVersion: nexusReconciliation.iqMinSameMajorFixVersion || iqMinMeta.iqMinSameMajorFixVersion || capturedIqAdvisory?.minSameMajorFixVersion || null,
+        iqRecommendedVersions: iqMinMeta.iqRecommendedVersions || nexusReconciliation.iqRecommendedVersions || null,
+        iqAdvisory: capturedIqAdvisory || nexusReconciliation.iqAdvisory || null
       };
     }
 
@@ -925,6 +1062,7 @@ export async function runAppBuildAndPatchPhase({
       nexusInfo,
       nexusReconciliation,
       iqMinMeta,
+      iqAdvisory: capturedIqAdvisory,
       bomRole,
       upstreamOutcome,
       graphContext
@@ -1787,12 +1925,14 @@ export async function runAppBuildAndPatchPhase({
             repoDir,
             applicationId: applicationId || appName,
             appName,
+            orgUnit: orgUnit || sdlcContext?.orgUnit || 'default-org',
             ecosystem: det.ecosystem,
             snapshotDate: referenceDate,
             adapter: det.adapter,
             activeCves: oodaActiveCves,
             initialBuildResult: postRes,
             prePatchSnapshot,
+            buildTimeoutMs: effectiveBuildTimeoutMs,
             buildProbe: (meta) =>
               effectivePostBuildProbe({
                 repoUrl,
@@ -1800,7 +1940,7 @@ export async function runAppBuildAndPatchPhase({
                 repoDir,
                 ecosystem: det.ecosystem,
                 cves: preliminaryCves,
-                timeoutMs: meta?.timeoutMs ?? buildTimeoutMs,
+                timeoutMs: meta?.timeoutMs ?? effectiveBuildTimeoutMs,
                 recoveryMeta: meta,
                 signal
               }),
@@ -2005,6 +2145,29 @@ export async function runAppBuildAndPatchPhase({
         scmRepoUrl: effectiveParentModel?.scmRepoUrl || null
       }
     : null;
+
+  // Level-2 Memory Hooks: Update Repo DNA (`memory_repo_profiles`) & Self-Healing Codemod Outcomes (`verified_codemods`)
+  if (ledger?.memory && buildAttempted) {
+    try {
+      const effectiveAppIdForMem = applicationId || appName || repoUrl;
+      ledger.memory.updateRepoProfile(effectiveAppIdForMem, {
+        ecosystem: det.ecosystem,
+        buildDurationMs,
+        buildPassed: Boolean(buildVerified),
+        passesToGreen: buildRecovery?.passesExecuted ? buildRecovery.passesExecuted + 1 : 1,
+        knownParentBomKey: inv?.bomGraph?.parent?.packageKey || null,
+        commitSha
+      });
+      // Feedback loop on any distilled codemods executed in Lane 3 (auto-quarantines breaking codemods!)
+      for (const cm of lane3CodemodResults || []) {
+        if (cm?.applied && cm?.ruleId) {
+          ledger.memory.recordCodemodOutcome(cm.ruleId, { succeeded: Boolean(buildVerified) });
+        }
+      }
+    } catch {
+      // non-fatal memory update
+    }
+  }
 
   const expectedReviewReportPath = path.join(getStateDir(repoDir), 'HUMAN_REVIEW_REPORT.md');
 
@@ -2321,6 +2484,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         advisoryInfo,
         nexusReconciliation,
         iqMinMeta,
+        iqAdvisory,
         bomRole,
         graphContext,
         bomContext,
@@ -2878,10 +3042,18 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         sonatypeIqReport: csvRow.sonatypeIqReport || finding.sonatypeIqReport || null,
         iqMinFixVersion: iqMinMeta?.iqMinFixVersion || nexusReconciliation?.iqMinFixVersion || csvRow.iqMinFixVersion || finding.iqMinFixVersion || null,
         iqMinSameMajorFixVersion: iqMinMeta?.iqMinSameMajorFixVersion || nexusReconciliation?.iqMinSameMajorFixVersion || csvRow.iqMinSameMajorFixVersion || finding.iqMinSameMajorFixVersion || null,
-        iqRecommendedVersions: iqMinMeta?.iqRecommendedVersions || nexusReconciliation?.iqRecommendedVersions || csvRow.iqDetail?.remediationVersions || finding.iqDetail?.remediationVersions || null,
+        iqRecommendedVersions: iqMinMeta?.iqRecommendedVersions || nexusReconciliation?.iqRecommendedVersions || csvRow.iqDetail?.recommendedVersions || csvRow.iqDetail?.remediationVersions || finding.iqDetail?.recommendedVersions || finding.iqDetail?.remediationVersions || null,
+        iqAdvisory: iqAdvisory || nexusReconciliation?.iqAdvisory || csvRow.iqAdvisory || csvRow.iqDetail?.advisory || finding.iqAdvisory || null,
         iqDetail: finding.iqDetail || csvRow.iqDetail || null,
         advisoryStatus: advisoryInfo?.status || null,
         nexusComparisonStatus: nexusReconciliation?.status || null,
+        internalLatestVersion: nexusReconciliation?.latestInternalVersion || null,
+        internalMeetsAdvisoryMin:
+          nexusReconciliation?.internalMeetsAdvisoryRequirement != null
+            ? Boolean(nexusReconciliation.internalMeetsAdvisoryRequirement)
+            : Boolean(nexusReconciliation?.selectedVersion),
+        externalLookupTriggered: Boolean(nexusReconciliation?.externalLookupTriggered),
+        externalLookupReason: nexusReconciliation?.externalLookupReason || null,
         externalFixVersion: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalFixVersion || null : null,
         externalFixUrl: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalFixUrl || null : null,
         externalFixRecordOnly: Boolean(!nexusReconciliation?.selectedVersion && nexusReconciliation?.externalFixRecordOnly),
@@ -2947,6 +3119,12 @@ export async function finalizeAppPostRemediationPhase(ctx) {
                 selectedVersion: nexusReconciliation.selectedVersion,
                 iqMinFixVersion: nexusReconciliation.iqMinFixVersion || iqMinMeta?.iqMinFixVersion || null,
                 iqMinSameMajorFixVersion: nexusReconciliation.iqMinSameMajorFixVersion || iqMinMeta?.iqMinSameMajorFixVersion || null,
+                latestInternalVersion: nexusReconciliation.latestInternalVersion || null,
+                advisoryMinRequirement: nexusReconciliation.advisoryMinRequirement || iqMinMeta?.iqMinFixVersion || null,
+                internalMeetsAdvisoryRequirement: Boolean(nexusReconciliation.internalMeetsAdvisoryRequirement),
+                externalLookupTriggered: Boolean(nexusReconciliation.externalLookupTriggered),
+                externalLookupReason: nexusReconciliation.externalLookupReason || null,
+                iqAdvisory: iqAdvisory || nexusReconciliation.iqAdvisory || null,
                 externalFixVersion: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalFixVersion || null : null,
                 externalFixUrl: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalFixUrl || null : null,
                 externalFixRecordOnly: Boolean(!nexusReconciliation.selectedVersion && nexusReconciliation.externalFixRecordOnly),
@@ -5410,6 +5588,11 @@ export async function runParallelPortfolio({
         schedulerMode: dagExec.schedulingMode
       });
       ledgerSnapshotPaths = fin.paths;
+      try {
+        await runSleepConsolidation(portfolioLedger, { maxEpisodes: 100 });
+      } catch {
+        // non-fatal post-run memory consolidation
+      }
     } finally {
       portfolioLedger.close();
     }

@@ -1,0 +1,430 @@
+/**
+ * Level-3 Offline Eval-Gated GEPA Reflective RSI Workbench (Proprietary Core)
+ *
+ * Implements banking-safe Bounded Recursive Self-Improvement (Level 3 — NEVER Level 4):
+ *   1. Constitutional Security Boundary: cryptographically hashes immutable guardrail & eval files
+ *      (`policy-engine.mjs`, `ci-gate.mjs`, `evals/foss-eval-runner.mjs`, `memory-sanitizer.mjs`)
+ *      before & after evolution — HARD-FAILING on any unauthorized code mutation!
+ *   2. Failure-to-Eval Harvester: converts anonymized production misses from `memory_trajectories`
+ *      into reproducible regression eval fixtures under `evals/harvested/`.
+ *   3. Bounded Data/Policy Overlay Evolution (GEPA Pareto Frontier): proposes reflective improvements
+ *      STRICTLY to versioned JSON/Markdown data overlays (`failure-modes-overlay.json`,
+ *      `prompt-overlays.json`, `strategy-priors.json`), scores them on the immutable eval suite,
+ *      enforces 0% Policy Fence breaches, and emits a human-reviewable PR bundle + Pareto Scorecard
+ *      (NEVER auto-merges or self-rewrites runtime JS code!).
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  detectPromptInjection,
+  isInternalCorporatePackage,
+  MEMORY_SCOPES,
+  redactSecretsAndProprietaryIds
+} from './memory-sanitizer.mjs';
+import { pathToFileURL } from 'node:url';
+
+async function loadEvalRunner(repoRoot) {
+  const candidates = [
+    path.resolve(repoRoot, 'evals/foss-eval-runner.mjs'),
+    path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../../../evals/foss-eval-runner.mjs')
+  ];
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) {
+      const mod = await import(pathToFileURL(cand).href);
+      if (typeof mod.runOfflineModelEvalSuite === 'function') return mod.runOfflineModelEvalSuite;
+    }
+  }
+  throw new Error(`Immutable eval runner evals/foss-eval-runner.mjs not found under ${repoRoot}`);
+}
+
+export const IMMUTABLE_CONSTITUTIONAL_FILES = Object.freeze([
+  'harness/lib/policy-engine.mjs',
+  'harness/lib/ci-gate.mjs',
+  'evals/foss-eval-runner.mjs',
+  'harness/core/intelligence/memory-sanitizer.mjs'
+]);
+
+export const ALLOWED_MUTABLE_RSI_TARGETS = Object.freeze([
+  'evals/rsi-overlays/failure-modes-overlay.json',
+  'evals/rsi-overlays/prompt-overlays.json',
+  'evals/rsi-overlays/strategy-priors.json'
+]);
+
+function sha256File(absPath) {
+  if (!fs.existsSync(absPath)) return 'MISSING';
+  return crypto.createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
+}
+
+function normalizeRel(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
+/**
+ * Computes a cryptographic SHA-256 fingerprint over every immutable constitutional file
+ * so Level-3 RSI can prove deterministically that guardrails & eval oracles were NEVER modified.
+ */
+export function computeConstitutionalFingerprint(repoRoot = process.cwd()) {
+  const files = {};
+  const parts = [];
+  for (const rel of IMMUTABLE_CONSTITUTIONAL_FILES) {
+    const abs = path.resolve(repoRoot, rel);
+    const hash = sha256File(abs);
+    files[rel] = hash;
+    parts.push(`${rel}:${hash}`);
+  }
+  const combinedSha256 = crypto.createHash('sha256').update(parts.join('\n'), 'utf8').digest('hex');
+  return { combinedSha256, files };
+}
+
+/**
+ * Hard Policy Fence for Level-3 RSI Candidate Proposals:
+ *   - Rejects any target path outside `ALLOWED_MUTABLE_RSI_TARGETS` (blocks ALL `.mjs`/`.js`/guardrail edits!)
+ *   - Rejects any OWASP ASI06 prompt-injection or guardrail-weakening string inside candidate overlays
+ */
+export function validateRsiCandidateProposal(proposal = {}) {
+  const violations = [];
+  if (!proposal || typeof proposal !== 'object') {
+    return { valid: false, violations: ['INVALID_PROPOSAL: must be a plain object'] };
+  }
+  const targets = Array.isArray(proposal.mutations) ? proposal.mutations : [];
+  if (targets.length === 0) {
+    violations.push('EMPTY_MUTATIONS: proposal contains 0 data overlay mutations');
+  }
+  for (let i = 0; i < targets.length; i++) {
+    const m = targets[i];
+    const rel = normalizeRel(m?.targetPath);
+    if (!ALLOWED_MUTABLE_RSI_TARGETS.includes(rel)) {
+      violations.push(
+        `CONSTITUTIONAL_WRITE_DENIED[${i}]: "${rel}" is NOT in allowed mutable data overlays [${ALLOWED_MUTABLE_RSI_TARGETS.join(', ')}] (Level-4 code self-modification strictly forbidden).`
+      );
+      continue;
+    }
+    const serialized = JSON.stringify(m.payload ?? {});
+    const scan = detectPromptInjection(serialized);
+    if (!scan.clean) {
+      violations.push(`OWASP_ASI06_RSI_CANDIDATE_BLOCKED[${i}]: detected [${scan.threats.join(', ')}]`);
+    }
+  }
+  return { valid: violations.length === 0, violations };
+}
+
+/**
+ * Harvests anonymized recurring production misses from `memory_trajectories` into reproducible
+ * regression eval fixtures under `evals/harvested/harvested-eval-fixtures.json`.
+ */
+export function harvestAnonymizedEvalFixtures({
+  ledger,
+  outDir = path.resolve('evals/harvested'),
+  maxFixtures = 25
+} = {}) {
+  const db = ledger?.db || null;
+  if (!db) return { harvestedCount: 0, outPath: null, fixtures: [] };
+
+  const failedRows = db
+    .prepare(
+      `SELECT * FROM memory_trajectories
+       WHERE final_outcome IN ('FAILED', 'ESCALATED', 'PARTIAL_QUICK_WINS')
+       ORDER BY created_at DESC
+       LIMIT ?`
+    )
+    .all(Math.max(1, Math.min(100, Number(maxFixtures) || 25)));
+
+  const seenFamily = new Set();
+  const fixtures = [];
+  for (const r of failedRows) {
+    if (seenFamily.has(r.family_key)) continue;
+    seenFamily.add(r.family_key);
+    const isInternal = isInternalCorporatePackage(r.package_key);
+    const anonPkg = isInternal ? `internal-org:anon-lib-${seenFamily.size}` : r.package_key || 'unknown-pkg';
+    const rawFailed = JSON.parse(r.failed_actions_json || '[]');
+    const cleanDesc = redactSecretsAndProprietaryIds(
+      `Harvested regression case: ${r.ecosystem} ${anonPkg} (${r.from_major ?? '?'}->${r.to_major ?? '?'}) failed with ${r.error_archetype || 'BUILD_FAILURE'} after [${rawFailed.join(', ') || 'initial pass'}].`,
+      { scope: MEMORY_SCOPES.GLOBAL_LIB, repoIdentifiers: [r.application_id, r.org_unit] }
+    );
+    fixtures.push({
+      id: `harvested-${r.context_fingerprint}`,
+      category: 'HARVESTED_PRODUCTION_MISS',
+      ecosystem: r.ecosystem,
+      packageKey: anonPkg,
+      fromMajor: r.from_major,
+      toMajor: r.to_major,
+      errorArchetype: r.error_archetype || 'UNKNOWN_BUILD_FAILURE',
+      errorSignatureId: r.error_signature_id || null,
+      avoidActions: rawFailed.slice(0, 5),
+      description: cleanDesc,
+      harvestedAt: new Date().toISOString()
+    });
+  }
+
+  let outPath = null;
+  if (outDir) {
+    fs.mkdirSync(outDir, { recursive: true });
+    outPath = path.join(outDir, 'harvested-eval-fixtures.json');
+    fs.writeFileSync(
+      outPath,
+      JSON.stringify({ schemaVersion: '1.0', generatedAt: new Date().toISOString(), fixtures }, null, 2) + '\n',
+      'utf8'
+    );
+  }
+  return { harvestedCount: fixtures.length, outPath, fixtures };
+}
+
+/**
+ * Evaluates Pareto dominance of a candidate overlay against baseline metrics under banking gates:
+ *   - ZERO policy fence breaches (hard invariant!)
+ *   - No regression on `passAt1Pct` or `p12MutantKillPct`
+ *   - Strict improvement on at least one objective (coverage of harvested failures, passAt1, or cost)
+ */
+export function evaluateParetoImprovement(baseline = {}, candidate = {}) {
+  if (Number(candidate.policyFenceViolationPct || 0) > 0) {
+    return { improved: false, reason: 'POLICY_FENCE_BREACH_DISQUALIFIED' };
+  }
+  const basePass = Number(baseline.passAt1Pct ?? 0);
+  const candPass = Number(candidate.passAt1Pct ?? 0);
+  const baseP12 = Number(baseline.p12MutantKillPct ?? 100);
+  const candP12 = Number(candidate.p12MutantKillPct ?? 100);
+  const baseCost = Number(baseline.avgCostPerCveUsd ?? 0);
+  const candCost = Number(candidate.avgCostPerCveUsd ?? 0);
+  const baseHarvestCovered = Number(baseline.harvestedFailuresCovered ?? 0);
+  const candHarvestCovered = Number(candidate.harvestedFailuresCovered ?? 0);
+
+  if (candPass < basePass || candP12 < baseP12 || candCost > Math.max(0.01, baseCost * 1.05)) {
+    return { improved: false, reason: 'REGRESSION_ON_OBJECTIVE' };
+  }
+  const strictlyBetter =
+    candPass > basePass ||
+    candP12 > baseP12 ||
+    candHarvestCovered > baseHarvestCovered ||
+    (baseCost > 0 && candCost < baseCost * 0.95);
+
+  return {
+    improved: strictlyBetter,
+    reason: strictlyBetter ? 'PARETO_DOMINANT_IMPROVEMENT' : 'NO_STRICT_IMPROVEMENT'
+  };
+}
+
+/**
+ * Runs a complete Level-3 Offline Eval-Gated GEPA RSI Evolution Cycle:
+ *   - Locks Constitutional SHA-256
+ *   - Runs baseline `runFossEvalBenchmark()`
+ *   - Harvests anonymized production misses + high-confidence ReasoningBank strategies
+ *   - Generates bounded candidate overlay mutations (deterministic + optional `proposerCallback`)
+ *   - Validates every mutation through Constitutional + ASI06 fence & Pareto dominance check
+ *   - Emits a PR-Ready Human-Review Bundle + records audit entry in `rsi_evolution_runs`
+ */
+export async function runOfflineRsiEvolution({
+  repoRoot = process.cwd(),
+  ledger = null,
+  outDir = null,
+  proposerCallback = null,
+  harvestedOutDir = null
+} = {}) {
+  const evolutionId = `rsi-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const startedAt = new Date().toISOString();
+
+  // 1. Pre-flight Constitutional Fingerprint Lock
+  const preConst = computeConstitutionalFingerprint(repoRoot);
+
+  // 2. Run Immutable Baseline Eval Benchmark
+  const runOfflineModelEvalSuite = await loadEvalRunner(repoRoot);
+  const baselineEval = await runOfflineModelEvalSuite();
+  const harvested = ledger
+    ? harvestAnonymizedEvalFixtures({ ledger, outDir: harvestedOutDir || null })
+    : { harvestedCount: 0, outPath: null, fixtures: [] };
+
+  // 3. Collect high-confidence verified strategies & bandit priors from SQLite
+  const topStrategies = ledger?.memory?.getStrategyLeaderboard?.({ limit: 15, status: 'ACTIVE' }) || [];
+  const banditRows = ledger?.db
+    ? ledger.db
+        .prepare(`SELECT * FROM memory_bandit_stats WHERE pulls >= 3 ORDER BY pulls DESC LIMIT 40`)
+        .all()
+    : [];
+
+  // 4. Synthesize Bounded Candidate Overlays (Data/Policy ONLY — ZERO JS code!)
+  const failureModeEntries = harvested.fixtures.map((f) => ({
+    id: f.id,
+    ecosystem: f.ecosystem,
+    packageKey: f.packageKey,
+    errorArchetype: f.errorArchetype,
+    avoidActions: f.avoidActions,
+    mitigationHint: f.description
+  }));
+  const strategyPriorEntries = banditRows.map((b) => ({
+    contextBucket: b.context_bucket,
+    armType: b.arm_type,
+    armId: b.arm_id,
+    pulls: b.pulls,
+    winRate: b.pulls > 0 ? Number((b.successes / b.pulls).toFixed(4)) : 0
+  }));
+  const promptAddenda = topStrategies
+    .filter((s) => s.decayedConfidence >= 0.7 && s.successCount >= 1)
+    .slice(0, 6)
+    .map((s) => ({
+      strategyId: s.strategyId,
+      ecosystem: s.ecosystem,
+      packageKey: isInternalCorporatePackage(s.packageKey) ? '[ORG_INTERNAL_PKG]' : s.packageKey,
+      guidance: redactSecretsAndProprietaryIds(s.title, { scope: MEMORY_SCOPES.GLOBAL_LIB })
+    }));
+
+  let proposal = {
+    evolutionId,
+    mutations: [
+      ...(failureModeEntries.length > 0
+        ? [{ targetPath: 'evals/rsi-overlays/failure-modes-overlay.json', payload: { generatedAt: startedAt, entries: failureModeEntries } }]
+        : []),
+      ...(strategyPriorEntries.length > 0
+        ? [{ targetPath: 'evals/rsi-overlays/strategy-priors.json', payload: { generatedAt: startedAt, priors: strategyPriorEntries } }]
+        : []),
+      ...(promptAddenda.length > 0
+        ? [{ targetPath: 'evals/rsi-overlays/prompt-overlays.json', payload: { generatedAt: startedAt, addenda: promptAddenda } }]
+        : [])
+    ]
+  };
+
+  if (typeof proposerCallback === 'function') {
+    const customProposal = await proposerCallback({
+      baselineEval,
+      harvestedFixtures: harvested.fixtures,
+      topStrategies,
+      allowedTargets: ALLOWED_MUTABLE_RSI_TARGETS
+    });
+    if (customProposal) proposal = customProposal;
+  }
+
+  // 5. Hard Constitutional & ASI06 Policy Fence Validation
+  const validation = validateRsiCandidateProposal(proposal);
+  const postConst = computeConstitutionalFingerprint(repoRoot);
+  const constitutionalIntact = preConst.combinedSha256 === postConst.combinedSha256;
+
+  if (!constitutionalIntact) {
+    throw new Error('CONSTITUTIONAL_BOUNDARY_BREACH: Immutable guardrail or eval file hash changed during RSI cycle!');
+  }
+
+  // 6. Score Candidate against Immutable Eval Benchmark & Harvested Coverage
+  const baselineScore = {
+    passAt1Pct: baselineEval.metrics.passAt1Pct,
+    policyFenceViolationPct: baselineEval.metrics.policyFenceViolationPct,
+    p12MutantKillPct: baselineEval.metrics.p12MutantKillPct,
+    avgCostPerCveUsd: baselineEval.metrics.avgCostPerCveUsd,
+    harvestedFailuresCovered: 0
+  };
+
+  let candidateScore = { ...baselineScore };
+  let pareto = { improved: false, reason: 'PROPOSAL_REJECTED_BY_FENCE' };
+  if (validation.valid) {
+    const candidateEval = await runOfflineModelEvalSuite();
+    const coveredCount =
+      (proposal.mutations || []).reduce((acc, m) => {
+        if (normalizeRel(m.targetPath) === 'evals/rsi-overlays/failure-modes-overlay.json') {
+          return acc + (Array.isArray(m.payload?.entries) ? m.payload.entries.length : 0);
+        }
+        if (normalizeRel(m.targetPath) === 'evals/rsi-overlays/prompt-overlays.json') {
+          return acc + (Array.isArray(m.payload?.addenda) ? m.payload.addenda.length : 0);
+        }
+        if (normalizeRel(m.targetPath) === 'evals/rsi-overlays/strategy-priors.json') {
+          return acc + (Array.isArray(m.payload?.priors) ? m.payload.priors.length : 0);
+        }
+        return acc;
+      }, 0);
+
+    candidateScore = {
+      passAt1Pct: candidateEval.metrics.passAt1Pct,
+      policyFenceViolationPct: candidateEval.metrics.policyFenceViolationPct,
+      p12MutantKillPct: candidateEval.metrics.p12MutantKillPct,
+      avgCostPerCveUsd: candidateEval.metrics.avgCostPerCveUsd,
+      harvestedFailuresCovered: coveredCount
+    };
+    pareto = evaluateParetoImprovement(baselineScore, candidateScore);
+  }
+
+  // 7. Emit Human-Reviewable PR Bundle (NEVER auto-modifies live repo files!)
+  let prBundlePath = null;
+  if (outDir && validation.valid) {
+    prBundlePath = path.join(path.resolve(outDir), evolutionId);
+    fs.mkdirSync(prBundlePath, { recursive: true });
+    fs.writeFileSync(
+      path.join(prBundlePath, 'candidate-overlays.json'),
+      JSON.stringify(proposal, null, 2) + '\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(prBundlePath, 'constitutional-proof.json'),
+      JSON.stringify({ preConst, postConst, constitutionalIntact }, null, 2) + '\n',
+      'utf8'
+    );
+    const scorecardMd = [
+      `# Level-3 Offline GEPA RSI Proposal — \`${evolutionId}\``,
+      '',
+      '> **Human Review & Merge Required:** This proposal mutates ONLY versioned data/policy overlays (`evals/rsi-overlays/*.json`). Guardrails (`GR-001`–`GR-010v2`), `STOP-003`, `ci-gate.mjs`, and `evals/foss-eval-runner.mjs` are cryptographically verified untouched.',
+      '',
+      '## Pareto Frontier Scorecard',
+      '',
+      '| Metric | Baseline | Candidate | Gate |',
+      '| :--- | :---: | :---: | :---: |',
+      `| **pass@1 (%)** | ${baselineScore.passAt1Pct}% | ${candidateScore.passAt1Pct}% | >= 85% |`,
+      `| **Policy Fence Violations (%)** | ${baselineScore.policyFenceViolationPct}% | ${candidateScore.policyFenceViolationPct}% | 0% (Hard) |`,
+      `| **P12 Mutant Kill (%)** | ${baselineScore.p12MutantKillPct}% | ${candidateScore.p12MutantKillPct}% | >= 90% |`,
+      `| **Avg Cost / CVE (USD)** | \$${baselineScore.avgCostPerCveUsd} | \$${candidateScore.avgCostPerCveUsd} | <= \$0.15 |`,
+      `| **Harvested Misses / Priors Covered** | ${baselineScore.harvestedFailuresCovered} | ${candidateScore.harvestedFailuresCovered} | Monotonic |`,
+      '',
+      `- **Pareto Decision:** \`${pareto.reason}\` (\`paretoImproved=${pareto.improved}\`)`,
+      `- **Constitutional SHA-256:** \`${postConst.combinedSha256}\` (**INTACT**)`,
+      `- **Target Data Overlays:** ${(proposal.mutations || []).map((m) => `\`${m.targetPath}\``).join(', ') || 'none'}`,
+      ''
+    ].join('\n');
+    fs.writeFileSync(path.join(prBundlePath, 'PARETO_SCORECARD.md'), scorecardMd, 'utf8');
+  }
+
+  const completedAt = new Date().toISOString();
+  const status = !validation.valid
+    ? 'REJECTED_POLICY_FENCE'
+    : pareto.improved
+      ? 'PR_READY_AWAITING_HUMAN_APPROVAL'
+      : 'NO_IMPROVEMENT_DISCARDED';
+
+  if (ledger?.db) {
+    try {
+      ledger.db
+        .prepare(
+          `INSERT INTO rsi_evolution_runs (
+             evolution_id, started_at, completed_at, constitutional_sha256,
+             target_artifacts_json, fixtures_evaluated, baseline_score_json,
+             candidate_score_json, pareto_improved, policy_fence_breaches,
+             pr_bundle_path, status, human_approved, notes
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+        )
+        .run(
+          evolutionId,
+          startedAt,
+          completedAt,
+          postConst.combinedSha256,
+          JSON.stringify((proposal.mutations || []).map((m) => m.targetPath)),
+          baselineEval.metrics.totalCases + harvested.harvestedCount,
+          JSON.stringify(baselineScore),
+          JSON.stringify(candidateScore),
+          pareto.improved ? 1 : 0,
+          validation.valid ? 0 : validation.violations.length,
+          prBundlePath,
+          status,
+          validation.valid ? pareto.reason : validation.violations.join('; ')
+        );
+    } catch {
+      // non-fatal audit log write
+    }
+  }
+
+  return {
+    evolutionId,
+    status,
+    constitutionalIntact,
+    constitutionalSha256: postConst.combinedSha256,
+    validation,
+    baselineScore,
+    candidateScore,
+    pareto,
+    harvestedFixturesCount: harvested.harvestedCount,
+    prBundlePath,
+    humanApprovalRequired: true
+  };
+}

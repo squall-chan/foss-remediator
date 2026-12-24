@@ -6,10 +6,12 @@ This guide walks you through cloning, installing, configuring, verifying, and cl
 
 ## 1. Prerequisites
 
+> **Important Compatibility Note for Coding Agents:** This repository ships **zero OpenCode plugins** (agents, commands, skill, and zero-dependency Node.js CLI helpers only). If your environment runs **OpenCode v1 (`v1.19.x`)**, **NEVER install OpenCode v2 plugins (`@opencode/plugin`)** — OpenCode v1 cannot load OpenCode v2 plugins, so always **skip incompatible plugin packages**. On OpenCode v1 global installs, copy `.opencode/agents` -> `$OPENCODE_HOME/agent` and `.opencode/commands` -> `$OPENCODE_HOME/command` (singular directory names) in addition to `.opencode/skills`.
+
 | Requirement | Minimum Version | Why Needed |
 | :--- | :--- | :--- |
 | **OpenCode** | Current CLI / App (`opencode`) | Loads `.opencode/agents/`, `.opencode/commands/`, `.opencode/skills/`, and `opencode.json`. |
-| **Node.js** | **`>= 20.0`** | Runs the built-in zero-dependency CLI helpers (`lite-scan.mjs`, `lite-triage.mjs`, `lite-gate.mjs`, `lite-package.mjs`) using Node built-ins only. |
+| **Node.js** | **`>= 20.0`** | Runs the built-in zero-dependency CLI helpers (`lite-scan.mjs`, `lite-triage.mjs`, `lite-remediate.mjs`, `lite-gate.mjs`, `lite-package.mjs`, `lite-install.mjs`) using Node built-ins only. |
 | **Git** | `>= 2.25` | Safe branch isolation from `main`, clean rollback checkpoints, diff blast-radius counting, and patch export. |
 | **Target Ecosystem Toolchain** | Per target repo | Native real build & test execution (`STOP-003`): Java + `./mvnw`/`mvn`/`gradle`, Node + `npm`/`pnpm`, Python + `pytest`, Go, .NET SDK, Rust `cargo`, Ruby `bundle`, or PHP `composer`. |
 | **Optional Helpers** | `rg` (ripgrep), `tar` | Faster supplemental reachability grep and verified `tar.xz`/`tar.gz` archive compression (built-in `lite-scan.mjs` works even without `rg`). |
@@ -31,7 +33,14 @@ cd foss-remediator-opencode-kit
 
 Install the agents, commands, and skill (including the built-in `scripts/` CLI helpers) once into your personal OpenCode config directory so **zero agent files ever enter your application repositories**.
 
-**macOS / Linux:**
+**Automated Cross-Version Installer (macOS / Linux / Windows — auto-detects OpenCode v1 singular `agent/`/`command/` vs. v2 plural `agents/`/`commands/` and merges `opencode.json` non-destructively with `0` plugins):**
+```bash
+node .opencode/skills/foss-remediator/scripts/lite-install.mjs --mode global --opencode-version auto
+# Or force OpenCode v1.19.x singular layout explicitly:
+node .opencode/skills/foss-remediator/scripts/lite-install.mjs --mode global --opencode-version v1
+```
+
+**Manual macOS / Linux:**
 ```bash
 OPENCODE_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 mkdir -p "$OPENCODE_HOME"
@@ -59,7 +68,12 @@ if (-not (Test-Path (Join-Path $OpenCodeHome "opencode.json"))) {
 
 Ideal for trying the toolkit on one repository immediately without modifying your global OpenCode settings.
 
-**macOS / Linux:**
+**Automated Cross-Version Project Installer (copies `.opencode/`, merges `opencode.json`, and updates `.git/info/exclude` idempotently):**
+```bash
+node .opencode/skills/foss-remediator/scripts/lite-install.mjs --mode project --target-repo /path/to/your-app-repo --opencode-version auto
+```
+
+**Manual macOS / Linux:**
 ```bash
 TARGET_REPO="/path/to/your-app-repo"
 cp -R opencode.json .opencode "$TARGET_REPO/"

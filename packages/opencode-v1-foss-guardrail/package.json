@@ -2,7 +2,7 @@
   "name": "@hkbank/opencode-v1-foss-guardrail",
   "version": "1.0.0",
   "private": true,
-  "description": "OpenCode v1.19.x compatible deterministic guardrail plugin (@opencode-ai/plugin: tool.execute.before / tool.execute.after, GR-001..GR-009, JSONL audit log) and 8 polyglot FOSS tools.",
+  "description": "OpenCode v1.19.x ONLY (@opencode-ai/plugin) deterministic guardrail plugin — INCOMPATIBLE WITH OPENCODE v2.5+ (OpenCode v1 coding agents MUST install ONLY this plugin and SKIP packages/opencode-foss-guardrail).",
   "type": "module",
   "main": "./plugin/foss-guardrail.ts",
   "exports": {

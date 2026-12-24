@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
+import { buildPythonAcceleration } from '../../harness/lib/build-accelerator.mjs';
 import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
 import { FAST_FAIL_BUILD_ABORT_RE } from '../../harness/lib/nexus-quarantine.mjs';
 import { getStateDir, normalizeRelPath } from '../../harness/lib/state-machine.mjs';
@@ -43,12 +44,13 @@ function stripPythonComments(source) {
   return noDoc.replace(/(["'])(?:\\.|(?!\1).)*\1|#[^\r\n]*/g, (m, q) => (q ? m : ''));
 }
 
-async function runPytest(repoDir, args, { phase = 'pytest', env = {}, signal = null, timeoutMs = null } = {}) {
+async function runPytest(repoDir, args, { phase = 'pytest', env = {}, activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
   const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'python-pip', phase: 'build', requestedTimeoutMs: timeoutMs });
   const py = resolvePythonExecutable(repoDir);
+  const accel = buildPythonAcceleration({ repoDir, activeWorkers });
   const res = await spawnAsync(py, ['-m', 'pytest', ...args], {
     cwd: repoDir,
-    env: { ...process.env, ...env },
+    env: { ...accel.extraEnv, ...process.env, ...env },
     maxBuffer: 15 * 1024 * 1024,
     signal,
     timeoutMs: adaptive.timeoutMs,
@@ -246,7 +248,7 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   };
 }
 
-export async function characterize(repoDir, { signal = null, timeoutMs = null } = {}) {
+export async function characterize(repoDir, { activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
   const testsDir = path.join(repoDir, 'tests');
   if (!fs.existsSync(testsDir)) {
     return {
@@ -257,7 +259,8 @@ export async function characterize(repoDir, { signal = null, timeoutMs = null } 
       message: 'No tests/ directory found; add pytest characterization tests before sealing baseline (STOP-003).'
     };
   }
-  const run = await runPytest(repoDir, ['-q'], { phase: 'characterize', signal, timeoutMs });
+  const { pytestArgs } = buildPythonAcceleration({ repoDir, activeWorkers });
+  const run = await runPytest(repoDir, pytestArgs, { phase: 'characterize', activeWorkers, signal, timeoutMs });
   return { passed: run.exitCode === 0, exitCode: run.exitCode, realBuildExecuted: true, logPath: run.digest.logPath, digest: run.compactText };
 }
 
@@ -299,7 +302,7 @@ export async function remediate(repoDir, plan) {
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }
 
-export async function verify(repoDir, { verifyExploits = true, failFast = false, signal = null, timeoutMs = null } = {}) {
+export async function verify(repoDir, { verifyExploits = true, failFast = false, activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
   const testsDir = path.join(repoDir, 'tests');
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
   if (!fs.existsSync(testsDir)) {
@@ -339,8 +342,8 @@ export async function verify(repoDir, { verifyExploits = true, failFast = false,
       digest: `${formatDigestText(digest)}\nNo tests/ directory found — syntax-only compileall cannot verify behavior (STOP-003).`
     };
   }
-  const pytestArgs = failFast ? ['-q', '-x'] : ['-q'];
-  const run = await runPytest(repoDir, pytestArgs, { phase: 'verify', env, signal, timeoutMs });
+  const { pytestArgs } = buildPythonAcceleration({ repoDir, activeWorkers, failFast });
+  const run = await runPytest(repoDir, pytestArgs, { phase: 'verify', env, activeWorkers, signal, timeoutMs });
   const hasExploitTests = verifyExploits && repoHasPythonExploitTests(repoDir);
   return {
     compiled: run.exitCode === 0,

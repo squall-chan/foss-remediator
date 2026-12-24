@@ -142,7 +142,10 @@ export function generateTestPlan({
   codeGraphPrebuilt = false,
   sdlcContext = null,
   abiDiff = null,
-  buildErrorOutput = ''
+  buildErrorOutput = '',
+  ledger = null,
+  applicationId = null,
+  orgUnit = 'default-org'
 }) {
   const isRemovalOrNoFix =
     track === TRACKS.NO_FIX_REMEDIATION_PLAN || track === TRACKS.DEAD_DEPENDENCY_REMOVAL;
@@ -310,7 +313,10 @@ export function generateTestPlan({
     codeGraphPrebuilt,
     sdlcContext,
     abiDiff,
-    buildErrorOutput
+    buildErrorOutput,
+    ledger,
+    applicationId,
+    orgUnit
   });
   fs.writeFileSync(synthesisContextPath, JSON.stringify(synthesisContext, null, 2) + '\n', 'utf8');
   if (synthesisContext?.testingPrinciplesBrief) {
@@ -544,7 +550,10 @@ export function buildTestSynthesisContext({
   codeGraphPrebuilt = false,
   sdlcContext = null,
   abiDiff = null,
-  buildErrorOutput = ''
+  buildErrorOutput = '',
+  ledger = null,
+  applicationId = null,
+  orgUnit = 'default-org'
 } = {}) {
   const trigger = shouldSynthesizeTests({
     track,
@@ -557,6 +566,30 @@ export function buildTestSynthesisContext({
     precomputedTestExemplar !== undefined
       ? precomputedTestExemplar
       : extractExistingTestExemplar(repoDir, repoMap, { maxChars: 1600 });
+
+  // Recall bounded Contrastive Strategy Cards (<= 3 cards, <= 320 tokens) + Repo DNA test idioms from SQLite memory
+  let recalledTestMemory = null;
+  let repoDnaProfile = null;
+  if (ledger?.memory) {
+    try {
+      const fromMaj = finding?.installedVersion ? Number.parseInt(String(finding.installedVersion).split('.')[0], 10) : null;
+      const toMaj = finding?.targetVersion ? Number.parseInt(String(finding.targetVersion).split('.')[0], 10) : null;
+      recalledTestMemory = ledger.memory.recallStrategies({
+        ecosystem,
+        packageKey: finding?.packageKey || null,
+        fromMajor: Number.isFinite(fromMaj) ? fromMaj : null,
+        toMajor: Number.isFinite(toMaj) ? toMaj : null,
+        orgUnit,
+        applicationId,
+        queryText: `${finding?.packageKey || ''} ${finding?.cveId || ''} ${track || ''}`,
+        maxCards: 3,
+        maxTokens: 320
+      });
+      if (applicationId) repoDnaProfile = ledger.memory.getRepoProfile(applicationId);
+    } catch {
+      // non-fatal
+    }
+  }
 
   // Query per-repo SQLite Code Knowledge Graph down to exact library -> class -> method -> parameter -> return-value usage level!
   let methodParamContext = null;
@@ -823,10 +856,14 @@ export function buildTestSynthesisContext({
       : []),
     ...(inlineFailureModes.length ? [`Major-Version Upgrade Failure Modes to Guard (${majorUpgradeFailureModes.totalFailureModes}):`, ...inlineFailureModes] : []),
     ...(inlineRetiredMethods.length ? [`Retired / Changed Library Methods & Required Code Fixes (${majorUpgradeFailureModes.retiredMethodImpacts.count}):`, ...inlineRetiredMethods] : []),
+    ...(recalledTestMemory?.promptBlock ? [recalledTestMemory.promptBlock] : []),
     ...(inlineConfluenceArch.length ? ['Repo-Specific Confluence Architecture & SDLC Context:', ...inlineConfluenceArch] : []),
     '',
     '[REPO-SPECIFIC CALL SITES, PARAMETERS, RETURN-VALUE USAGE & EXEMPLAR]',
     `Call-Site Files: ${(targetFiles || []).slice(0, 4).join(', ') || 'none'}`,
+    ...(repoDnaProfile?.testFrameworkIdioms && Object.keys(repoDnaProfile.testFrameworkIdioms).length > 0
+      ? [`Repo DNA Test Idioms: ${JSON.stringify(repoDnaProfile.testFrameworkIdioms).slice(0, 220)}`]
+      : []),
     ...(methodParamContext?.distinctLibraryMethods?.length
       ? [`Exact Library Methods Invoked: ${methodParamContext.distinctLibraryMethods.slice(0, 6).join(', ')}`]
       : []),
@@ -1665,6 +1702,22 @@ export function auditTestSuiteQuality({
       // Python @patch('pkg...') / mock.patch('pkg...') / mocker.patch('pkg...')
       for (const m of stripped.matchAll(/(?:@|mock\.|unittest\.mock\.|mocker\.)patch\s*\(\s*['"]([^'"]+)['"]/g)) {
         mockedTargets.push(m[1]);
+      }
+      // Go gomock: NewMock<Type>(ctrl)
+      for (const m of stripped.matchAll(/\bNewMock([A-Za-z0-9_]+)\s*\(/g)) {
+        mockedTargets.push(m[1]);
+      }
+      // .NET Moq: new Mock<Type>()
+      for (const m of stripped.matchAll(/\bnew\s+Mock\s*<\s*([A-Za-z0-9_.]+)\s*>/g)) {
+        mockedTargets.push(m[1]);
+      }
+      // Ruby RSpec: double('Type') / instance_double('Type') / class_double('Type')
+      for (const m of stripped.matchAll(/\b(?:instance_|class_)?double\s*\(\s*['"]?([A-Za-z0-9_:]+)['"]?/g)) {
+        mockedTargets.push(m[1]);
+      }
+      // PHP PHPUnit: createMock(Type::class) / getMockBuilder(Type::class)
+      for (const m of stripped.matchAll(/\b(?:createMock|getMockBuilder)\s*\(\s*([A-Za-z0-9_\\]+)::class/g)) {
+        mockedTargets.push(m[1].replace(/\\/g, '.'));
       }
 
       // Also resolve Java imported class names so `@Mock private Yaml yaml;` maps back to `org.yaml.snakeyaml.Yaml`

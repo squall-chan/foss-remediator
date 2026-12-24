@@ -1,6 +1,11 @@
-# `@hkbank/opencode-foss-guardrail`
+# `@hkbank/opencode-foss-guardrail` (OpenCode v2.5+ ONLY)
 
-Global OpenCode v2 plugin providing **deterministic banking guardrails (`GR-001`..`GR-009`)**, tamper-evident JSONL audit logging, and **8 pinned polyglot FOSS remediation tools** (`foss_state`, `foss_repo_map`, `foss_sca`, `foss_impact`, `foss_vex`, `foss_golden_master`, `foss_audit`, `foss_test_gen`) with **zero files copied into target application repositories**.
+> **INCOMPATIBILITY WARNING FOR CODING AGENTS — SKIP ON OPENCODE v1!**
+> This package targets **OpenCode v2.5+ (`@opencode/plugin` `^2.5.0`) ONLY**. **OpenCode v1 (`v1.19.x`) CANNOT load or execute OpenCode v2 plugins.**
+> - If you are running **OpenCode v1 (`v1.19.x`)**, **SKIP this package completely** and install `packages/opencode-v1-foss-guardrail/` via `node scripts/install-global.mjs --target opencode-v1` instead!
+> - If you are running **VS Code GitHub Copilot**, **SKIP this package** and use `packages/vscode-copilot-foss-remediator/` (`--target vscode-copilot`).
+
+Global OpenCode v2 plugin providing **deterministic banking guardrails (`GR-001`..`GR-010v2`, `STOP-003`)**, tamper-evident JSONL audit logging, and pinned polyglot FOSS remediation tools with **zero files copied into target application repositories**.
 
 ## Global Installation (Recommended Enterprise Pattern)
 

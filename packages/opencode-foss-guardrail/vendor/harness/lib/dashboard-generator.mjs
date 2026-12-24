@@ -36,6 +36,7 @@ import {
   parseValueStreamMapFile
 } from './executive-dashboard.mjs';
 import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
+import { applySotaSqlitePragmas } from './sqlite-optimizer.mjs';
 
 export const DASHBOARD_THEMES = Object.freeze({
   'editorial-ivory': {
@@ -319,6 +320,7 @@ export async function extractRichSqliteDashboardContext(
   let owned = false;
   if (typeof dbOrPath === 'string') {
     db = new DatabaseSync(path.resolve(dbOrPath), { readOnly: true });
+    applySotaSqlitePragmas(db, { readonly: true });
     owned = true;
   } else if (dbOrPath && typeof dbOrPath.prepare === 'function') {
     db = dbOrPath;

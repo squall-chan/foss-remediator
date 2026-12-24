@@ -1,30 +1,34 @@
 # Operator & Developer Workflow Guide
 
-This handbook walks developers and security engineers through running **FOSS Remediator for OpenCode** end-to-end using the built-in **zero-dependency Node.js CLI helpers** (`.opencode/skills/foss-remediator/scripts/lite-{scan,triage,gate,package}.mjs`), native developer CLI tools, and OpenCode's 5-agent roster (zero plugins, zero database, zero external npm packages).
+This handbook walks developers and security engineers through running **FOSS Remediator for OpenCode** end-to-end using the built-in **zero-dependency Node.js CLI helpers** (`.opencode/skills/foss-remediator/scripts/lite-{scan,triage,remediate,gate,package,install}.mjs`), native developer CLI tools, and OpenCode's 5-agent roster (zero plugins, zero database, zero external npm packages).
 
 ---
 
 ## 0. Fast-Path CLI Helper Cheat Sheet
 
-Run these 4 stateless zero-dependency Node.js (`>= 20`) helpers directly (cross-platform Windows / macOS / Linux) before invoking LLM reasoning:
+Run these 6 zero-dependency Node.js (`>= 20`) helpers directly (cross-platform Windows / macOS / Linux) before invoking LLM reasoning:
 
 ```bash
 SCRIPTS=".opencode/skills/foss-remediator/scripts"
 
-# 1. Phase 0/1/1.5: Detect ecosystem, local parents, Layer 1-3 reachability & ±12-line snippets
-node "$SCRIPTS/lite-scan.mjs" --repo . --package org.yaml:snakeyaml --symbols Yaml,load --out .foss-remediator/scan.json
+# 1. Phase 1: Triage IQ JSON, CSV, Trivy, OSV-Scanner, CycloneDX, or SARIF (parallel multi-Nexus + >=90d EOL + 72h cooldown)
+node "$SCRIPTS/lite-triage.mjs" --input iq-report.json --repo . --ecosystem java-maven --nexus-urls "$NEXUS_URLS" --out .foss-remediator/triage.json
 
-# 2. Phase 1: Triage SCA CSV or IQ JSON (managed backfill, single Nexus + OSV, strict Record-Only external URL)
-node "$SCRIPTS/lite-triage.mjs" --input iq-report.json --ecosystem java-maven --scan-json .foss-remediator/scan.json --nexus-url "$NEXUS_URL" --out .foss-remediator/triage.json
+# 2. Phase 0/1/1.5: 1-pass multi-CVE scan (9 ecosystems, N-level Maven parents + ~/.m2, call-site anatomy, failure hints & scan cache)
+node "$SCRIPTS/lite-scan.mjs" --repo . --triage-json .foss-remediator/triage.json --out .foss-remediator/scan.json
 
-# 3. Phase 2-4: Audit LLM tests (GR-010v2), seal baseline (GR-002), verify real build (STOP-003) & blast radius (GR-005)
+# 3. Phase 2: Audit LLM tests (GR-010v2), run automated P12 mutant check & seal baseline (GR-002)
 node "$SCRIPTS/lite-gate.mjs" audit-tests --repo . --files src/test/java/PolicyLoaderCveTest.java --forbidden-mock snakeyaml
+node "$SCRIPTS/lite-gate.mjs" mutate-check --repo . --file src/main/java/PolicyLoader.java --line 44 --cmd "./mvnw test -Dtest=PolicyLoaderCveTest"
 node "$SCRIPTS/lite-gate.mjs" seal --repo . --files src/test/java/PolicyLoaderCveTest.java
-node "$SCRIPTS/lite-gate.mjs" verify-build --repo . --tier 1 --cmd "./mvnw test" --log /workspace/my-app/tier-1-quick-wins/tier-1-build.log --timeout-min 20
-node "$SCRIPTS/lite-gate.mjs" check-blast --repo . --base foss-baseline --cves 1 --triage-json .foss-remediator/triage.json
 
-# 4. Phase 5: Export isolated 3-tier /workspace/{repoSlug} PR bundles & verified archive cleanup
-node "$SCRIPTS/lite-package.mjs" export-tier --repo . --tier 1 --base foss-baseline --out-root /workspace/my-app --triage-json .foss-remediator/triage.json --build-log /workspace/my-app/tier-1-quick-wins/tier-1-build.log
+# 4. Phase 3-4: Apply Tier-1 Quick Wins deterministically (0 tokens) & run 1-command CI-GATE-01..09 verification
+node "$SCRIPTS/lite-remediate.mjs" --repo . --triage-json .foss-remediator/triage.json
+node "$SCRIPTS/lite-gate.mjs" verify-all --repo . --tier 1 --base foss-baseline --cmd "./mvnw test" --files src/test/java/PolicyLoaderCveTest.java --triage-json .foss-remediator/triage.json --forbidden-mock snakeyaml
+
+# 5. Phase 5: Emit OpenVEX (Track A), export 3-tier /workspace/{repoSlug} PR bundles & run verified archive cleanup
+node "$SCRIPTS/lite-package.mjs" emit-vex --cve CVE-2024-0001 --package org.example:unused --out /workspace/my-app/tier-1-quick-wins/openvex.json
+node "$SCRIPTS/lite-package.mjs" export-tier --repo . --tier 1 --base foss-baseline --out-root /workspace/my-app --triage-json .foss-remediator/triage.json --gate-json .foss-remediator/ci-gate-tier1.json --build-log .foss-remediator/tier-1-build.log
 node "$SCRIPTS/lite-package.mjs" archive --workspace-dir /workspace/my-app
 ```
 
@@ -93,9 +97,9 @@ flowchart TD
 ```
 
 **Why this prevents missed Tier 1 Quick Wins & false "no-fix internal" reports:**
-- Always harvest **all** IQ remediation signals (`next-non-failing`, `next-no-violations`, `next-no-security-violations`, `next-*-with-dependencies`, `suggestedVersionChanges`, per-issue `minFixVersion`/`fixedVersions`/`vulnerableVersionRange`, and policy violation text) and record canonical **`iqMinFixVersion`** per finding.
+- Always capture & record the **full Sonatype IQ security advisory** (`source`, `advisoryUrl`, `summary`, `explanation`, `recommendation`, `vulnerableVersionRange`) and extract canonical **`iqMinFixVersion`** from **all** IQ remediation signals (`next-non-failing`, `next-no-violations`, `next-no-security-violations`, `next-*-with-dependencies`, `suggestedVersionChanges`, per-issue `minFixVersion`/`fixedVersions`/`vulnerableVersionRange`, advisory recommendation prose, and policy violation text).
 - Always backfill Maven `installedVersion: managed` from `./mvnw help:effective-pom` **before** checking whether a fix is same-major (Tier 1) vs. major (Tier 2).
-- **NEVER falsely report "no-fix internal"** when Sonatype IQ already reported an EOL-safe internal minimum fix version that is not quarantined and not confirmed absent across ALL configured internal Nexus servers — verify exact coordinates directly across every internal Nexus server first and fall back to best-effort external lookup ONLY when truly no internal minimum fix version exists.
+- Query ALL configured internal Nexus/Artifactory registries **FIRST** and compare the **latest non-quarantined EOL-safe internal version** against the advisory minimum requirement (`iqMinFixVersion`): **ONLY look for external fixes from reliable sources when the latest versions from internal CANNOT meet the minimum requirement from the advisory report** (or the advisory provides no minimum fix). Never falsely report "no-fix internal" when an internal IQ minimum fix is not quarantined or confirmed absent everywhere internally.
 - Deduplicate findings by `(cveId, packageKey)` so shared CVEs spanning multiple artifacts never overwrite each other.
 
 #### B. Multi-Level Maven `<parent>` POM & Multi-Module Reactor Decision Matrix
@@ -139,10 +143,11 @@ Only assign Track A (`OPENVEX_NOT_AFFECTED`) or Track B (`DEAD_DEPENDENCY_REMOVA
     */
    ```
 3. **Zero-Test Repo Bootstrap (`STOP-003`):** If the repo currently executes `0` tests, author genuine runnable bootstrap + call-site tests first so `testsExecuted >= 1`.
-4. **Manual `P12` Call-Site Mutant Verification:**
-   - Temporarily mutate 1 line at the vulnerable call site (e.g., flip a guard or return `null`).
-   - Run the targeted test and verify it **FAILS** (proving the test actually executes the call site!).
-   - Immediately revert: `git checkout -- <production-file>` and verify `git status --short` shows **zero production edits**.
+4. **Automated `P12` Call-Site Mutant Verification:**
+   ```bash
+   node .opencode/skills/foss-remediator/scripts/lite-gate.mjs mutate-check --repo . --file <sourceRel> --line <callSiteLine> --cmd "<targeted test cmd>"
+   ```
+   *(Injects `<= 2` targeted semantic mutants inside a byte-exact `try/finally` rollback sandbox, confirms the characterization test kills the mutant, and restores exact original bytes automatically.)*
 5. **Cross-Platform SHA-256 Baseline Seal & `GR-010v2` Audit (`GR-001`, `GR-002`, `GR-010v2`):**
    ```bash
    node .opencode/skills/foss-remediator/scripts/lite-gate.mjs audit-tests --repo . --files <generated-test-files-csv> --forbidden-mock <targetLib>
@@ -173,7 +178,8 @@ gitGraph
 - **Tier 2** MUST branch from **`foss-tier1`** (contains ALL Tier 1 fixes + Track D major upgrades).
 - **Tier 3** MUST ALSO branch from **`foss-tier1`** — **NEVER** from `foss-tier2` (contains ALL Tier 1 fixes + Track E No-Fix/EOL analysis, strictly **excluding** Tier 2).
 
-#### B. Dynamic OODA Build-Failure Pivot Playbook (Max 3 Attempts Before Rollback)
+#### B. SOTA Build-Speed Optimization (Principle #15) & Dynamic OODA Pivot Playbook (Max 3 Attempts)
+- **Fast Inner OODA -> Full Certification Gate (100% `GR-003` / `STOP-003` Safe):** Avoid blind `clean` during inner repair passes, run post-warmup verification offline (`-o`, `--offline`, `--prefer-offline`, `--no-restore --no-build`, `uv sync --offline`), target only the affected module/test slice while iterating (`-pl :mod -am`, `pytest --lf -x`, `go test ./pkg/...`, `cargo nextest run -p crate`, `dotnet test --filter`), and leverage native accelerators (`mvnd` + `MAVEN_OPTS="-XX:+TieredCompilation -XX:TieredStopAtLevel=1"` + `-T 1C` + `rwlock-local` + Surefire `reuseForks=true`; Gradle 8/9 `--configuration-cache --build-cache --parallel --watch-fs`; `pnpm --frozen-lockfile --prefer-offline --ignore-scripts` + `NODE_COMPILE_CACHE` + `tsgo`; `uv` + `pytest-xdist -n auto --dist=worksteal`; Go `GOCACHE`/1.25 `GOMAXPROCS`; Rust `sccache` + `CARGO_INCREMENTAL=0` + `mold` + `cargo-nextest`; .NET 9/10 decoupled `restore -> build --no-restore -> test --no-build --no-restore` + MTP; Ruby `Bootsnap` + `RUBY_YJIT_ENABLE=1`; PHP `ParaTest` + OPcache CLI; Windows 11 Dev Drive ReFS / Linux OverlayFS). **Always run the full test suite (`testsExecuted >= 1`) before marking any tier `prReady`.**
 - **Slow enterprise build still compiling?** Issue `PIVOT_EXTEND_BUILD_TIMEOUT` (`15–30m+`) — never abort a healthy streaming build prematurely.
 - **Nexus `403` quarantine or `401` auth error?** Fail fast immediately (do not burn retries), log the quarantined coordinate, and escalate to Track E / internal Nexus unblock.
 - **One CVE breaks a multi-CVE batch?** Issue `PIVOT_SPLIT_BATCH` so clean Tier 1 Quick Wins still ship verified.
@@ -194,9 +200,11 @@ Verify all 9 checks manually before marking any tier `prReady`:
 
 ---
 
-### Phase 5 & Phase 6 — `/workspace/{repoSlug}` Reports, Verified Archive & Adversarial Brief (`/foss-review-brief`)
+### Phase 5 & Phase 6 — `/workspace/{repoSlug}` Reports, Table-Format PR Descriptions, Verified Archive & Adversarial Brief (`/foss-review-brief`)
 
-#### Required Tier 1 Quick Wins Table Schema (`TIER_1_QUICK_WINS_REPORT.md`)
+> **Mandatory PR Description Standard (Principle #13):** Every `PR_DESCRIPTION.md` (auto-generated per tier by `lite-package.mjs export-tier` alongside `TIER_<N>_*.md`) **MUST ALWAYS use GFM Markdown tables** to highlight dependency/version changes, modified & test files, and verification gates so reviewers can scan changes in seconds.
+
+#### Required Tier 1 Quick Wins Table Schema (`TIER_1_QUICK_WINS_REPORT.md` & `PR_DESCRIPTION.md`)
 | Fully Qualified Package Name | Type | Upgrade | Change | CVE IDs |
 | :--- | :--- | :--- | :--- | :--- |
 | `org.apache.commons:commons-compress` | `maven` | `minor` | `1.24.0 -> 1.26.2` | `CVE-2024-25710, CVE-2024-26308` |

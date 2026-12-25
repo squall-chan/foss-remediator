@@ -34,12 +34,7 @@ import { buildTieredPrPackagesForRepo } from '../lib/tiered-pr-packager.mjs';
 import { inspectXlsxZipEntries } from '../lib/excel-exporter.mjs';
 import { openCyberLedger } from '../lib/ledger-store.mjs';
 import { TRACKS } from '../lib/state-machine.mjs';
-import {
-  filterAndRankLiteRegistries,
-  resetLiteOriginHealth,
-  runLiteTriage
-} from '../../packages/foss-remediator-opencode-kit/.opencode/skills/foss-remediator/scripts/lite-triage.mjs';
-import { buildMultiNexusBuildOverlayLite } from '../../packages/foss-remediator-opencode-kit/.opencode/skills/foss-remediator/scripts/lite-runtime.mjs';
+import { runLiteTriage } from '../../packages/foss-remediator-opencode-kit/.opencode/skills/foss-remediator/scripts/lite-triage.mjs';
 import { exportTierLite } from '../../packages/foss-remediator-opencode-kit/.opencode/skills/foss-remediator/scripts/lite-package.mjs';
 import { detectRuntimeMismatchLite } from '../../packages/foss-remediator-opencode-kit/.opencode/skills/foss-remediator/scripts/lite-gate.mjs';
 
@@ -809,7 +804,6 @@ test('v11: Polyglot dynamic build runtime adaptation (Node.js/npm, Python, .NET,
 test('v11: Contention-free multi-Nexus triage (per-origin semaphores, EWMA health, isolated circuits, URL affinity, quarantine union) & multi-Nexus build overlays', async () => {
   const tmp = makeTempDir('foss-v11-multinexus-');
   resetMultiNexusOriginHealth();
-  resetLiteOriginHealth();
 
   try {
     // 1. Ecosystem-aware URL affinity skips foreign-typed Nexus paths while keeping generic/multi-format hosts
@@ -1001,9 +995,7 @@ test('v11: Contention-free multi-Nexus triage (per-origin semaphores, EWMA healt
     assert.ok(dotnetOverlay.ephemeralConfigPath && fs.existsSync(dotnetOverlay.ephemeralConfigPath));
     assert.ok(fs.readFileSync(dotnetOverlay.ephemeralConfigPath, 'utf8').includes('<clear />'));
 
-    // 5. Standalone opencode-kit Multi-Nexus Parity (`lite-triage.mjs` + `lite-runtime.mjs`)
-    const liteAff = filterAndRankLiteRegistries(mixedUrls, 'java-maven');
-    assert.ok(liteAff.includes('https://nexus-hk.internal/repository/maven-public') && !liteAff.includes('https://nexus-sg.internal/repository/npm-group'));
+    // 5. Standalone opencode-kit 50%-profile multi-Nexus triage still merges multiple internal registries & honors fail-safe quarantines
     const liteTri = await runLiteTriage({
       rows: [{ cveId: 'CVE-2026-7777', packageKey: 'org.apache.commons:commons-text', installedVersion: '1.9', internalFixedVersions: ['1.10.0'], severity: 'HIGH' }],
       ecosystem: 'java-maven',
@@ -1018,17 +1010,8 @@ test('v11: Contention-free multi-Nexus triage (per-origin semaphores, EWMA healt
       }
     });
     assert.equal(liteTri.findings[0].selectedVersion, '1.12.0');
-    assert.equal(liteTri.findings[0].selectedRegistryUrl, 'https://nexus-b.internal/repository/maven-public');
-
-    const liteGoOverlay = buildMultiNexusBuildOverlayLite({
-      ecosystem: 'go-mod',
-      internalNexusUrls: ['https://goproxy-a.internal', 'https://goproxy-b.internal'],
-      winningRegistryUrls: ['https://goproxy-b.internal']
-    });
-    assert.equal(liteGoOverlay.extraEnv.GOPROXY, 'https://goproxy-b.internal,https://goproxy-a.internal,off');
   } finally {
     resetMultiNexusOriginHealth();
-    resetLiteOriginHealth();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

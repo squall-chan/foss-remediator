@@ -35,12 +35,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  buildMultiNexusBuildOverlayLite,
-  discoverInstalledRuntimesLite,
-  resolveToolchainLite,
-  selectBestMatchingRuntimeLite
-} from './lite-runtime.mjs';
-import {
   buildSanitizedEnv,
   isLockfilePath,
   isSecretPath,
@@ -803,10 +797,7 @@ export async function verifyBuildLiteAsync(
   repoDir,
   {
     cmd,
-    fastCmd = null,
     tier = '1',
-    ecosystem = null,
-    userInstructions = null,
     logPath = null,
     timeoutMin = 20,
     idleTimeoutMin = null,
@@ -817,131 +808,37 @@ export async function verifyBuildLiteAsync(
     goRoot = null,
     rustToolchain = null,
     runtimeBin = null,
-    autoSwitchRuntime = true,
-    installedRuntimesByKind = null,
-    internalNexusUrls = [],
-    winningRegistryUrls = [],
-    maxAdaptiveTimeoutRetries = 2,
-    processRunner = runProcessStreaming
+    maxAdaptiveTimeoutRetries = 2
   } = {}
 ) {
   const absRepo = path.resolve(repoDir);
   if (!cmd || !String(cmd).trim()) {
     return { ok: false, ruleId: 'STOP-003', error: '--cmd is required to execute real build verification.' };
   }
-  if (SKIP_FLAG_RE.test(cmd) || (fastCmd && SKIP_FLAG_RE.test(fastCmd))) {
-    return { ok: false, ruleId: 'GR-003', error: `Blocked forbidden test-skip or destructive flag in command: ${fastCmd || cmd}` };
+  if (SKIP_FLAG_RE.test(cmd)) {
+    return { ok: false, ruleId: 'GR-003', error: `Blocked forbidden test-skip or destructive flag in command: ${cmd}` };
   }
   if (/\bcompileall\b|\bpy_compile\b/i.test(cmd)) {
     return { ok: false, ruleId: 'STOP-003', error: 'Syntax-only compileall/py_compile cannot satisfy STOP-003; run a real test runner (testsExecuted >= 1).' };
   }
 
   const runtimeOpts = { javaHome, nodeHome, pythonHome, dotnetRoot, goRoot, rustToolchain, runtimeBin };
-  let effectiveEnv = buildAcceleratedBuildEnv(absRepo, runtimeOpts);
-  const hasExplicitRuntimePin = Boolean(javaHome || nodeHome || pythonHome || dotnetRoot || goRoot || rustToolchain || runtimeBin);
-  if (!hasExplicitRuntimePin && ecosystem) {
-    const resolvedTc = resolveToolchainLite({
-      repoDir: absRepo,
-      ecosystem,
-      userInstructions,
-      installedRuntimesByKind,
-      env: effectiveEnv
-    });
-    if (resolvedTc.matched && resolvedTc.scopedEnv) {
-      effectiveEnv = { ...effectiveEnv, ...resolvedTc.scopedEnv };
-    }
-  }
-  if (ecosystem && (internalNexusUrls.length > 0 || winningRegistryUrls.length > 0)) {
-    const multiOverlay = buildMultiNexusBuildOverlayLite({
-      ecosystem,
-      repoDir: absRepo,
-      internalNexusUrls,
-      winningRegistryUrls,
-      userMavenSettingsPath: /\s(?:-s|--settings)(?:\s|=)/.test(cmd) ? 'explicit-in-cmd' : null
-    });
-    if (multiOverlay.applied) {
-      effectiveEnv = { ...effectiveEnv, ...(multiOverlay.extraEnv || {}) };
-    }
-  }
-
   const timeoutInfo = resolveAdaptiveTimeoutMs(absRepo, timeoutMin);
   let curMaxMs = timeoutInfo.timeoutMs;
   let curIdleMs = idleTimeoutMin ? Math.max(30_000, Number(idleTimeoutMin) * 60_000) : timeoutInfo.idleTimeoutMs;
   const hardCeilingMs = 60 * 60_000;
   const multipliers = [1.5, 2.0];
   let adaptiveRetriesUsed = 0;
-  let runtimeSwitched = null;
 
-  // Stage 1 (Optional Principle #15 2-Stage Fast Inner Check): fail fast on targeted tests before full suite!
-  if (fastCmd && String(fastCmd).trim()) {
-    const fastRes = await processRunner(fastCmd, [], {
-      cwd: absRepo,
-      env: effectiveEnv,
-      shell: true,
-      sanitizeEnv: false,
-      idleTimeoutMs: Math.min(curIdleMs, 5 * 60_000),
-      maxTimeoutMs: Math.min(curMaxMs, 10 * 60_000),
-      abortOnPattern: STREAM_ABORT_RE
-    });
-    if (fastRes.status !== 0 && !fastRes.timedOut) {
-      const fastFinalized = finalizeBuildResult(absRepo, {
-        cmd: fastCmd,
-        tier,
-        logPath,
-        res: fastRes,
-        durationMs: fastRes.durationMs,
-        timeoutInfo: { ...timeoutInfo, timeoutMs: curMaxMs }
-      });
-      return {
-        ...fastFinalized,
-        failedAtFastStage: true,
-        adaptiveRetriesUsed: 0,
-        runtimeSwitched: null,
-        runtimeMismatch: detectRuntimeMismatchLite(`${fastRes.stdout || ''}\n${fastRes.stderr || ''}`)
-      };
-    }
-  }
-
-  const runFullOnce = (envObj) =>
-    processRunner(cmd, [], {
-      cwd: absRepo,
-      env: envObj,
-      shell: true,
-      sanitizeEnv: false,
-      idleTimeoutMs: curIdleMs,
-      maxTimeoutMs: curMaxMs,
-      abortOnPattern: STREAM_ABORT_RE
-    });
-
-  let res = await runFullOnce(effectiveEnv);
-
-  // Automatic 0-Token Polyglot Runtime Switch (`PIVOT_SWITCH_BUILD_RUNTIME`) on version mismatch!
-  if (autoSwitchRuntime && res.status !== 0 && !res.timedOut) {
-    const mm = detectRuntimeMismatchLite(`${res.stdout || ''}\n${res.stderr || ''}`);
-    if (mm.mismatched && mm.runtimeKind && mm.requiredVersion) {
-      const avail =
-        installedRuntimesByKind?.[mm.runtimeKind] ||
-        (mm.runtimeKind !== 'rust' ? discoverInstalledRuntimesLite({ runtimeKind: mm.runtimeKind }) : []);
-      const sel = selectBestMatchingRuntimeLite({
-        runtimeKind: mm.runtimeKind,
-        requiredVersion: mm.requiredVersion,
-        installedRuntimes: avail,
-        baseEnv: effectiveEnv
-      });
-      if (sel.matched && sel.selectedRuntime) {
-        effectiveEnv = { ...effectiveEnv, ...sel.scopedEnv };
-        const retryRes = await runFullOnce(effectiveEnv);
-        runtimeSwitched = {
-          runtimeKind: mm.runtimeKind,
-          toVersion: sel.selectedRuntime.version,
-          home: sel.selectedRuntime.home,
-          signal: mm.signal,
-          succeeded: retryRes.status === 0
-        };
-        res = retryRes;
-      }
-    }
-  }
+  let res = await runProcessStreaming(cmd, [], {
+    cwd: absRepo,
+    env: buildAcceleratedBuildEnv(absRepo, runtimeOpts),
+    shell: true,
+    sanitizeEnv: false,
+    idleTimeoutMs: curIdleMs,
+    maxTimeoutMs: curMaxMs,
+    abortOnPattern: STREAM_ABORT_RE
+  });
 
   // Adaptive Build Timeout Expansion (1.5x -> 2.0x up to 60m) instead of immediately failing on timeout!
   while (res.timedOut && adaptiveRetriesUsed < Math.min(Number(maxAdaptiveTimeoutRetries || 0), multipliers.length) && curMaxMs < hardCeilingMs) {
@@ -949,7 +846,15 @@ export async function verifyBuildLiteAsync(
     curMaxMs = Math.min(hardCeilingMs, Math.round(curMaxMs * mult));
     curIdleMs = Math.min(curMaxMs, Math.round(curIdleMs * mult));
     adaptiveRetriesUsed += 1;
-    res = await runFullOnce(effectiveEnv);
+    res = await runProcessStreaming(cmd, [], {
+      cwd: absRepo,
+      env: buildAcceleratedBuildEnv(absRepo, runtimeOpts),
+      shell: true,
+      sanitizeEnv: false,
+      idleTimeoutMs: curIdleMs,
+      maxTimeoutMs: curMaxMs,
+      abortOnPattern: STREAM_ABORT_RE
+    });
   }
 
   const finalized = finalizeBuildResult(absRepo, {
@@ -963,9 +868,7 @@ export async function verifyBuildLiteAsync(
   const runtimeMismatch = detectRuntimeMismatchLite(`${res.stdout || ''}\n${res.stderr || ''}`);
   return {
     ...finalized,
-    status: finalized.ok && runtimeSwitched?.succeeded ? 'VERIFIED_AFTER_RUNTIME_SWITCH' : finalized.status,
     adaptiveRetriesUsed,
-    runtimeSwitched,
     runtimeMismatch
   };
 }
@@ -1007,33 +910,7 @@ export async function verifyAllLite(
   const syntaxFiles = blast.changedNonTest.map((f) => f.file).concat(testFiles);
   const syntax = syntaxFiles.length > 0 ? syntaxCheckLite(absRepo, syntaxFiles) : { ok: true, checkedCount: 0, results: [], errors: [] };
 
-  let inferredEco = null;
-  let inferredNexusUrls = [];
-  let inferredWinningUrls = [];
-  if (triageJsonPath && fs.existsSync(path.resolve(triageJsonPath))) {
-    try {
-      const td = JSON.parse(fs.readFileSync(path.resolve(triageJsonPath), 'utf8'));
-      inferredEco = td.ecosystem || null;
-      inferredNexusUrls = td.configuredInternalNexusUrls || [];
-      inferredWinningUrls = [
-        ...new Set(
-          (td.findings || []).flatMap((f) => [f.selectedRegistryUrl, ...(f.winningRegistryUrls || [])].filter(Boolean))
-        )
-      ];
-    } catch {
-      // ignore invalid triage json
-    }
-  }
-
-  const build = await verifyBuildLiteAsync(absRepo, {
-    cmd,
-    tier,
-    ecosystem: inferredEco,
-    internalNexusUrls: inferredNexusUrls,
-    winningRegistryUrls: inferredWinningUrls,
-    logPath,
-    timeoutMin
-  });
+  const build = await verifyBuildLiteAsync(absRepo, { cmd, tier, logPath, timeoutMin });
 
   const mutation =
     mutateFile && mutateLine
@@ -1119,10 +996,7 @@ async function main() {
   } else if (sub === 'verify-build') {
     result = await verifyBuildLiteAsync(repoDir, {
       cmd: flags.cmd,
-      fastCmd: flags['fast-cmd'] || null,
       tier: flags.tier || '1',
-      ecosystem: flags.ecosystem || null,
-      userInstructions: flags['user-instructions'] || null,
       logPath: flags.log || null,
       javaHome: flags['java-home'] || null,
       nodeHome: flags['node-home'] || null,
@@ -1131,7 +1005,6 @@ async function main() {
       goRoot: flags['go-root'] || null,
       rustToolchain: flags['rust-toolchain'] || null,
       runtimeBin: flags['runtime-bin'] || null,
-      autoSwitchRuntime: !flags['no-auto-runtime'],
       timeoutMin: Number(flags['timeout-min'] || 20),
       idleTimeoutMin: flags['idle-timeout-min'] ? Number(flags['idle-timeout-min']) : null
     });

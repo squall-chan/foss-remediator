@@ -1,18 +1,15 @@
 # Operator & Developer Workflow Guide
 
-This handbook walks developers and security engineers through running **FOSS Remediator for OpenCode** end-to-end using the built-in **zero-dependency Node.js CLI helpers** (`.opencode/skills/foss-remediator/scripts/lite-{scan,triage,runtime,remediate,gate,package,batch,install}.mjs`), native developer CLI tools, and OpenCode's 5-agent roster (zero plugins, zero database, zero external npm packages).
+This handbook walks developers and security engineers through running **FOSS Remediator for OpenCode** end-to-end using the built-in **zero-dependency Node.js CLI helpers** (`.opencode/skills/foss-remediator/scripts/lite-{scan,triage,remediate,gate,package,install}.mjs`), native developer CLI tools, and OpenCode's 5-agent roster (zero plugins, zero database, zero external npm packages).
 
 ---
 
 ## 0. Fast-Path CLI Helper Cheat Sheet
 
-Run these 8 zero-dependency Node.js (`>= 20`) helpers directly (cross-platform Windows / macOS / Linux) before invoking LLM reasoning:
+Run these 6 zero-dependency Node.js (`>= 20`) helpers directly (cross-platform Windows / macOS / Linux) before invoking LLM reasoning:
 
 ```bash
 SCRIPTS=".opencode/skills/foss-remediator/scripts"
-
-# 0. Phase 0: Resolve polyglot build runtime (JDK/Node/Python/.NET/Go/Rust) & SOTA fast build flags
-node "$SCRIPTS/lite-runtime.mjs" --repo . --ecosystem node-npm --user-instructions "Use Node 22"
 
 # 1. Phase 1: Triage IQ JSON, CSV, Trivy, OSV-Scanner, CycloneDX, or SARIF (parallel multi-Nexus + >=90d EOL + 72h cooldown)
 node "$SCRIPTS/lite-triage.mjs" --input iq-report.json --repo . --ecosystem java-maven --nexus-urls "$NEXUS_URLS" --out .foss-remediator/triage.json
@@ -25,9 +22,8 @@ node "$SCRIPTS/lite-gate.mjs" audit-tests --repo . --files src/test/java/PolicyL
 node "$SCRIPTS/lite-gate.mjs" mutate-check --repo . --file src/main/java/PolicyLoader.java --line 44 --cmd "./mvnw test -Dtest=PolicyLoaderCveTest"
 node "$SCRIPTS/lite-gate.mjs" seal --repo . --files src/test/java/PolicyLoaderCveTest.java
 
-# 4. Phase 3-4: Apply Tier-1 Quick Wins with 0-token auto-recovery (minor ladder + batch bisect), optional Track D codemod & CI-GATE-01..09
-node "$SCRIPTS/lite-remediate.mjs" --repo . --triage-json .foss-remediator/triage.json --auto-recover --ecosystem java-maven --cmd "./mvnw test -T 1C"
-node "$SCRIPTS/lite-remediate.mjs" --repo . --codemod snakeyaml --dry-run
+# 4. Phase 3-4: Apply Tier-1 Quick Wins deterministically (0 tokens) & run 1-command CI-GATE-01..09 verification
+node "$SCRIPTS/lite-remediate.mjs" --repo . --triage-json .foss-remediator/triage.json
 node "$SCRIPTS/lite-gate.mjs" verify-all --repo . --tier 1 --base foss-baseline --cmd "./mvnw test" --files src/test/java/PolicyLoaderCveTest.java --triage-json .foss-remediator/triage.json --forbidden-mock snakeyaml
 
 # 5. Phase 5: Emit OpenVEX, export internal + separate external tiers (table-format reports) & run verified archive cleanup (no archive.sha256 sidecar)
@@ -36,9 +32,6 @@ node "$SCRIPTS/lite-package.mjs" export-tier --repo . --tier 1 --base foss-basel
 node "$SCRIPTS/lite-package.mjs" export-tier --repo . --tier quick-wins-external --out-root /workspace/my-app --triage-json .foss-remediator/triage.json
 node "$SCRIPTS/lite-package.mjs" export-tier --repo . --tier track-D-external --out-root /workspace/my-app --triage-json .foss-remediator/triage.json
 node "$SCRIPTS/lite-package.mjs" archive --workspace-dir /workspace/my-app
-
-# 6. Multi-Repo Squad Batch: Parent-POM-first local parallel waves with shared single-flight Nexus cache
-node "$SCRIPTS/lite-batch.mjs" --repos ../corp-parent,../svc-a,../svc-b --concurrency 3 --nexus-urls "$NEXUS_URLS" --out-dir /workspace/batch-summary
 ```
 
 ---
@@ -232,8 +225,8 @@ node .opencode/skills/foss-remediator/scripts/lite-package.mjs archive --workspa
 
 ---
 
-## 3. Local Multi-Repo Wave Batching & Troubleshooting
+## 3. Sequential Multi-Repo Portfolio Guidance & Troubleshooting
 
-- **Multiple Repositories:** Run `node .opencode/skills/foss-remediator/scripts/lite-batch.mjs --repos <dir1,dir2,...> --concurrency 3` to automatically order local shared Parent POM / BOM repos into Wave 0 and downstream consumers into Wave 1+ while sharing a single-flight Nexus/EOL cache. Summarizes observed factual counts only — **never guesses RAG colors or Value Stream names**.
+- **Multiple Repositories:** Process repositories **sequentially** in Parent-POM-first topological order (shared parent/BOM repos first, then downstream consumer apps). Summarize observed counts only — **never guess RAG colors or Value Stream names**.
 - **Air-Gapped Environments:** When external URLs (`api.osv.dev`, `endoflife.date`) are unreachable, rely strictly on internal Sonatype IQ (REST → `clm-maven-plugin:evaluate` fallback), internal Nexus/Artifactory (`maven-metadata.xml`), and user-supplied SCA reports; record `externalLookupSkipped: offline`.
 - **Windows Line Endings / Hashing:** Use PowerShell `Get-FileHash -Algorithm SHA256` whenever `sha256sum` is unavailable, and check `git diff --ignore-cr-at-eol --stat` so CRLF noise never inflates `GR-005` line counts.

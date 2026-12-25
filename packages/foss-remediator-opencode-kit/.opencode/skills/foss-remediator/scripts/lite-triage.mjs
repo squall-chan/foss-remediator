@@ -49,108 +49,6 @@ const DEFAULT_COOLDOWN_HOURS = 72;
 const PUBLIC_HOST_RE =
   /(?:^|\.)(?:repo1?\.maven\.org|repo\.maven\.apache\.org|central\.sonatype\.(?:com|org)|search\.maven\.org|registry\.npmjs\.org|registry\.yarnpkg\.com|pypi\.org|files\.pythonhosted\.org|proxy\.golang\.org|pkg\.go\.dev|api\.nuget\.org|nuget\.org|crates\.io|rubygems\.org|repo\.packagist\.org|packagist\.org)$/i;
 
-const _liteOriginHealth = new Map(); // origin -> { ewmaMs, consecutiveFailures, openUntilMs }
-const _liteOriginSems = new Map(); // origin -> { active, max, queue }
-const LITE_DEFAULT_MAX_PER_ORIGIN = 6;
-const LITE_ORIGIN_CIRCUIT_THRESHOLD = 3;
-const LITE_ORIGIN_COOLDOWN_MS = 30_000;
-
-const LITE_ECO_URL_HINTS = Object.freeze({
-  'java-maven': /(?:\/|^)(?:maven|m2|libs-|jcenter|central|releases|java)(?:[-_/]|$)/i,
-  'java-gradle': /(?:\/|^)(?:maven|m2|gradle|libs-|jcenter|central|releases|java)(?:[-_/]|$)/i,
-  'node-npm': /(?:\/|^)(?:npm|node|yarn|pnpm)(?:[-_/]|$)/i,
-  'python-pip': /(?:\/|^)(?:pypi|pip|python|simple)(?:[-_/]|$)/i,
-  'dotnet-nuget': /(?:\/|^)(?:nuget|v3-flatcontainer|dotnet)(?:[-_/]|$)/i,
-  'go-mod': /(?:\/|^)(?:go|goproxy|golang)(?:[-_/]|$)/i,
-  'rust-cargo': /(?:\/|^)(?:cargo|crates)(?:[-_/]|$)/i,
-  'ruby-bundler': /(?:\/|^)(?:rubygems?|gems?|bundler)(?:[-_/]|$)/i,
-  'php-composer': /(?:\/|^)(?:composer|packagist|php)(?:[-_/]|$)/i
-});
-
-function liteOriginKey(rawUrl) {
-  try { return new URL(String(rawUrl || '')).origin.toLowerCase(); }
-  catch { return String(rawUrl || '').trim().toLowerCase().replace(/\/+$/, ''); }
-}
-
-export function resetLiteOriginHealth() {
-  _liteOriginHealth.clear();
-  _liteOriginSems.clear();
-}
-
-function isLiteOriginOpen(rawUrl, now = Date.now()) {
-  const st = _liteOriginHealth.get(liteOriginKey(rawUrl));
-  return Boolean(st && now < st.openUntilMs);
-}
-
-function recordLiteOriginOutcome(rawUrl, { ok = true, latencyMs = 100 } = {}) {
-  const key = liteOriginKey(rawUrl);
-  let st = _liteOriginHealth.get(key);
-  if (!st) {
-    st = { ewmaMs: 120, consecutiveFailures: 0, openUntilMs: 0, okCount: 0 };
-    _liteOriginHealth.set(key, st);
-  }
-  if (ok) {
-    st.okCount += 1;
-    st.consecutiveFailures = 0;
-    st.openUntilMs = 0;
-    st.ewmaMs = st.okCount === 1 ? Math.max(1, latencyMs) : st.ewmaMs * 0.7 + Math.max(1, latencyMs) * 0.3;
-  } else {
-    st.consecutiveFailures += 1;
-    if (st.consecutiveFailures >= LITE_ORIGIN_CIRCUIT_THRESHOLD) {
-      st.openUntilMs = Date.now() + LITE_ORIGIN_COOLDOWN_MS;
-    }
-  }
-}
-
-async function withOriginLimitLite(rawUrl, fn, maxPerOrigin = LITE_DEFAULT_MAX_PER_ORIGIN) {
-  const key = liteOriginKey(rawUrl);
-  const cap = Math.max(1, Number(maxPerOrigin) || LITE_DEFAULT_MAX_PER_ORIGIN);
-  let sem = _liteOriginSems.get(key);
-  if (!sem) {
-    sem = { active: 0, max: cap, queue: [] };
-    _liteOriginSems.set(key, sem);
-  } else {
-    sem.max = cap;
-  }
-  if (sem.active >= sem.max) await new Promise((r) => sem.queue.push(r));
-  sem.active += 1;
-  try {
-    return await fn();
-  } finally {
-    sem.active -= 1;
-    const next = sem.queue.shift();
-    if (next) next();
-  }
-}
-
-export function filterAndRankLiteRegistries(urls = [], ecosystem = null) {
-  const unique = [...new Set((urls || []).map((u) => String(u || '').trim().replace(/\/+$/, '')).filter(Boolean))];
-  if (unique.length <= 1) return unique;
-  const eco = String(ecosystem || '').toLowerCase();
-  const matchHint = LITE_ECO_URL_HINTS[eco] || null;
-  const foreignHints = Object.entries(LITE_ECO_URL_HINTS)
-    .filter(([k]) => eco && k !== eco && !((eco === 'java-maven' && k === 'java-gradle') || (eco === 'java-gradle' && k === 'java-maven')))
-    .map(([, re]) => re);
-
-  const filtered = matchHint
-    ? unique.filter((u) => {
-        let p = u;
-        try { p = new URL(u).pathname || '/'; } catch { /* ignore */ }
-        if (matchHint.test(p)) return true;
-        return !foreignHints.some((re) => re.test(p));
-      })
-    : unique;
-
-  const list = filtered.length > 0 ? filtered : unique;
-  const now = Date.now();
-  return [...list].sort((a, b) => {
-    const ao = isLiteOriginOpen(a, now) ? 1 : 0;
-    const bo = isLiteOriginOpen(b, now) ? 1 : 0;
-    if (ao !== bo) return ao - bo;
-    return (_liteOriginHealth.get(liteOriginKey(a))?.ewmaMs ?? 120) - (_liteOriginHealth.get(liteOriginKey(b))?.ewmaMs ?? 120);
-  });
-}
-
 function isPublicHost(rawUrl) {
   try {
     return PUBLIC_HOST_RE.test(new URL(String(rawUrl || '')).hostname);
@@ -548,19 +446,11 @@ async function fetchJsonSafe(url, { method = 'GET', body = null, timeoutMs = 800
   return requestCache ? requestCache.getOrFetch(cacheKey, runner) : runner();
 }
 
-async function queryOneInternalRegistry(
-  nexusUrl,
-  ecosystem,
-  packageKey,
-  { fetchImpl = globalThis.fetch, timeoutMs = 8000, requestCache = null, maxPerOrigin = LITE_DEFAULT_MAX_PER_ORIGIN, useOriginCircuit = true } = {}
-) {
+async function queryOneInternalRegistry(nexusUrl, ecosystem, packageKey, { fetchImpl = globalThis.fetch, timeoutMs = 8000, requestCache = null } = {}) {
   const base = String(nexusUrl || '').replace(/\/+$/, '');
   const eco = String(ecosystem || '').toLowerCase();
   if (!base || !packageKey || typeof fetchImpl !== 'function') {
-    return { url: base, reachable: false, versions: [], versionTimestamps: {}, notFound: false, quarantined: false, latencyMs: 0 };
-  }
-  if (useOriginCircuit && isLiteOriginOpen(base)) {
-    return { url: base, reachable: false, versions: [], versionTimestamps: {}, notFound: false, quarantined: false, skippedCircuitOpen: true, latencyMs: 0 };
+    return { url: base, reachable: false, versions: [], versionTimestamps: {}, notFound: false, quarantined: false };
   }
   let targetUrl = null;
   if ((eco === 'java-maven' || eco === 'java-gradle') && packageKey.includes(':')) {
@@ -571,67 +461,48 @@ async function queryOneInternalRegistry(
   } else if (eco === 'python-pip') {
     targetUrl = `${base}/pypi/${encodeURIComponent(packageKey)}/json`;
   }
-  if (!targetUrl) return { url: base, reachable: false, versions: [], versionTimestamps: {}, notFound: false, quarantined: false, latencyMs: 0 };
+  if (!targetUrl) return { url: base, reachable: false, versions: [], versionTimestamps: {}, notFound: false, quarantined: false };
 
-  const runner = () =>
-    withOriginLimitLite(
-      base,
-      async () => {
-        const t0 = Date.now();
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-        try {
-          const res = await fetchImpl(targetUrl, { signal: ctrl.signal });
-          const latencyMs = Date.now() - t0;
-          if (res.status === 404) {
-            if (useOriginCircuit) recordLiteOriginOutcome(base, { ok: true, latencyMs });
-            return { url: base, reachable: true, versions: [], versionTimestamps: {}, notFound: true, quarantined: false, latencyMs };
-          }
-          if (res.status === 403) {
-            if (useOriginCircuit) recordLiteOriginOutcome(base, { ok: true, latencyMs });
-            return { url: base, reachable: true, versions: [], versionTimestamps: {}, notFound: false, quarantined: true, latencyMs };
-          }
-          if (!res.ok) {
-            if (useOriginCircuit) recordLiteOriginOutcome(base, { ok: false, latencyMs });
-            return { url: base, reachable: false, versions: [], versionTimestamps: {}, notFound: false, quarantined: false, latencyMs };
-          }
-          if (useOriginCircuit) recordLiteOriginOutcome(base, { ok: true, latencyMs });
-          const lastModHeader = typeof res.headers?.get === 'function' ? res.headers.get('last-modified') : null;
-          if (eco === 'java-maven' || eco === 'java-gradle') {
-            const xml = await res.text();
-            const versions = [...xml.matchAll(/<version>\s*([^<]+?)\s*<\/version>/gi)].map((m) => m[1].trim()).filter(isConcreteVersion);
-            const sorted = [...new Set(versions)].sort(compareVersions);
-            const lastUpdated = xml.match(/<lastUpdated>\s*([^<]+?)\s*<\/lastUpdated>/i)?.[1]?.trim() || lastModHeader || null;
-            const latestVer = sorted[sorted.length - 1];
-            const versionTimestamps = latestVer && lastUpdated ? { [latestVer]: lastUpdated } : {};
-            return { url: base, reachable: true, versions: sorted, versionTimestamps, notFound: sorted.length === 0, quarantined: false, latencyMs };
-          }
-          const json = typeof res.json === 'function' ? await res.json() : JSON.parse(await res.text());
-          const versionTimestamps = {};
-          let versions = [];
-          if (eco === 'node-npm') {
-            versions = Object.keys(json?.versions || {}).filter(isConcreteVersion);
-            for (const [ver, ts] of Object.entries(json?.time || {})) {
-              if (isConcreteVersion(ver) && ts) versionTimestamps[ver] = String(ts);
-            }
-          } else {
-            versions = Object.keys(json?.releases || {}).filter(isConcreteVersion);
-            for (const [ver, files] of Object.entries(json?.releases || {})) {
-              const ts = Array.isArray(files) && files[0]?.upload_time_iso_8601 ? files[0].upload_time_iso_8601 : null;
-              if (isConcreteVersion(ver) && ts) versionTimestamps[ver] = String(ts);
-            }
-          }
-          return { url: base, reachable: true, versions: [...new Set(versions)].sort(compareVersions), versionTimestamps, notFound: versions.length === 0, quarantined: false, latencyMs };
-        } catch {
-          const latencyMs = Date.now() - t0;
-          if (useOriginCircuit) recordLiteOriginOutcome(base, { ok: false, latencyMs });
-          return { url: base, reachable: false, versions: [], versionTimestamps: {}, notFound: false, quarantined: false, latencyMs };
-        } finally {
-          clearTimeout(timer);
+  const runner = async () => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetchImpl(targetUrl, { signal: ctrl.signal });
+      if (res.status === 404) return { url: base, reachable: true, versions: [], versionTimestamps: {}, notFound: true, quarantined: false };
+      if (res.status === 403) return { url: base, reachable: true, versions: [], versionTimestamps: {}, notFound: false, quarantined: true };
+      if (!res.ok) return { url: base, reachable: false, versions: [], versionTimestamps: {}, notFound: false, quarantined: false };
+      const lastModHeader = typeof res.headers?.get === 'function' ? res.headers.get('last-modified') : null;
+      if (eco === 'java-maven' || eco === 'java-gradle') {
+        const xml = await res.text();
+        const versions = [...xml.matchAll(/<version>\s*([^<]+?)\s*<\/version>/gi)].map((m) => m[1].trim()).filter(isConcreteVersion);
+        const sorted = [...new Set(versions)].sort(compareVersions);
+        const lastUpdated = xml.match(/<lastUpdated>\s*([^<]+?)\s*<\/lastUpdated>/i)?.[1]?.trim() || lastModHeader || null;
+        const latestVer = sorted[sorted.length - 1];
+        const versionTimestamps = latestVer && lastUpdated ? { [latestVer]: lastUpdated } : {};
+        return { url: base, reachable: true, versions: sorted, versionTimestamps, notFound: sorted.length === 0, quarantined: false };
+      }
+      const json = typeof res.json === 'function' ? await res.json() : JSON.parse(await res.text());
+      const versionTimestamps = {};
+      let versions = [];
+      if (eco === 'node-npm') {
+        versions = Object.keys(json?.versions || {}).filter(isConcreteVersion);
+        for (const [ver, ts] of Object.entries(json?.time || {})) {
+          if (isConcreteVersion(ver) && ts) versionTimestamps[ver] = String(ts);
         }
-      },
-      maxPerOrigin
-    );
+      } else {
+        versions = Object.keys(json?.releases || {}).filter(isConcreteVersion);
+        for (const [ver, files] of Object.entries(json?.releases || {})) {
+          const ts = Array.isArray(files) && files[0]?.upload_time_iso_8601 ? files[0].upload_time_iso_8601 : null;
+          if (isConcreteVersion(ver) && ts) versionTimestamps[ver] = String(ts);
+        }
+      }
+      return { url: base, reachable: true, versions: [...new Set(versions)].sort(compareVersions), versionTimestamps, notFound: versions.length === 0, quarantined: false };
+    } catch {
+      return { url: base, reachable: false, versions: [], versionTimestamps: {}, notFound: false, quarantined: false };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   return requestCache ? requestCache.getOrFetch(`reg:${targetUrl}`, runner) : runner();
 }
 
@@ -740,15 +611,13 @@ export async function runLiteTriage({
   cooldownHours = DEFAULT_COOLDOWN_HOURS,
   enforceEol = true,
   referenceDate = null,
-  fetchImpl = globalThis.fetch,
-  requestCache: sharedRequestCache = null
+  fetchImpl = globalThis.fetch
 } = {}) {
-  const rawInternalNexusUrls = collectInternalNexusUrls({ repoDir, nexusUrl, nexusUrls });
-  const allInternalNexusUrls = filterAndRankLiteRegistries(rawInternalNexusUrls, ecosystem);
+  const allInternalNexusUrls = collectInternalNexusUrls({ repoDir, nexusUrl, nexusUrls });
   const managedLower = new Map(
     Object.entries(managedVersionMap || {}).map(([k, v]) => [String(k).toLowerCase(), String(v)])
   );
-  const requestCache = sharedRequestCache || createRequestCache();
+  const requestCache = createRequestCache();
   const cacheDir = repoDir ? path.join(path.resolve(repoDir), '.foss-remediator') : null;
   const nowMs = referenceDate ? Date.parse(String(referenceDate)) || Date.now() : Date.now();
 
@@ -780,18 +649,11 @@ export async function runLiteTriage({
           )
         : [];
 
-    const reachableRegs = perReg.filter((r) => r.reachable).sort((a, b) => (a.latencyMs ?? 9999) - (b.latencyMs ?? 9999));
+    const reachableRegs = perReg.filter((r) => r.reachable);
     const unreachableRegs = perReg.filter((r) => !r.reachable);
     const anyPackageQuarantined = reachableRegs.some((r) => r.quarantined);
     const versionTimestamps = {};
-    const versionRegistryMap = {};
-    for (const r of reachableRegs) {
-      Object.assign(versionTimestamps, r.versionTimestamps || {});
-      for (const v of r.versions || []) {
-        if (!versionRegistryMap[v]) versionRegistryMap[v] = [];
-        if (!versionRegistryMap[v].includes(r.url)) versionRegistryMap[v].push(r.url);
-      }
-    }
+    for (const r of reachableRegs) Object.assign(versionTimestamps, r.versionTimestamps || {});
     const rawNexusVersions = anyPackageQuarantined
       ? []
       : [...new Set(reachableRegs.flatMap((r) => r.versions))].sort(compareVersions);
@@ -1030,9 +892,6 @@ export async function runLiteTriage({
       track,
       tier,
       selectedVersion,
-      selectedRegistryUrl: selectedVersion ? versionRegistryMap[selectedVersion]?.[0] || reachableRegs[0]?.url || null : null,
-      winningRegistryUrls: selectedVersion ? versionRegistryMap[selectedVersion] || (reachableRegs[0]?.url ? [reachableRegs[0].url] : []) : [],
-      candidateVersions: tier === 'TIER_1' ? [...internalMinor] : tier === 'TIER_2' ? [...internalMajor] : [],
       externalFixVersion,
       externalFixUrl,
       externalLatestMinorVersion,

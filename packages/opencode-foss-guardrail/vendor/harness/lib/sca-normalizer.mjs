@@ -8,51 +8,90 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.resolve(__dirname, '../data');
 
 let _baseCatalogsCache = null;
+const _overlayCatalogCache = new Map(); // cacheKey -> { mtimeSig, data }
+
+function attachLowerEolMap(eolLifecycle) {
+  const lowerMap = new Map();
+  for (const [k, v] of Object.entries(eolLifecycle?.packages || {})) {
+    lowerMap.set(String(k).toLowerCase(), v);
+  }
+  Object.defineProperty(eolLifecycle, '_lowerMap', { value: lowerMap, enumerable: false, configurable: true });
+  return eolLifecycle;
+}
+
 function getBaseCatalogs() {
   if (!_baseCatalogsCache) {
+    const eolLifecycle = attachLowerEolMap(JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'eol-lifecycle.json'), 'utf8')));
     _baseCatalogsCache = {
       cveCatalog: JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'cve-catalog.json'), 'utf8')),
-      eolLifecycle: JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'eol-lifecycle.json'), 'utf8')),
+      eolLifecycle,
       vulnerableSymbols: JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'vulnerable-symbols.json'), 'utf8'))
     };
   }
   return _baseCatalogsCache;
 }
 
+function statMtimeFast(filePath) {
+  try {
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return -1;
+  }
+}
+
 export function loadCatalogData(overlayDir = null) {
   const base = getBaseCatalogs();
-  const dirs = [process.env.FOSS_CATALOG_DIR, overlayDir].filter(Boolean);
+  const envCatalogDir = process.env.FOSS_CATALOG_DIR || '';
+  const dirs = [envCatalogDir, overlayDir].filter(Boolean);
+  if (dirs.length === 0) return base;
+
+  const cacheKey = `${envCatalogDir}||${overlayDir || ''}`;
+  const sigParts = [];
   const existingOverlays = [];
   for (const d of dirs) {
     const cveOverlay = path.join(d, 'cve-catalog.json');
     const eolOverlay = path.join(d, 'eol-lifecycle.json');
     const symOverlay = path.join(d, 'vulnerable-symbols.json');
-    if (fs.existsSync(cveOverlay) || fs.existsSync(eolOverlay) || fs.existsSync(symOverlay)) {
-      existingOverlays.push({ cveOverlay, eolOverlay, symOverlay });
+    const mCve = statMtimeFast(cveOverlay);
+    const mEol = statMtimeFast(eolOverlay);
+    const mSym = statMtimeFast(symOverlay);
+    sigParts.push(`${mCve}:${mEol}:${mSym}`);
+    if (mCve >= 0 || mEol >= 0 || mSym >= 0) {
+      existingOverlays.push({ cveOverlay, eolOverlay, symOverlay, mCve, mEol, mSym });
     }
   }
   // Zero-copy fast path when no custom repo/enterprise overlay files exist!
   if (existingOverlays.length === 0) return base;
 
+  const mtimeSig = sigParts.join('|');
+  const cached = _overlayCatalogCache.get(cacheKey);
+  if (cached && cached.mtimeSig === mtimeSig) {
+    return cached.data;
+  }
+
   const cveCatalog = { ...base.cveCatalog, cves: { ...base.cveCatalog.cves } };
   const eolLifecycle = { ...base.eolLifecycle, packages: { ...base.eolLifecycle.packages } };
   const vulnerableSymbols = { ...base.vulnerableSymbols, symbols: { ...base.vulnerableSymbols.symbols } };
 
-  for (const { cveOverlay, eolOverlay, symOverlay } of existingOverlays) {
-    if (fs.existsSync(cveOverlay)) {
+  for (const { cveOverlay, eolOverlay, symOverlay, mCve, mEol, mSym } of existingOverlays) {
+    if (mCve >= 0) {
       const ov = JSON.parse(fs.readFileSync(cveOverlay, 'utf8'));
       Object.assign(cveCatalog.cves, ov.cves || ov);
     }
-    if (fs.existsSync(eolOverlay)) {
+    if (mEol >= 0) {
       const ov = JSON.parse(fs.readFileSync(eolOverlay, 'utf8'));
       Object.assign(eolLifecycle.packages, ov.packages || ov);
     }
-    if (fs.existsSync(symOverlay)) {
+    if (mSym >= 0) {
       const ov = JSON.parse(fs.readFileSync(symOverlay, 'utf8'));
       Object.assign(vulnerableSymbols.symbols, ov.symbols || ov);
     }
   }
-  return { cveCatalog, eolLifecycle, vulnerableSymbols };
+  attachLowerEolMap(eolLifecycle);
+  const data = { cveCatalog, eolLifecycle, vulnerableSymbols };
+  if (_overlayCatalogCache.size > 64) _overlayCatalogCache.clear();
+  _overlayCatalogCache.set(cacheKey, { mtimeSig, data });
+  return data;
 }
 
 export function isConcreteVersion(v) {
@@ -242,8 +281,9 @@ export function lookupEolInfo(packageKey, version, eolCatalog) {
   const pkgs = catalog?.packages || {};
   const pkgEntry =
     pkgs[packageKey] ||
-    Object.entries(pkgs).find(([k]) => k.toLowerCase() === String(packageKey || '').toLowerCase())?.[1] ||
-    null;
+    (catalog?._lowerMap instanceof Map
+      ? catalog._lowerMap.get(String(packageKey || '').toLowerCase()) || null
+      : Object.entries(pkgs).find(([k]) => k.toLowerCase() === String(packageKey || '').toLowerCase())?.[1] || null);
   if (!pkgEntry?.lines) return null;
   const parsed = parseVersion(version);
   const majorMinor = `${parsed.major}.${parsed.minor}`;

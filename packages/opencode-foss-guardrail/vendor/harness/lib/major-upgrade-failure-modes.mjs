@@ -1,4 +1,5 @@
 import { parseVersion } from './sca-normalizer.mjs';
+import { loadRsiFailureModesOverlay } from '../core/intelligence/rsi-overlay-loader.mjs';
 
 /**
  * 8 Orthogonal Major-Version Upgrade Failure-Mode Categories observed across enterprise banking
@@ -559,6 +560,30 @@ export function analyzeMajorUpgradeFailureModes({
     });
   }
 
+  // 9. Level-3 Eval-Gated RSI Failure-Modes Overlay (`evals/rsi-overlays/failure-modes-overlay.json`)
+  const rsiOverlayModes = loadRsiFailureModesOverlay({ ecosystem, packageKey });
+  for (const rm of rsiOverlayModes.slice(0, 4)) {
+    const safeCode = `FM-RSI-${String(rm.id || 'OVERLAY').toUpperCase().replace(/[^A-Z0-9-]/g, '-').slice(0, 32)}`;
+    pushMode({
+      code: safeCode,
+      category: FAILURE_MODE_CATEGORIES.SILENT_DEFAULT_BEHAVIOR_SHIFT,
+      severity: rm.severity || 'HIGH',
+      source: 'LEVEL3_RSI_FAILURE_MODES_OVERLAY',
+      libraryTrigger: `${rm.packageKey || packageKey} (${rm.errorArchetype || 'HARVESTED_PRODUCTION_MISS'})`,
+      matchedRepoCallSites: sites.slice(0, 4).map((s) => `${s.file}:${s.line}`),
+      matchedReturnConsumers: [],
+      matchedCaughtExceptions: allCaught,
+      concreteFailureMechanism:
+        rm.mitigationHint ||
+        `Level-3 RSI harvested production regression for ${rm.packageKey || packageKey} (${rm.errorArchetype}).`,
+      requiredSotaTestPatterns: rm.requiredSotaTestPatterns || ['P3', 'P6', 'P7'],
+      mustAssert: [
+        ...(rm.avoidActions?.length ? [`Avoid previously failed action(s): ${rm.avoidActions.join(', ')}.`] : []),
+        `Verify harvested Level-3 RSI regression scenario (${rm.id}) does not recur on upgraded library.`
+      ]
+    });
+  }
+
   const allRequiredSotaPatterns = Array.from(new Set(failureModes.flatMap((m) => m.requiredSotaTestPatterns || []))).sort();
   const retiredMethodImpacts = detectRetiredOrChangedMethodImpacts({
     packageKey,
@@ -578,6 +603,7 @@ export function analyzeMajorUpgradeFailureModes({
     ecosystem,
     isMajorJump,
     matchedProfileIds: matchedProfiles.map((p) => p.id),
+    rsiOverlayMatchesCount: rsiOverlayModes.length,
     totalFailureModes: failureModes.length,
     criticalFailureModes: failureModes.filter((m) => m.severity === 'CRITICAL').length,
     requiredSotaPatterns: allRequiredSotaPatterns,

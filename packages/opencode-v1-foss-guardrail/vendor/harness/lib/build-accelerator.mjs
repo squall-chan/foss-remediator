@@ -177,23 +177,31 @@ export function buildMavenAcceleration({
     );
   }
 
-  // Surefire JVM fork reuse cuts Spring Boot / JUnit startup overhead 2-5x without weakening assertions
+  // Surefire JVM fork reuse cuts Spring Boot / JUnit startup overhead 2-5x without weakening assertions.
+  // Enforce hierarchical thread budget: reactorThreads * forkCount <= budget!
+  // On multi-module reactors running `-T <budget>`, keep `-DforkCount=1` so parallel modules never multiply
+  // into `budget * 4` concurrent test JVMs (preventing CPU thrashing & OOMs on 400+ repo fleets!).
   const forkReuseEnabled = reuseForks && env?.FOSS_MAVEN_DISABLE_FORK_REUSE !== '1';
-  if (forkReuseEnabled && isTestGoal && !hasFlag('reuseForks')) {
-    extraFlags.push('-DreuseForks=true');
-    if (budget > 1 && !hasFlag('forkCount')) {
-      extraFlags.push(`-DforkCount=${Math.min(budget, 4)}`);
-    }
-  }
-
-  // Parallel multi-module reactor bounded by hierarchical thread budget (NEVER on dependency:tree!)
-  if (
+  const willUseParallelReactor =
     isMultiModule &&
     !isDepTree &&
     !isMvnd &&
     !args.includes('-T') &&
-    !args.some((a) => String(a).startsWith('-T'))
-  ) {
+    !args.some((a) => String(a).startsWith('-T'));
+  if (forkReuseEnabled && isTestGoal && !hasFlag('reuseForks')) {
+    extraFlags.push('-DreuseForks=true');
+    if (budget > 1 && !hasFlag('forkCount')) {
+      const effectiveForkCount = willUseParallelReactor ? 1 : Math.min(budget, 4);
+      if (effectiveForkCount > 1) {
+        extraFlags.push(`-DforkCount=${effectiveForkCount}`);
+      } else if (willUseParallelReactor) {
+        extraFlags.push('-DforkCount=1');
+      }
+    }
+  }
+
+  // Parallel multi-module reactor bounded by hierarchical thread budget (NEVER on dependency:tree!)
+  if (willUseParallelReactor) {
     extraFlags.push('-T', String(budget));
   }
 

@@ -26,6 +26,7 @@ for (let i = 0; i < 256; i++) {
 }
 
 function crc32(buf) {
+  if (typeof zlib.crc32 === 'function') return zlib.crc32(buf) >>> 0;
   let crc = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
     crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
@@ -314,6 +315,141 @@ export function writeXlsxWorkbook(outPath, sheets = []) {
 }
 
 /**
+ * Non-blocking async OOXML `.xlsx` writer offloading ZIP DEFLATE onto Node's libuv threadpool
+ * (`zlib.deflateRaw`) so concurrent Lane 4 workbook exports never block the event loop.
+ */
+export async function writeXlsxWorkbookAsync(outPath, sheets = []) {
+  const safeSheets = (sheets || []).map((s, idx) => ({
+    id: idx + 1,
+    name: sanitizeSheetName(s.name, `Sheet${idx + 1}`),
+    columns: s.columns || [],
+    rows: s.rows || []
+  }));
+  if (safeSheets.length === 0) {
+    safeSheets.push({ id: 1, name: 'Summary', columns: ['Metric', 'Value'], rows: [['Status', 'Empty']] });
+  }
+  const contentTypesXml = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>',
+    '<Default Extension="xml" ContentType="application/xml"/>',
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+    '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
+    ...safeSheets.map(
+      (s) =>
+        `<Override PartName="/xl/worksheets/sheet${s.id}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
+    ),
+    '</Types>'
+  ].join('');
+  const rootRelsXml = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>',
+    '</Relationships>'
+  ].join('');
+  const workbookXml = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">',
+    '<sheets>',
+    ...safeSheets.map((s) => `<sheet name="${xmlEscape(s.name)}" sheetId="${s.id}" r:id="rId${s.id}"/>`),
+    '</sheets></workbook>'
+  ].join('');
+  const wbRelsXml = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+    ...safeSheets.map(
+      (s) =>
+        `<Relationship Id="rId${s.id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${s.id}.xml"/>`
+    ),
+    `<Relationship Id="rId${safeSheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`,
+    '</Relationships>'
+  ].join('');
+  const zipEntries = [
+    { name: '[Content_Types].xml', data: contentTypesXml },
+    { name: '_rels/.rels', data: rootRelsXml },
+    { name: 'xl/workbook.xml', data: workbookXml },
+    { name: 'xl/_rels/workbook.xml.rels', data: wbRelsXml },
+    { name: 'xl/styles.xml', data: STYLES_XML },
+    ...safeSheets.map((s) => ({
+      name: `xl/worksheets/sheet${s.id}.xml`,
+      data: buildWorksheetXml(s.columns, s.rows)
+    }))
+  ];
+  const deflated = await Promise.all(
+    zipEntries.map(
+      (entry) =>
+        new Promise((resolve, reject) => {
+          const nameBuf = Buffer.from(entry.name, 'utf8');
+          const rawBuf = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(String(entry.data), 'utf8');
+          const crc = crc32(rawBuf);
+          zlib.deflateRaw(rawBuf, { level: 6 }, (err, compBuf) => {
+            if (err) reject(err);
+            else resolve({ nameBuf, rawBuf, compBuf, crc });
+          });
+        })
+    )
+  );
+  const localChunks = [];
+  const centralChunks = [];
+  let offset = 0;
+  for (const { nameBuf, rawBuf, compBuf, crc } of deflated) {
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(0x0800, 6);
+    lh.writeUInt16LE(8, 8);
+    lh.writeUInt16LE(0, 10);
+    lh.writeUInt16LE(0, 12);
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(compBuf.length, 18);
+    lh.writeUInt32LE(rawBuf.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    lh.writeUInt16LE(0, 28);
+    localChunks.push(lh, nameBuf, compBuf);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt16LE(20, 4);
+    ch.writeUInt16LE(20, 6);
+    ch.writeUInt16LE(0x0800, 8);
+    ch.writeUInt16LE(8, 10);
+    ch.writeUInt16LE(0, 12);
+    ch.writeUInt16LE(0, 14);
+    ch.writeUInt32LE(crc, 16);
+    ch.writeUInt32LE(compBuf.length, 20);
+    ch.writeUInt32LE(rawBuf.length, 24);
+    ch.writeUInt16LE(nameBuf.length, 28);
+    ch.writeUInt16LE(0, 30);
+    ch.writeUInt16LE(0, 32);
+    ch.writeUInt16LE(0, 34);
+    ch.writeUInt16LE(0, 36);
+    ch.writeUInt32LE(0, 38);
+    ch.writeUInt32LE(offset, 42);
+    centralChunks.push(ch, nameBuf);
+    offset += lh.length + nameBuf.length + compBuf.length;
+  }
+  const centralSize = centralChunks.reduce((acc, b) => acc + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(deflated.length, 8);
+  eocd.writeUInt16LE(deflated.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  const zipBuf = Buffer.concat([...localChunks, ...centralChunks, eocd]);
+  const absOut = path.resolve(outPath);
+  await fs.promises.mkdir(path.dirname(absOut), { recursive: true });
+  await fs.promises.writeFile(absOut, zipBuf);
+  return {
+    outPath: absOut,
+    sheetNames: safeSheets.map((s) => s.name),
+    totalRows: safeSheets.reduce((sum, s) => sum + s.rows.length, 0),
+    bytes: zipBuf.length
+  };
+}
+
+/**
  * Lightweight zero-dependency ZIP inspector for verifying `.xlsx` archive structure & sheet contents.
  */
 export function inspectXlsxZipEntries(xlsxPath) {
@@ -548,6 +684,8 @@ export function exportRepoCveBreakdownExcel(
     ecosystem = 'unknown',
     branch = 'main',
     snapshotDate = new Date().toISOString().slice(0, 10),
+    iqReportUrl = '',
+    iqSourceFindingsCount = null,
     tiers = {},
     findings = []
   } = {}
@@ -557,6 +695,7 @@ export function exportRepoCveBreakdownExcel(
       repoSlug,
       appName,
       ecosystem,
+      iqReportUrl,
       buildStatus:
         classifyRemediationTier(f).tierNumber === 1
           ? tiers.tier1?.buildStatus
@@ -574,10 +713,13 @@ export function exportRepoCveBreakdownExcel(
   const summaryRows = [
     { metric: 'Repository Slug', value: repoSlug, detail: gitRepoUrl || '-' },
     { metric: 'Ecosystem / Branch', value: `${ecosystem} (${branch})`, detail: `Snapshot Date: ${snapshotDate}` },
-    { metric: 'Total CVEs Analyzed', value: rows.length, detail: `Cleared: ${rows.filter((r) => r.cleared === 'YES').length} | Open: ${rows.filter((r) => r.cleared !== 'YES').length}` },
-    { metric: 'Tier 1 — Quick Wins (Dead Removal + Minor/Patch + OpenVEX)', value: t1Rows.length, detail: `Build: ${tiers.tier1?.buildStatus || 'N/A'} | Log: tier-1-build.log` },
-    { metric: 'Tier 2 — Track D Major Upgrades (Includes Tier 1)', value: t2Rows.length, detail: `Build: ${tiers.tier2?.buildStatus || 'N/A'} | Log: tier-2-build.log` },
-    { metric: 'Tier 3 — Track E No-Fix / EOL (Includes Tier 1 ONLY; Excludes Tier 2)', value: t3Rows.length, detail: `Build: ${tiers.tier3?.buildStatus || 'N/A'} | Log: tier-3-build.log` },
+    ...(iqReportUrl
+      ? [{ metric: 'Corresponding Sonatype IQ Report', value: iqSourceFindingsCount != null ? `${iqSourceFindingsCount} IQ finding(s)` : `${rows.length} finding(s)`, detail: iqReportUrl }]
+      : []),
+    { metric: 'Total CVEs Analyzed (Preserved)', value: rows.length, detail: `Cleared: ${rows.filter((r) => r.cleared === 'YES').length} | Open: ${rows.filter((r) => r.cleared !== 'YES').length}` },
+    { metric: 'Tier 1 — Quick Wins (Dead Removal + Minor/Patch + OpenVEX)', value: t1Rows.length, detail: `Build: ${tiers.tier1?.buildStatus || 'N/A'}${tiers.tier1?.buildExplanation ? ` — ${tiers.tier1.buildExplanation}` : ''} | Log: tier-1-build.log` },
+    { metric: 'Tier 2 — Track D Major Upgrades (Includes Tier 1)', value: t2Rows.length, detail: `Build: ${tiers.tier2?.buildStatus || 'N/A'}${tiers.tier2?.buildExplanation ? ` — ${tiers.tier2.buildExplanation}` : ''} | Log: tier-2-build.log` },
+    { metric: 'Tier 3 — Track E No-Fix / EOL (Includes Tier 1 ONLY; Excludes Tier 2)', value: t3Rows.length, detail: `Build: ${tiers.tier3?.buildStatus || 'N/A'}${tiers.tier3?.buildExplanation ? ` — ${tiers.tier3.buildExplanation}` : ''} | Log: tier-3-build.log` },
     { metric: 'quick-wins-external (External Minor/Patch — Record-Only)', value: qwExtRows.length, detail: 'Folder: quick-wins-external/ (NOT Applied; internal Nexus mirror onboarding)' },
     { metric: 'track-D-external (External Major Upgrades — Record-Only)', value: tdExtRows.length, detail: 'Folder: track-D-external/ (NOT Applied; internal Nexus mirror + Track D review)' },
     { metric: 'SSVC ACT / ATTEND Count', value: rows.filter((r) => r.ssvcDecision === 'ACT' || r.ssvcDecision === 'ATTEND').length, detail: `CISA KEV: ${rows.filter((r) => r.kev === 'YES').length}` }

@@ -999,6 +999,7 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
 
     return {
       ...row,
+      iqReference: row.iqReference || detail.advisory?.reference || detail.cveId || row.cveId,
       packageKey: row.packageKey || detail.packageKey,
       installedVersion:
         row.installedVersion && !['managed', 'unknown', '*'].includes(String(row.installedVersion).toLowerCase())
@@ -1009,6 +1010,7 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
       iqMinSameMajorFixVersion:
         detail.iqMinSameMajorFixVersion || detail.recommendedVersions?.minSameMajorFixVersion || row.iqMinSameMajorFixVersion || null,
       iqAdvisory: detail.advisory || row.iqAdvisory || null,
+      iqPolicyAction: row.iqPolicyAction || detail.policyViolations?.find((v) => v.action)?.action || null,
       ...(mergedFixed.length > 0 && !row.triageSource ? { triageSource: 'INTERNAL_SONATYPE_IQ' } : {}),
       severity: row.severity || detail.severity,
       cvss: row.cvss ?? detail.cvss,
@@ -1016,6 +1018,49 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
       iqFallbackStatus: { available: true, source: fetched.source, reportUrl: row.sonatypeIqReport, reason: null }
     };
   });
+
+  // Collect canonical source Sonatype IQ findings for 100% finding-preservation auditing in repo reports & PRs
+  const sourceIqFindings = [];
+  const seenSourceKey = new Set();
+  for (const r of enrichedRows) {
+    if (r?.iqDetail?.found || r?.scanner === 'SONATYPE-IQ-BUILD' || r?.iqAdvisory) {
+      const k = `${String(r.cveId || '').toUpperCase()}::${String(r.packageKey || '').toLowerCase()}`;
+      if (!seenSourceKey.has(k)) {
+        seenSourceKey.add(k);
+        sourceIqFindings.push({
+          cveId: String(r.cveId || '').toUpperCase(),
+          iqReference: r.iqReference || r.iqAdvisory?.reference || r.cveId,
+          packageKey: r.packageKey || null,
+          installedVersion: r.installedVersion || null,
+          severity: r.severity || r.iqAdvisory?.severity || null,
+          cvss: r.cvss ?? r.iqDetail?.cvss ?? null,
+          cwe: r.iqDetail?.cwe || r.iqAdvisory?.cwe || null,
+          iqMinFixVersion: r.iqMinFixVersion || null,
+          reportUrl: r.sonatypeIqReport || r.iqDetail?.reportUrl || null
+        });
+      }
+    }
+  }
+  const unlistedReportFindings = [];
+  for (const ref of uniqueRefs) {
+    const fetched = cache.get(ref);
+    if (!fetched?.loaded || !fetched.data) continue;
+    const summary = summarizeSonatypeIqReport(fetched.data, { reportUrl: ref });
+    for (const f of summary.findings || []) {
+      const k = `${String(f.cveId || '').toUpperCase()}::${String(f.packageKey || '').toLowerCase()}`;
+      if (!seenSourceKey.has(k)) {
+        unlistedReportFindings.push({
+          cveId: f.cveId,
+          packageKey: f.packageKey,
+          installedVersion: f.installedVersion,
+          severity: f.severity,
+          cvss: f.cvss,
+          iqMinFixVersion: f.iqMinFixVersion,
+          reportUrl: ref
+        });
+      }
+    }
+  }
 
   const allReportUrls = Array.from(
     new Set(
@@ -1035,6 +1080,8 @@ export async function enrichCsvRowsWithSonatypeIq(rows, options = {}) {
       fallbackActive: reportsUnreachable > 0,
       reportUrls: allReportUrls,
       primaryReportUrl: allReportUrls[0] || null,
+      sourceIqFindings,
+      unlistedReportFindings,
       warnings
     }
   };

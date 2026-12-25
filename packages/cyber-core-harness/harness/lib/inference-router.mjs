@@ -12,6 +12,8 @@
  *   FOSS_LLM_TIER1_MODEL | FOSS_LLM_TIER2_MODEL | FOSS_LLM_TIER3_MODEL
  */
 
+import { loadRsiStrategyPriorsOverlay } from '../core/intelligence/rsi-overlay-loader.mjs';
+
 export const MODEL_TIERS = Object.freeze({
   TIER_0_DETERMINISTIC: 'TIER_0_DETERMINISTIC',
   TIER_1_FAST: 'TIER_1_FAST',
@@ -139,18 +141,35 @@ export function selectModelForTask({
         ? 'ESCALATE_ON_POLICY_FENCE_REJECTION'
         : `ESCALATE_ON_PASS_${Math.max(2, Number(passNumber) || 2)}`;
     }
-  } else if (ledger?.memory?.getBanditStats && Number(passNumber) === 1) {
-    // Level-2 0-Token Contextual Bandit Prior (Pass 1):
+  } else if (Number(passNumber) === 1) {
+    // Level-2 0-Token Contextual Bandit Prior + Level-3 RSI `strategy-priors.json` Cold-Start Fallback (Pass 1):
     // Skip doomed Pass-1 attempts when empirical win rate < 25% (n >= minBanditSamples),
     // or promote Tier-1 fast model when empirically proven >= 92% win rate!
     try {
       const bucket = `${normalizedComponent}|${String(ecosystem || 'unknown').toLowerCase()}|${String(errorArchetype || 'ANY').toUpperCase()}`;
-      const stats = ledger.memory.getBanditStats({ contextBucket: bucket, armType: 'MODEL_TIER' });
-      const byTier = new Map(stats.map((s) => [s.armId, s]));
+      const minN = Math.max(3, Number(minBanditSamples) || 5);
+      const liveStats = ledger?.memory?.getBanditStats
+        ? ledger.memory.getBanditStats({ contextBucket: bucket, armType: 'MODEL_TIER' })
+        : [];
+      const byTier = new Map(liveStats.map((s) => [s.armId, { ...s, fromLevel3Overlay: false }]));
+
+      // Fall back to Level-3 eval-gated `strategy-priors.json` ONLY for arms lacking sufficient live SQLite samples
+      const overlayPriors = loadRsiStrategyPriorsOverlay({ contextBucket: bucket, armType: 'MODEL_TIER' });
+      for (const op of overlayPriors) {
+        const cur = byTier.get(op.armId);
+        if (!cur || cur.pulls < minN) {
+          byTier.set(op.armId, {
+            armId: op.armId,
+            pulls: op.pulls,
+            winRate: op.winRate,
+            fromLevel3Overlay: true
+          });
+        }
+      }
+
       const baseStat = byTier.get(baseTier);
       const tier1Stat = byTier.get(MODEL_TIERS.TIER_1_FAST);
       const tier3Stat = byTier.get(MODEL_TIERS.TIER_3_FRONTIER);
-      const minN = Math.max(3, Number(minBanditSamples) || 5);
 
       if (
         baseTier === MODEL_TIERS.TIER_2_MID &&
@@ -162,7 +181,13 @@ export function selectModelForTask({
         tier = MODEL_TIERS.TIER_3_FRONTIER;
         escalated = true;
         escalationReason = `BANDIT_SKIP_DOOMED_PASS1(${baseTier}_win=${Math.round(baseStat.winRate * 100)}%_n=${baseStat.pulls})`;
-        banditDecision = { bucket, action: 'SKIP_DOOMED_PASS1', baseWinRate: baseStat.winRate, pulls: baseStat.pulls };
+        banditDecision = {
+          bucket,
+          action: 'SKIP_DOOMED_PASS1',
+          baseWinRate: baseStat.winRate,
+          pulls: baseStat.pulls,
+          source: baseStat.fromLevel3Overlay ? 'LEVEL3_RSI_STRATEGY_PRIORS_OVERLAY' : 'LEVEL2_SQLITE_BANDIT'
+        };
       } else if (
         baseTier === MODEL_TIERS.TIER_2_MID &&
         tier1Stat &&
@@ -172,7 +197,13 @@ export function selectModelForTask({
         tier = MODEL_TIERS.TIER_1_FAST;
         escalated = false;
         escalationReason = `BANDIT_FAST_TIER_VERIFIED(TIER_1_win=${Math.round(tier1Stat.winRate * 100)}%_n=${tier1Stat.pulls})`;
-        banditDecision = { bucket, action: 'PROMOTE_FAST_TIER', tier1WinRate: tier1Stat.winRate, pulls: tier1Stat.pulls };
+        banditDecision = {
+          bucket,
+          action: 'PROMOTE_FAST_TIER',
+          tier1WinRate: tier1Stat.winRate,
+          pulls: tier1Stat.pulls,
+          source: tier1Stat.fromLevel3Overlay ? 'LEVEL3_RSI_STRATEGY_PRIORS_OVERLAY' : 'LEVEL2_SQLITE_BANDIT'
+        };
       }
     } catch {
       // non-fatal fallback to static baseTier

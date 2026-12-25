@@ -13,6 +13,7 @@ import { mapWithConcurrency } from './resilience.mjs';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
 import { getStateDir } from './state-machine.mjs';
 import { lookupBuildRepairHint, recordBuildErrorRecoveryRecipe } from '../core/intelligence/graph-advisor.mjs';
+import { loadRsiRuntimeTuningOverlay } from '../core/intelligence/rsi-overlay-loader.mjs';
 
 export const RECOVERY_ACTIONS = Object.freeze({
   UPGRADE_TO_LATEST_SAFE_MINOR: 'UPGRADE_TO_LATEST_SAFE_MINOR',
@@ -839,11 +840,26 @@ export async function runBestEffortBuildRecovery({
   repoMap = null,
   reasonerCallback = null,
   maxHypotheses = 3,
+  maxBisectRounds = undefined,
+  maxBisectDurationMs = undefined,
   minEolMonths = 3,
   referenceDate = null,
   eolCatalog = null,
   progress = null
 } = {}) {
+  const rsiRuntimeTuning = loadRsiRuntimeTuningOverlay();
+  const resolvedMaxBisectRounds =
+    maxBisectRounds !== undefined && maxBisectRounds !== null
+      ? Number(maxBisectRounds)
+      : process.env.FOSS_MAX_BISECT_ROUNDS
+        ? Number(process.env.FOSS_MAX_BISECT_ROUNDS)
+        : rsiRuntimeTuning?.maxBisectRounds ?? 8;
+  const resolvedMaxBisectDurationMs =
+    maxBisectDurationMs !== undefined && maxBisectDurationMs !== null
+      ? Number(maxBisectDurationMs)
+      : process.env.FOSS_MAX_BISECT_DURATION_MS
+        ? Number(process.env.FOSS_MAX_BISECT_DURATION_MS)
+        : rsiRuntimeTuning?.maxBisectDurationMs ?? 300_000;
   const trace = [];
   if (typeof buildProbe !== 'function') {
     return {
@@ -1223,28 +1239,64 @@ export async function runBestEffortBuildRecovery({
     }
   }
 
-  // ── Stage 0C (0 LLM Tokens): Error-Guided 1-Build Removal + Binary ddmin Bisection over Unique Package Units ──
+  // ── Stage 0C (0 LLM Tokens): Error-Guided 1-Build Removal + Time-Boxed & Round-Capped Binary ddmin Bisection ──
   let partialPreservation = null;
+  let bisectTelemetry = null;
   if (patchUnits.length > 1 && prePatchSnapshot instanceof Map && adapter) {
+    const effectiveMaxBisectRounds = Math.max(1, Number(resolvedMaxBisectRounds) || 8);
+    const effectiveMaxBisectDurationMs = Math.max(1_000, Number(resolvedMaxBisectDurationMs) || 300_000);
+    const bisectStartedAt = Date.now();
+    let bisectProbesUsed = 0;
+    let bisectBudgetExhausted = false;
+    let bisectBudgetReason = null;
+
+    const hasBisectBudget = () => {
+      if (bisectBudgetExhausted) return false;
+      const elapsed = Date.now() - bisectStartedAt;
+      if (bisectProbesUsed >= effectiveMaxBisectRounds) {
+        bisectBudgetExhausted = true;
+        bisectBudgetReason = `MAX_BISECT_ROUNDS_REACHED (${bisectProbesUsed}/${effectiveMaxBisectRounds})`;
+        return false;
+      }
+      if (elapsed >= effectiveMaxBisectDurationMs) {
+        bisectBudgetExhausted = true;
+        bisectBudgetReason = `MAX_BISECT_DURATION_EXCEEDED (${elapsed}ms >= ${effectiveMaxBisectDurationMs}ms)`;
+        return false;
+      }
+      return true;
+    };
+
     progress?.appStage?.({
       appName,
       stage: 'BUILD_RECOVERY_BISECT',
-      detail: `Isolating clean Quick Wins across ${patchUnits.length} unique package unit(s) / ${patchedQuickWins.length} CVE(s) (0 tokens)`
+      detail: `Isolating clean Quick Wins across ${patchUnits.length} unique package unit(s) / ${patchedQuickWins.length} CVE(s) (cap=${effectiveMaxBisectRounds} rounds, ${Math.round(effectiveMaxBisectDurationMs / 1000)}s max, 0 tokens)`
     });
 
     const applyUnitsAndProbe = async (units, attemptLabel) => {
+      bisectProbesUsed += 1;
       restoreManifestSnapshot(repoDir, prePatchSnapshot);
       await applyVersionChangesViaAdapter({
         repoDir,
         adapter,
         changes: units.map((u) => ({ cveId: u.cveIds[0], packageKey: u.packageKey, targetVersion: u.targetVersion }))
       });
-      const res = await buildProbe({
+      let res = await buildProbe({
         attempt: attemptLabel,
         cveId: units.length === 1 ? units[0].cveIds[0] : undefined,
         trial: true,
+        offline: true,
         skipQualityPlugins: true
       });
+      // Safe offline fallback: if warm offline bisect probe reports a missing local artifact, retry online once!
+      if (!res?.passed && /offline mode|not been downloaded from|available in the local repository/i.test(`${res?.output || ''}\n${res?.error || ''}`)) {
+        res = await buildProbe({
+          attempt: `${attemptLabel}-online-fallback`,
+          cveId: units.length === 1 ? units[0].cveIds[0] : undefined,
+          trial: true,
+          offline: false,
+          skipQualityPlugins: true
+        });
+      }
       if (!res?.passed && quarantineRegistry?.recordFromBuildLog) {
         quarantineRegistry.recordFromBuildLog({
           ecosystem,
@@ -1259,45 +1311,97 @@ export async function runBestEffortBuildRecovery({
     const breakingUnits = [];
     let alreadyVerifiedCleanBuild = null;
 
-    // Step 0C.1: Fast 1-Build Error-Guided Removal — if the build error/403 log explicitly named suspect package(s),
-    // drop ONLY those suspect package(s) and test all remaining units in ONE build!
-    const suspectUnits = patchUnits.filter((u) => logImplicatedPkgSet.has(u.normKey));
-    const nonSuspectUnits = patchUnits.filter((u) => !logImplicatedPkgSet.has(u.normKey));
-    if (suspectUnits.length > 0 && nonSuspectUnits.length > 0) {
+    // Step 0C.1: Fast 1-Build Error-Guided & Fleet Memory Poison-Pill Removal —
+    // If either the build error/403 log OR Level-2 Fleet Trajectory/Negative Memory explicitly flagged
+    // suspect package(s), drop ONLY those suspect package(s) and test all remaining units in ONE build!
+    let memoryPoisonPillPkgSet = new Set();
+    if (ledger?.memory?.queryKnownPoisonPills) {
+      try {
+        const knownPills = ledger.memory.queryKnownPoisonPills({
+          ecosystem,
+          packageKeys: patchUnits.map((u) => u.packageKey),
+          minFailures: 2
+        });
+        memoryPoisonPillPkgSet = new Set(knownPills.map((p) => String(p.packageKey || '').toLowerCase()).filter(Boolean));
+      } catch {
+        memoryPoisonPillPkgSet = new Set();
+      }
+    }
+    const combinedSuspectSet = new Set([...logImplicatedPkgSet, ...memoryPoisonPillPkgSet]);
+    let suspectUnits = patchUnits.filter((u) => combinedSuspectSet.has(u.normKey));
+    let nonSuspectUnits = patchUnits.filter((u) => !combinedSuspectSet.has(u.normKey));
+    let guidedSource = memoryPoisonPillPkgSet.size > 0 && logImplicatedPkgSet.size === 0
+      ? 'MEMORY_POISON_PILL_FAST_SKIP'
+      : memoryPoisonPillPkgSet.size > 0
+        ? 'LOG_AND_MEMORY_POISON_PILL_FAST_SKIP'
+        : 'ERROR_LOG_GUIDED';
+
+    // If combined suspects covered every unit, fall back to whichever strict subset leaves clean units
+    if (nonSuspectUnits.length === 0) {
+      const logSus = patchUnits.filter((u) => logImplicatedPkgSet.has(u.normKey));
+      const logNon = patchUnits.filter((u) => !logImplicatedPkgSet.has(u.normKey));
+      const memSus = patchUnits.filter((u) => memoryPoisonPillPkgSet.has(u.normKey));
+      const memNon = patchUnits.filter((u) => !memoryPoisonPillPkgSet.has(u.normKey));
+      if (logSus.length > 0 && logNon.length > 0) {
+        suspectUnits = logSus;
+        nonSuspectUnits = logNon;
+        guidedSource = 'ERROR_LOG_GUIDED';
+      } else if (memSus.length > 0 && memNon.length > 0) {
+        suspectUnits = memSus;
+        nonSuspectUnits = memNon;
+        guidedSource = 'MEMORY_POISON_PILL_FAST_SKIP';
+      }
+    }
+
+    if (suspectUnits.length > 0 && nonSuspectUnits.length > 0 && hasBisectBudget()) {
       try {
         const guidedRes = await applyUnitsAndProbe(nonSuspectUnits, 'stage-0c-error-guided-exclude');
         if (guidedRes?.passed) {
           cleanUnits.push(...nonSuspectUnits);
           for (const su of suspectUnits) {
+            const fromMem = memoryPoisonPillPkgSet.has(su.normKey);
             breakingUnits.push({
               unit: su,
-              error: initialError || initialOutput.slice(0, 220) || 'Implicated culprit excluded by error-guided Stage 0C.1'
+              error:
+                initialError ||
+                initialOutput.slice(0, 220) ||
+                (fromMem
+                  ? 'Fleet-known poison pill excluded in 1 probe by Stage 0C.1 memory fast-skip'
+                  : 'Implicated culprit excluded by error-guided Stage 0C.1')
             });
           }
           alreadyVerifiedCleanBuild = {
             snapshot: captureManifestSnapshot(repoDir, [], repoMap),
             res: guidedRes
           };
+          trace.push({
+            stage: memoryPoisonPillPkgSet.size > 0 ? 'STAGE_0C1_MEMORY_POISON_PILL_FAST_SKIP' : 'STAGE_0C1_ERROR_GUIDED_FAST_SKIP',
+            tokensUsed: 0,
+            passed: true,
+            detail: `Isolated ${nonSuspectUnits.length} clean unit(s) from ${suspectUnits.length} suspect unit(s) in 1 probe via ${guidedSource}.`
+          });
         }
       } catch {
         // Fall through to binary ddmin bisection
       }
     }
 
-    // Step 0C.2: Binary ddmin Bisection (O(log2 U) builds instead of O(N) linear solo CVE builds!)
+    // Step 0C.2: Binary ddmin Bisection (O(log2 U) builds, strictly bounded by maxBisectRounds & maxBisectDurationMs!)
     if (!alreadyVerifiedCleanBuild) {
-      let lastSoloCleanSnapshot = null;
-      let lastSoloCleanRes = null;
+      let lastVerifiedCleanSnapshot = null;
+      let lastVerifiedCleanRes = null;
+      let lastVerifiedCleanUnits = [];
       const bisectUnits = async (subset, depth = 0) => {
-        if (subset.length === 0) return;
+        if (subset.length === 0 || !hasBisectBudget()) return;
         if (subset.length === 1) {
           const u = subset[0];
           try {
             const soloRes = await applyUnitsAndProbe([u], `stage-0c-solo-${u.cveIds[0]}`);
             if (soloRes?.passed) {
               cleanUnits.push(u);
-              lastSoloCleanSnapshot = captureManifestSnapshot(repoDir, [], repoMap);
-              lastSoloCleanRes = soloRes;
+              lastVerifiedCleanSnapshot = captureManifestSnapshot(repoDir, [], repoMap);
+              lastVerifiedCleanRes = soloRes;
+              lastVerifiedCleanUnits = [u];
             } else {
               breakingUnits.push({ unit: u, error: soloRes?.error || soloRes?.output || 'Build failed in solo probe' });
             }
@@ -1312,25 +1416,48 @@ export async function runBestEffortBuildRecovery({
             const groupRes = await applyUnitsAndProbe(subset, `stage-0c-ddmin-d${depth}-n${subset.length}`);
             if (groupRes?.passed) {
               cleanUnits.push(...subset);
-              lastSoloCleanSnapshot = captureManifestSnapshot(repoDir, [], repoMap);
-              lastSoloCleanRes = groupRes;
+              lastVerifiedCleanSnapshot = captureManifestSnapshot(repoDir, [], repoMap);
+              lastVerifiedCleanRes = groupRes;
+              lastVerifiedCleanUnits = [...subset];
               return;
             }
           } catch {
             // Split further
           }
+          if (!hasBisectBudget()) return;
         }
         const mid = Math.ceil(subset.length / 2);
         await bisectUnits(subset.slice(0, mid), depth + 1);
+        if (!hasBisectBudget()) return;
         await bisectUnits(subset.slice(mid), depth + 1);
       };
 
       await bisectUnits(patchUnits, 0);
 
+      // Any unprobed units when budget capped are treated as unverified/excluded so clean subset stays 100% verified!
+      const probedKeys = new Set([
+        ...cleanUnits.map((u) => u.normKey),
+        ...breakingUnits.map((b) => b.unit.normKey)
+      ]);
+      if (bisectBudgetExhausted) {
+        for (const u of patchUnits) {
+          if (!probedKeys.has(u.normKey)) {
+            breakingUnits.push({
+              unit: u,
+              error: `Skipped due to bisect budget cap (${bisectBudgetReason})`
+            });
+          }
+        }
+      }
+
       if (cleanUnits.length > 0 && breakingUnits.length > 0) {
-        if (cleanUnits.length === 1 && lastSoloCleanSnapshot && lastSoloCleanRes?.passed) {
-          alreadyVerifiedCleanBuild = { snapshot: lastSoloCleanSnapshot, res: lastSoloCleanRes };
-        } else {
+        if (
+          lastVerifiedCleanSnapshot &&
+          lastVerifiedCleanRes?.passed &&
+          lastVerifiedCleanUnits.length === cleanUnits.length
+        ) {
+          alreadyVerifiedCleanBuild = { snapshot: lastVerifiedCleanSnapshot, res: lastVerifiedCleanRes };
+        } else if (hasBisectBudget()) {
           const combinedCleanRes = await applyUnitsAndProbe(cleanUnits, 'stage-0c-clean-batch');
           if (combinedCleanRes?.passed) {
             alreadyVerifiedCleanBuild = {
@@ -1338,8 +1465,38 @@ export async function runBestEffortBuildRecovery({
               res: combinedCleanRes
             };
           }
+        } else if (lastVerifiedCleanSnapshot && lastVerifiedCleanRes?.passed && lastVerifiedCleanUnits.length > 0) {
+          // Budget exhausted before combined probe: preserve the largest already-verified clean subset!
+          const keptSet = new Set(lastVerifiedCleanUnits.map((u) => u.normKey));
+          const demoted = cleanUnits.filter((u) => !keptSet.has(u.normKey));
+          cleanUnits.length = 0;
+          cleanUnits.push(...lastVerifiedCleanUnits);
+          for (const d of demoted) {
+            breakingUnits.push({ unit: d, error: `Deferred due to bisect budget cap (${bisectBudgetReason})` });
+          }
+          alreadyVerifiedCleanBuild = { snapshot: lastVerifiedCleanSnapshot, res: lastVerifiedCleanRes };
         }
       }
+    }
+
+    const bisectDurationMs = Date.now() - bisectStartedAt;
+    bisectTelemetry = {
+      probesUsed: bisectProbesUsed,
+      maxBisectRounds: effectiveMaxBisectRounds,
+      durationMs: bisectDurationMs,
+      maxBisectDurationMs: effectiveMaxBisectDurationMs,
+      budgetExhausted: bisectBudgetExhausted,
+      budgetReason: bisectBudgetReason,
+      cleanUnitsCount: cleanUnits.length,
+      breakingUnitsCount: breakingUnits.length
+    };
+    if (bisectBudgetExhausted) {
+      trace.push({
+        stage: 'STAGE_0C_BISECT_BUDGET_CAPPED',
+        tokensUsed: 0,
+        passed: Boolean(alreadyVerifiedCleanBuild),
+        detail: `Bisect stopped cleanly at budget cap: ${bisectBudgetReason} (elapsed=${bisectDurationMs}ms, probes=${bisectProbesUsed}, preservedCleanUnits=${cleanUnits.length}).`
+      });
     }
 
     if (alreadyVerifiedCleanBuild && cleanUnits.length > 0 && breakingUnits.length > 0) {
@@ -1357,13 +1514,14 @@ export async function runBestEffortBuildRecovery({
         cleanCveIds,
         breakingCveIds,
         breakingDetails,
-        buildResult: alreadyVerifiedCleanBuild.res
+        buildResult: alreadyVerifiedCleanBuild.res,
+        bisectTelemetry
       };
       trace.push({
         stage: 'STAGE_0C_POISON_PILL_BISECT',
         tokensUsed: 0,
         passed: true,
-        detail: `Isolated ${cleanCveIds.length} clean Quick Win(s) (${cleanCveIds.join(', ')}) from ${breakingCveIds.length} breaking CVE(s) (${breakingCveIds.join(', ')}).`
+        detail: `Isolated ${cleanCveIds.length} clean Quick Win(s) (${cleanCveIds.join(', ')}) from ${breakingCveIds.length} breaking CVE(s) (${breakingCveIds.join(', ')}) in ${bisectProbesUsed} probe(s) / ${bisectDurationMs}ms.`
       });
     }
     // Restore failed snapshot before entering Stage 1-3 so inferential reasoner can attempt full recovery first
@@ -1741,6 +1899,7 @@ export async function runBestEffortBuildRecovery({
       buildStatus: 'BUILD_PASSED_PARTIAL_QUICK_WINS',
       buildDetail: `Isolated breaking CVE(s) (${partialPreservation.breakingCveIds.join(', ')}) and preserved ${partialPreservation.cleanCveIds.length} verified build-passing Quick Win(s) (${partialPreservation.cleanCveIds.join(', ')}).`,
       buildResult: partialPreservation.buildResult,
+      bisectTelemetry,
       trace,
       packet: currentPacket
     };
@@ -1752,6 +1911,7 @@ export async function runBestEffortBuildRecovery({
     recoveredBy: null,
     buildStatus: currentPacket.quarantine?.quarantined ? 'BUILD_BLOCKED_QUARANTINE' : 'BUILD_FAILED',
     buildDetail: initialError || initialOutput.slice(0, 300) || 'Build failed after best-effort recovery.',
+    bisectTelemetry,
     trace,
     packet: currentPacket
   };

@@ -282,27 +282,38 @@ export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseRea
     }
   }
 
-  // BFS up to 2 hops through repoMap callers of directImportFiles
+  // BFS up to 2 hops through repoMap callers of directImportFiles using precomputed O(1) stem index
   const visited = new Set(directImportFiles);
   let frontier = Array.from(directImportFiles);
   const callerCandidates = new Set();
+  const stemIndex =
+    scanContext && typeof scanContext.getStemToImporters === 'function' ? scanContext.getStemToImporters() : null;
 
   for (let hop = 0; hop < 2 && frontier.length > 0; hop++) {
     const nextFrontier = [];
     for (const seed of frontier) {
       const seedStem = path.basename(seed, path.extname(seed));
-      for (const f of repoMap.files) {
-        if (String(f.role || '').toLowerCase() === 'test' || visited.has(f.path)) continue;
-        const importsSeed = (f.imports || []).some(
-          (imp) =>
-            imp.includes(seedStem) ||
-            imp.endsWith(`/${seedStem}`) ||
-            imp.endsWith(`.${seedStem}`)
-        );
-        if (importsSeed) {
-          visited.add(f.path);
-          callerCandidates.add(f.path);
-          nextFrontier.push(f.path);
+      if (stemIndex) {
+        for (const importerPath of stemIndex.get(seedStem) || []) {
+          if (visited.has(importerPath)) continue;
+          visited.add(importerPath);
+          callerCandidates.add(importerPath);
+          nextFrontier.push(importerPath);
+        }
+      } else {
+        for (const f of repoMap.files) {
+          if (String(f.role || '').toLowerCase() === 'test' || visited.has(f.path)) continue;
+          const importsSeed = (f.imports || []).some(
+            (imp) =>
+              imp.includes(seedStem) ||
+              imp.endsWith(`/${seedStem}`) ||
+              imp.endsWith(`.${seedStem}`)
+          );
+          if (importsSeed) {
+            visited.add(f.path);
+            callerCandidates.add(f.path);
+            nextFrontier.push(f.path);
+          }
         }
       }
     }

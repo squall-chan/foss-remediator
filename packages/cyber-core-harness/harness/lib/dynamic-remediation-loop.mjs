@@ -13,7 +13,7 @@ import {
   runBestEffortBuildRecovery
 } from './build-failure-recovery.mjs';
 import { snapshotWorkspaceFiles } from './blast-radius.mjs';
-import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
+import { buildCodeGraphSqlite, buildCodeGraphSqliteAsync, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { executeDeterministicCodemod } from './codemod-executor.mjs';
 import { resolveAdaptiveBuildTimeoutMs } from './exec-async.mjs';
 import { runFastLocalSyntaxPrecheck } from './flaky-test-quarantine.mjs';
@@ -27,10 +27,16 @@ import {
   runtimeKindForEcosystem,
   selectBestMatchingRuntime
 } from './runtime-resolver.mjs';
+import {
+  buildAdaptiveSandboxTestExclusions,
+  detectSandboxExternalTestFailure,
+  verifyStop003AfterAdaptiveSkip
+} from './sandbox-test-filter.mjs';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
 import { readPersistedSdlcContext } from './sdlc-context.mjs';
 import { getStateDir, normalizeRelPath, TRACKS } from './state-machine.mjs';
 import { recordBuildErrorRecoveryRecipe } from '../core/intelligence/graph-advisor.mjs';
+import { loadRsiPromptOverlayAddenda } from '../core/intelligence/rsi-overlay-loader.mjs';
 
 export const FIXING_TIER_PRIORITY = Object.freeze([
   'TIER_1_QUICK_WINS',      // Dead dependency removal (Track B) + Minor/Patch (Track C) + OpenVEX (Track A) — ALWAYS preserve & ship first
@@ -47,6 +53,7 @@ export const DYNAMIC_PIVOTS = Object.freeze({
   PIVOT_CODEMOD_OR_ADAPTER: 'PIVOT_CODEMOD_OR_ADAPTER',
   PIVOT_EXTEND_BUILD_TIMEOUT: 'PIVOT_EXTEND_BUILD_TIMEOUT',
   PIVOT_SWITCH_BUILD_RUNTIME: 'PIVOT_SWITCH_BUILD_RUNTIME',
+  PIVOT_SKIP_SANDBOX_EXTERNAL_TESTS: 'PIVOT_SKIP_SANDBOX_EXTERNAL_TESTS',
   PIVOT_PORTFOLIO_DAG_MUTATION: 'PIVOT_PORTFOLIO_DAG_MUTATION',
   TERMINATE_PARTIAL_OR_ESCALATE: 'TERMINATE_PARTIAL_OR_ESCALATE'
 });
@@ -217,6 +224,11 @@ export function buildPassFeedbackPacket({
     ...((effectiveSdlc?.sdlcDirectives || []).slice(0, 4))
   ].filter(Boolean);
   const isBuildTimeoutFailure = /timed?\s*out|stalled with no output|APP_TIMEOUT|exitCode=124/i.test(`${combined} exitCode=${buildExitCode}`);
+  const rsiPromptAddenda = loadRsiPromptOverlayAddenda({
+    ecosystem,
+    packageKey: primaryCve.packageKey || implicatedPackages[0]?.packageKey || null,
+    maxTokens: 250
+  });
 
   // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT + v7.0 Fixing-Tiering Dynamic Plan):
   // Zone 1: Immutable Architect Role / Fixing-Tiering Priority / Allowed Pivots / Guardrails / JSON Schema
@@ -235,6 +247,7 @@ export function buildPassFeedbackPacket({
     ...(implicatedPackages.length ? [`Implicated Packages: ${implicatedPackages.map((p) => `${p.packageKey}${p.detectedVersion ? `@${p.detectedVersion}` : ''}`).join(', ')}`] : []),
     ...(retiredMethodImpacts.impacts.length ? [`Retired/Changed Method Impacts (${retiredMethodImpacts.count}): ${retiredMethodImpacts.impacts.slice(0, 4).map((r) => `${r.symbol} -> ${r.concreteFixStrategy}`).join(' | ')}`] : []),
     ...(recalledStrategies?.promptBlock ? [recalledStrategies.promptBlock] : []),
+    ...(rsiPromptAddenda?.promptBlock ? [rsiPromptAddenda.promptBlock] : []),
     ...(Array.isArray(banditPivotRanking) && banditPivotRanking.some((b) => b.empirical)
       ? [
           `Empirical Bandit Pivot Priors (0-Token History): ${banditPivotRanking
@@ -266,6 +279,7 @@ export function buildPassFeedbackPacket({
     isBuildTimeoutFailure,
     fixingTierPriority: FIXING_TIER_PRIORITY,
     recalledStrategies: recalledStrategies || { cards: [], estimatedTokens: 0, promptBlock: '' },
+    rsiPromptAddenda,
     banditPivotRanking: banditPivotRanking || [],
     errorArchetype: classified.archetype,
     quarantine: classified.quarantine,
@@ -461,6 +475,10 @@ export async function runDynamicRemediationLoop({
   nexusUrl = null,
   nexusUrls = null,
   nexusVersionMap = null,
+  nexusCache = null,
+  nexusResultsByKey = null,
+  maxBisectRounds = undefined,
+  maxBisectDurationMs = undefined,
   sealedBaselineFiles = [],
   ledger = null,
   repoMap = null,
@@ -513,20 +531,21 @@ export async function runDynamicRemediationLoop({
   const updatedTargetVersions = {};
   const dagMutations = [];
   const verifiedMenu = {};
-  const nexusInfoByKey = new Map();
+  const nexusInfoByKey = new Map(nexusResultsByKey instanceof Map ? nexusResultsByKey.entries() : []);
   const totalBudget = Math.max(2, Math.min(8, Number(maxPasses) || 5));
   const fullBuildCap = maxFullBuildRounds != null ? Math.max(1, Number(maxFullBuildRounds)) : null;
   let fullBuildRoundsUsed = 0;
 
-  // Lazy local code-graph.sqlite builder: only build if Pass 1 actually fails (0 overhead on clean Pass 1!)
+  // Lazy off-thread code-graph.sqlite builder: only build if Pass 1 actually fails (0 overhead on clean Pass 1
+  // and offloaded to worker_threads so large repos never block the orchestrator event loop!)
   let codeGraphStats = null;
   let codeGraphEnsured = false;
-  const ensureCodeGraphBuilt = () => {
+  const ensureCodeGraphBuilt = async () => {
     if (codeGraphEnsured) return codeGraphStats;
     codeGraphEnsured = true;
     try {
       if (repoDir && fs.existsSync(repoDir)) {
-        codeGraphStats = buildCodeGraphSqlite(repoDir, { ecosystem });
+        codeGraphStats = await buildCodeGraphSqliteAsync(repoDir, { ecosystem });
       }
     } catch {
       codeGraphStats = null;
@@ -561,19 +580,23 @@ export async function runDynamicRemediationLoop({
     }
   };
 
-  // Seed initial verified Nexus candidate menu for all active CVEs
+  // Seed initial verified Nexus candidate menu for all active CVEs (reusing pre-fetched nexusInfoByKey / nexusCache!)
   const enrichNexusMenuForPackage = async (pkgKey, installedVersion = '0.0.0', minFixFloor = null) => {
     if (!pkgKey || verifiedMenu[pkgKey]) return verifiedMenu[pkgKey] || null;
     try {
-      const info = await queryNexusAvailableVersions({
-        ecosystem,
-        packageKey: pkgKey,
-        nexusUrl,
-        nexusUrls,
-        nexusVersionMap
-      });
+      const lowerKey = String(pkgKey).toLowerCase();
+      const info =
+        nexusInfoByKey.get(`${ecosystem || ''}::${lowerKey}`) ||
+        nexusInfoByKey.get(lowerKey) ||
+        (await queryNexusAvailableVersions({
+          ecosystem,
+          packageKey: pkgKey,
+          nexusUrl,
+          nexusUrls,
+          nexusVersionMap,
+          cache: nexusCache
+        }));
       if (info) {
-        const lowerKey = String(pkgKey).toLowerCase();
         nexusInfoByKey.set(lowerKey, info);
         nexusInfoByKey.set(`${ecosystem || ''}::${lowerKey}`, info);
       }
@@ -816,11 +839,102 @@ export async function runDynamicRemediationLoop({
     }
   }
 
-  // Pass 1 failed deterministically: lazily build SQLite code graph + hydrate Nexus candidate menu in parallel!
-  ensureCodeGraphBuilt();
-  await mapWithConcurrency(currentActiveCves, 8, (c) =>
-    enrichNexusMenuForPackage(c.packageKey, c.installedVersion || '0.0.0', c.minFixFloor || c.targetVersion || null)
-  );
+  // ── Pass 1.5C (0-Token Adaptive Sandbox External/Cluster Test Skip — GR-003 & STOP-003 Safe!) ──
+  // If tests failed solely because outbound network / live DB / Kafka / Redis / Docker / K8s cluster
+  // connections are blocked in the sandbox (and ZERO protected CVE/security tests failed), re-run
+  // excluding ONLY external/cluster integration tests while enforcing STOP-003 (real unit/CVE tests pass)!
+  if (typeof buildProbe === 'function' && !curBuildRes?.passed) {
+    const extDetect = detectSandboxExternalTestFailure({
+      output: curBuildRes?.output || '',
+      errorMessage: curBuildRes?.error || '',
+      ecosystem
+    });
+    if (extDetect.isSandboxExternalFailure) {
+      let nodeTestScript = '';
+      if (ecosystem === 'node-npm' && repoDir) {
+        try {
+          const pkgJson = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
+          nodeTestScript = String(pkgJson?.scripts?.test || '');
+        } catch {
+          // ignore
+        }
+      }
+      const exclusions = buildAdaptiveSandboxTestExclusions({
+        ecosystem,
+        skippableExternalTests: extDetect.skippableExternalTests,
+        testScript: nodeTestScript
+      });
+      passNumber += 1;
+      persistPass({
+        passNumber,
+        activeCves: currentActiveCves.map((c) => c.cveId),
+        strategyState: 'ADAPTIVE_SANDBOX_TEST_FILTER',
+        actionTaken: DYNAMIC_PIVOTS.PIVOT_SKIP_SANDBOX_EXTERNAL_TESTS,
+        actorRole: 'DETERMINISTIC_CORE',
+        buildExitCode: curBuildRes?.exitCode ?? 1,
+        buildStatus: 'RETRYING_WITHOUT_EXTERNAL_CLUSTER_TESTS',
+        pivotDirective: DYNAMIC_PIVOTS.PIVOT_SKIP_SANDBOX_EXTERNAL_TESTS,
+        pivotRationale: `${extDetect.reason} Applying GR-003-safe strategy ${exclusions.strategy} while keeping all unit & CVE characterization tests active.`,
+        deltaSummary: `Skipping sandbox-blocked external/cluster tests (${exclusions.strategy}); keeping unit & CVE tests active.`
+      });
+      const extRetryRes = await buildProbe({
+        passNumber,
+        action: DYNAMIC_PIVOTS.PIVOT_SKIP_SANDBOX_EXTERNAL_TESTS,
+        runtimeEnv: { ...activeRuntimeEnv, ...exclusions.extraEnv },
+        extraMavenArgs: exclusions.extraMavenArgs,
+        extraTestArgs: exclusions.extraTestArgs,
+        timeoutMs: activeBuildTimeoutMs
+      });
+      const stop003Check = verifyStop003AfterAdaptiveSkip(extRetryRes);
+      if (stop003Check.allowed) {
+        const skipSummary = {
+          strategy: exclusions.strategy,
+          signals: extDetect.signals,
+          skippedExternalTests: extDetect.skippableExternalTests,
+          excludedPatterns: exclusions.excludedPatterns,
+          stop003Verified: true,
+          testsExecuted: extRetryRes?.testsExecuted ?? null
+        };
+        persistPass({
+          passNumber: passNumber + 1,
+          activeCves: currentActiveCves.map((c) => c.cveId),
+          strategyState: 'ADAPTIVE_SANDBOX_TEST_FILTER',
+          actionTaken: DYNAMIC_PIVOTS.PIVOT_SKIP_SANDBOX_EXTERNAL_TESTS,
+          actorRole: 'DETERMINISTIC_CORE',
+          buildExitCode: 0,
+          buildStatus: 'BUILD_PASSED_ADAPTIVE_EXTERNAL_TEST_SKIP',
+          pivotDirective: DYNAMIC_PIVOTS.PIVOT_SKIP_SANDBOX_EXTERNAL_TESTS,
+          deltaSummary: `Unit & CVE tests passed after adaptively skipping sandbox-blocked external/cluster tests (${exclusions.strategy}).`
+        });
+        return {
+          recovered: true,
+          buildStatus: 'BUILD_PASSED_ADAPTIVE_EXTERNAL_TEST_SKIP',
+          recoveredBy: 'ADAPTIVE_SANDBOX_EXTERNAL_TEST_SKIP',
+          finalStrategyState: 'ADAPTIVE_SANDBOX_TEST_FILTER',
+          adaptiveExternalTestsSkipped: skipSummary,
+          adaptiveTimeoutHistory,
+          runtimeSwitchHistory,
+          passesExecuted: passNumber + 1,
+          analysisId: effectiveAnalysisId,
+          passRecords,
+          updatedTargetVersions,
+          breakingCveIds: [],
+          escalatedTrackDCves,
+          preservedCleanCves,
+          dagMutations
+        };
+      }
+      curBuildRes = extRetryRes || curBuildRes;
+    }
+  }
+
+  // Pass 1 failed deterministically: lazily build SQLite code graph off-thread + hydrate Nexus candidate menu in parallel!
+  await Promise.all([
+    ensureCodeGraphBuilt(),
+    mapWithConcurrency(currentActiveCves, 8, (c) =>
+      enrichNexusMenuForPackage(c.packageKey, c.installedVersion || '0.0.0', c.minFixFloor || c.targetVersion || null)
+    )
+  ]);
 
   let curPacket = buildPassFeedbackPacket({
     repoDir,
@@ -874,11 +988,14 @@ export async function runDynamicRemediationLoop({
           packageKey: pkg,
           nexusUrl,
           nexusUrls,
-          nexusVersionMap
+          nexusVersionMap,
+          cache: nexusCache
         }),
       ledger,
       repoMap,
       reasonerCallback: null, // Strictly 0-token deterministic pass first!
+      ...(maxBisectRounds != null ? { maxBisectRounds } : {}),
+      ...(maxBisectDurationMs != null ? { maxBisectDurationMs } : {}),
       minEolMonths,
       referenceDate,
       eolCatalog,
@@ -1410,9 +1527,9 @@ export async function runDynamicRemediationLoop({
         if (typeof remediatorCallback === 'function') {
           await remediatorCallback({ directive, packet: curPacket, repoDir });
         }
-        // Incrementally refresh SQLite code graph after code edit!
+        // Incrementally refresh SQLite code graph off-thread after code edit!
         try {
-          buildCodeGraphSqlite(repoDir, { ecosystem });
+          await buildCodeGraphSqliteAsync(repoDir, { ecosystem });
         } catch {
           // non-fatal
         }

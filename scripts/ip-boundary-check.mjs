@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 export const PROPRIETARY_CORE_LEAK_PATTERNS = [
   {
     id: 'PROP-MODULE',
-    re: /\b(?:cyber-ontology|analysis-store|graph-advisor|ontology-bootstrap|memory-store|memory-sanitizer|memory-consolidator|rsi-evolver|sqlite-optimizer|core\/intelligence)\b/i
+    re: /\b(?:cyber-ontology|analysis-store|graph-advisor|ontology-bootstrap|memory-store|memory-sanitizer|memory-consolidator|rsi-evolver|rsi-overlay-loader|sqlite-optimizer|core\/intelligence)\b/i
   },
   { id: 'PROP-DATA', re: /\b(?:ontology-core\.json|ontology-certified\.json|ontology-bootstrap-draft\.json|regulatory-packs\.json)\b/i },
   {

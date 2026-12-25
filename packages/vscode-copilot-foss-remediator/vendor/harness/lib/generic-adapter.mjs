@@ -376,8 +376,10 @@ export function createGenericAdapter(ecosystemId, profile) {
       };
     },
 
-    async reachability(repoDir, finding, { coConsumers = {} } = {}) {
-      const files = walkSource(repoDir);
+    async reachability(repoDir, finding, { coConsumers = {}, scanContext = null } = {}) {
+      const files = scanContext
+        ? scanContext.getOrCompute(`__generic_reach_files__::${ecosystemId}`, () => walkSource(repoDir))
+        : walkSource(repoDir);
       const rawPkg = finding.packageKey || '';
       const shortPkg = rawPkg.includes(':') ? rawPkg.split(':')[1] : rawPkg.includes('/') ? rawPkg.split('/').pop() : rawPkg;
       const prefixes = finding.importPrefixes?.length
@@ -410,9 +412,16 @@ export function createGenericAdapter(ecosystemId, profile) {
       for (const f of files) {
         const rel = normalizeRelPath(path.relative(repoDir, f));
         if (testRes.some((re) => re.test(rel))) continue;
-        const raw = fs.readFileSync(f, 'utf8');
-        const rawLines = raw.split(/\r?\n/);
-        const codeLines = stripCommentsByStyle(raw, profile.commentStyle).split(/\r?\n/);
+        let rawLines;
+        let codeLines;
+        if (scanContext) {
+          rawLines = scanContext.getLines(rel) || [];
+          codeLines = scanContext.getStrippedLines(rel, path.extname(f).toLowerCase()) || rawLines;
+        } else {
+          const raw = fs.readFileSync(f, 'utf8');
+          rawLines = raw.split(/\r?\n/);
+          codeLines = stripCommentsByStyle(raw, profile.commentStyle).split(/\r?\n/);
+        }
         let imported = false;
         codeLines.forEach((line, idx) => {
           const isImportHit = prefixes.some(
@@ -530,7 +539,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
     },
 
-    async verify(repoDir, { verifyExploits = true, activeWorkers = 1, offline = false, runtimeEnv = null, signal = null, timeoutMs = null } = {}) {
+    async verify(repoDir, { verifyExploits = true, activeWorkers = 1, offline = false, runtimeEnv = null, extraTestArgs = null, signal = null, timeoutMs = null } = {}) {
       const buildCmd = profile.commands?.build || null;
       const testCmd = profile.commands?.test || null;
       if (!buildCmd && !testCmd) {
@@ -546,7 +555,15 @@ export function createGenericAdapter(ecosystemId, profile) {
       }
       const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
       // Execute test command (which compiles & tests in Go/Rust/.NET/Gradle) when distinct from compile-only buildCmd
-      const primaryCmd = testCmd || buildCmd;
+      const baseCmd = testCmd || buildCmd;
+      const safeExtraStr =
+        Array.isArray(extraTestArgs) && extraTestArgs.length > 0
+          ? ' ' +
+            extraTestArgs
+              .map((a) => (/[\s&|()]/.test(String(a)) ? `"${String(a).replace(/"/g, '\\"')}"` : String(a)))
+              .join(' ')
+          : '';
+      const primaryCmd = `${baseCmd}${safeExtraStr}`;
       const res = await runShellCommand(repoDir, primaryCmd, { phase: 'verify', ecosystem: ecosystemId, env, runtimeEnv, activeWorkers, offline, signal, timeoutMs });
       // Require >= 1 actual exploit/removal proof test in repo before asserting exploitBlocked: true
       let hasExploitProofTest = false;

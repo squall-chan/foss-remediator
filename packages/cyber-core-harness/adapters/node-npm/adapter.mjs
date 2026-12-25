@@ -231,8 +231,10 @@ export async function inventory(repoDir) {
   };
 }
 
-export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
-  const files = walkCode(repoDir);
+export async function reachability(repoDir, finding, { coConsumers = {}, scanContext = null } = {}) {
+  const files = scanContext
+    ? scanContext.getOrCompute('__node_npm_reach_files__', () => walkCode(repoDir))
+    : walkCode(repoDir);
   const prefixes = (finding.importPrefixes?.length ? finding.importPrefixes : [finding.packageKey]).filter(Boolean);
   if (prefixes.length === 0) {
     return {
@@ -257,9 +259,16 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   for (const f of files) {
     const rel = normalizeRelPath(path.relative(repoDir, f));
     if (/(^|\/)(__tests__|tests?)\//i.test(rel) || /(test|spec)\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(rel)) continue;
-    const rawText = fs.readFileSync(f, 'utf8');
-    const rawLines = rawText.split(/\r?\n/);
-    const codeLines = stripJsComments(rawText).split(/\r?\n/);
+    let rawLines;
+    let codeLines;
+    if (scanContext) {
+      rawLines = scanContext.getLines(rel) || [];
+      codeLines = scanContext.getStrippedLines(rel, path.extname(f).toLowerCase()) || rawLines;
+    } else {
+      const rawText = fs.readFileSync(f, 'utf8');
+      rawLines = rawText.split(/\r?\n/);
+      codeLines = stripJsComments(rawText).split(/\r?\n/);
+    }
     let imported = false;
     codeLines.forEach((line, idx) => {
       const importLineMatch = prefixes.some(
@@ -375,6 +384,7 @@ export async function verify(
     allowInstallScripts = false,
     activeWorkers = 1,
     runtimeEnv = null,
+    extraTestArgs = null,
     signal = null,
     timeoutMs = null,
     runNpmImpl = null
@@ -418,7 +428,11 @@ export async function verify(
   let testRun = null;
   if (pkg.scripts?.test) {
     const { testArgs } = buildNodeAcceleration({ testScript: pkg.scripts.test, activeWorkers });
-    testRun = await npmRunner(repoDir, testArgs, { phase: 'verify-test', env, runtimeEnv, activeWorkers, signal, timeoutMs });
+    const finalTestArgs =
+      Array.isArray(extraTestArgs) && extraTestArgs.length > 0
+        ? [...testArgs, ...(testArgs.includes('--') && extraTestArgs[0] === '--' ? extraTestArgs.slice(1) : extraTestArgs)]
+        : testArgs;
+    testRun = await npmRunner(repoDir, finalTestArgs, { phase: 'verify-test', env, runtimeEnv, activeWorkers, signal, timeoutMs });
   }
   let buildOk = true;
   let buildLog = null;

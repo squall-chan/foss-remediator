@@ -3,6 +3,7 @@ import path from 'node:path';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
 import { readTtlDiskCache, withSingleFlight, writeTtlDiskCache } from './perf-cache.mjs';
 import { fetchWithResilience } from './resilience.mjs';
+import { loadRsiRuntimeTuningOverlay } from '../core/intelligence/rsi-overlay-loader.mjs';
 
 const NEXUS_TTL_MS = 6 * 60 * 60 * 1000; // 6h persistent disk TTL for Nexus/Artifactory availability snapshots
 const _originRestUnsupported = new Set(); // Remember Artifactory/raw mirror origins returning 404/405 for Nexus REST v1
@@ -59,7 +60,7 @@ function isOriginCircuitOpen(rawUrl, now = Date.now()) {
   return now < st.openUntilMs || now < st.rateLimitedUntilMs;
 }
 
-function recordOriginOutcome(rawUrl, { ok = true, latencyMs = 100, rateLimited = false, retryAfterMs = null } = {}) {
+export function recordOriginOutcome(rawUrl, { ok = true, latencyMs = 100, rateLimited = false, retryAfterMs = null } = {}) {
   const st = getOrCreateOriginHealth(rawUrl);
   const now = Date.now();
   if (ok) {
@@ -82,9 +83,12 @@ function recordOriginOutcome(rawUrl, { ok = true, latencyMs = 100, rateLimited =
  * Per-origin bounded async semaphore: prevents `N parallel apps × K mirrors` from flooding
  * any single internal Nexus host while preserving full cross-origin parallelism!
  */
-export async function withOriginSemaphore(rawUrl, fn, maxPerOrigin = DEFAULT_MAX_CONCURRENT_PER_ORIGIN) {
+export async function withOriginSemaphore(rawUrl, fn, maxPerOrigin = undefined) {
   const origin = extractOriginKey(rawUrl);
-  const cap = Math.max(1, Number(maxPerOrigin) || DEFAULT_MAX_CONCURRENT_PER_ORIGIN);
+  const resolvedDefault = process.env.FOSS_NEXUS_MAX_PER_ORIGIN
+    ? DEFAULT_MAX_CONCURRENT_PER_ORIGIN
+    : loadRsiRuntimeTuningOverlay()?.maxPerOrigin ?? DEFAULT_MAX_CONCURRENT_PER_ORIGIN;
+  const cap = Math.max(1, Number(maxPerOrigin) || resolvedDefault);
   let sem = _originSemaphores.get(origin);
   if (!sem) {
     sem = { active: 0, max: cap, queue: [] };
@@ -655,7 +659,9 @@ export async function queryNexusAvailableVersions({
   const pkg = String(packageKey || '').trim();
   const rawUrls = parseNexusUrls({ nexusUrl, nexusUrls, env });
   const resolvedUrls = filterAndRankRegistriesForEcosystem(rawUrls, ecosystem);
-  const cacheKey = `${ecosystem || ''}::${pkg.toLowerCase()}::${resolvedUrls.join('|')}`;
+  // Canonicalize cache key alphabetically so dynamic EWMA latency re-ranking NEVER causes cache misses!
+  const canonicalUrlKey = [...resolvedUrls].sort().join('|');
+  const cacheKey = `${ecosystem || ''}::${pkg.toLowerCase()}::${canonicalUrlKey}`;
 
   return withSingleFlight(cache, cacheKey, async () => {
     const offline = lookupOfflineNexusEntry(pkg, { nexusVersionMap, cacheDir, baseDir });
@@ -1367,7 +1373,29 @@ export async function verifyVersionAcrossAllInternalNexus({
     return { regUrl: base, reachable: sawReachableResponse, foundVer, quarantined, errors };
   };
 
-  const probeSfKey = `verify-all-nexus::${eco}::${pkg.toLowerCase()}::${ver}::${mergedConfigured.join('|')}`;
+  // Fast-path: if initial multi-Nexus inventory ALREADY verified ALL internal registries and confirmed
+  // this exact version is present and non-quarantined, skip redundant live double-check round-trips!
+  if (foundInInventory && !quarantinedInInternal && nexusInfo?.allInternalRegistriesVerified) {
+    return {
+      directProbeExecuted: false,
+      packageKey: pkg,
+      version: ver,
+      foundInInternal: true,
+      quarantinedInInternal: false,
+      foundVersion: foundInInventory,
+      foundRegistryUrl:
+        nexusInfo?.versionRegistryMap?.[foundInInventory]?.[0] || nexusInfo?.registrySources?.[0]?.url || null,
+      totalConfiguredRegistries: mergedConfigured.length,
+      configuredRegistries: mergedConfigured,
+      checkedRegistries: nexusInfo?.checkedRegistries || mergedConfigured,
+      unreachableRegistries: [],
+      allInternalRegistriesVerified: true,
+      confirmedAbsentInAllInternal: false
+    };
+  }
+
+  const canonicalProbeKey = [...mergedConfigured].sort().join('|');
+  const probeSfKey = `verify-all-nexus::${eco}::${pkg.toLowerCase()}::${ver}::${canonicalProbeKey}`;
   return withSingleFlight(cache, probeSfKey, async () => {
     const probes = await Promise.all(
       mergedConfigured.map((regUrl) => {
@@ -1769,7 +1797,8 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
       fetchImpl,
       circuitBreaker,
       signal,
-      env
+      env,
+      cache: externalCache
     });
 
     if (exhaustion.foundInInternal && !exhaustion.quarantinedInInternal && exhaustion.foundVersion) {
@@ -2724,10 +2753,16 @@ export async function fetchMavenPomFromRegistries(
     }
   }
 
-  const registries = parseNexusUrls({ nexusUrl, nexusUrls, env });
-  const cacheKey = `${gavKey}::${registries.join(',')}`;
-  if (_fleetPomXmlCache.has(cacheKey)) {
-    return _fleetPomXmlCache.get(cacheKey);
+  const rawRegistries = parseNexusUrls({ nexusUrl, nexusUrls, env });
+  const registries = filterAndRankRegistriesForEcosystem(rawRegistries, 'java-maven');
+  const canonicalRegs = [...registries].sort().join(',');
+  const cacheKey = `${gavKey}::${canonicalRegs}`;
+  const memHit = _fleetPomXmlCache.get(cacheKey);
+  if (memHit) {
+    // Honor positive hits indefinitely during run; expire negative misses after 10 min
+    if (memHit.found || (memHit.cachedAt && Date.now() - memHit.cachedAt < 10 * 60 * 1000)) {
+      return memHit;
+    }
   }
 
   // 3. Persistent TTL disk cache
@@ -2743,41 +2778,64 @@ export async function fetchMavenPomFromRegistries(
     return { found: false, pomXml: null, source: null, url: null };
   }
 
-  // 4. Single-flight coalesced HTTP GET across configured Nexus / Artifactory / Maven registries
+  // 4. Single-flight coalesced HTTP GET across Maven-compatible Nexus / Artifactory registries (semaphore + circuit protected!)
   return withSingleFlight(_fleetPomInFlightCache, `maven-pom:${cacheKey}`, async () => {
     const headers = { ...buildNexusAuthHeaders(env), Accept: 'application/xml, text/xml, */*' };
     const relPath = `${groupId.replace(/\./g, '/')}/${artifactId}/${ver}/${artifactId}-${ver}.pom`;
+    let allSawClean404 = true;
     for (const reg of registries) {
+      if (isOriginCircuitOpen(reg)) {
+        allSawClean404 = false;
+        continue;
+      }
       const url = `${reg}/${relPath}`;
       try {
-        const resp = await fetchWithResilience(
-          url,
-          { method: 'GET', headers },
-          {
-            fetchImpl,
-            timeoutMs,
-            totalBudgetMs: Math.max(timeoutMs, 10_000),
-            maxAttempts: 2,
-            baseDelayMs: 200,
-            maxDelayMs: 1500,
-            circuitBreaker,
-            signal
-          }
+        const res = await withOriginSemaphore(
+          reg,
+          async () => {
+            const t0 = Date.now();
+            const resp = await fetchWithResilience(
+              url,
+              { method: 'GET', headers },
+              {
+                fetchImpl,
+                timeoutMs,
+                totalBudgetMs: Math.max(timeoutMs, 10_000),
+                maxAttempts: 2,
+                baseDelayMs: 200,
+                maxDelayMs: 1500,
+                circuitBreaker,
+                signal
+              }
+            );
+            recordOriginOutcome(reg, { ok: resp.ok || resp.status === 404, latencyMs: Date.now() - t0 });
+            if (resp.ok) {
+              const text = await resp.text();
+              if (text && /<project[\s>]/i.test(text)) {
+                return { found: true, pomXml: text, source: 'nexus-pom-http', url };
+              }
+            } else if (resp.status !== 404) {
+              allSawClean404 = false;
+            }
+            return null;
+          },
+          DEFAULT_MAX_CONCURRENT_PER_ORIGIN
         );
-        if (resp.ok) {
-          const text = await resp.text();
-          if (text && /<project[\s>]/i.test(text)) {
-            const out = { found: true, pomXml: text, source: 'nexus-pom-http', url };
-            _fleetPomXmlCache.set(cacheKey, out);
-            if (diskCacheDir) writeTtlDiskCache(diskCacheDir, 'maven-poms', cacheKey, out, { ttlMs: NEXUS_TTL_MS });
-            return out;
-          }
+        if (res?.found) {
+          _fleetPomXmlCache.set(cacheKey, res);
+          if (diskCacheDir) writeTtlDiskCache(diskCacheDir, 'maven-poms', cacheKey, res, { ttlMs: NEXUS_TTL_MS });
+          return res;
         }
       } catch {
-        // try next registry
+        allSawClean404 = false;
+        recordOriginOutcome(reg, { ok: false, latencyMs: timeoutMs });
       }
     }
-    const miss = { found: false, pomXml: null, source: 'not-found', url: null };
+    const miss = { found: false, pomXml: null, source: 'not-found', url: null, cachedAt: Date.now() };
+    if (allSawClean404) {
+      if (_fleetPomXmlCache.size > 1000) _fleetPomXmlCache.clear();
+      _fleetPomXmlCache.set(cacheKey, miss);
+    }
     return miss;
   });
 }

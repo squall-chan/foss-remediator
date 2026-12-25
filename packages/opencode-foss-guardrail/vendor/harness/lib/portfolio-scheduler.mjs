@@ -15,15 +15,27 @@ import {
   createSchedulerWatchdog
 } from './scheduler-watchdog.mjs';
 import { probeRuntimeHeadroom } from './runtime-context.mjs';
+import { loadRsiRuntimeTuningOverlay } from '../core/intelligence/rsi-overlay-loader.mjs';
 
 /**
  * Estimates per-worker RAM footprint based on repo ecosystem and whether native builds run.
  * Enables heterogeneous memory accounting so lightweight JS/Python workers are not penalized
- * by JVM/Maven memory budgets inside mixed portfolios.
+ * by JVM/Maven memory budgets inside mixed portfolios. Consumes bounded Level-3 RSI
+ * `runtime-tuning-overlay.json` overrides when present (strictly clamped to safe bounds).
  */
 export function estimateWorkerMemoryMb(ecosystem, verifyBuild = false) {
   if (!verifyBuild) return 256;
-  return ecosystem === 'java-maven' || ecosystem === 'java-gradle' ? 1536 : 768;
+  const tuning = loadRsiRuntimeTuningOverlay();
+  if (ecosystem === 'java-maven' || ecosystem === 'java-gradle') {
+    return tuning?.jvmMemMb ?? 1536;
+  }
+  if (ecosystem === 'node-npm') {
+    return tuning?.nodeMemMb ?? 768;
+  }
+  if (ecosystem === 'python-pip') {
+    return tuning?.pythonMemMb ?? 768;
+  }
+  return 768;
 }
 
 /**
@@ -60,12 +72,15 @@ export function computeAdaptiveConcurrencyFromHeadroom({
   );
   const availableForWorkersMb = Math.max(0, freeMemMb - reserveMemMb);
 
-  // Per-worker memory footprint for slot sizing:
-  // - Pure-JVM portfolios use 1536 MB worst-case bound.
-  // - Mixed polyglot portfolios (JVM + JS/Python/Go/etc.) use 768 MB for slot ceiling while
-  //   executeDagWithAdaptiveConcurrency's live heterogeneous bin-packer enforces exact 1536 MB/JVM & 768 MB/non-JVM RAM!
+  // Per-worker memory footprint for slot sizing (consuming bounded Level-3 RSI tuning when present):
+  // - Pure-JVM portfolios use `jvmMemMb` (default 1536 MB) worst-case bound.
+  // - Mixed polyglot portfolios (JVM + JS/Python/Go/etc.) use lightweight bound (default 768 MB) for slot ceiling while
+  //   executeDagWithAdaptiveConcurrency's live heterogeneous bin-packer enforces exact per-ecosystem RAM!
+  const rsiTuning = loadRsiRuntimeTuningOverlay();
+  const jvmSlotMb = rsiTuning?.jvmMemMb ?? 1536;
+  const lightSlotMb = rsiTuning?.nodeMemMb ?? rsiTuning?.pythonMemMb ?? 768;
   const mixedPolyglotSlotPacking = Boolean(verifyBuild && hasJvmRepos && hasLightweightRepos);
-  const perWorkerMb = !verifyBuild ? 256 : hasJvmRepos && !hasLightweightRepos ? 1536 : 768;
+  const perWorkerMb = !verifyBuild ? 256 : hasJvmRepos && !hasLightweightRepos ? jvmSlotMb : lightSlotMb;
 
   // CPU headroom: reserve ~10% of cores (min 1 core on >=4-core hosts); avoid double-penalizing light OS load.
   // For I/O-bound static triage allow 2x oversubscription.
@@ -653,6 +668,15 @@ export class AdaptiveConcurrencyController {
     this.throttledByInfra = false;
     this.consecutiveSuccesses = 0;
     this.events = [];
+    this.maxEvents = 500;
+  }
+
+  _recordEvent(ev) {
+    this.events.push(ev);
+    if (this.events.length > this.maxEvents + 100) {
+      this.events = this.events.slice(-this.maxEvents);
+    }
+    if (this.onEvent) this.onEvent(ev);
   }
 
   /**
@@ -681,8 +705,7 @@ export class AdaptiveConcurrencyController {
         to: this.currentLimit,
         reason: `CPU/memory headroom pressure (freeMem=${sample.freeMemMb}MB, memBound=${sample.memBound}, cpuBound=${sample.cpuBound})`
       };
-      this.events.push(ev);
-      if (this.onEvent) this.onEvent(ev);
+      this._recordEvent(ev);
     } else if (!this.throttledByInfra && this.currentLimit < sample.computedConcurrency) {
       const prev = this.currentLimit;
       this.currentLimit = sample.computedConcurrency;
@@ -1060,12 +1083,93 @@ export function compareReadyEntriesWithCveAffinity(a, b, affinityCounts = null) 
   return String(a.planNode.appName || '').localeCompare(String(b.planNode.appName || ''));
 }
 
+/**
+ * Compacts a completed application result AFTER durable persistence to SQLite + disk bundles
+ * on large portfolios (25+ repos), releasing multi-MB per-CVE `testPlan`, `iqDetail`, and
+ * duplicated `detail`/`findings` blobs while preserving 100% of fields needed by executive
+ * summaries, Excel exports, dashboards, and parent-BOM cohort leverage reports.
+ */
+export function slimAppResultForPortfolio(res) {
+  if (!res || typeof res !== 'object') return res;
+  const slimCve = (c) => {
+    if (!c || typeof c !== 'object') return c;
+    return {
+      cveId: c.cveId || c.findingId || null,
+      findingId: c.findingId || c.cveId || null,
+      packageKey: c.packageKey || null,
+      packageUrl: c.packageUrl || null,
+      installedVersion: c.installedVersion || null,
+      targetVersion: c.targetVersion || null,
+      severity: c.severity || null,
+      cvss: c.cvss ?? null,
+      kev: Boolean(c.kev),
+      epss: c.epss ?? null,
+      cwe: c.cwe || null,
+      track: c.track || null,
+      status: c.status || null,
+      cleared: Boolean(c.cleared),
+      prReady: Boolean(c.prReady),
+      reachability: c.reachability || null,
+      blastRiskTier: c.blastRiskTier || null,
+      blastScore: c.blastScore ?? null,
+      confidenceScore: c.confidenceScore ?? null,
+      ssvcDecision: c.ssvcDecision || null,
+      subsumedByParent: Boolean(c.subsumedByParent),
+      iqMinFixVersion: c.iqMinFixVersion || null,
+      internalLatestMinorVersion: c.internalLatestMinorVersion || null,
+      internalLatestMajorVersion: c.internalLatestMajorVersion || null,
+      externalLatestMinorVersion: c.externalLatestMinorVersion || null,
+      externalLatestMajorVersion: c.externalLatestMajorVersion || null,
+      externalMinorPackageUrl: c.externalMinorPackageUrl || null,
+      externalMajorPackageUrl: c.externalMajorPackageUrl || null,
+      externalFixVersion: c.externalFixVersion || null,
+      externalFixUrl: c.externalFixUrl || null,
+      externalFixRecordOnly: Boolean(c.externalFixRecordOnly),
+      externalTierCategory: c.externalTierCategory || null,
+      sonatypeIqReport: c.sonatypeIqReport || c.iqReportUrl || null,
+      deepDivePath: c.deepDivePath || null,
+      proposalPath: c.proposalPath || null,
+      vexPath: c.vexPath || null
+    };
+  };
+  const compactCves = Array.isArray(res.cves) ? res.cves.map(slimCve) : undefined;
+  return {
+    applicationId: res.applicationId || res.appName || null,
+    appName: res.appName || res.applicationId || null,
+    repoUrl: res.repoUrl || res.gitRepoUrl || null,
+    gitRepoUrl: res.gitRepoUrl || res.repoUrl || null,
+    ecosystem: res.ecosystem || null,
+    branch: res.branch || null,
+    waveIndex: res.waveIndex ?? 0,
+    status: res.status || 'COMPLETED',
+    buildStatus: res.buildStatus || null,
+    buildVerified: Boolean(res.buildVerified),
+    deadLettered: Boolean(res.deadLettered),
+    casCacheHit: Boolean(res.casCacheHit),
+    durationMs: res.durationMs ?? 0,
+    quickWinCount: res.quickWinCount ?? 0,
+    scrutinyCount: res.scrutinyCount ?? 0,
+    reviewReportPath: res.reviewReportPath || null,
+    evidenceBundleDir: res.evidenceBundleDir || null,
+    iqReportUrl: res.iqReportUrl || null,
+    postIqReportUrl: res.postIqReportUrl || null,
+    bomSummary: res.bomSummary ? { parent: res.bomSummary.parent || null, parentReleaseContext: res.bomSummary.parentReleaseContext || null } : null,
+    postRemediationScan: res.postRemediationScan
+      ? { executed: Boolean(res.postRemediationScan.executed), skipped: Boolean(res.postRemediationScan.skipped), source: res.postRemediationScan.source || null }
+      : null,
+    error: res.error || null,
+    ...(compactCves ? { cves: compactCves } : {}),
+    _compacted: true
+  };
+}
+
 export async function executeDagWithAdaptiveConcurrency({
   executionPlan,
   itemsByRepoUrl,
   workerFn,
   postScanFn = null,
   persistFn = null,
+  compactResultFn = null,
   cleanupFn = null,
   controller,
   verifyBuild = true,
@@ -1329,7 +1433,6 @@ export async function executeDagWithAdaptiveConcurrency({
     };
 
     const completeAppFinal = async (entry, ws, finalRes, cleanupPayload = null) => {
-      resultsByRepoUrl.set(entry.planNode.repoUrl, finalRes);
       if (ws) {
         ws.endTime = Date.now();
         if (finalRes?.status === 'COMPLETED') ws.succeeded += 1;
@@ -1342,6 +1445,13 @@ export async function executeDagWithAdaptiveConcurrency({
           // Best-effort persist error should not deadlock DAG completion
         }
       }
+      // Compact retained in-memory result AFTER durable persistence on large portfolios (>= 25 apps)
+      // to keep V8 heap bounded across 400+ repos without losing a single byte on disk or SQLite!
+      const retainedRes =
+        typeof compactResultFn === 'function' && (allNodes.length >= 25 || process.env.FOSS_COMPACT_PORTFOLIO_RESULTS === 'true')
+          ? compactResultFn(finalRes)
+          : finalRes;
+      resultsByRepoUrl.set(entry.planNode.repoUrl, retainedRes);
       if (typeof cleanupFn === 'function' && cleanupPayload) {
         cleanupPool.submit(() => cleanupFn(cleanupPayload));
       }

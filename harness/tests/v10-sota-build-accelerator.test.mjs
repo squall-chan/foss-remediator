@@ -24,7 +24,8 @@ function mkTmp(prefix) {
 }
 
 test('accel-1: Maven acceleration selects rwlock-local solo vs file-lock multi-JVM, C1 MAVEN_OPTS, Surefire reuseForks, -o offline, and zero GR-003 test skips', () => {
-  // Solo JVM run on 8 cores: rwlock-local (zero .locks disk churn), C1 MAVEN_OPTS, reuseForks, -o offline
+  // Solo JVM run on 8 cores (multi-module): rwlock-local, C1 MAVEN_OPTS, reuseForks, -o offline,
+  // and hierarchical budget reactorThreads * forkCount <= 8 (-T 8 + -DforkCount=1 prevents 8x4=32 JVM thrashing!)
   const solo = buildMavenAcceleration({
     args: ['test'],
     activeWorkers: 1,
@@ -38,13 +39,24 @@ test('accel-1: Maven acceleration selects rwlock-local solo vs file-lock multi-J
   assert.ok(solo.extraFlags.includes('-Daether.syncContext.named.factory=rwlock-local'));
   assert.ok(solo.extraFlags.includes('-o'));
   assert.ok(solo.extraFlags.includes('-DreuseForks=true'));
-  assert.ok(solo.extraFlags.includes('-DforkCount=4'));
+  assert.ok(solo.extraFlags.includes('-DforkCount=1'));
   assert.ok(solo.extraFlags.includes('-T') && solo.extraFlags.includes('8'));
   assert.ok(solo.extraFlags.includes('-Dcheckstyle.skip=true'));
   assert.equal(solo.extraFlags.some((f) => /skipTests|skipITs/i.test(f)), false, 'GR-003: NEVER skip tests or ITs');
   assert.match(solo.extraEnv.MAVEN_OPTS, /-XX:\+TieredCompilation -XX:TieredStopAtLevel=1/);
 
-  // Multi-JVM portfolio run (4 active workers on 8 cores): switches to file-lock + hierarchical -T 2
+  // Single-module solo JVM run on 8 cores: no -T, uses -DforkCount=4 safely!
+  const soloSingle = buildMavenAcceleration({
+    args: ['test'],
+    activeWorkers: 1,
+    effectiveCores: 8,
+    isMultiModule: false,
+    env: {}
+  });
+  assert.equal(soloSingle.extraFlags.includes('-T'), false);
+  assert.ok(soloSingle.extraFlags.includes('-DforkCount=4'));
+
+  // Multi-JVM portfolio run (4 active workers on 8 cores): switches to file-lock + hierarchical -T 2 + -DforkCount=1
   const multi = buildMavenAcceleration({
     args: ['test'],
     activeWorkers: 4,
@@ -54,7 +66,7 @@ test('accel-1: Maven acceleration selects rwlock-local solo vs file-lock multi-J
   });
   assert.equal(multi.lockFactory, 'file-lock');
   assert.ok(multi.extraFlags.includes('-Daether.syncContext.named.factory=file-lock'));
-  assert.ok(multi.extraFlags.includes('-DforkCount=2'));
+  assert.ok(multi.extraFlags.includes('-DforkCount=1'));
   assert.ok(multi.extraFlags.includes('-T') && multi.extraFlags.includes('2'));
   assert.match(multi.extraEnv.MAVEN_OPTS, /^-Xmx1g -XX:\+TieredCompilation -XX:TieredStopAtLevel=1$/);
 

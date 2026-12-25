@@ -1,5 +1,16 @@
 import crypto from 'node:crypto';
+import { createPreparedStatementCache } from '../../lib/sqlite-optimizer.mjs';
 import { upsertCurrentEdge, upsertGraphNode } from './cyber-ontology.mjs';
+
+const _analysisStmtCaches = new WeakMap();
+function getAnalysisStmtCache(db) {
+  let cache = _analysisStmtCaches.get(db);
+  if (!cache) {
+    cache = createPreparedStatementCache(db, { maxEntries: 96 });
+    _analysisStmtCaches.set(db, cache);
+  }
+  return cache;
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -219,6 +230,17 @@ export function initStructuredAnalysisSchema(db, { disableMmap = false } = {}) {
     CREATE VIRTUAL TABLE IF NOT EXISTS analysis_fts USING fts5(
       entity_type, application_id, cve_id, package_key, library_method, error_signature_id, semantic_text
     );
+
+    -- 9b. O(log N) B-Tree Rowid Index for FTS5 Deduplication (eliminates O(N^2) FTS5 full-table DELETE scans!)
+    CREATE TABLE IF NOT EXISTS analysis_fts_keys (
+      entity_type    TEXT NOT NULL,
+      application_id TEXT NOT NULL,
+      cve_id         TEXT NOT NULL,
+      package_key    TEXT NOT NULL,
+      library_method TEXT NOT NULL,
+      fts_rowid      INTEGER NOT NULL,
+      PRIMARY KEY (entity_type, application_id, cve_id, package_key, library_method)
+    ) WITHOUT ROWID;
 
     -- Covering Composite Indexes & Leading analysis_id FK Indexes (for fast v_agent_* view joins!)
     CREATE INDEX IF NOT EXISTS idx_ar_app_date ON analysis_runs(application_id, snapshot_date DESC, status);
@@ -474,6 +496,23 @@ export function initStructuredAnalysisSchema(db, { disableMmap = false } = {}) {
      AND ib.cve_id = cs.cve_id
     GROUP BY cs.package_key, COALESCE(cs.library_class, 'unknown'), cs.library_method, cs.option_keys_hash;
   `);
+
+  // One-time backfill of analysis_fts_keys for existing legacy databases so O(log N) deletes deduplicate legacy rows
+  try {
+    const hasKeyRow = db.prepare('SELECT 1 FROM analysis_fts_keys LIMIT 1').get();
+    if (!hasKeyRow) {
+      const hasFtsRow = db.prepare('SELECT 1 FROM analysis_fts LIMIT 1').get();
+      if (hasFtsRow) {
+        db.exec(`
+          INSERT OR REPLACE INTO analysis_fts_keys (entity_type, application_id, cve_id, package_key, library_method, fts_rowid)
+          SELECT COALESCE(entity_type, ''), COALESCE(application_id, ''), COALESCE(cve_id, ''), COALESCE(package_key, ''), COALESCE(library_method, ''), rowid
+          FROM analysis_fts;
+        `);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
 }
 
 function indexAnalysisFts(db, { entityType, applicationId, cveId = '', packageKey = '', libraryMethod = '', errorSignatureId = '', semanticText = '' }) {
@@ -483,22 +522,37 @@ function indexAnalysisFts(db, { entityType, applicationId, cveId = '', packageKe
   const cve = String(cveId || '');
   const pkg = String(packageKey || '');
   const libMeth = String(libraryMethod || '');
-  // Deduplicate existing FTS5 row for the same entity before inserting so re-runs never bloat analysis_fts!
-  db.prepare(
-    `DELETE FROM analysis_fts WHERE entity_type = ? AND application_id = ? AND cve_id = ? AND package_key = ? AND library_method = ?`
-  ).run(eType, appId, cve, pkg, libMeth);
-  db.prepare(
-    `INSERT INTO analysis_fts (entity_type, application_id, cve_id, package_key, library_method, error_signature_id, semantic_text)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    eType,
-    appId,
-    cve,
-    pkg,
-    libMeth,
-    String(errorSignatureId || ''),
-    String(semanticText).slice(0, 4000)
-  );
+  const sc = getAnalysisStmtCache(db);
+  // O(log N) rowid lookup via WITHOUT ROWID PK + O(log N) FTS5 delete by rowid (zero FTS5 full-table scan!)
+  const prev = sc
+    .prepare(
+      `SELECT fts_rowid FROM analysis_fts_keys WHERE entity_type = ? AND application_id = ? AND cve_id = ? AND package_key = ? AND library_method = ?`
+    )
+    .get(eType, appId, cve, pkg, libMeth);
+  if (prev && prev.fts_rowid != null) {
+    sc.prepare(`DELETE FROM analysis_fts WHERE rowid = ?`).run(prev.fts_rowid);
+  }
+  const ins = sc
+    .prepare(
+      `INSERT INTO analysis_fts (entity_type, application_id, cve_id, package_key, library_method, error_signature_id, semantic_text)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      eType,
+      appId,
+      cve,
+      pkg,
+      libMeth,
+      String(errorSignatureId || ''),
+      String(semanticText).slice(0, 4000)
+    );
+  const newRowid = Number(ins?.lastInsertRowid ?? 0);
+  if (newRowid > 0) {
+    sc.prepare(
+      `INSERT OR REPLACE INTO analysis_fts_keys (entity_type, application_id, cve_id, package_key, library_method, fts_rowid)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(eType, appId, cve, pkg, libMeth, newRowid);
+  }
 }
 
 /**

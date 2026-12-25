@@ -1554,6 +1554,44 @@ export function openCyberLedger(
     db,
 
     /**
+     * Executes `fn()` inside an atomic SQLite `BEGIN IMMEDIATE ... COMMIT` transaction (re-entrant safe
+     * via `SAVEPOINT` if already inside a transaction). Eliminates per-row WAL autocommit storms.
+     */
+    withTransaction(fn) {
+      if (readonly || typeof fn !== 'function') return typeof fn === 'function' ? fn() : null;
+      const inTx = Boolean(db.isTransaction);
+      if (!inTx) {
+        db.exec('BEGIN IMMEDIATE;');
+        try {
+          const out = fn();
+          db.exec('COMMIT;');
+          return out;
+        } catch (err) {
+          try {
+            db.exec('ROLLBACK;');
+          } catch {
+            // ignore
+          }
+          throw err;
+        }
+      }
+      const sp = `sp_tx_${Math.random().toString(36).slice(2, 8)}`;
+      db.exec(`SAVEPOINT ${sp};`);
+      try {
+        const out = fn();
+        db.exec(`RELEASE SAVEPOINT ${sp};`);
+        return out;
+      } catch (err) {
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};`);
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    },
+
+    /**
      * Runs incremental SQLite query-planner optimization (`PRAGMA optimize`), optional full `ANALYZE`,
      * WAL checkpoint, and incremental vacuum for sustained sub-millisecond query performance.
      */
@@ -1699,7 +1737,7 @@ export function openCyberLedger(
       // Wrap entire app snapshot + findings + ontology/graph + FTS5 upsert in ONE atomic SQLite transaction (1 WAL sync instead of 50-300!)
       db.exec('BEGIN IMMEDIATE;');
       try {
-      db.prepare(
+      stmtCache.prepare(
         `INSERT INTO applications (application_id, app_name, git_repo_url, subpath, default_branch, ecosystem, org_unit, value_stream, owner_team, iq_server_url, latest_iq_report_url, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(application_id) DO UPDATE SET
@@ -1776,7 +1814,7 @@ export function openCyberLedger(
             ? 'HYBRID_PARTIAL_HUMAN_GATE'
             : 'ZERO_TOKEN_COMPUTATIONAL');
 
-      db.prepare(
+      stmtCache.prepare(
         `INSERT INTO app_snapshots (
            snapshot_date, task_type, application_id, run_id, commit_sha, discovery_source,
            iq_report_id, iq_report_url, post_iq_report_url, build_status, build_verified, build_exit_code,
@@ -1862,7 +1900,7 @@ export function openCyberLedger(
       // loading ALL prior `first_seen_date` values for this app in ONE batched SQL query!
       const priorFirstSeenMap = new Map();
       if (findings.length > 0) {
-        const priorRows = db
+        const priorRows = stmtCache
           .prepare(
             `SELECT finding_id, resource_key, MIN(first_seen_date) AS first_seen
              FROM findings
@@ -1874,13 +1912,13 @@ export function openCyberLedger(
           priorFirstSeenMap.set(`${pr.finding_id}::${pr.resource_key}`, pr.first_seen);
         }
       }
-      db.prepare(`DELETE FROM findings WHERE snapshot_date = ? AND task_type = ? AND application_id = ?`).run(
+      stmtCache.prepare(`DELETE FROM findings WHERE snapshot_date = ? AND task_type = ? AND application_id = ?`).run(
         snapshotDate,
         taskType,
         appId
       );
 
-      const insertFindingStmt = db.prepare(
+      const insertFindingStmt = stmtCache.prepare(
         `INSERT INTO findings (
            snapshot_date, task_type, application_id, finding_id, resource_key,
            package_key, installed_version, target_version, severity, cvss, kev, epss,

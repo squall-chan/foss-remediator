@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { buildSanitizedSubprocessEnv } from './exec-async.mjs';
+import { buildSanitizedSubprocessEnv, spawnAsync } from './exec-async.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,37 @@ import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { getStateDir } from './state-machine.mjs';
 
 const _probeCache = new Map();
+const _probeAsyncCache = new Map();
+
+async function probeCommandAsync(cmd, args = ['--version']) {
+  if (cmd === 'node' && (args[0] === '-v' || args[0] === '--version')) {
+    return { available: true, version: process.version };
+  }
+  const cacheKey = `${cmd}::${args.join(' ')}`;
+  if (_probeCache.has(cacheKey)) return _probeCache.get(cacheKey);
+  if (_probeAsyncCache.has(cacheKey)) return _probeAsyncCache.get(cacheKey);
+  const isWin = process.platform === 'win32';
+  const safeEnv = buildSanitizedSubprocessEnv(process.env);
+  const p = (isWin
+    ? spawnAsync('cmd.exe', ['/d', '/c', cmd, ...args], { env: safeEnv, timeoutMs: 8000 })
+    : spawnAsync(cmd, args, { env: safeEnv, timeoutMs: 8000 })
+  )
+    .then((res) => {
+      const text = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
+      const firstLine = text.split(/\r?\n/).find((l) => l.trim()) || '';
+      const result = { available: res.status === 0, version: firstLine.slice(0, 120) || null };
+      _probeCache.set(cacheKey, result);
+      return result;
+    })
+    .catch(() => {
+      const result = { available: false, version: null };
+      _probeCache.set(cacheKey, result);
+      return result;
+    })
+    .finally(() => _probeAsyncCache.delete(cacheKey));
+  _probeAsyncCache.set(cacheKey, p);
+  return p;
+}
 
 function probeCommand(cmd, args = ['--version']) {
   if (cmd === 'node' && (args[0] === '-v' || args[0] === '--version')) {
@@ -166,8 +197,16 @@ function ecosystemPrepSteps(ecosystem, repoDir) {
 export async function runEnvPreflight(repoDir, { writeGuide = true } = {}) {
   const absDir = path.resolve(repoDir);
   const det = await detectAdapter(absDir);
-  const gitProbe = probeCommand('git', ['--version']);
-  const nodeProbe = probeCommand('node', ['-v']);
+  // Pre-warm common CLI probes concurrently via non-blocking spawnAsync before reading results!
+  const [gitProbe, nodeProbe] = await Promise.all([
+    probeCommandAsync('git', ['--version']),
+    probeCommandAsync('node', ['-v']),
+    det.ecosystem === 'java-maven' || det.ecosystem === 'java-gradle'
+      ? probeCommandAsync('java', ['-version'])
+      : det.ecosystem === 'python-pip'
+        ? probeCommandAsync('python', ['--version'])
+        : Promise.resolve(null)
+  ]);
   const ecoSpec = ecosystemPrepSteps(det.ecosystem, absDir);
 
   const devDrive = detectWindowsDevDrive(absDir);

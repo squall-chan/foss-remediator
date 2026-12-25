@@ -4,8 +4,9 @@ import path from 'node:path';
 
 import { detectAdapter } from './adapter-loader.mjs';
 import { buildJuniorDeveloperGuide, computeArchitecturalImpact } from './architectural-narrative.mjs';
+import { explainBuildOutcomeConcise } from './build-failure-explainer.mjs';
 import { captureManifestSnapshot, runBestEffortBuildRecovery } from './build-failure-recovery.mjs';
-import { buildCodeGraphSqlite, queryMethodParamContext } from './code-graph-sqlite.mjs';
+import { buildCodeGraphSqlite, buildCodeGraphSqliteAsync, queryMethodParamContext, withCodeGraphReadOnly } from './code-graph-sqlite.mjs';
 import { executeDeterministicCodemod, findDeterministicCodemodRecipe } from './codemod-executor.mjs';
 import { groupByRepo, parseCiCsvFile, writePortfolioReport } from './csv-intake.mjs';
 import { writeEvidenceBundle, writeHumanReviewReport } from './evidence-bundler.mjs';
@@ -31,11 +32,17 @@ import { buildTieredPrPackagesForRepo } from './tiered-pr-packager.mjs';
 import { evaluateCisaSsvcDecision } from './ssvc-prioritizer.mjs';
 import { buildCycloneDx16WithCdxaAndVex, emitInTotoDsseAttestation } from './attestation-emitter.mjs';
 import { acquireRepo, acquireRepoAsync, slugifyRepoUrl } from './repo-manager.mjs';
-import { buildRepoMap, createRepoScanContext, queryDependencySlice } from './repo-map.mjs';
+import { buildRepoMap, buildRepoMapAsync, createRepoScanContext, queryDependencySlice } from './repo-map.mjs';
 import { execFileAsync, resolveAdaptiveBuildTimeoutMs } from './exec-async.mjs';
 import { runSleepConsolidation } from '../core/intelligence/memory-consolidator.mjs';
 import { buildMultiNexusBuildOverlay } from './build-accelerator.mjs';
 import {
+  buildAdaptiveSandboxTestExclusions,
+  detectSandboxExternalTestFailure,
+  verifyStop003AfterAdaptiveSkip
+} from './sandbox-test-filter.mjs';
+import {
+  BoundedLruMap,
   buildPlaybookKey,
   computeAppCasKey,
   loadCasAppResult,
@@ -51,7 +58,7 @@ import {
   resolveInternalToolchainSetup,
   selectBestMatchingRuntime
 } from './runtime-resolver.mjs';
-import { classifyTrack, compareVersions, isConcreteVersion, normalizeScaInput, parseVersion } from './sca-normalizer.mjs';
+import { classifyTrack, compareVersions, evaluateEolHorizon, isConcreteVersion, loadCatalogData, normalizeScaInput, parseVersion } from './sca-normalizer.mjs';
 import { computeMinFixVersions, enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
 import { createIqDiscoveryCoordinator } from './sonatype-iq-scanner.mjs';
 import { loadIntelBundle } from './intel-prefetch.mjs';
@@ -87,11 +94,13 @@ import {
   buildPortfolioExecutionPlan,
   executeDagWithAdaptiveConcurrency,
   executeWaveWithAdaptiveConcurrency,
+  slimAppResultForPortfolio,
   synthesizeUpstreamOutcome
 } from './portfolio-scheduler.mjs';
 import {
   PHASES,
   TRACKS,
+  evictStateCache,
   getStateDir,
   initSession,
   loadState,
@@ -99,7 +108,8 @@ import {
   recordBaselineQuarantine,
   recordBuildVerification,
   registerCve,
-  transitionPhase
+  transitionPhase,
+  withStateTransaction
 } from './state-machine.mjs';
 import { createPortfolioProgressTracker } from './progress-logger.mjs';
 import { classifyFailureKind, mapWithConcurrency, OriginCircuitBreaker } from './resilience.mjs';
@@ -206,6 +216,7 @@ export async function runAppBuildAndPatchPhase({
   sharedExternalCache = null,
   sharedIqCache = null,
   sharedConfluenceCache = null,
+  sharedParentDiscoveryCache = null,
   userToolchainInstructions = null,
   cliToolchain = null,
   installedJdks = null,
@@ -227,6 +238,8 @@ export async function runAppBuildAndPatchPhase({
   remediatorCallback = null,
   buildRecoveryReasoner = null,
   maxRecoveryHypotheses = 3,
+  maxBisectRounds = undefined,
+  maxBisectDurationMs = undefined,
   testSynthesizer = null,
   reachabilityReasoner = null,
   trackEBlueprintReasoner = null,
@@ -277,8 +290,9 @@ export async function runAppBuildAndPatchPhase({
   const startedAt = Date.now();
   progress?.appStage({ appName, stage: 'INDEX_MAP', detail: 'Detecting adapter & indexing repo-map' });
   const det = preDetectedAdapter || (await detectAdapter(repoDir));
-  const repoMap = buildRepoMap(repoDir, { ecosystem: det.ecosystem, profile: det.profile });
+  const repoMap = await buildRepoMapAsync(repoDir, { ecosystem: det.ecosystem, profile: det.profile });
   const scanContext = createRepoScanContext(repoDir, repoMap);
+  const preloadedEolCatalog = loadCatalogData(getStateDir(repoDir)).eolLifecycle;
   const inv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
   const repoDnaProfile =
     ledger?.memory?.getRepoProfile
@@ -312,6 +326,82 @@ export async function runAppBuildAndPatchPhase({
   });
   activeRuntimeEnv = { ...(resolvedToolchainSetup.scopedEnv || {}) };
   activeExtraMavenArgs = [...(resolvedToolchainSetup.extraMavenArgs || [])];
+
+  // Level-2 RSI Repo DNA Pass-1 Replay (strictly BELOW Tier-1 USER_INSTRUCTION precedence!):
+  // Replay previously verified learnedRuntime, GR-003-safe build flags, and STOP-003-verified
+  // sandbox external-test filter directly on Pass 1 to skip predictable failed Pass-1 builds!
+  let replayedLearnedRuntime = null;
+  let replayedSandboxTestFilter = null;
+  let replayedSandboxExclusions = null;
+  let discoveredWinningRuntime = null;
+  let discoveredWinningSandboxFilter = null;
+
+  const applyRepoDnaBuildOverrides = () => {
+    replayedLearnedRuntime = null;
+    if (
+      repoDnaProfile?.learnedRuntime &&
+      resolvedToolchainSetup?.runtime?.precedenceSource !== 'USER_INSTRUCTION'
+    ) {
+      try {
+        const rt = repoDnaProfile.learnedRuntime;
+        const availRts =
+          installedRuntimesByKind?.[rt.runtimeKind] ||
+          (rt.runtimeKind === 'jdk' ? installedJdks : null) ||
+          discoverInstalledPolyglotRuntimes({ runtimeKind: rt.runtimeKind });
+        const rtSel = selectBestMatchingRuntime({
+          runtimeKind: rt.runtimeKind,
+          requiredVersion: rt.version,
+          installedRuntimes: availRts
+        });
+        if (rtSel.matched && rtSel.selectedRuntime) {
+          activeRuntimeEnv = { ...activeRuntimeEnv, ...rtSel.scopedEnv };
+          replayedLearnedRuntime = {
+            runtimeKind: rt.runtimeKind,
+            version: rtSel.selectedRuntime.version || rt.version,
+            home: rtSel.selectedRuntime.home || null
+          };
+        }
+      } catch {
+        // non-fatal fallback to standard toolchain selection
+      }
+    }
+
+    if (det.ecosystem === 'java-maven' && Array.isArray(repoDnaProfile?.preferredBuildFlags)) {
+      const hasUserSettingsFlag = activeExtraMavenArgs.some(
+        (a) => a === '-s' || a === '--settings' || String(a).startsWith('-s')
+      );
+      for (const flag of repoDnaProfile.preferredBuildFlags) {
+        if (hasUserSettingsFlag && (flag === '-s' || flag === '--settings' || String(flag).startsWith('-s'))) continue;
+        if (!activeExtraMavenArgs.includes(flag)) {
+          activeExtraMavenArgs.push(flag);
+        }
+      }
+    }
+  };
+  applyRepoDnaBuildOverrides();
+
+  if (repoDnaProfile?.learnedSandboxTestFilter?.stop003Verified === true) {
+    try {
+      let nodeTestScript = '';
+      if (det.ecosystem === 'node-npm' && repoDir) {
+        try {
+          const pkgJson = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
+          nodeTestScript = String(pkgJson?.scripts?.test || '');
+        } catch {
+          // ignore
+        }
+      }
+      replayedSandboxExclusions = buildAdaptiveSandboxTestExclusions({
+        ecosystem: det.ecosystem,
+        skippableExternalTests: repoDnaProfile.learnedSandboxTestFilter.skippableExternalTests || [],
+        testScript: nodeTestScript
+      });
+      replayedSandboxTestFilter = repoDnaProfile.learnedSandboxTestFilter;
+    } catch {
+      replayedSandboxExclusions = null;
+      replayedSandboxTestFilter = null;
+    }
+  }
 
   // Principle: NEVER rely on static verification alone — default verifyBuild=true attempts real native build & tests
   const effectiveBaselineProbe =
@@ -354,16 +444,24 @@ export async function runAppBuildAndPatchPhase({
           const t0 = Date.now();
           const isTrial = Boolean(probeArgs?.recoveryMeta?.trial);
           const skipQualityPlugins = Boolean(probeArgs?.recoveryMeta?.skipQualityPlugins || isTrial);
+          const mergedMavenArgs = [
+            ...(Array.isArray(activeExtraMavenArgs) ? activeExtraMavenArgs : []),
+            ...(Array.isArray(probeArgs.extraMavenArgs) ? probeArgs.extraMavenArgs : []),
+            ...(Array.isArray(probeArgs?.recoveryMeta?.extraMavenArgs) ? probeArgs.recoveryMeta.extraMavenArgs : [])
+          ];
+          const effectiveExtraTestArgs = probeArgs.extraTestArgs ?? probeArgs?.recoveryMeta?.extraTestArgs ?? null;
           try {
             const v = await det.adapter.verify(repoDir, {
               verifyExploits: !isTrial,
               incremental: isTrial,
+              offline: Boolean(probeArgs.offline ?? probeArgs?.recoveryMeta?.offline ?? offline),
               skipQualityPlugins,
               installPomOverlay: !isTrial && Boolean(hasDownstreamDependents),
               activeWorkers,
               localRepoPrefix,
               runtimeEnv: probeArgs.runtimeEnv ?? probeArgs?.recoveryMeta?.runtimeEnv ?? activeRuntimeEnv,
-              extraMavenArgs: probeArgs.extraMavenArgs ?? activeExtraMavenArgs,
+              extraMavenArgs: mergedMavenArgs.length > 0 ? Array.from(new Set(mergedMavenArgs)) : null,
+              extraTestArgs: effectiveExtraTestArgs,
               timeoutMs: probeArgs.timeoutMs ?? probeArgs?.recoveryMeta?.timeoutMs ?? effectiveBuildTimeoutMs,
               signal: probeArgs.signal || signal
             });
@@ -372,6 +470,8 @@ export async function runAppBuildAndPatchPhase({
               passed,
               compiled: v?.compiled !== false,
               testsPassed: Boolean(v?.testsPassed),
+              testsExecuted: v?.testsExecuted ?? null,
+              noTestsFound: Boolean(v?.noTestsFound),
               timedOut: Boolean(v?.timedOut),
               exitCode: v?.exitCode ?? (passed ? 0 : 1),
               durationMs: Date.now() - t0,
@@ -522,11 +622,16 @@ export async function runAppBuildAndPatchPhase({
           preferRestDiscovery: false,
           signal
         });
-        if (clmFallback?.discovered && Array.isArray(clmFallback.rows) && clmFallback.rows.length > 0) {
+        const clmRows = Array.isArray(clmFallback?.discoveredRows)
+          ? clmFallback.discoveredRows
+          : Array.isArray(clmFallback?.rows)
+            ? clmFallback.rows
+            : [];
+        if (clmRows.length > 0) {
           const clmByKey = new Map(
-            clmFallback.rows.map((r) => [`${String(r.cveId || '').toUpperCase()}::${String(r.packageKey || '').toLowerCase()}`, r])
+            clmRows.map((r) => [`${String(r.cveId || '').toUpperCase()}::${String(r.packageKey || '').toLowerCase()}`, r])
           );
-          const clmByCve = new Map(clmFallback.rows.map((r) => [String(r.cveId || '').toUpperCase(), r]));
+          const clmByCve = new Map(clmRows.map((r) => [String(r.cveId || '').toUpperCase(), r]));
           effectiveRows = effectiveRows.map((row) => {
             const k = `${String(row.cveId || '').toUpperCase()}::${String(row.packageKey || '').toLowerCase()}`;
             const hit = clmByKey.get(k) || clmByCve.get(String(row.cveId || '').toUpperCase());
@@ -873,11 +978,13 @@ export async function runAppBuildAndPatchPhase({
     effectiveAllowLiveAdvisory
   } = intelOut;
 
-  // Apply finalized 4-tier toolchain setup (including Confluence setup guides & inherited parent <java.version>) for post-patch builds!
+  // Apply finalized 4-tier toolchain setup (including Confluence setup guides & inherited parent <java.version>) for post-patch builds,
+  // then re-apply Repo DNA learnedRuntime & safe build flags (strictly below Tier-1 USER_INSTRUCTION)!
   if (toolchainSetup) {
     resolvedToolchainSetup = toolchainSetup;
     activeRuntimeEnv = { ...(toolchainSetup.scopedEnv || {}) };
     activeExtraMavenArgs = [...(toolchainSetup.extraMavenArgs || [])];
+    applyRepoDnaBuildOverrides();
   }
 
   // ============================================================================
@@ -923,7 +1030,8 @@ export async function runAppBuildAndPatchPhase({
 
     const baseReach = await det.adapter.reachability(repoDir, finding, {
       coConsumers: inv.coConsumers,
-      bomGraph: inv.bomGraph || null
+      bomGraph: inv.bomGraph || null,
+      scanContext
     });
     const reach = await enhanceReachabilityAsync({
       repoDir,
@@ -1099,7 +1207,8 @@ export async function runAppBuildAndPatchPhase({
     let route = classifyTrack(effectiveFinding, reach, {
       referenceDate,
       minEolMonths,
-      preferMinorOverVex
+      preferMinorOverVex,
+      eolCatalog: preloadedEolCatalog
     });
     if (upstreamOutcome && (upstreamOutcome.status === 'BLOCKED_MAJOR' || upstreamOutcome.status === 'BLOCKED_NO_FIX' || upstreamOutcome.status === 'FAILED')) {
       if (upstreamOutcome.status === 'BLOCKED_MAJOR' && route.track !== TRACKS.MAJOR_UPGRADE_DEEP_DIVE) {
@@ -1200,49 +1309,51 @@ export async function runAppBuildAndPatchPhase({
     }
   }
 
-  // Deterministic state registration in order (avoids any state.json write contention)
-  for (const item of triagedItems) {
-    const { finding: effectiveFinding, reach, route, severity, csvRow, advisoryInfo, nexusReconciliation, bomRole } = item;
-    registerCve(repoDir, {
-      cveId: effectiveFinding.cveId,
-      packageKey: effectiveFinding.packageKey,
-      installedVersion: effectiveFinding.installedVersion,
-      targetVersion: route.targetVersion,
-      track: route.track,
-      tier: route.tier,
-      severity,
-      cvss: csvRow.cvss ?? advisoryInfo.cvss ?? effectiveFinding.cvss ?? null,
-      kev: Boolean(advisoryInfo.kev ?? effectiveFinding.kev),
-      epss: advisoryInfo.epss ?? effectiveFinding.epss ?? null,
-      slaDueDate: effectiveFinding.slaDueDate,
-      sonatypeIqReport: csvRow.sonatypeIqReport || effectiveFinding.sonatypeIqReport || null,
-      iqDetail: effectiveFinding.iqDetail || csvRow.iqDetail || null,
-      iqFallbackStatus: csvRow.iqFallbackStatus || null,
-      advisoryInfo,
-      nexusReconciliation,
-      reachability: reach.status,
-      bomContext: bomRole.isBomOrParent
-        ? { isBomOrParent: true, role: bomRole.role, ownership: bomRole.ownership }
-        : null,
-      reachabilityProof: {
-        verdictLevel: reach.verdictLevel,
-        confidence: reach.confidence,
-        vexEligible: reach.vexEligible,
-        deadRemovalEligible: reach.deadRemovalEligible,
-        graphResolved: reach.graphResolved,
-        runtimeConfirmed: reach.runtimeConfirmed,
-        runtimeVerifiedZeroLoads: reach.runtimeVerifiedZeroLoads,
-        failClosedReasons: reach.failClosedReasons || [],
-        proofSummary: reach.proofSummary,
-        enhancers: (reach.enhancers || []).map((e) => ({ tool: e.tool, detail: e.detail }))
-      },
-      rejectedImminentEol: route.rejectedImminentEol
-    });
-    const curPhase = loadState(repoDir)?.cves?.[effectiveFinding.cveId]?.phase;
-    if (!curPhase || curPhase === PHASES.IDLE) {
-      transitionPhase(repoDir, effectiveFinding.cveId, PHASES.TRIAGED);
+  // Deterministic state registration in order inside ONE batched state.json write transaction!
+  withStateTransaction(repoDir, () => {
+    for (const item of triagedItems) {
+      const { finding: effectiveFinding, reach, route, severity, csvRow, advisoryInfo, nexusReconciliation, bomRole } = item;
+      registerCve(repoDir, {
+        cveId: effectiveFinding.cveId,
+        packageKey: effectiveFinding.packageKey,
+        installedVersion: effectiveFinding.installedVersion,
+        targetVersion: route.targetVersion,
+        track: route.track,
+        tier: route.tier,
+        severity,
+        cvss: csvRow.cvss ?? advisoryInfo.cvss ?? effectiveFinding.cvss ?? null,
+        kev: Boolean(advisoryInfo.kev ?? effectiveFinding.kev),
+        epss: advisoryInfo.epss ?? effectiveFinding.epss ?? null,
+        slaDueDate: effectiveFinding.slaDueDate,
+        sonatypeIqReport: csvRow.sonatypeIqReport || effectiveFinding.sonatypeIqReport || null,
+        iqDetail: effectiveFinding.iqDetail || csvRow.iqDetail || null,
+        iqFallbackStatus: csvRow.iqFallbackStatus || null,
+        advisoryInfo,
+        nexusReconciliation,
+        reachability: reach.status,
+        bomContext: bomRole.isBomOrParent
+          ? { isBomOrParent: true, role: bomRole.role, ownership: bomRole.ownership }
+          : null,
+        reachabilityProof: {
+          verdictLevel: reach.verdictLevel,
+          confidence: reach.confidence,
+          vexEligible: reach.vexEligible,
+          deadRemovalEligible: reach.deadRemovalEligible,
+          graphResolved: reach.graphResolved,
+          runtimeConfirmed: reach.runtimeConfirmed,
+          runtimeVerifiedZeroLoads: reach.runtimeVerifiedZeroLoads,
+          failClosedReasons: reach.failClosedReasons || [],
+          proofSummary: reach.proofSummary,
+          enhancers: (reach.enhancers || []).map((e) => ({ tool: e.tool, detail: e.detail }))
+        },
+        rejectedImminentEol: route.rejectedImminentEol
+      });
+      const curPhase = loadState(repoDir)?.cves?.[effectiveFinding.cveId]?.phase;
+      if (!curPhase || curPhase === PHASES.IDLE) {
+        transitionPhase(repoDir, effectiveFinding.cveId, PHASES.TRIAGED);
+      }
     }
-  }
+  });
 
   // Two-pass topological ordering: Pass 1 Parent BOMs BEFORE Pass 2 child CVEs
   const trackPriority = {
@@ -1390,9 +1501,12 @@ export async function runAppBuildAndPatchPhase({
           m2RepoDir,
           diskCacheDir: nexusCacheDir,
           minEolMonths,
+          eolCatalog: preloadedEolCatalog,
           enforceCooldown,
           referenceDate,
           fetchImpl: nexusFetchImpl,
+          nexusCache,
+          parentDiscoveryCache: sharedParentDiscoveryCache,
           signal
         });
         if (nexusParentDiscovery?.found && nexusParentDiscovery.recommendedTier === 'TIER_1_QUICK_WIN') {
@@ -1844,32 +1958,39 @@ export async function runAppBuildAndPatchPhase({
     });
   }
 
-  // Single Batched Post-Patch Manifest Rescan (1 inventory() call total instead of N calls inside the CVE loop!)
+  // Single Batched Post-Patch Manifest Rescan (1 inventory() + 1 batched normalizeScaInput() + 1 state.json write!)
   const patchedItems = plannedWorkItems.filter((w) => w.workKind === 'QUICK_WIN_PATCHED');
   if (patchedItems.length > 0) {
     const batchedPostInv = await det.adapter.inventory(repoDir, { skipMavenExec: skipBuildExec });
-    for (const w of patchedItems) {
-      const rescanFinding = normalizeScaInput([{ cveId: w.finding.cveId, packageKey: w.finding.packageKey }], {
+    const rescanFindings = normalizeScaInput(
+      patchedItems.map((w) => ({ cveId: w.finding.cveId, packageKey: w.finding.packageKey })),
+      {
         format: 'csv',
         repoInventory: batchedPostInv,
         overlayDir: getStateDir(repoDir)
-      })[0];
-      const minFixed = rescanFinding.fixedVersions?.length
-        ? [...rescanFinding.fixedVersions].sort(compareVersions)[0]
-        : w.effectiveRoute.targetVersion;
-      const cleared =
-        w.remRes.remediationMode === 'BOM_FAMILY_PROPERTY_OVERRIDE' ||
-        w.remRes.remediationMode === 'BOM_FAMILY_IMPORT_OVERRIDE' ||
-        !rescanFinding.installedVersion ||
-        rescanFinding.installedVersion === 'managed' ||
-        (minFixed ? compareVersions(rescanFinding.installedVersion, minFixed) >= 0 : true);
-      w.scaRescanCleared = cleared;
-      if (cleared) {
-        transitionPhase(repoDir, w.finding.cveId, PHASES.VERIFIED);
-        transitionPhase(repoDir, w.finding.cveId, PHASES.EVIDENCE_READY);
-        w.status = PHASES.EVIDENCE_READY;
       }
-    }
+    );
+    withStateTransaction(repoDir, () => {
+      for (let i = 0; i < patchedItems.length; i++) {
+        const w = patchedItems[i];
+        const rescanFinding = rescanFindings[i] || {};
+        const minFixed = rescanFinding.fixedVersions?.length
+          ? [...rescanFinding.fixedVersions].sort(compareVersions)[0]
+          : w.effectiveRoute.targetVersion;
+        const cleared =
+          w.remRes.remediationMode === 'BOM_FAMILY_PROPERTY_OVERRIDE' ||
+          w.remRes.remediationMode === 'BOM_FAMILY_IMPORT_OVERRIDE' ||
+          !rescanFinding.installedVersion ||
+          rescanFinding.installedVersion === 'managed' ||
+          (minFixed ? compareVersions(rescanFinding.installedVersion, minFixed) >= 0 : true);
+        w.scaRescanCleared = cleared;
+        if (cleared) {
+          transitionPhase(repoDir, w.finding.cveId, PHASES.VERIFIED);
+          transitionPhase(repoDir, w.finding.cveId, PHASES.EVIDENCE_READY);
+          w.status = PHASES.EVIDENCE_READY;
+        }
+      }
+    });
   }
 
   // Wave 2: Execute matching Tier-0.5 deterministic AST codemods INSIDE Lane 3 BEFORE verifyBuild
@@ -1908,6 +2029,129 @@ export async function runAppBuildAndPatchPhase({
           }
         }
       }
+    }
+  }
+
+  // Level-2 RSI Pre-Pass-1 Proactive Companion Alignment:
+  // When high-confidence (conf >= 0.90, n >= 3, consecutiveFailures === 0, ACTIVE) oracle-verified
+  // companion-alignment recipes exist in SQLite Memory for patched Quick-Win packages, apply validated
+  // same-major non-quarantined EOL-safe companion bumps BEFORE Pass 1 to prevent companion-skew failures!
+  const appliedProactiveRecipes = [];
+  if (
+    applyQuickWins &&
+    manifestChangesCount > 0 &&
+    patchedItems.length > 0 &&
+    ledger?.memory?.recallHighConfidenceProactiveRecipes
+  ) {
+    try {
+      const patchedPkgs = Array.from(new Set(patchedItems.map((w) => w.finding.packageKey).filter(Boolean)));
+      const alreadyPatchedByPkg = new Map(
+        patchedItems
+          .filter((w) => w.finding?.packageKey && w.effectiveRoute?.targetVersion)
+          .map((w) => [String(w.finding.packageKey).toLowerCase(), w.effectiveRoute.targetVersion])
+      );
+      const invVerByPkg = new Map();
+      for (const comp of inv?.components || []) {
+        const key = comp.group ? `${comp.group}:${comp.name}` : comp.name;
+        if (key && isConcreteVersion(comp.version)) invVerByPkg.set(key.toLowerCase(), comp.version);
+      }
+      const proactiveCandidates = ledger.memory.recallHighConfidenceProactiveRecipes({
+        ecosystem: det.ecosystem,
+        packageKeys: patchedPkgs,
+        orgUnit: orgUnit || sdlcContext?.orgUnit || 'default-org',
+        applicationId: applicationId || appName,
+        minConfidence: 0.90,
+        minSuccesses: 3,
+        maxRecipes: 3
+      });
+      for (const rec of proactiveCandidates) {
+        const changes = rec.executableRecipe?.changes || [];
+        const validatedChanges = [];
+        let allSafe = changes.length > 0;
+        for (const ch of changes) {
+          const pkg = String(ch.packageKey || '').trim();
+          const ver = String(ch.targetVersion || '').trim();
+          const normPkg = pkg.toLowerCase();
+          if (!pkg || !isConcreteVersion(ver)) {
+            allSafe = false;
+            break;
+          }
+          if (alreadyPatchedByPkg.get(normPkg) === ver) continue;
+          if (quarantineRegistry?.isQuarantined?.(pkg, ver)) {
+            allSafe = false;
+            break;
+          }
+          // GR-007 same-major boundary check against known installed version
+          const baseVer = invVerByPkg.get(normPkg) || null;
+          if (baseVer) {
+            const fromMaj = parseVersion(baseVer)?.major;
+            const toMaj = parseVersion(ver)?.major;
+            if (fromMaj != null && toMaj != null && toMaj !== fromMaj) {
+              allSafe = false;
+              break;
+            }
+          }
+          // GR-009 EOL horizon fence
+          const eolCheck = evaluateEolHorizon(pkg, ver, { referenceDate, minEolMonths, eolCatalog: preloadedEolCatalog });
+          if (eolCheck && eolCheck.safe === false) {
+            allSafe = false;
+            break;
+          }
+          // Internal Nexus availability fence when Nexus inventory was queried
+          const nxInfo =
+            nexusResults.get(`${det.ecosystem || ''}::${normPkg}`) ||
+            nexusResults.get(normPkg) ||
+            null;
+          if (nxInfo?.queried) {
+            if ((nxInfo.quarantinedVersions || []).includes(ver)) {
+              allSafe = false;
+              break;
+            }
+            if (Array.isArray(nxInfo.availableVersions) && nxInfo.availableVersions.length > 0 && !nxInfo.availableVersions.includes(ver)) {
+              allSafe = false;
+              break;
+            }
+          }
+          validatedChanges.push({ packageKey: pkg, targetVersion: ver });
+        }
+
+        if (allSafe && validatedChanges.length > 0 && typeof det.adapter?.remediate === 'function') {
+          const beforeProactive = captureManifestSnapshot(repoDir, [], repoMap);
+          try {
+            const appliedList = [];
+            for (const ch of validatedChanges) {
+              const r = await det.adapter.remediate(repoDir, {
+                action: 'UPDATE_VERSION',
+                cveId: `PROACTIVE-RECIPE-${rec.strategyId}`,
+                packageKey: ch.packageKey,
+                targetVersion: ch.targetVersion,
+                overrideMode: 'DEPENDENCY_MANAGEMENT',
+                temporaryComment: `FOSS-REMEDIATOR PROACTIVE FLEET COMPANION ALIGNMENT (${rec.strategyId})`
+              });
+              if (r?.applied) {
+                appliedList.push(ch);
+                alreadyPatchedByPkg.set(ch.packageKey.toLowerCase(), ch.targetVersion);
+              }
+            }
+            if (appliedList.length > 0) {
+              manifestChangesCount += appliedList.length;
+              appliedProactiveRecipes.push({
+                strategyId: rec.strategyId,
+                title: rec.title,
+                confidence: rec.confidence,
+                changes: appliedList
+              });
+            }
+          } catch {
+            // Roll back partial proactive edits cleanly on adapter error
+            for (const [rel, content] of beforeProactive.entries()) {
+              fs.writeFileSync(path.join(repoDir, rel), content, 'utf8');
+            }
+          }
+        }
+      }
+    } catch {
+      // non-fatal: proceed with normal Pass 1 build
     }
   }
 
@@ -1963,15 +2207,39 @@ export async function runAppBuildAndPatchPhase({
     });
   } else if (typeof effectivePostBuildProbe === 'function') {
     buildAttempted = true;
-    progress?.appStage({ appName, stage: 'POST_REMEDIATION_BUILD', detail: `${det.ecosystem} native build & tests` });
+    progress?.appStage({
+      appName,
+      stage: 'POST_REMEDIATION_BUILD',
+      detail: `${det.ecosystem} native build & tests${replayedLearnedRuntime ? ` [DNA:${replayedLearnedRuntime.runtimeKind}@${replayedLearnedRuntime.version}]` : ''}${replayedSandboxExclusions ? ` [DNA:${replayedSandboxExclusions.strategy}]` : ''}`
+    });
     const postStart = Date.now();
     try {
-      const postRes = await effectivePostBuildProbe({
+      const pass1RuntimeEnv = replayedSandboxExclusions
+        ? { ...activeRuntimeEnv, ...(replayedSandboxExclusions.extraEnv || {}) }
+        : activeRuntimeEnv;
+      const pass1ExtraMavenArgs = replayedSandboxExclusions?.extraMavenArgs?.length
+        ? replayedSandboxExclusions.extraMavenArgs
+        : undefined;
+      const pass1ExtraTestArgs = replayedSandboxExclusions?.extraTestArgs?.length
+        ? replayedSandboxExclusions.extraTestArgs
+        : undefined;
+      let postRes = await effectivePostBuildProbe({
         repoUrl,
         appName,
         repoDir,
         ecosystem: det.ecosystem,
         cves: preliminaryCves,
+        runtimeEnv: pass1RuntimeEnv,
+        ...(pass1ExtraMavenArgs ? { extraMavenArgs: pass1ExtraMavenArgs } : {}),
+        ...(pass1ExtraTestArgs ? { extraTestArgs: pass1ExtraTestArgs } : {}),
+        ...(replayedLearnedRuntime || replayedSandboxTestFilter
+          ? {
+              repoDnaReplay: {
+                learnedRuntime: replayedLearnedRuntime,
+                learnedSandboxTestFilter: replayedSandboxTestFilter
+              }
+            }
+          : {}),
         signal
       });
       buildDurationMs = postRes?.durationMs ?? Date.now() - postStart;
@@ -1979,12 +2247,56 @@ export async function runAppBuildAndPatchPhase({
       buildLogPath = postRes?.logPath || buildLogPath;
       postCompileLogPath = postRes?.buildLogPath || null;
 
-      if (postRes?.passed) {
+      // Enforce STOP-003 even when replaying a Repo DNA learnedSandboxTestFilter on Pass 1!
+      let pass1Passed = Boolean(postRes?.passed);
+      if (pass1Passed && replayedSandboxExclusions) {
+        const dnaStop003 = verifyStop003AfterAdaptiveSkip(postRes);
+        if (!dnaStop003.allowed) {
+          pass1Passed = false;
+          postRes = {
+            ...postRes,
+            passed: false,
+            error: dnaStop003.reason
+          };
+          replayedSandboxExclusions = null;
+        }
+      }
+
+      if (pass1Passed) {
         buildVerified = true;
-        buildStatus = detectedQuarantine?.quarantined
-          ? 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK'
-          : 'BUILD_PASSED';
-        buildDetail = String(postRes.output || 'Native build and regression tests passed.').slice(0, 300);
+        if (replayedSandboxExclusions && replayedSandboxTestFilter) {
+          buildStatus = 'BUILD_PASSED_ADAPTIVE_EXTERNAL_TEST_SKIP';
+          buildDetail = `Pass 1 unit & CVE tests passed directly via Repo DNA learned sandbox external-test filter (${replayedSandboxExclusions.strategy}).`;
+          discoveredWinningSandboxFilter = {
+            ...replayedSandboxTestFilter,
+            stop003Verified: true
+          };
+          buildRecovery = {
+            recovered: true,
+            recoveredBy: 'REPO_DNA_SANDBOX_FILTER_PASS1_REPLAY',
+            buildStatus: 'BUILD_PASSED_ADAPTIVE_EXTERNAL_TEST_SKIP',
+            adaptiveExternalTestsSkipped: {
+              strategy: replayedSandboxExclusions.strategy,
+              signals: replayedSandboxTestFilter.signals || [],
+              skippedExternalTests: replayedSandboxTestFilter.skippableExternalTests || [],
+              excludedPatterns: replayedSandboxExclusions.excludedPatterns || [],
+              stop003Verified: true,
+              replayedFromRepoDna: true,
+              testsExecuted: postRes?.testsExecuted ?? null
+            }
+          };
+        } else {
+          buildStatus = detectedQuarantine?.quarantined
+            ? 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK'
+            : 'BUILD_PASSED';
+          buildDetail = String(postRes.output || 'Native build and regression tests passed.').slice(0, 300);
+        }
+        if (replayedLearnedRuntime) {
+          discoveredWinningRuntime = {
+            runtimeKind: replayedLearnedRuntime.runtimeKind,
+            version: replayedLearnedRuntime.version
+          };
+        }
       } else {
         buildVerified = false;
         const postQ = detectNexusQuarantine({
@@ -2038,6 +2350,10 @@ export async function runAppBuildAndPatchPhase({
                 buildStatus = 'BUILD_PASSED_AFTER_RUNTIME_SWITCH';
                 buildDetail = `Auto-switched scoped ${rtCheck.runtimeKind} runtime to ${rtSel.selectedRuntime.version} (${rtSel.selectedRuntime.home}) and passed native build & tests.`;
                 buildExitCode = 0;
+                discoveredWinningRuntime = {
+                  runtimeKind: rtCheck.runtimeKind,
+                  version: rtSel.selectedRuntime.version
+                };
                 effectivePostRes = rtRetry;
               } else {
                 effectivePostRes = rtRetry;
@@ -2076,6 +2392,79 @@ export async function runAppBuildAndPatchPhase({
             if (!buildVerified && isBuildTimeout(effectivePostRes)) {
               buildStatus = 'BUILD_TIMEOUT_EXHAUSTED';
               buildDetail = `Build timed out even after adaptive timeout expansion to ${curTimeout}ms (distinct from compile/test code failure).`;
+            }
+          }
+
+          // Adaptive Sandbox External / Cluster Test Skipping (GR-003 & STOP-003 Safe, 0 LLM tokens):
+          // When sandboxed outbound connections block live DB/Kafka/Redis/Docker/cluster integration tests,
+          // adaptively skip ONLY those external/cluster tests while preserving all unit & CVE tests!
+          if (!buildVerified && buildStatus !== 'BUILD_TIMEOUT_EXHAUSTED' && buildStatus !== 'BUILD_BLOCKED_QUARANTINE') {
+            const extDetect = detectSandboxExternalTestFailure({
+              output: effectivePostRes?.output || '',
+              errorMessage: effectivePostRes?.error || '',
+              ecosystem: det.ecosystem
+            });
+            if (extDetect.isSandboxExternalFailure) {
+              let nodeTestScript = '';
+              if (det.ecosystem === 'node-npm' && repoDir) {
+                try {
+                  const pkgJson = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
+                  nodeTestScript = String(pkgJson?.scripts?.test || '');
+                } catch {
+                  // ignore
+                }
+              }
+              const exclusions = buildAdaptiveSandboxTestExclusions({
+                ecosystem: det.ecosystem,
+                skippableExternalTests: extDetect.skippableExternalTests,
+                testScript: nodeTestScript
+              });
+              progress?.appStage({
+                appName,
+                stage: 'ADAPTIVE_SANDBOX_TEST_SKIP',
+                detail: `Skipping sandbox-blocked external/cluster tests via ${exclusions.strategy}`
+              });
+              const extRetry = await effectivePostBuildProbe({
+                repoUrl,
+                appName,
+                repoDir,
+                ecosystem: det.ecosystem,
+                cves: preliminaryCves,
+                runtimeEnv: { ...activeRuntimeEnv, ...exclusions.extraEnv },
+                extraMavenArgs: exclusions.extraMavenArgs,
+                extraTestArgs: exclusions.extraTestArgs,
+                timeoutMs: effectiveBuildTimeoutMs,
+                signal
+              });
+              const stop003Check = verifyStop003AfterAdaptiveSkip(extRetry);
+              if (stop003Check.allowed) {
+                buildVerified = true;
+                buildStatus = 'BUILD_PASSED_ADAPTIVE_EXTERNAL_TEST_SKIP';
+                buildDetail = `Unit & CVE tests passed after adaptively skipping sandbox-blocked external/cluster tests (${exclusions.strategy}; signals: ${extDetect.signals.join(', ')}).`;
+                buildExitCode = 0;
+                discoveredWinningSandboxFilter = {
+                  strategy: exclusions.strategy,
+                  skippableExternalTests: extDetect.skippableExternalTests,
+                  signals: extDetect.signals,
+                  stop003Verified: true
+                };
+                effectivePostRes = extRetry;
+                buildRecovery = {
+                  recovered: true,
+                  recoveredBy: 'ADAPTIVE_SANDBOX_EXTERNAL_TEST_SKIP',
+                  buildStatus: 'BUILD_PASSED_ADAPTIVE_EXTERNAL_TEST_SKIP',
+                  adaptiveExternalTestsSkipped: {
+                    strategy: exclusions.strategy,
+                    signals: extDetect.signals,
+                    skippedExternalTests: extDetect.skippableExternalTests,
+                    excludedPatterns: exclusions.excludedPatterns,
+                    stop003Verified: true,
+                    testsExecuted: extRetry?.testsExecuted ?? null
+                  }
+                };
+              } else {
+                effectivePostRes = extRetry || effectivePostRes;
+              }
             }
           }
         }
@@ -2120,8 +2509,12 @@ export async function runAppBuildAndPatchPhase({
                 signal
               }),
             nexusUrl: offline ? null : nexusUrl,
-            nexusUrls: offline ? null : nexusUrls,
+            nexusUrls: offline ? null : discoveredInternalNexusUrls.length > 0 ? discoveredInternalNexusUrls : nexusUrls,
             nexusVersionMap,
+            nexusCache,
+            nexusResultsByKey: nexusResults,
+            ...(maxBisectRounds != null ? { maxBisectRounds } : {}),
+            ...(maxBisectDurationMs != null ? { maxBisectDurationMs } : {}),
             sealedBaselineFiles: existingTestFiles,
             ledger,
             repoMap,
@@ -2137,6 +2530,23 @@ export async function runAppBuildAndPatchPhase({
             buildStatus = buildRecovery.buildStatus || 'BUILD_PASSED_AFTER_DYNAMIC_PIVOT';
             buildDetail = `Recovered via dynamic OODA loop (${buildRecovery.recoveredBy || buildRecovery.finalStrategyState})`;
             buildExitCode = 0;
+            if (buildRecovery.buildStatus === 'BUILD_PASSED_AFTER_RUNTIME_SWITCH' && buildRecovery.selectedRuntime) {
+              discoveredWinningRuntime = {
+                runtimeKind: buildRecovery.selectedRuntime.runtimeKind,
+                version: buildRecovery.selectedRuntime.version
+              };
+            }
+            if (
+              buildRecovery.buildStatus === 'BUILD_PASSED_ADAPTIVE_EXTERNAL_TEST_SKIP' &&
+              buildRecovery.adaptiveExternalTestsSkipped?.stop003Verified
+            ) {
+              discoveredWinningSandboxFilter = {
+                strategy: buildRecovery.adaptiveExternalTestsSkipped.strategy,
+                skippableExternalTests: buildRecovery.adaptiveExternalTestsSkipped.skippedExternalTests || [],
+                signals: buildRecovery.adaptiveExternalTestsSkipped.signals || [],
+                stop003Verified: true
+              };
+            }
             if (buildRecovery.updatedTargetVersions) {
               for (const [cid, newVer] of Object.entries(buildRecovery.updatedTargetVersions)) {
                 const pw = plannedWorkItems.find((w) => w.finding.cveId === cid);
@@ -2193,7 +2603,7 @@ export async function runAppBuildAndPatchPhase({
             adapter: det.adapter,
             appliedCves: recoveryAppliedCves,
             prePatchSnapshot,
-            initialBuildResult: postRes,
+            initialBuildResult: effectivePostRes,
             buildProbe: (meta) =>
               effectivePostBuildProbe({
                 repoUrl,
@@ -2223,6 +2633,8 @@ export async function runAppBuildAndPatchPhase({
             repoMap,
             reasonerCallback: buildRecoveryReasoner,
             maxHypotheses: maxRecoveryHypotheses,
+            ...(maxBisectRounds != null ? { maxBisectRounds } : {}),
+            ...(maxBisectDurationMs != null ? { maxBisectDurationMs } : {}),
             minEolMonths,
             referenceDate,
             progress
@@ -2324,7 +2736,7 @@ export async function runAppBuildAndPatchPhase({
       }
     : null;
 
-  // Level-2 Memory Hooks: Update Repo DNA (`memory_repo_profiles`) & Self-Healing Codemod Outcomes (`verified_codemods`)
+  // Level-2 Memory Hooks: Update Repo DNA (`memory_repo_profiles`), Proactive Recipes & Self-Healing Codemod Outcomes
   if (ledger?.memory && buildAttempted) {
     try {
       const effectiveAppIdForMem = applicationId || appName || repoUrl;
@@ -2333,9 +2745,21 @@ export async function runAppBuildAndPatchPhase({
         buildDurationMs,
         buildPassed: Boolean(buildVerified),
         passesToGreen: buildRecovery?.passesExecuted ? buildRecovery.passesExecuted + 1 : 1,
+        ...(discoveredWinningRuntime ? { learnedRuntime: discoveredWinningRuntime } : {}),
+        ...(replayedLearnedRuntime && !discoveredWinningRuntime && !buildVerified ? { clearLearnedRuntime: true } : {}),
+        ...(discoveredWinningSandboxFilter ? { learnedSandboxTestFilter: discoveredWinningSandboxFilter } : {}),
+        ...(replayedSandboxTestFilter && !discoveredWinningSandboxFilter && !buildVerified
+          ? { clearLearnedSandboxTestFilter: true }
+          : {}),
         knownParentBomKey: inv?.bomGraph?.parent?.packageKey || null,
         commitSha
       });
+      // Bayesian self-healing feedback loop on proactively replayed fleet companion recipes
+      for (const pr of appliedProactiveRecipes || []) {
+        if (pr?.strategyId && typeof ledger.memory.recordStrategyReplayOutcome === 'function') {
+          ledger.memory.recordStrategyReplayOutcome(pr.strategyId, { succeeded: Boolean(buildVerified) });
+        }
+      }
       // Feedback loop on any distilled codemods executed in Lane 3 (auto-quarantines breaking codemods!)
       for (const cm of lane3CodemodResults || []) {
         if (cm?.applied && cm?.ruleId) {
@@ -2361,6 +2785,13 @@ export async function runAppBuildAndPatchPhase({
     buildVerified,
     buildDetail,
     buildRecovery,
+    rsiPerformanceReplay: {
+      replayedLearnedRuntime,
+      replayedSandboxTestFilter,
+      appliedProactiveRecipes,
+      discoveredWinningRuntime,
+      discoveredWinningSandboxFilter
+    },
     reviewReportPath: expectedReviewReportPath,
     bomSummary,
     bomGraph: inv.bomGraph || null,
@@ -2386,6 +2817,7 @@ export async function runAppBuildAndPatchPhase({
       detectedQuarantine,
       baselineBuildPassed,
       buildStatus,
+      verifyBuild,
       buildVerified,
       buildAttempted,
       buildExitCode,
@@ -2481,6 +2913,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     detectedQuarantine,
     baselineBuildPassed,
     buildStatus,
+    verifyBuild = true,
     buildVerified,
     buildAttempted,
     buildExitCode,
@@ -2575,6 +3008,38 @@ export async function finalizeAppPostRemediationPhase(ctx) {
       }
     }
 
+    // Optimization: Skip `--post-scan-iq` cleanly when patches === 0 (or when patches were not built/verified)!
+    // Only rescan repos where manifest/source edits were actually applied and built.
+    if (postScanIq && !offline && manifestChangesCount === 0) {
+      return {
+        executed: false,
+        skipped: true,
+        source: 'POST_SCAN_IQ_SKIPPED_ZERO_PATCHES',
+        skipReason: 'ZERO_PATCHES_APPLIED',
+        manifestChangesCount: 0,
+        verifiedClearedCveIds: plannedWorkItems.filter((w) => CLEARED_PHASES.has(w.status)).map((w) => w.finding.cveId),
+        remainingCveIds: plannedWorkItems.filter((w) => !CLEARED_PHASES.has(w.status)).map((w) => w.finding.cveId),
+        reportUrl: null,
+        durationMs: Date.now() - t0,
+        warnings: []
+      };
+    }
+
+    if (postScanIq && !offline && manifestChangesCount > 0 && verifyBuild && !buildVerified) {
+      return {
+        executed: false,
+        skipped: true,
+        source: 'POST_SCAN_IQ_SKIPPED_UNBUILT',
+        skipReason: 'PATCHES_NOT_BUILT_OR_ROLLED_BACK',
+        manifestChangesCount,
+        verifiedClearedCveIds: [],
+        remainingCveIds: plannedWorkItems.map((w) => w.finding.cveId),
+        reportUrl: null,
+        durationMs: Date.now() - t0,
+        warnings: []
+      };
+    }
+
     if (postScanIq && !offline && manifestChangesCount > 0 && iqCoordinator && (iqBaseUrl || typeof iqScanExecutor === 'function')) {
       try {
         const rescan = await iqCoordinator.discoverForApplication({
@@ -2638,17 +3103,16 @@ export async function finalizeAppPostRemediationPhase(ctx) {
   let codeGraphPrebuilt = false;
   let precomputedTestExemplar = undefined;
   if (needsDeepScrutiny && repoDir && fs.existsSync(repoDir)) {
-    try {
-      buildCodeGraphSqlite(repoDir, { ecosystem: det.ecosystem });
-      codeGraphPrebuilt = true;
-    } catch {
-      codeGraphPrebuilt = false;
-    }
-    try {
-      precomputedTestExemplar = extractExistingTestExemplar(repoDir, repoMap, { maxChars: 1600 });
-    } catch {
-      precomputedTestExemplar = null;
-    }
+    const [cgOk, exemplar] = await Promise.all([
+      buildCodeGraphSqliteAsync(repoDir, { ecosystem: det.ecosystem })
+        .then(() => true)
+        .catch(() => false),
+      Promise.resolve()
+        .then(() => extractExistingTestExemplar(repoDir, repoMap, { maxChars: 1600 }))
+        .catch(() => null)
+    ]);
+    codeGraphPrebuilt = cgOk;
+    precomputedTestExemplar = exemplar;
   }
   const pendingStateUpdates = [];
   const runPerCveEvidenceAndScrutiny = async () =>
@@ -3215,9 +3679,16 @@ export async function finalizeAppPostRemediationPhase(ctx) {
           appTier: ctx.tier ?? 2,
           cleared
         }).decision,
-        cwe: finding.iqDetail?.cwe || csvRow.iqDetail?.cwe || null,
+        cwe: finding.iqDetail?.cwe || csvRow.iqDetail?.cwe || iqAdvisory?.cwe || null,
         slaDueDate: csvRow.slaDueDate || null,
-        sonatypeIqReport: csvRow.sonatypeIqReport || finding.sonatypeIqReport || null,
+        sonatypeIqReport: csvRow.sonatypeIqReport || finding.sonatypeIqReport || iqAdvisory?.reportUrl || null,
+        iqReportUrl: csvRow.sonatypeIqReport || finding.sonatypeIqReport || finding.iqDetail?.reportUrl || csvRow.iqDetail?.reportUrl || iqAdvisory?.reportUrl || null,
+        iqReference: csvRow.iqReference || finding.iqReference || finding.iqDetail?.reference || csvRow.iqDetail?.reference || iqAdvisory?.reference || finding.cveId,
+        iqPolicyAction: csvRow.iqPolicyAction || finding.iqPolicyAction || (finding.iqDetail?.policyViolations || csvRow.iqDetail?.policyViolations || []).find((v) => v?.action)?.action || null,
+        iqPolicyViolations: finding.iqDetail?.policyViolations || csvRow.iqDetail?.policyViolations || [],
+        iqDirectDependency: finding.iqDetail?.directDependency ?? csvRow.iqDetail?.directDependency ?? null,
+        iqPathnames: finding.iqDetail?.pathnames || csvRow.iqDetail?.pathnames || [],
+        iqParentComponentPurls: finding.iqDetail?.parentComponentPurls || csvRow.iqDetail?.parentComponentPurls || [],
         iqMinFixVersion: iqMinMeta?.iqMinFixVersion || nexusReconciliation?.iqMinFixVersion || csvRow.iqMinFixVersion || finding.iqMinFixVersion || null,
         iqMinSameMajorFixVersion: iqMinMeta?.iqMinSameMajorFixVersion || nexusReconciliation?.iqMinSameMajorFixVersion || csvRow.iqMinSameMajorFixVersion || finding.iqMinSameMajorFixVersion || null,
         iqRecommendedVersions: iqMinMeta?.iqRecommendedVersions || nexusReconciliation?.iqRecommendedVersions || csvRow.iqDetail?.recommendedVersions || csvRow.iqDetail?.remediationVersions || finding.iqDetail?.recommendedVersions || finding.iqDetail?.remediationVersions || null,
@@ -3360,9 +3831,13 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     runPerCveEvidenceAndScrutiny()
   ]);
 
-  // Apply deferred Track D/E state transitions sequentially to avoid any state.json race
-  for (const upd of pendingStateUpdates) {
-    transitionPhase(repoDir, upd.cveId, upd.phase, upd.extra);
+  // Apply deferred Track D/E state transitions in ONE batched state.json write transaction!
+  if (pendingStateUpdates.length > 0) {
+    withStateTransaction(repoDir, () => {
+      for (const upd of pendingStateUpdates) {
+        transitionPhase(repoDir, upd.cveId, upd.phase, upd.extra);
+      }
+    });
   }
 
   // Closed-Loop Graph Opportunity #5 & #7
@@ -3371,212 +3846,285 @@ export async function finalizeAppPostRemediationPhase(ctx) {
       ? lookupBuildRepairHint(ledger, { ecosystem: det.ecosystem, errorExcerpt: buildDetail })
       : [];
 
-  const learnedPlaybooks = [];
-  if (buildVerified && ledger) {
-    for (const rec of cveRecords) {
-      const learned = recordVerifiedLearning(ledger, {
-        applicationId: applicationId || appName,
-        ecosystem: det.ecosystem,
-        cveRecord: rec,
-        buildVerified: true,
-        snapshotDate: referenceDate
-      });
-      if (learned) learnedPlaybooks.push(learned);
+  // Ensure code-graph.sqlite is built off-thread BEFORE opening the single SQLite Lane 4 write transaction!
+  const codeGraphDbPath = path.join(getStateDir(repoDir), 'code-graph.sqlite');
+  const hasActionableAnalysis = cveRecords.some(
+    (c) =>
+      c.reachability !== 'UNREACHABLE' ||
+      c.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE ||
+      c.track === TRACKS.NO_FIX_REMEDIATION_PLAN
+  );
+  if (
+    ledger &&
+    typeof ledger.recordAnalysisRun === 'function' &&
+    !fs.existsSync(codeGraphDbPath) &&
+    hasActionableAnalysis &&
+    repoDir &&
+    fs.existsSync(repoDir)
+  ) {
+    try {
+      await buildCodeGraphSqliteAsync(repoDir, { ecosystem: det.ecosystem });
+    } catch {
+      // non-fatal
     }
   }
+  const codeGraphReady = fs.existsSync(codeGraphDbPath);
 
-  const reachabilitySubgraph = ledger
-    ? persistReachabilitySubgraph(ledger, {
-        applicationId: applicationId || appName,
-        commitSha,
-        snapshotDate: referenceDate,
-        repoMap,
-        cveRecords,
-        ecosystem: det.ecosystem
-      })
-    : null;
-
-  // Persist structured v5.0 analysis entities (analysis_runs, call sites, reachability dossiers, impact blueprints,
-  // test contracts & materialized agent snapshots) so all 5 v_agent_* SQLite semantic views are live on real runs!
-  let structuredAnalysisId = null;
-  if (ledger && typeof ledger.recordAnalysisRun === 'function') {
+  // Batch-read all CVE method/param call-site graphs via ONE shared read-only SQLite connection (`ensureBuilt: false`)!
+  const callSitesByCveKey = new Map();
+  if (codeGraphReady && ledger && typeof ledger.recordAnalysisCallSites === 'function') {
     try {
-      const effectiveAppId = applicationId || appName;
-      const runRec = ledger.recordAnalysisRun({
-        runId: ctx.runId || `lane4-${effectiveAppId}-${referenceDate}`,
-        snapshotDate: referenceDate,
-        applicationId: effectiveAppId,
-        commitSha,
-        ecosystem: det.ecosystem,
-        status: 'COMPLETED',
-        completedAt: new Date().toISOString(),
-        metadata: { buildStatus, buildVerified, cveCount: cveRecords.length }
-      });
-      structuredAnalysisId = runRec?.analysisId || null;
-
-      if (structuredAnalysisId) {
-        const codeGraphDbPath = path.join(getStateDir(repoDir), 'code-graph.sqlite');
-        const hasActionableAnalysis = cveRecords.some(
-          (c) =>
-            c.reachability !== 'UNREACHABLE' ||
-            c.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE ||
-            c.track === TRACKS.NO_FIX_REMEDIATION_PLAN
-        );
-        if (!fs.existsSync(codeGraphDbPath) && hasActionableAnalysis && repoDir && fs.existsSync(repoDir)) {
-          try {
-            buildCodeGraphSqlite(repoDir, { ecosystem: det.ecosystem });
-          } catch {
-            // non-fatal
-          }
-        }
-        const codeGraphReady = fs.existsSync(codeGraphDbPath);
-
-        for (const cve of cveRecords) {
-          let recordedSiteIds = [];
-          if (codeGraphReady && cve.packageKey && typeof ledger.recordAnalysisCallSites === 'function') {
+      withCodeGraphReadOnly(
+        repoDir,
+        (cgDb) => {
+          for (const cve of cveRecords) {
+            if (!cve.packageKey) continue;
             try {
               const mp = queryMethodParamContext(repoDir, {
                 packageKey: cve.packageKey,
                 cveId: cve.cveId,
-                ecosystem: det.ecosystem
+                ecosystem: det.ecosystem,
+                ensureBuilt: false,
+                db: cgDb
               });
               if (Array.isArray(mp?.callSiteGraph) && mp.callSiteGraph.length > 0) {
+                callSitesByCveKey.set(`${cve.cveId}::${cve.packageKey}`, mp.callSiteGraph);
+              }
+            } catch {
+              // non-fatal
+            }
+          }
+        },
+        { ecosystem: det.ecosystem, ensureBuilt: false }
+      );
+    } catch {
+      // non-fatal
+    }
+  }
+
+  const learnedPlaybooks = [];
+  let reachabilitySubgraph = null;
+  let structuredAnalysisId = null;
+
+  // Wrap ALL per-app Lane 4 SQLite ledger writes in ONE atomic BEGIN IMMEDIATE transaction
+  // (converts 300-800 WAL autocommits per repo -> 1 atomic commit!)
+  const runLane4LedgerWrites = () => {
+    if (buildVerified && ledger) {
+      for (const rec of cveRecords) {
+        const learned = recordVerifiedLearning(ledger, {
+          applicationId: applicationId || appName,
+          ecosystem: det.ecosystem,
+          cveRecord: rec,
+          buildVerified: true,
+          snapshotDate: referenceDate
+        });
+        if (learned) learnedPlaybooks.push(learned);
+      }
+    }
+
+    reachabilitySubgraph = ledger
+      ? persistReachabilitySubgraph(ledger, {
+          applicationId: applicationId || appName,
+          commitSha,
+          snapshotDate: referenceDate,
+          repoMap,
+          cveRecords,
+          ecosystem: det.ecosystem
+        })
+      : null;
+
+    if (ledger && typeof ledger.recordAnalysisRun === 'function') {
+      try {
+        const effectiveAppId = applicationId || appName;
+        const runRec = ledger.recordAnalysisRun({
+          runId: ctx.runId || `lane4-${effectiveAppId}-${referenceDate}`,
+          snapshotDate: referenceDate,
+          applicationId: effectiveAppId,
+          commitSha,
+          ecosystem: det.ecosystem,
+          status: 'COMPLETED',
+          completedAt: new Date().toISOString(),
+          metadata: { buildStatus, buildVerified, cveCount: cveRecords.length }
+        });
+        structuredAnalysisId = runRec?.analysisId || null;
+
+        if (structuredAnalysisId) {
+          for (const cve of cveRecords) {
+            let recordedSiteIds = [];
+            const preQueriedSites = cve.packageKey ? callSitesByCveKey.get(`${cve.cveId}::${cve.packageKey}`) : null;
+            if (preQueriedSites && typeof ledger.recordAnalysisCallSites === 'function') {
+              try {
                 const csRec = ledger.recordAnalysisCallSites({
                   analysisId: structuredAnalysisId,
                   applicationId: effectiveAppId,
                   cveId: cve.cveId,
                   packageKey: cve.packageKey,
                   snapshotDate: referenceDate,
-                  callSiteGraph: mp.callSiteGraph
+                  callSiteGraph: preQueriedSites
                 });
                 recordedSiteIds = csRec?.siteIds || [];
+              } catch {
+                // non-fatal
               }
-            } catch {
-              // non-fatal
             }
-          }
 
-          if (typeof ledger.recordReachabilityDossier === 'function') {
-            try {
-              const sem = cve.semanticReachability || null;
-              ledger.recordReachabilityDossier({
-                analysisId: structuredAnalysisId,
-                applicationId: effectiveAppId,
-                cveId: cve.cveId,
-                packageKey: cve.packageKey || 'unknown',
-                dossier: {
-                  status: cve.reachability || 'POTENTIALLY_REACHABLE',
-                  verdictLevel: cve.reachabilityVerdictLevel || cve.reachability || 'UNKNOWN',
-                  confidence: cve.reachabilityConfidence ?? 0.6,
-                  vexEligible: Boolean(cve.vexEligible),
-                  deadRemovalEligible: Boolean(cve.deadRemovalEligible),
-                  graphResolved: inv?.resolutionSource && inv.resolutionSource !== 'pom-static',
-                  runtimeConfirmed: Boolean(cve.runtimeConfirmed),
-                  failClosedReasons: cve.reachabilityFailClosedReasons || [],
-                  layer35SemanticVerdict: sem?.verdict || null,
-                  layer35AttackPath: sem?.attackPath || null,
-                  layer35VerbatimQuotes: sem?.verifiedCitations || null
-                }
-              });
-            } catch {
-              // non-fatal
-            }
-          }
-
-          if ((cve.impactAnalysis || cve.architecturalImpact || cve.trackEBlueprint) && typeof ledger.recordImpactBlueprint === 'function') {
-            try {
-              const ai = cve.architecturalImpact || {};
-              const imp = cve.impactAnalysis || {};
-              const teb = cve.trackEBlueprint || {};
-              const golden = teb.goldenReplacement || null;
-              ledger.recordImpactBlueprint({
-                analysisId: structuredAnalysisId,
-                applicationId: effectiveAppId,
-                cveId: cve.cveId,
-                blueprint: {
-                  track: cve.track || 'UNKNOWN',
-                  structuralBlastScore: ai.structuralBlastScore ?? cve.blastScore ?? 0,
-                  blastRiskTier: ai.blastRiskTier || cve.blastRiskTier || 'LOW',
-                  directCallersCount: (ai.directCallers || []).length,
-                  transitiveCallersCount: (ai.transitiveCallers || []).length,
-                  reachingEndpointsCount: (ai.reachingEndpoints || []).length,
-                  coConsumersCount: (ai.coConsumers || []).length,
-                  callPaths: ai.callPaths || [],
-                  fmea: ai.fmea || imp.fmea || [],
-                  breakingApiDeltas: imp.breakingApiDeltas || [],
-                  protocolFeatures: teb.protocolFeatures || [],
-                  goldenReplacementPkg: golden?.packageKey || null,
-                  goldenReplacementVer: golden?.latestVersion || null,
-                  nexusVerified: Boolean(golden?.nexusVerified),
-                  rejectedStaleHints: teb.rejectedStaleHints || [],
-                  confluenceSopRefs: teb.confluenceSopRefs || [],
-                  effortSizing: imp.effortSizing || null,
-                  blueprintStatus: 'READY'
-                }
-              });
-            } catch {
-              // non-fatal
-            }
-          }
-
-          if ((cve.testSynthesis || cve.testPlan || cve.testConfidence) && typeof ledger.recordTestContract === 'function') {
-            try {
-              const ts = cve.testSynthesis || {};
-              const conf = ts.confidence || cve.testConfidence || {};
-              const mut = ts.mutationCheck || {};
-              ledger.recordTestContract({
-                analysisId: structuredAnalysisId,
-                applicationId: effectiveAppId,
-                cveId: cve.cveId,
-                siteId: recordedSiteIds[0] || null,
-                snapshotDate: referenceDate,
-                contract: {
-                  dimension: 'ALL',
-                  principlesApplied: cve.testPlan?.principlesApplied || ['P1', 'P3', 'P10'],
-                  synthesizedTestFile: ts.writtenFiles?.[0] || ts.synthesizedTestFile || null,
-                  gr010V2Passed: ts.qualityAudit ? Boolean(ts.qualityAudit.passed) : true,
-                  gr010Violations: ts.qualityAudit?.violations || [],
-                  confidenceScore: conf.overallScore ?? cve.confidenceScore ?? null,
-                  mutantCheckStatus: mut.status || (mut.killed > 0 ? 'PASSED' : 'SKIPPED'),
-                  mutantsKilled: mut.killed ?? 0,
-                  mutantsInjected: mut.injected ?? 0
-                }
-              });
-            } catch {
-              // non-fatal
-            }
-          }
-
-          if (typeof ledger.refreshAgentContextSnapshot === 'function') {
-            try {
-              ledger.refreshAgentContextSnapshot({
-                applicationId: effectiveAppId,
-                cveId: cve.cveId,
-                agentRole: 'architect',
-                analysisId: structuredAnalysisId,
-                payload: {
+            if (typeof ledger.recordReachabilityDossier === 'function') {
+              try {
+                const sem = cve.semanticReachability || null;
+                ledger.recordReachabilityDossier({
                   analysisId: structuredAnalysisId,
                   applicationId: effectiveAppId,
-                  ecosystem: det.ecosystem,
                   cveId: cve.cveId,
-                  packageKey: cve.packageKey,
-                  track: cve.track,
-                  reachability: cve.reachability,
-                  blastRiskTier: cve.blastRiskTier || null,
-                  buildStatus,
-                  callSiteIds: recordedSiteIds
-                }
-              });
-            } catch {
-              // non-fatal
+                  packageKey: cve.packageKey || 'unknown',
+                  dossier: {
+                    status: cve.reachability || 'POTENTIALLY_REACHABLE',
+                    verdictLevel: cve.reachabilityVerdictLevel || cve.reachability || 'UNKNOWN',
+                    confidence: cve.reachabilityConfidence ?? 0.6,
+                    vexEligible: Boolean(cve.vexEligible),
+                    deadRemovalEligible: Boolean(cve.deadRemovalEligible),
+                    graphResolved: inv?.resolutionSource && inv.resolutionSource !== 'pom-static',
+                    runtimeConfirmed: Boolean(cve.runtimeConfirmed),
+                    failClosedReasons: cve.reachabilityFailClosedReasons || [],
+                    layer35SemanticVerdict: sem?.verdict || null,
+                    layer35AttackPath: sem?.attackPath || null,
+                    layer35VerbatimQuotes: sem?.verifiedCitations || null
+                  }
+                });
+              } catch {
+                // non-fatal
+              }
+            }
+
+            if ((cve.impactAnalysis || cve.architecturalImpact || cve.trackEBlueprint) && typeof ledger.recordImpactBlueprint === 'function') {
+              try {
+                const ai = cve.architecturalImpact || {};
+                const imp = cve.impactAnalysis || {};
+                const teb = cve.trackEBlueprint || {};
+                const golden = teb.goldenReplacement || null;
+                ledger.recordImpactBlueprint({
+                  analysisId: structuredAnalysisId,
+                  applicationId: effectiveAppId,
+                  cveId: cve.cveId,
+                  blueprint: {
+                    track: cve.track || 'UNKNOWN',
+                    structuralBlastScore: ai.structuralBlastScore ?? cve.blastScore ?? 0,
+                    blastRiskTier: ai.blastRiskTier || cve.blastRiskTier || 'LOW',
+                    directCallersCount: (ai.directCallers || []).length,
+                    transitiveCallersCount: (ai.transitiveCallers || []).length,
+                    reachingEndpointsCount: (ai.reachingEndpoints || []).length,
+                    coConsumersCount: (ai.coConsumers || []).length,
+                    callPaths: ai.callPaths || [],
+                    fmea: ai.fmea || imp.fmea || [],
+                    breakingApiDeltas: imp.breakingApiDeltas || [],
+                    protocolFeatures: teb.protocolFeatures || [],
+                    goldenReplacementPkg: golden?.packageKey || null,
+                    goldenReplacementVer: golden?.latestVersion || null,
+                    nexusVerified: Boolean(golden?.nexusVerified),
+                    rejectedStaleHints: teb.rejectedStaleHints || [],
+                    confluenceSopRefs: teb.confluenceSopRefs || [],
+                    effortSizing: imp.effortSizing || null,
+                    blueprintStatus: 'READY'
+                  }
+                });
+              } catch {
+                // non-fatal
+              }
+            }
+
+            if ((cve.testSynthesis || cve.testPlan || cve.testConfidence) && typeof ledger.recordTestContract === 'function') {
+              try {
+                const ts = cve.testSynthesis || {};
+                const conf = ts.confidence || cve.testConfidence || {};
+                const mut = ts.mutationCheck || {};
+                ledger.recordTestContract({
+                  analysisId: structuredAnalysisId,
+                  applicationId: effectiveAppId,
+                  cveId: cve.cveId,
+                  siteId: recordedSiteIds[0] || null,
+                  snapshotDate: referenceDate,
+                  contract: {
+                    dimension: 'ALL',
+                    principlesApplied: cve.testPlan?.principlesApplied || ['P1', 'P3', 'P10'],
+                    synthesizedTestFile: ts.writtenFiles?.[0] || ts.synthesizedTestFile || null,
+                    gr010V2Passed: ts.qualityAudit ? Boolean(ts.qualityAudit.passed) : true,
+                    gr010Violations: ts.qualityAudit?.violations || [],
+                    confidenceScore: conf.overallScore ?? cve.confidenceScore ?? null,
+                    mutantCheckStatus: mut.status || (mut.killed > 0 ? 'PASSED' : 'SKIPPED'),
+                    mutantsKilled: mut.killed ?? 0,
+                    mutantsInjected: mut.injected ?? 0
+                  }
+                });
+              } catch {
+                // non-fatal
+              }
+            }
+
+            if (typeof ledger.refreshAgentContextSnapshot === 'function') {
+              try {
+                ledger.refreshAgentContextSnapshot({
+                  applicationId: effectiveAppId,
+                  cveId: cve.cveId,
+                  agentRole: 'architect',
+                  analysisId: structuredAnalysisId,
+                  payload: {
+                    analysisId: structuredAnalysisId,
+                    applicationId: effectiveAppId,
+                    ecosystem: det.ecosystem,
+                    cveId: cve.cveId,
+                    packageKey: cve.packageKey,
+                    track: cve.track,
+                    reachability: cve.reachability,
+                    blastRiskTier: cve.blastRiskTier || null,
+                    buildStatus,
+                    callSiteIds: recordedSiteIds
+                  }
+                });
+              } catch {
+                // non-fatal
+              }
             }
           }
         }
+      } catch {
+        // Never abort report generation if structured analysis write hits transient issue
       }
-    } catch {
-      // Never abort report generation if structured analysis write hits transient issue
     }
+  };
+
+  if (ledger && typeof ledger.withTransaction === 'function') {
+    try {
+      ledger.withTransaction(runLane4LedgerWrites);
+    } catch {
+      runLane4LedgerWrites();
+    }
+  } else {
+    runLane4LedgerWrites();
   }
+
+  // Release cached in-memory source buffers (3x repo text copies) & state cache promptly after Lane 4 scrutiny!
+  try {
+    scanContext?.clear?.();
+  } catch {
+    // ignore
+  }
+  evictStateCache(repoDir);
+
+  const rawBuildLogForDiagnosis =
+    buildLogPath && fs.existsSync(buildLogPath)
+      ? fs.readFileSync(buildLogPath, 'utf8')
+      : `${buildStatus}: ${buildDetail || ''}\n`;
+  const buildDiagnosis = explainBuildOutcomeConcise({
+    tierName: 'TIER-1-QUICK-WINS',
+    buildStatus,
+    passed: Boolean(buildVerified),
+    exitCode: buildExitCode,
+    logText: rawBuildLogForDiagnosis,
+    buildDetail,
+    buildRecovery,
+    ecosystem: det.ecosystem,
+    baselineBuildPassed,
+    applicableCount: cveRecords.length
+  });
 
   const buildEvidence = {
     verified: buildVerified,
@@ -3588,6 +4136,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     logPath: buildLogPath ? toRelPosix(repoDir, buildLogPath) : null,
     buildLogPath: postCompileLogPath ? toRelPosix(repoDir, postCompileLogPath) : null,
     excerpt: buildDetail,
+    diagnosis: buildDiagnosis,
     ...(buildRepairHints.length > 0 ? { repairHints: buildRepairHints } : {})
   };
   recordBuildVerification(repoDir, buildEvidence);
@@ -3697,6 +4246,15 @@ export async function finalizeAppPostRemediationPhase(ctx) {
           if (afterContent !== beforeContent) tier1Files[rel] = afterContent;
         }
       }
+      // Also include any generated OpenVEX documents in Tier 1 PR package so Track A attestations travel with Tier 1
+      for (const rec of cveRecords) {
+        if (rec.vexPath && fs.existsSync(rec.vexPath)) {
+          const relVex = normalizeRelPath(path.relative(repoDir, rec.vexPath));
+          if (relVex && !relVex.startsWith('..') && !tier1Files[relVex]) {
+            tier1Files[relVex] = fs.readFileSync(rec.vexPath, 'utf8');
+          }
+        }
+      }
       const synthByCve = {};
       for (const rec of cveRecords) {
         const ctxJsonPath = path.join(getStateDir(repoDir), 'evidence', rec.cveId, 'test-synthesis-context.json');
@@ -3735,10 +4293,16 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         appName,
         repoDir,
         ecosystem: det.ecosystem,
+        adapter: det.adapter,
         branch,
         snapshotDate: referenceDate,
         workspaceOutputRoot: ctx.workspaceOutputRoot || null,
         findings: cveRecords,
+        iqSummary: iqEnriched.iqSummary || null,
+        iqReportUrl: resolvedIqReportUrl,
+        postIqReportUrl: resolvedPostIqReportUrl,
+        iqSourceFindings: iqEnriched.iqSummary?.sourceIqFindings || [],
+        bomSummary,
         baseFiles,
         tier1Files,
         tier2Files: ctx.tier2Files || {},
@@ -3748,6 +4312,10 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         tier3Tests: discoveredT3Tests,
         tier1BuildLog: rawT1Log,
         tier1BuildStatus: buildStatus,
+        tier1BuildExitCode: buildExitCode,
+        tier1BuildDetail: buildDetail,
+        tier1BuildRecovery: buildRecovery,
+        baselineBuildPassed,
         tier2BuildProbe: ctx.tier2BuildProbe || null,
         tier3BuildProbe: ctx.tier3BuildProbe || null,
         trackDRemediatorCallback: ctx.trackDRemediatorCallback || null,
@@ -3777,6 +4345,7 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     buildStatus,
     buildVerified,
     buildDetail,
+    buildDiagnosis,
     buildEvidence,
     buildRecovery,
     attestationSummary,
@@ -4978,8 +5547,46 @@ function buildChangeTickets(metrics, outDir) {
   return tickets;
 }
 
-async function computeRepoFingerprintAsync(repoDir) {
+function readGitHeadFastLocal(repoDir) {
+  try {
+    const gitEntry = path.join(repoDir, '.git');
+    if (!fs.existsSync(gitEntry)) return null;
+    let gitDir = gitEntry;
+    if (fs.statSync(gitEntry).isFile()) {
+      const ptr = fs.readFileSync(gitEntry, 'utf8').trim();
+      const m = ptr.match(/^gitdir:\s*(.+)$/i);
+      if (!m) return null;
+      gitDir = path.resolve(repoDir, m[1].trim());
+    }
+    const headRaw = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+    if (/^[0-9a-f]{40}$/i.test(headRaw)) return headRaw;
+    const refMatch = headRaw.match(/^ref:\s*(.+)$/);
+    if (!refMatch) return null;
+    const refName = refMatch[1].trim();
+    const looseRef = path.join(gitDir, refName);
+    if (fs.existsSync(looseRef)) {
+      const sha = fs.readFileSync(looseRef, 'utf8').trim();
+      if (/^[0-9a-f]{40}$/i.test(sha)) return sha;
+    }
+    const packedRefs = path.join(gitDir, 'packed-refs');
+    if (fs.existsSync(packedRefs)) {
+      for (const line of fs.readFileSync(packedRefs, 'utf8').split(/\r?\n/)) {
+        if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+        const [sha, name] = line.trim().split(/\s+/);
+        if (name === refName && /^[0-9a-f]{40}$/i.test(sha)) return sha;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function computeRepoFingerprintAsync(repoDir) {
   if (!repoDir || !fs.existsSync(repoDir)) return null;
+  // Zero-spawn fast path: read .git/HEAD directly (<0.2ms instead of spawning git rev-parse!)
+  const fastSha = readGitHeadFastLocal(repoDir);
+  if (fastSha) return `git:${fastSha}`;
   if (fs.existsSync(path.join(repoDir, '.git'))) {
     try {
       const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repoDir });
@@ -4989,12 +5596,29 @@ async function computeRepoFingerprintAsync(repoDir) {
       // Fallback to manifest hash
     }
   }
+  const manifestNames = [
+    'pom.xml',
+    'build.gradle',
+    'build.gradle.kts',
+    'package.json',
+    'package-lock.json',
+    'pnpm-lock.yaml',
+    'yarn.lock',
+    'requirements.txt',
+    'pyproject.toml',
+    'go.mod',
+    'Cargo.toml',
+    'Gemfile',
+    'composer.json'
+  ];
+  const buffers = await Promise.all(
+    manifestNames.map((name) => fs.promises.readFile(path.join(repoDir, name)).catch(() => null))
+  );
   const h = crypto.createHash('sha256');
   let hashedAny = false;
-  for (const name of ['pom.xml', 'package.json', 'package-lock.json', 'requirements.txt', 'pyproject.toml', 'go.mod', 'Cargo.toml']) {
-    const p = path.join(repoDir, name);
-    if (fs.existsSync(p)) {
-      h.update(name).update(fs.readFileSync(p));
+  for (let i = 0; i < manifestNames.length; i++) {
+    if (buffers[i]) {
+      h.update(manifestNames[i]).update(buffers[i]);
       hashedAny = true;
     }
   }
@@ -5040,6 +5664,8 @@ export async function runParallelPortfolio({
   remediatorCallback = null,
   buildRecoveryReasoner = null,
   maxRecoveryHypotheses = 3,
+  maxBisectRounds = undefined,
+  maxBisectDurationMs = undefined,
   testSynthesizer = null,
   reachabilityReasoner = null,
   trackEBlueprintReasoner = null,
@@ -5141,10 +5767,12 @@ export async function runParallelPortfolio({
     baseCooldownMs: 30_000,
     maxCooldownMs: 120_000
   });
-  const sharedAdvisoryCache = new Map();
-  const sharedNexusCache = new Map();
-  const sharedIqCache = new Map();
-  const sharedConfluenceCache = new Map();
+  const sharedAdvisoryCache = new BoundedLruMap(2000);
+  const sharedNexusCache = new BoundedLruMap(2000);
+  const sharedExternalCache = new BoundedLruMap(2000);
+  const sharedIqCache = new BoundedLruMap(2000);
+  const sharedConfluenceCache = new BoundedLruMap(500);
+  const sharedParentDiscoveryCache = new BoundedLruMap(500);
   const quarantineRegistry = new SharedQuarantineRegistry();
   const effectiveIqCoordinator =
     iqCoordinator ||
@@ -5250,7 +5878,7 @@ export async function runParallelPortfolio({
   });
   const exportedRepoBundles = new Map();
   const effectiveWakeDir = wakeDir || (opencodeServerUrl ? path.join(resolvedOutDir, 'wake-bus') : null);
-  const pendingWakePromises = [];
+  const pendingWakePromises = new Set();
   const dispatchPortfolioWake = (ev) => {
     if (!effectiveWakeDir && !opencodeServerUrl) return null;
     const p = emitWakeUpEvent({
@@ -5263,7 +5891,8 @@ export async function runParallelPortfolio({
       fetchImpl: wakeFetchImpl,
       ...ev
     }).catch(() => null);
-    pendingWakePromises.push(p);
+    pendingWakePromises.add(p);
+    p.finally(() => pendingWakePromises.delete(p));
     return p;
   };
 
@@ -5511,6 +6140,7 @@ export async function runParallelPortfolio({
       controller,
       verifyBuild,
       progress,
+      compactResultFn: slimAppResultForPortfolio,
       appTimeoutMs,
       maxAppRetries,
       retryBackoffMs,
@@ -5635,8 +6265,10 @@ export async function runParallelPortfolio({
             parentOnlyStrict,
             sharedAdvisoryCache,
             sharedNexusCache,
+            sharedExternalCache,
             sharedIqCache,
             sharedConfluenceCache,
+            sharedParentDiscoveryCache,
             quarantineRegistry,
             networkCircuitBreaker,
             hasDownstreamDependents: (planNode?.downstreamCount || 0) > 0,
@@ -5657,6 +6289,8 @@ export async function runParallelPortfolio({
             remediatorCallback,
             buildRecoveryReasoner,
             maxRecoveryHypotheses,
+            maxBisectRounds,
+            maxBisectDurationMs,
             testSynthesizer,
             reachabilityReasoner,
             trackEBlueprintReasoner,

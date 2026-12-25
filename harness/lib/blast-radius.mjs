@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { buildSanitizedSubprocessEnv } from './exec-async.mjs';
+import { buildSanitizedSubprocessEnv, execFileAsync } from './exec-async.mjs';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { getStateDir, loadState, normalizeRelPath, sha256File } from './state-machine.mjs';
 
@@ -138,7 +140,8 @@ function measureGitBlastRadius(repoDir, { targetSubdir = null, policy, sealedBas
         let delta = 0;
         try {
           const abs = path.resolve(absRoot, rel);
-          if (fs.existsSync(abs) && fs.statSync(abs).isFile() && fs.statSync(abs).size <= 512 * 1024) {
+          const st = fs.statSync(abs);
+          if (st.isFile() && st.size <= 512 * 1024) {
             delta = fs.readFileSync(abs, 'utf8').split(/\r?\n/).length;
           }
         } catch {
@@ -313,4 +316,157 @@ export function rollbackCheckpoint(repoDir, checkpointOrWrapper, sealedBaselineF
   }
 
   return { restoredFiles };
+}
+
+/**
+ * Non-blocking async blast-radius & GR-002 sealed-baseline tamper verifier:
+ * runs `git diff --numstat HEAD` and `git status --porcelain -uall` concurrently via `execFileAsync`
+ * and computes GR-002 SHA-256 hashes asynchronously so concurrent portfolio workers never stall.
+ */
+export async function measureBlastRadiusAsync(
+  repoDir,
+  {
+    targetSubdir = null,
+    baselineSnapshot = null,
+    policy = { maxNonTestFiles: 5, maxNetLines: 150 },
+    sealedBaselineFiles = [],
+    sealedBaselineHashes = null
+  } = {}
+) {
+  const absRoot = path.resolve(repoDir);
+  if (!baselineSnapshot && fs.existsSync(path.join(absRoot, '.git'))) {
+    try {
+      const diffArgs = ['diff', '--numstat', 'HEAD'];
+      if (targetSubdir) diffArgs.push('--', targetSubdir);
+      const gitEnv = buildSanitizedSubprocessEnv(process.env);
+      const [diffRes, statusRes] = await Promise.all([
+        execFileAsync('git', diffArgs, { cwd: absRoot, env: gitEnv }),
+        execFileAsync('git', ['status', '--porcelain', '-uall'], { cwd: absRoot, env: gitEnv }).catch(() => ({ stdout: '' }))
+      ]);
+      const sealedSet = new Set(sealedBaselineFiles.map(normalizeRelPath));
+      const changedFiles = [];
+      const nonTestFiles = [];
+      const testFiles = [];
+      const sealedViolations = [];
+      const violatedSealedFiles = new Set();
+      let netChangedLines = 0;
+
+      for (const line of String(diffRes?.stdout || '').split(/\r?\n/)) {
+        const parts = line.trim().split(/\t/);
+        if (parts.length < 3) continue;
+        const added = parts[0] === '-' ? 0 : Number.parseInt(parts[0], 10) || 0;
+        const deleted = parts[1] === '-' ? 0 : Number.parseInt(parts[1], 10) || 0;
+        const rel = normalizeRelPath(parts[2]);
+        if (rel.startsWith('.foss-remediator/')) continue;
+        const delta = added + deleted;
+        changedFiles.push({ file: rel, deltaLines: delta, isTest: isTestPath(rel) });
+        if (sealedSet.has(rel) && !violatedSealedFiles.has(rel)) {
+          violatedSealedFiles.add(rel);
+          sealedViolations.push({ file: rel, reason: 'Sealed baseline characterization file was modified or deleted' });
+        }
+        if (isTestPath(rel)) testFiles.push(rel);
+        else {
+          nonTestFiles.push(rel);
+          netChangedLines += delta;
+        }
+      }
+
+      const seen = new Set(changedFiles.map((c) => c.file));
+      const untrackedNonTest = [];
+      for (const line of String(statusRes?.stdout || '').split(/\r?\n/)) {
+        if (!line.startsWith('?? ')) continue;
+        const rel = normalizeRelPath(line.slice(3).trim().replace(/^"|"$/g, ''));
+        if (!rel || seen.has(rel)) continue;
+        const firstSeg = rel.split('/')[0];
+        if (IGNORE_DIRS.has(firstSeg)) continue;
+        if (targetSubdir) {
+          const normSub = normalizeRelPath(targetSubdir).replace(/\/+$/, '');
+          if (rel !== normSub && !rel.startsWith(`${normSub}/`)) continue;
+        }
+        seen.add(rel);
+        if (isTestPath(rel)) {
+          testFiles.push(rel);
+          changedFiles.push({ file: rel, deltaLines: 0, isTest: true });
+        } else {
+          untrackedNonTest.push(rel);
+        }
+      }
+
+      if (untrackedNonTest.length > 0) {
+        const counts = await Promise.all(
+          untrackedNonTest.map(async (rel) => {
+            try {
+              const abs = path.resolve(absRoot, rel);
+              const st = await fsp.stat(abs);
+              if (st.isFile() && st.size <= 512 * 1024) {
+                const txt = await fsp.readFile(abs, 'utf8');
+                return { rel, delta: txt.split(/\r?\n/).length };
+              }
+            } catch {
+              // ignore
+            }
+            return { rel, delta: 0 };
+          })
+        );
+        for (const { rel, delta } of counts) {
+          nonTestFiles.push(rel);
+          netChangedLines += delta;
+          changedFiles.push({ file: rel, deltaLines: delta, isTest: false });
+        }
+      }
+
+      let hashesToVerify = sealedBaselineHashes;
+      if (!hashesToVerify) {
+        try {
+          hashesToVerify = loadState(absRoot)?.sealedBaselineHashes || null;
+        } catch {
+          hashesToVerify = null;
+        }
+      }
+      if (hashesToVerify && typeof hashesToVerify === 'object') {
+        const checks = await Promise.all(
+          Object.entries(hashesToVerify).map(async ([rawRel, expectedHash]) => {
+            const rel = normalizeRelPath(rawRel);
+            if (!expectedHash || violatedSealedFiles.has(rel)) return null;
+            const absFile = path.resolve(absRoot, rel);
+            try {
+              const buf = await fsp.readFile(absFile);
+              const actual = crypto.createHash('sha256').update(buf).digest('hex');
+              if (actual !== expectedHash) {
+                return { file: rel, reason: 'Sealed baseline characterization file SHA-256 hash mismatch on disk' };
+              }
+              return null;
+            } catch {
+              return { file: rel, reason: 'Sealed baseline characterization file was deleted on disk' };
+            }
+          })
+        );
+        for (const v of checks) {
+          if (v && !violatedSealedFiles.has(v.file)) {
+            violatedSealedFiles.add(v.file);
+            sealedViolations.push(v);
+          }
+        }
+      }
+
+      const violations = [];
+      if (sealedViolations.length > 0) violations.push(`GR-002 violation: ${sealedViolations.length} sealed baseline file(s) tampered`);
+      if (nonTestFiles.length > policy.maxNonTestFiles) violations.push(`GR-005 violation: modified ${nonTestFiles.length} non-test files (max allowed: ${policy.maxNonTestFiles})`);
+      if (netChangedLines > policy.maxNetLines) violations.push(`GR-005 violation: ${netChangedLines} net non-test changed lines (max allowed: ${policy.maxNetLines})`);
+
+      return {
+        source: 'git-diff-async',
+        passed: violations.length === 0,
+        changedFiles,
+        nonTestFiles,
+        testFiles,
+        netChangedLines,
+        sealedViolations,
+        violations
+      };
+    } catch {
+      // fall through to sync snapshot fallback
+    }
+  }
+  return measureBlastRadius(repoDir, { targetSubdir, baselineSnapshot, policy, sealedBaselineFiles, sealedBaselineHashes });
 }

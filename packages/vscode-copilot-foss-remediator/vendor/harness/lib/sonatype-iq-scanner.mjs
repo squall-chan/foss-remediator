@@ -263,6 +263,16 @@ function extractIqRemediationVersions(remediationObj, issue = null, { installedV
  * so CVE fix triage runs 100% INSIDE the internal corporate Sonatype IQ Server without
  * needing outbound internet access. Honors 10s timeout & origin circuit breaker.
  */
+const _iqBulkUnsupportedOrigins = new Set();
+
+function getOriginKeySafe(url) {
+  try {
+    return new URL(url).origin.toLowerCase();
+  } catch {
+    return String(url || '').toLowerCase();
+  }
+}
+
 export async function queryIqComponentRemediation({
   iqServerUrl,
   applicationId,
@@ -336,9 +346,10 @@ export async function queryIqComponentRemediation({
     }
     if (!internalId) return resultsByPurl;
 
-    // 1. Try 1-call Sonatype IQ Bulk Component Remediation API v2 first!
+    // 1. Try 1-call Sonatype IQ Bulk Component Remediation API v2 first (skip if origin returned 404/405)!
     let bulkSucceeded = false;
-    if (uniqueComps.length >= 1) {
+    const iqOriginKey = getOriginKeySafe(cleanBase);
+    if (uniqueComps.length >= 1 && !_iqBulkUnsupportedOrigins.has(iqOriginKey)) {
       try {
         const bulkResp = await resilientFetch(
           `${cleanBase}/api/v2/components/remediation/application/${encodeURIComponent(internalId)}/bulk?stageId=${encodeURIComponent(stage)}`,
@@ -348,7 +359,9 @@ export async function queryIqComponentRemediation({
             body: JSON.stringify({ components: uniqueComps.map((c) => ({ packageUrl: c.packageUrl })) })
           }
         );
-        if (bulkResp.ok) {
+        if (bulkResp.status === 404 || bulkResp.status === 405) {
+          _iqBulkUnsupportedOrigins.add(iqOriginKey);
+        } else if (bulkResp.ok) {
           const bulkJson = JSON.parse(await bulkResp.text());
           const items = Array.isArray(bulkJson?.remediations)
             ? bulkJson.remediations
@@ -361,14 +374,26 @@ export async function queryIqComponentRemediation({
                   : [];
           if (items.length > 0) {
             bulkSucceeded = true;
+            const returnedPurls = new Set();
             for (let i = 0; i < items.length; i++) {
               const item = items[i];
               const purl = item?.packageUrl || item?.component?.packageUrl || uniqueComps[i]?.packageUrl;
               if (!purl) continue;
+              returnedPurls.add(purl);
               const extracted = extractIqRemediationVersions(item?.remediation || item);
               if (extracted.fixedVersions.length > 0) {
                 resultsByPurl.set(purl, extracted);
                 if (purlCache) purlCache.set(`${cleanBase}::${stage}::${purl}`, extracted);
+              } else if (purlCache) {
+                // Negative-cache confirmed 0-fix PURLs so subsequent apps skip redundant IQ queries
+                purlCache.set(`${cleanBase}::${stage}::${purl}`, null);
+              }
+            }
+            if (purlCache) {
+              for (const c of uniqueComps) {
+                if (!returnedPurls.has(c.packageUrl)) {
+                  purlCache.set(c.cacheKey, null);
+                }
               }
             }
           }
@@ -560,10 +585,36 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
           : String(issue.threatCategory || 'HIGH').toUpperCase();
 
       const policyHit = packageKey ? policyActionByPkg.get(packageKey.toLowerCase()) || null : null;
+      const mergedPolicyViolations = [];
+      const seenPol = new Set();
+      for (const pv of [...(comp.policyViolations || []), ...(comp.violations || []), ...(policyHit ? [policyHit] : [])]) {
+        if (!pv || typeof pv !== 'object') continue;
+        const pName = pv.policyName || pv.name || 'Security Policy';
+        const pAction = pv.policyAction || pv.action || null;
+        const pKey = `${pName}::${pAction || ''}`.toLowerCase();
+        if (seenPol.has(pKey)) continue;
+        seenPol.add(pKey);
+        const reasons = Array.isArray(pv.reasons)
+          ? pv.reasons
+          : (pv.constraints || []).flatMap((c) =>
+              (c.conditions || []).map((cond) => [cond.conditionSummary, cond.conditionReason].filter(Boolean).join(': ')).filter(Boolean)
+            );
+        mergedPolicyViolations.push({
+          policyName: pName,
+          threatLevel: pv.policyThreatLevel ?? pv.threatLevel ?? null,
+          threatCategory: pv.policyThreatCategory || pv.threatCategory || 'SECURITY',
+          action: pAction,
+          waived: Boolean(pv.waived),
+          grandfathered: Boolean(pv.grandfathered),
+          reasons
+        });
+      }
+      const effectivePolicyAction =
+        policyHit?.action || mergedPolicyViolations.find((v) => v.action)?.action || null;
       const effectiveReportUrl = reportUrl || reportData.reportHtmlUrl || reportData.reportDataUrl || null;
       const iqAdvisory = extractIqAdvisoryFromIssue(issue, {
         comp,
-        violations: [...(comp.policyViolations || []), ...(comp.violations || []), ...(policyHit ? [policyHit] : [])],
+        violations: mergedPolicyViolations,
         remediation: {
           minFixVersion: iqRem.minFixVersion || null,
           minSameMajorFixVersion: iqRem.minSameMajorFixVersion || null,
@@ -578,6 +629,7 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
         applicationId,
         appName: appName || applicationId,
         cveId,
+        iqReference: issue.reference || issue.id || iqAdvisory.reference || cveId,
         packageKey,
         installedVersion,
         packageUrl: purl,
@@ -590,8 +642,11 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
         cvss,
         scanner: 'SONATYPE-IQ-BUILD',
         sonatypeIqReport: effectiveReportUrl,
-        iqPolicyAction: policyHit?.action || null,
+        iqPolicyAction: effectivePolicyAction,
         iqDetail: {
+          found: true,
+          reference: issue.reference || issue.id || iqAdvisory.reference || cveId,
+          source: iqAdvisory.source || issue.source || 'sonatype-iq',
           cwe: iqAdvisory.cwe,
           cvss,
           cvssVector: iqAdvisory.cvssVector,
@@ -599,10 +654,14 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
           advisory: iqAdvisory,
           directDependency: comp.dependencyData?.directDependency ?? null,
           pathnames: comp.pathnames || [],
+          parentComponentPurls: Array.isArray(comp.dependencyData?.parentComponentPurls)
+            ? comp.dependencyData.parentComponentPurls
+            : [],
           iqMinFixVersion: iqRem.minFixVersion || null,
           iqMinSameMajorFixVersion: iqRem.minSameMajorFixVersion || null,
           recommendedVersions: iqRem.recommendedVersions,
-          policyViolations: policyHit ? [policyHit] : []
+          policyViolations: mergedPolicyViolations,
+          reportUrl: effectiveReportUrl
         }
       });
     }

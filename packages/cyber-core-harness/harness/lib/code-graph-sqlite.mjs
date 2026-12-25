@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isMainThread, Worker } from 'node:worker_threads';
 import { getEcosystemProfile } from './adapter-loader.mjs';
 import { stripCommentsByStyle } from './generic-adapter.mjs';
 import { expandToEnclosingBlock, estimateTokens } from './repo-map.mjs';
@@ -1796,6 +1798,25 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
 }
 
 /**
+ * Opens a single read-only SQLite connection to `.foss-remediator/code-graph.sqlite` with SOTA PRAGMAs
+ * and passes it to `fn(db)`, eliminating repeated open/PRAGMA/close overhead across per-CVE query loops.
+ */
+export function withCodeGraphReadOnly(repoDir, fn, { ecosystem = 'unknown', ensureBuilt = false } = {}) {
+  const absRoot = path.resolve(repoDir);
+  const dbPath = getCodeGraphDbPath(absRoot);
+  if (ensureBuilt || !fs.existsSync(dbPath)) {
+    buildCodeGraphSqlite(absRoot, { ecosystem });
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    applySotaSqlitePragmas(db, { readonly: true, cacheSizeKiB: 32768, mmapSizeBytes: 134217728, busyTimeoutMs: 15000 });
+    return fn(db, dbPath);
+  } finally {
+    db.close();
+  }
+}
+
+/**
  * Recursive SQLite CTE query extracting complete, repo-specific, method-and-parameter-level
  * call-site anatomy for a target library / CVE:
  *   Endpoint -> Controller.method(params) -> Service.method(params) -> LibraryClass.libraryMethod(args/options)
@@ -1812,18 +1833,22 @@ export function queryMethodParamContext(
     ecosystem = 'unknown',
     maxCallSites = 12,
     maxTokens = 3000,
-    ensureBuilt = true
+    ensureBuilt = true,
+    db: sharedDb = null
   } = {}
 ) {
   const absRoot = path.resolve(repoDir);
   const dbPath = getCodeGraphDbPath(absRoot);
-  if (ensureBuilt || !fs.existsSync(dbPath)) {
+  if (!sharedDb && (ensureBuilt || !fs.existsSync(dbPath))) {
     buildCodeGraphSqlite(absRoot, { ecosystem });
   }
 
-  const db = new DatabaseSync(dbPath, { readOnly: true });
+  const ownsDb = !sharedDb;
+  const db = sharedDb || new DatabaseSync(dbPath, { readOnly: true });
   try {
-    applySotaSqlitePragmas(db, { readonly: true, cacheSizeKiB: 32768, mmapSizeBytes: 134217728, busyTimeoutMs: 15000 });
+    if (ownsDb) {
+      applySotaSqlitePragmas(db, { readonly: true, cacheSizeKiB: 32768, mmapSizeBytes: 134217728, busyTimeoutMs: 15000 });
+    }
     const pkgTokens = new Set();
     for (const p of importPrefixes || []) {
       const clean = String(p || '').trim().toLowerCase();
@@ -2095,7 +2120,7 @@ export function queryMethodParamContext(
       callSiteGraph
     };
   } finally {
-    db.close();
+    if (ownsDb) db.close();
   }
 }
 
@@ -2103,10 +2128,10 @@ export function queryMethodParamContext(
  * Full-text & symbol lookup in `.foss-remediator/code-graph.sqlite` for fast dynamic build-failure
  * localization (mapping compiler/runtime symbol errors directly to exact repo call sites & callers).
  */
-export function queryCodeGraphBySymbol(repoDir, { query, limit = 10, ecosystem = 'unknown' } = {}) {
+export function queryCodeGraphBySymbol(repoDir, { query, limit = 10, ecosystem = 'unknown', db: sharedDb = null } = {}) {
   const absRoot = path.resolve(repoDir);
   const dbPath = getCodeGraphDbPath(absRoot);
-  if (!fs.existsSync(dbPath)) {
+  if (!sharedDb && !fs.existsSync(dbPath)) {
     buildCodeGraphSqlite(absRoot, { ecosystem });
   }
   const clean = String(query || '')
@@ -2114,9 +2139,12 @@ export function queryCodeGraphBySymbol(repoDir, { query, limit = 10, ecosystem =
     .trim();
   if (!clean) return { query: '', matches: [] };
 
-  const db = new DatabaseSync(dbPath, { readOnly: true });
+  const ownsDb = !sharedDb;
+  const db = sharedDb || new DatabaseSync(dbPath, { readOnly: true });
   try {
-    applySotaSqlitePragmas(db, { readonly: true, cacheSizeKiB: 32768, mmapSizeBytes: 134217728, busyTimeoutMs: 15000 });
+    if (ownsDb) {
+      applySotaSqlitePragmas(db, { readonly: true, cacheSizeKiB: 32768, mmapSizeBytes: 134217728, busyTimeoutMs: 15000 });
+    }
     const tokens = clean
       .split(/\s+/)
       .filter((t) => t.length >= 2)
@@ -2148,7 +2176,7 @@ export function queryCodeGraphBySymbol(repoDir, { query, limit = 10, ecosystem =
 
     return { query: clean, exactSymbols: exactSyms, ftsMatches };
   } finally {
-    db.close();
+    if (ownsDb) db.close();
   }
 }
 
@@ -2464,4 +2492,215 @@ export function importScipJsonToCodeGraph(repoDir, scipInput, { ecosystem = 'unk
   } finally {
     db.close();
   }
+}
+
+// ============================================================================
+// Non-Blocking Worker-Threads Pool for `code-graph.sqlite` Generation
+// Offloads synchronous filesystem walks, comment stripping, regex parsing, and
+// SQLite writes off the main orchestrator event loop so large repos NEVER freeze
+// heartbeat timers or trigger false timeouts on sibling workers.
+// ============================================================================
+
+const CODE_GRAPH_WORKER_URL = new URL('./code-graph-worker.mjs', import.meta.url);
+const _codeGraphWorkers = []; // Array<{ worker: Worker, busy: boolean, currentJob: object|null }>
+const _codeGraphQueue = []; // Array<{ id, repoDir, ecosystem, profile, resolve, reject }>
+const _codeGraphInFlight = new Map(); // `${absRoot}::${ecosystem}` -> Promise
+let _codeGraphJobSeq = 1;
+let _codeGraphPoolStats = {
+  totalJobs: 0,
+  workerJobs: 0,
+  syncFallbacks: 0,
+  coalescedHits: 0,
+  workerRestarts: 0
+};
+
+function resolveCodeGraphPoolSize() {
+  const envVal = Number(process.env.FOSS_CODE_GRAPH_WORKERS || 0);
+  if (Number.isFinite(envVal) && envVal >= 1) return Math.min(8, Math.floor(envVal));
+  const cpuCount = os.cpus()?.length || 2;
+  return Math.max(1, Math.min(4, Math.floor(cpuCount / 2) || 1));
+}
+
+function drainCodeGraphQueue() {
+  while (_codeGraphQueue.length > 0) {
+    let slot = _codeGraphWorkers.find((w) => !w.busy);
+    if (!slot) {
+      if (_codeGraphWorkers.length < resolveCodeGraphPoolSize()) {
+        slot = spawnCodeGraphWorker();
+      } else {
+        return;
+      }
+    }
+    const job = _codeGraphQueue.shift();
+    if (!job) return;
+    slot.busy = true;
+    slot.currentJob = job;
+    try {
+      slot.worker.ref();
+    } catch {
+      // ignore if already terminated
+    }
+    try {
+      slot.worker.postMessage({
+        id: job.id,
+        repoDir: job.repoDir,
+        ecosystem: job.ecosystem,
+        profile: job.profile
+      });
+    } catch {
+      // Non-cloneable profile or worker already closing: gracefully run sync fallback
+      slot.busy = false;
+      slot.currentJob = null;
+      try {
+        slot.worker.unref();
+      } catch {
+        // ignore
+      }
+      _codeGraphPoolStats.syncFallbacks += 1;
+      try {
+        const res = buildCodeGraphSqlite(job.repoDir, { ecosystem: job.ecosystem, profile: job.profile });
+        job.resolve({ ...res, executedInWorker: false });
+      } catch (syncErr) {
+        job.reject(syncErr);
+      }
+      continue;
+    }
+  }
+}
+
+function spawnCodeGraphWorker() {
+  const worker = new Worker(CODE_GRAPH_WORKER_URL, { type: 'module' });
+  const slot = { worker, busy: false, currentJob: null };
+  _codeGraphWorkers.push(slot);
+
+  worker.on('message', (msg) => {
+    const job = slot.currentJob;
+    slot.busy = false;
+    slot.currentJob = null;
+    if (_codeGraphQueue.length === 0) {
+      try {
+        worker.unref();
+      } catch {
+        // ignore
+      }
+    }
+    if (job) {
+      if (msg?.ok) {
+        _codeGraphPoolStats.workerJobs += 1;
+        job.resolve(msg.result);
+      } else {
+        job.reject(new Error(msg?.error || 'Code-graph worker execution failed'));
+      }
+    }
+    drainCodeGraphQueue();
+  });
+
+  const handleWorkerTermination = (err) => {
+    const idx = _codeGraphWorkers.indexOf(slot);
+    if (idx !== -1) _codeGraphWorkers.splice(idx, 1);
+    const job = slot.currentJob;
+    slot.busy = false;
+    slot.currentJob = null;
+    if (job) {
+      _codeGraphPoolStats.workerRestarts += 1;
+      // Graceful fallback to inline build if worker crashed mid-job so remediation never loses evidence
+      try {
+        _codeGraphPoolStats.syncFallbacks += 1;
+        const res = buildCodeGraphSqlite(job.repoDir, { ecosystem: job.ecosystem, profile: job.profile });
+        job.resolve({ ...res, executedInWorker: false });
+      } catch (syncErr) {
+        job.reject(err || syncErr);
+      }
+    }
+    drainCodeGraphQueue();
+  };
+
+  worker.on('error', handleWorkerTermination);
+  worker.on('exit', (code) => {
+    if (slot.currentJob && code !== 0) {
+      handleWorkerTermination(new Error(`Code-graph worker exited with code ${code}`));
+    } else {
+      const idx = _codeGraphWorkers.indexOf(slot);
+      if (idx !== -1) _codeGraphWorkers.splice(idx, 1);
+    }
+  });
+
+  worker.unref();
+  return slot;
+}
+
+/**
+ * Offloads `buildCodeGraphSqlite()` onto a bounded, idle-unref'd `worker_threads` pool with
+ * per-repo single-flight Promise coalescing. Eliminates event-loop blocking on large monorepos
+ * while gracefully falling back inline when `parserHook` (non-cloneable) is provided or inside a worker.
+ */
+export function buildCodeGraphSqliteAsync(
+  repoDir,
+  { ecosystem = 'unknown', profile = null, parserHook = null, forceSync = false } = {}
+) {
+  const absRoot = path.resolve(repoDir);
+  const flightKey = `${absRoot}::${ecosystem || 'unknown'}`;
+  _codeGraphPoolStats.totalJobs += 1;
+
+  if (_codeGraphInFlight.has(flightKey)) {
+    _codeGraphPoolStats.coalescedHits += 1;
+    return _codeGraphInFlight.get(flightKey);
+  }
+
+  // Fallback inline when already inside a worker, when a non-cloneable parserHook function is passed,
+  // or when explicitly disabled via env/flag.
+  if (
+    forceSync ||
+    !isMainThread ||
+    typeof parserHook === 'function' ||
+    process.env.FOSS_DISABLE_CODE_GRAPH_WORKER === 'true'
+  ) {
+    _codeGraphPoolStats.syncFallbacks += 1;
+    const p = Promise.resolve().then(() => ({
+      ...buildCodeGraphSqlite(absRoot, { ecosystem, profile, parserHook }),
+      executedInWorker: false
+    }));
+    _codeGraphInFlight.set(flightKey, p);
+    return p.finally(() => _codeGraphInFlight.delete(flightKey));
+  }
+
+  // Strip any non-cloneable fields if profile object contains methods/RegExp wrappers
+  let cloneableProfile = null;
+  if (profile && typeof profile === 'object') {
+    try {
+      cloneableProfile = JSON.parse(JSON.stringify(profile));
+    } catch {
+      cloneableProfile = null;
+    }
+  }
+
+  const promise = new Promise((resolve, reject) => {
+    _codeGraphQueue.push({
+      id: _codeGraphJobSeq++,
+      repoDir: absRoot,
+      ecosystem: ecosystem || 'unknown',
+      profile: cloneableProfile,
+      resolve,
+      reject
+    });
+    drainCodeGraphQueue();
+  });
+
+  _codeGraphInFlight.set(flightKey, promise);
+  return promise.finally(() => _codeGraphInFlight.delete(flightKey));
+}
+
+export function getCodeGraphWorkerPoolStats() {
+  return {
+    ..._codeGraphPoolStats,
+    activeWorkers: _codeGraphWorkers.length,
+    busyWorkers: _codeGraphWorkers.filter((w) => w.busy).length,
+    queuedJobs: _codeGraphQueue.length,
+    maxWorkers: resolveCodeGraphPoolSize()
+  };
+}
+
+export async function shutdownCodeGraphWorkerPool() {
+  const toTerminate = _codeGraphWorkers.splice(0, _codeGraphWorkers.length);
+  await Promise.allSettled(toTerminate.map((slot) => slot.worker.terminate()));
 }

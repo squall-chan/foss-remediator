@@ -107,23 +107,30 @@ async function copyDirRecursiveAsync(src, dst, mountPair = null) {
   const pair = mountPair || { srcRoot: path.parse(path.resolve(src)).root, dstRoot: path.parse(path.resolve(dst)).root };
   await fsp.mkdir(dst, { recursive: true });
   const entries = await fsp.readdir(src, { withFileTypes: true });
-  await Promise.all(
-    entries.map(async (entry) => {
-      if (entry.name === '.foss-remediator') {
-        const ecoSrc = path.join(src, '.foss-remediator', 'ecosystem.json');
-        if (fs.existsSync(ecoSrc)) {
+  const subDirs = [];
+  const fileOps = [];
+  for (const entry of entries) {
+    if (entry.name === '.foss-remediator') {
+      const ecoSrc = path.join(src, '.foss-remediator', 'ecosystem.json');
+      fileOps.push(async () => {
+        try {
+          await fsp.access(ecoSrc);
           await fsp.mkdir(path.join(dst, '.foss-remediator'), { recursive: true });
           await copyConcurrencySem.run(() => fsp.copyFile(ecoSrc, path.join(dst, '.foss-remediator', 'ecosystem.json')));
+        } catch {
+          // no custom ecosystem.json
         }
-        return;
-      }
-      if (IGNORE_COPY_NAMES.has(entry.name)) return;
-      const srcPath = path.join(src, entry.name);
-      const dstPath = path.join(dst, entry.name);
-      if (entry.isDirectory()) {
-        await copyDirRecursiveAsync(srcPath, dstPath, pair);
-      } else if (entry.isFile()) {
-        await copyConcurrencySem.run(async () => {
+      });
+      continue;
+    }
+    if (IGNORE_COPY_NAMES.has(entry.name)) continue;
+    const srcPath = path.join(src, entry.name);
+    const dstPath = path.join(dst, entry.name);
+    if (entry.isDirectory()) {
+      subDirs.push({ srcPath, dstPath });
+    } else if (entry.isFile()) {
+      fileOps.push(() =>
+        copyConcurrencySem.run(async () => {
           if (isFicloneSupportedForPair(pair.srcRoot, pair.dstRoot)) {
             try {
               await fsp.copyFile(srcPath, dstPath, fs.constants.COPYFILE_FICLONE);
@@ -135,10 +142,15 @@ async function copyDirRecursiveAsync(src, dst, mountPair = null) {
             }
           }
           await fsp.copyFile(srcPath, dstPath);
-        });
-      }
-    })
-  );
+        })
+      );
+    }
+  }
+  if (fileOps.length > 0) await Promise.all(fileOps.map((fn) => fn()));
+  // Traverse subdirectories in bounded batches of 4 to avoid EMFILE fd spikes across 32 concurrent clones!
+  for (let i = 0; i < subDirs.length; i += 4) {
+    await Promise.all(subDirs.slice(i, i + 4).map(({ srcPath, dstPath }) => copyDirRecursiveAsync(srcPath, dstPath, pair)));
+  }
 }
 
 function resolveGitBaseRef(repoDir, preferredBranch = 'main') {
@@ -245,7 +257,10 @@ export async function readFileFromBareMirrorAsync(mirrorPath, preferredBranch = 
   const baseRef = await resolveGitBaseRefAsync(mirrorPath, preferredBranch);
   const cleanRel = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
   try {
-    const { stdout } = await execFileAsync('git', ['show', `${baseRef}:${cleanRel}`], { cwd: mirrorPath });
+    const { stdout } = await execFileAsync('git', ['show', `${baseRef}:${cleanRel}`], {
+      cwd: mirrorPath,
+      env: getGitSubprocessEnv()
+    });
     return stdout;
   } catch {
     return null;
@@ -419,7 +434,7 @@ export async function acquireRepoAsync(
         await fsp.mkdir(path.dirname(repoDir), { recursive: true });
         const baseRef = await resolveGitBaseRefAsync(absMapped, effectiveBaseBranch);
         const wtBranch = `${branch}-${Math.random().toString(36).slice(2, 6)}`;
-        await execFileAsync('git', ['worktree', 'add', '-b', wtBranch, repoDir, baseRef], { cwd: absMapped });
+        await execFileAsync('git', ['worktree', 'add', '-b', wtBranch, repoDir, baseRef], { cwd: absMapped, env: getGitSubprocessEnv() });
         return {
           repoUrl,
           repoDir,
@@ -434,12 +449,13 @@ export async function acquireRepoAsync(
 
     await copyDirRecursiveAsync(absMapped, repoDir);
     if (initGitForCopy) {
-      await execFileAsync('git', ['init', '-b', effectiveBaseBranch], { cwd: repoDir });
-      await execFileAsync('git', ['config', 'user.name', 'FOSS Remediator'], { cwd: repoDir });
-      await execFileAsync('git', ['config', 'user.email', 'foss-remediator@hkbank.internal'], { cwd: repoDir });
-      await execFileAsync('git', ['add', '.'], { cwd: repoDir });
-      await execFileAsync('git', ['commit', '-m', 'chore: baseline snapshot'], { cwd: repoDir });
-      await execFileAsync('git', ['checkout', '-b', branch], { cwd: repoDir });
+      const gitEnv = getGitSubprocessEnv();
+      await execFileAsync('git', ['init', '-b', effectiveBaseBranch], { cwd: repoDir, env: gitEnv });
+      await execFileAsync('git', ['config', 'user.name', 'FOSS Remediator'], { cwd: repoDir, env: gitEnv });
+      await execFileAsync('git', ['config', 'user.email', 'foss-remediator@hkbank.internal'], { cwd: repoDir, env: gitEnv });
+      await execFileAsync('git', ['add', '.'], { cwd: repoDir, env: gitEnv });
+      await execFileAsync('git', ['commit', '-m', 'chore: baseline snapshot'], { cwd: repoDir, env: gitEnv });
+      await execFileAsync('git', ['checkout', '-b', branch], { cwd: repoDir, env: gitEnv });
     }
     return {
       repoUrl,
@@ -461,7 +477,7 @@ export async function acquireRepoAsync(
       const { baseRef, wtBranch } = await mirrorMutex.withLock(mirrorPath, async () => {
         const ref = await resolveGitBaseRefAsync(mirrorPath, effectiveBaseBranch);
         const wtb = `${branch}-${Math.random().toString(36).slice(2, 6)}`;
-        await execFileAsync('git', ['worktree', 'add', '-b', wtb, repoDir, ref], { cwd: mirrorPath, signal });
+        await execFileAsync('git', ['worktree', 'add', '-b', wtb, repoDir, ref], { cwd: mirrorPath, env: getGitSubprocessEnv(), signal });
         return { baseRef: ref, wtBranch: wtb };
       });
       return {
@@ -497,13 +513,13 @@ export async function acquireRepoAsync(
     await fsp.rm(repoDir, { recursive: true, force: true });
     await execGitWithTransientRetry(['clone', '--depth', '1', repoUrl, repoDir], { signal });
     try {
-      const { stdout } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoDir, signal });
+      const { stdout } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repoDir, env: getGitSubprocessEnv(), signal });
       clonedBaseBranch = stdout.trim() || 'HEAD';
     } catch {
       clonedBaseBranch = 'HEAD';
     }
   }
-  await execFileAsync('git', ['checkout', '-b', branch], { cwd: repoDir, signal });
+  await execFileAsync('git', ['checkout', '-b', branch], { cwd: repoDir, env: getGitSubprocessEnv(), signal });
   return {
     repoUrl,
     repoDir,

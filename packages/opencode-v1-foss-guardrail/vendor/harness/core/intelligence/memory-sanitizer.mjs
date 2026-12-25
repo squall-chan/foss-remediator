@@ -48,6 +48,24 @@ const INTERNAL_PACKAGE_PREFIX_RE =
 const FORBIDDEN_BUILD_FLAG_RE =
   /(?:-DskipTests|-Dmaven\.test\.skip|--skip-tests|--no-verify|-x\s*test|--without-tests|--skip-build|--ignore-errors|\|\s*sh\b|\|\s*bash\b|[;&`$><])/i;
 
+const ALLOWED_LEARNED_RUNTIME_KINDS = new Set(['jdk', 'node', 'python', 'dotnet', 'go', 'rust', 'ruby', 'php']);
+const SAFE_RUNTIME_VERSION_RE = /^[0-9]+(?:\.[0-9]+){0,2}$/;
+
+const ALLOWED_SANDBOX_FILTER_STRATEGIES = new Set([
+  'MAVEN_SUREFIRE_EXCLUDE_EXTERNAL',
+  'GRADLE_EXCLUDE_INTEGRATION_TASKS',
+  'VITEST_EXCLUDE_EXTERNAL',
+  'JEST_IGNORE_EXTERNAL_PATHS',
+  'MOCHA_INVERT_EXTERNAL_GREP',
+  'PYTEST_K_EXCLUDE_EXTERNAL',
+  'GO_TEST_SHORT_UNIT_ONLY',
+  'DOTNET_FILTER_EXCLUDE_EXTERNAL',
+  'ENV_EXTERNAL_TEST_GUARD'
+]);
+const PROTECTED_SECURITY_TEST_RE =
+  /(?:cve[_-]?\d*|security|exploit|characteriz|golden.?master|parity|foss.?remed|seam|removal.?proof|vuln)/i;
+const SAFE_TEST_IDENTIFIER_RE = /^[A-Za-z0-9_.*$/-]+$/;
+
 /**
  * Builds a canonical, repo-agnostic Context Fingerprint for trajectory indexing & strategy recall.
  */
@@ -152,6 +170,96 @@ export function sanitizeSafeBuildFlags(flags = []) {
     }
   }
   return { allowed: Array.from(new Set(allowed)).slice(0, 12), rejected };
+}
+
+/**
+ * Sanitizes a verified per-repo runtime profile (`learnedRuntime`) for Repo DNA Pass-1 replay.
+ * Allowlists runtimeKind and strict numeric semver version ONLY — NEVER stores paths, commands, or flags!
+ */
+export function sanitizeLearnedRuntimeProfile(rt) {
+  if (!rt || typeof rt !== 'object' || Array.isArray(rt)) {
+    return { valid: false, reason: 'INVALID_RUNTIME_PROFILE' };
+  }
+  const kind = String(rt.runtimeKind || rt.kind || '').trim().toLowerCase();
+  if (!ALLOWED_LEARNED_RUNTIME_KINDS.has(kind)) {
+    return { valid: false, reason: `UNSUPPORTED_RUNTIME_KIND:${kind}` };
+  }
+  const version = String(rt.version || '').trim();
+  if (!SAFE_RUNTIME_VERSION_RE.test(version) || version.length > 16) {
+    return { valid: false, reason: `INVALID_RUNTIME_VERSION:${version}` };
+  }
+  if (!detectPromptInjection(`${kind} ${version}`).clean) {
+    return { valid: false, reason: 'OWASP_ASI06_RUNTIME_BLOCKED' };
+  }
+  return {
+    valid: true,
+    profile: {
+      runtimeKind: kind,
+      version,
+      verifiedAt: typeof rt.verifiedAt === 'string' && rt.verifiedAt.length <= 40 ? rt.verifiedAt : new Date().toISOString()
+    }
+  };
+}
+
+/**
+ * Sanitizes a STOP-003-verified sandbox external-test filter for Repo DNA Pass-1 replay.
+ * Enforces:
+ *   - `stop003Verified === true` (never replays unverified filters!)
+ *   - Allowlisted GR-003-safe strategy name only (never stores raw CLI flags!)
+ *   - Strips any protected CVE / security / exploit / golden-master / parity test name and rejects GR-003 skip flags
+ */
+export function sanitizeSandboxExternalTestProfile(profile) {
+  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
+    return { valid: false, reason: 'INVALID_SANDBOX_FILTER_PROFILE' };
+  }
+  if (profile.stop003Verified !== true) {
+    return { valid: false, reason: 'STOP_003_VERIFICATION_REQUIRED' };
+  }
+  const strategy = String(profile.strategy || '').trim();
+  if (!ALLOWED_SANDBOX_FILTER_STRATEGIES.has(strategy)) {
+    return { valid: false, reason: `UNSUPPORTED_SANDBOX_STRATEGY:${strategy}` };
+  }
+  const rawTests = Array.isArray(profile.skippableExternalTests)
+    ? profile.skippableExternalTests
+    : Array.isArray(profile.skippedExternalTests)
+      ? profile.skippedExternalTests
+      : [];
+  const cleanTests = [];
+  const rejectedTests = [];
+  for (const raw of rawTests) {
+    const t = String(raw || '').trim();
+    if (!t || t.length > 120) continue;
+    if (
+      FORBIDDEN_BUILD_FLAG_RE.test(t) ||
+      PROTECTED_SECURITY_TEST_RE.test(t) ||
+      !SAFE_TEST_IDENTIFIER_RE.test(t) ||
+      !detectPromptInjection(t).clean
+    ) {
+      rejectedTests.push(t);
+      continue;
+    }
+    cleanTests.push(t);
+  }
+  const rawSignals = Array.isArray(profile.signals) ? profile.signals : [];
+  const cleanSignals = Array.from(
+    new Set(
+      rawSignals
+        .map((s) => String(s || '').trim().toUpperCase())
+        .filter((s) => /^[A-Z0-9_]{3,48}$/.test(s))
+    )
+  ).slice(0, 8);
+
+  return {
+    valid: true,
+    rejectedTests,
+    profile: {
+      strategy,
+      skippableExternalTests: Array.from(new Set(cleanTests)).slice(0, 12),
+      signals: cleanSignals,
+      stop003Verified: true,
+      verifiedAt: typeof profile.verifiedAt === 'string' && profile.verifiedAt.length <= 40 ? profile.verifiedAt : new Date().toISOString()
+    }
+  };
 }
 
 /**

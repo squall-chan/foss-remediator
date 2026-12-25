@@ -18,6 +18,7 @@ import { SharedQuarantineRegistry } from './nexus-quarantine.mjs';
 import { createRunNotifier } from './notifier.mjs';
 import { emitWakeUpEvent, flushCoalescedHttpWakes } from './opencode-v1-wakeup.mjs';
 import {
+  computeRepoFingerprintAsync,
   defaultAppWorker,
   finalizeAppPostRemediationPhase,
   runAppBuildAndPatchPhase
@@ -25,8 +26,15 @@ import {
 import {
   AdaptiveConcurrencyController,
   buildPortfolioExecutionPlan,
-  executeDagWithAdaptiveConcurrency
+  executeDagWithAdaptiveConcurrency,
+  slimAppResultForPortfolio
 } from './portfolio-scheduler.mjs';
+import {
+  BoundedLruMap,
+  computeAppCasKey,
+  loadCasAppResult,
+  saveCasAppResult
+} from './perf-cache.mjs';
 import { createPortfolioProgressTracker } from './progress-logger.mjs';
 import { exportRepoEvidencePackage } from './repo-evidence-packager.mjs';
 import { acquireRepoAsync, cleanupWorkspaceAsync, slugifyRepoUrl } from './repo-manager.mjs';
@@ -534,12 +542,16 @@ registerCyberTask('foss-remediation', {
       removeOriginalAfterCompress: options.removeOriginalAfterCompress !== false,
       sharedAdvisoryCache: options.sharedAdvisoryCache,
       sharedNexusCache: options.sharedNexusCache,
+      sharedExternalCache: options.sharedExternalCache,
       sharedIqCache: options.sharedIqCache,
       sharedConfluenceCache: options.sharedConfluenceCache,
+      sharedParentDiscoveryCache: options.sharedParentDiscoveryCache,
       quarantineRegistry: options.quarantineRegistry || iqCoordinator?.quarantineRegistry || null,
       networkCircuitBreaker: options.networkCircuitBreaker || null,
       verifyBuild: options.verifyBuild !== false,
       buildTimeoutMs: options.buildTimeoutMs ?? null,
+      maxBisectRounds: options.maxBisectRounds,
+      maxBisectDurationMs: options.maxBisectDurationMs,
       allowAutoCodemod: Boolean(options.allowAutoCodemod),
       enableDynamicOodaLoop: Boolean(options.enableDynamicOodaLoop),
       architectCallback: options.architectCallback || null,
@@ -909,6 +921,9 @@ export async function runDailyCyberOrgScan({
   maxAppRetries = 2,
   retryBackoffMs = 2000,
   resume = false,
+  enableCasCache = process.env.FOSS_ENABLE_CAS_CACHE === 'true',
+  maxBisectRounds = undefined,
+  maxBisectDurationMs = undefined,
   speculativePrefetch = true,
   evidenceDir = null,
   notifyWebhookUrl = process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
@@ -1027,10 +1042,12 @@ export async function runDailyCyberOrgScan({
   let progress;
   let controller;
   let iqCoordinator;
-  const sharedAdvisoryCache = new Map();
-  const sharedNexusCache = new Map();
-  const sharedIqCache = new Map();
-  const sharedConfluenceCache = new Map();
+  const sharedAdvisoryCache = new BoundedLruMap(2000);
+  const sharedNexusCache = new BoundedLruMap(2000);
+  const sharedExternalCache = new BoundedLruMap(2000);
+  const sharedIqCache = new BoundedLruMap(2000);
+  const sharedConfluenceCache = new BoundedLruMap(500);
+  const sharedParentDiscoveryCache = new BoundedLruMap(500);
   const quarantineRegistry = new SharedQuarantineRegistry();
   const networkCircuitBreaker = new OriginCircuitBreaker({
     transientFailureThreshold: 3,
@@ -1042,7 +1059,7 @@ export async function runDailyCyberOrgScan({
 
   const resolvedWorkflowId = workflowId || `daily:${snapshotDate}:${driver.id}`;
   const effectiveWakeDir = wakeDir || path.join(resolvedDataDir, 'wake-bus');
-  const pendingWakePromises = [];
+  const pendingWakePromises = new Set();
   const dispatchWake = (ev) => {
     const p = emitWakeUpEvent({
       wakeDir: effectiveWakeDir,
@@ -1054,7 +1071,8 @@ export async function runDailyCyberOrgScan({
       fetchImpl: wakeFetchImpl,
       ...ev
     }).catch(() => null);
-    pendingWakePromises.push(p);
+    pendingWakePromises.add(p);
+    p.finally(() => pendingWakePromises.delete(p));
     return p;
   };
 
@@ -1188,6 +1206,31 @@ export async function runDailyCyberOrgScan({
     }
     const supportsDecoupledPostScan =
       typeof driver.executeAppCore === 'function' && typeof driver.finalizeAppPostScan === 'function';
+    const dailyNexusSignature = [nexusUrl, ...(Array.isArray(nexusUrls) ? nexusUrls : nexusUrls ? [nexusUrls] : [])]
+      .filter(Boolean)
+      .join(',');
+    let casCacheHits = 0;
+
+    const computeDailyAppCasKey = (appEntry, commitShaOrFp) => {
+      if (!commitShaOrFp) return null;
+      const iqEntry =
+        iqEvalMap?.[appEntry.applicationId] ||
+        iqEvalMap?.[appEntry.appName] ||
+        iqEvalMap?.[appEntry.repoUrl] ||
+        null;
+      const iqSig = iqEntry
+        ? crypto.createHash('sha256').update(JSON.stringify(iqEntry)).digest('hex').slice(0, 16)
+        : '';
+      return computeAppCasKey({
+        repoUrl: `${driver.id}::${appEntry.applicationId}::${appEntry.repoUrl}${appEntry.subpath ? `::${appEntry.subpath}` : ''}`,
+        commitSha: `${commitShaOrFp}::iq=${iqSig}::postIq=${Boolean(postScanIq)}::tier=${Boolean(emitTieredPrPackages)}`,
+        rows: [],
+        applyQuickWins,
+        verifyBuild,
+        preferMinorOverVex,
+        nexusSignature: dailyNexusSignature
+      });
+    };
 
     const acquireAppForDaily = async (appEntry, signal = null) => {
       const perAppRepoMap = {
@@ -1293,11 +1336,65 @@ export async function runDailyCyberOrgScan({
         });
 
         let acquired = null;
+        let casKey = null;
         let res;
         try {
+          // Fast-path `< 5ms` CAS Cache hit check BEFORE cloning/building when local repo path is known!
+          if (enableCasCache && job.repoDir && fs.existsSync(job.repoDir)) {
+            const localFp = await computeRepoFingerprintAsync(job.repoDir);
+            casKey = computeDailyAppCasKey(appEntry, localFp);
+            const cachedHit = casKey ? loadCasAppResult(resolvedDataDir, casKey) : null;
+            if (cachedHit) {
+              casCacheHits += 1;
+              progress.appStage({
+                appName: appEntry.applicationId,
+                stage: 'CAS_CACHE_HIT',
+                detail: `Unchanged repo skipped in <5ms (${String(casKey).slice(0, 12)})`
+              });
+              return {
+                ...cachedHit,
+                applicationId: appEntry.applicationId,
+                appName: appEntry.appName || appEntry.applicationId,
+                gitRepoUrl: appEntry.repoUrl,
+                casCacheHit: true,
+                casKey,
+                durationMs: Date.now() - jobStart,
+                _casSkipped: true
+              };
+            }
+          }
+
           acquired = preAcquired || (await acquireAppForDaily(appEntry, signal));
           const targetDir = appEntry.subpath ? path.join(acquired.repoDir, appEntry.subpath) : acquired.repoDir;
           const commitSha = acquired.commitSha || (await resolveCommitShaAsync(acquired.repoDir));
+
+          if (enableCasCache && !casKey) {
+            const acquiredFp = commitSha || (await computeRepoFingerprintAsync(targetDir));
+            casKey = computeDailyAppCasKey(appEntry, acquiredFp);
+            const cachedHit = casKey ? loadCasAppResult(resolvedDataDir, casKey) : null;
+            if (cachedHit) {
+              casCacheHits += 1;
+              progress.appStage({
+                appName: appEntry.applicationId,
+                stage: 'CAS_CACHE_HIT',
+                detail: `Unchanged repo skipped in <5ms (${String(casKey).slice(0, 12)})`
+              });
+              return {
+                ...cachedHit,
+                applicationId: appEntry.applicationId,
+                appName: appEntry.appName || appEntry.applicationId,
+                gitRepoUrl: appEntry.repoUrl,
+                casCacheHit: true,
+                casKey,
+                durationMs: Date.now() - jobStart,
+                _casSkipped: true,
+                ...(pruneWorkspaces && acquired?.repoDir
+                  ? { _cleanupPayload: { repoDir: acquired.repoDir, mirrorPath: acquired.mirrorPath || null } }
+                  : {})
+              };
+            }
+          }
+
           const hasDownstreamDependents = (planNode?.downstreamCount || 0) > 0;
           const localRepoPrefix = `foss-run/${resolvedRunId}`;
 
@@ -1337,6 +1434,8 @@ export async function runDailyCyberOrgScan({
               externalReachabilityByCve,
               preferMinorOverVex,
               buildTimeoutMs,
+              maxBisectRounds,
+              maxBisectDurationMs,
               allowAutoCodemod,
               enableDynamicOodaLoop,
               architectCallback,
@@ -1348,8 +1447,10 @@ export async function runDailyCyberOrgScan({
               confluenceMap,
               sharedAdvisoryCache,
               sharedNexusCache,
+              sharedExternalCache,
               sharedIqCache,
               sharedConfluenceCache,
+              sharedParentDiscoveryCache,
               quarantineRegistry,
               networkCircuitBreaker,
               verifyBuild,
@@ -1374,6 +1475,10 @@ export async function runDailyCyberOrgScan({
           res = supportsDecoupledPostScan
             ? await driver.executeAppCore(execPayload)
             : await driver.executeApp(execPayload);
+          if (casKey) {
+            res._casKey = casKey;
+            if (res._postScanContext) res._postScanContext._casKey = casKey;
+          }
           if (pruneWorkspaces && acquired?.repoDir) {
             res._cleanupPayload = { repoDir: acquired.repoDir, mirrorPath: acquired.mirrorPath || null };
           }
@@ -1402,30 +1507,46 @@ export async function runDailyCyberOrgScan({
         return res;
       },
       postScanFn: supportsDecoupledPostScan
-        ? async ({ postScanContext }) => driver.finalizeAppPostScan(postScanContext)
+        ? async ({ postScanContext }) => {
+            const finalizedRes = await driver.finalizeAppPostScan(postScanContext);
+            if (postScanContext?._casKey) finalizedRes._casKey = postScanContext._casKey;
+            return finalizedRes;
+          }
         : null,
+      compactResultFn: slimAppResultForPortfolio,
       persistFn: async ({ job, result }) => {
         const cleanupInfo = result._cleanupPayload || null;
+        const casKeyForSave = result._casKey || null;
+        const wasCasSkipped = Boolean(result._casSkipped);
         delete result._postScanContext;
         delete result._cleanupPayload;
+        delete result._casKey;
+        delete result._casSkipped;
         const appEntry = job.appEntry;
+
+        if (enableCasCache && !wasCasSkipped && casKeyForSave && result?.status === 'COMPLETED' && !result.deadLettered) {
+          saveCasAppResult(resolvedDataDir, casKeyForSave, result);
+        }
 
         // Export permanent per-Git-repo evidence package bundle BEFORE workspace pruning runs!
         const sourceWorkDir = result.repoDir || cleanupInfo?.repoDir || null;
-        const bundleEntry = await exportRepoEvidencePackage({
-          gitRepoUrl: appEntry.repoUrl,
-          applicationId: appEntry.applicationId,
-          appName: appEntry.appName || appEntry.applicationId,
-          subpath: appEntry.subpath || null,
-          workDir: sourceWorkDir,
-          repoDir: cleanupInfo?.repoDir || sourceWorkDir,
-          appResult: result,
-          evidenceRootDir: evidenceBundlesRoot,
-          latestEvidenceRootDir: latestEvidenceBundlesRoot,
-          snapshotDate,
-          runId: resolvedRunId,
-          taskType: driver.id
-        });
+        const bundleEntry =
+          !wasCasSkipped && sourceWorkDir && fs.existsSync(sourceWorkDir)
+            ? await exportRepoEvidencePackage({
+                gitRepoUrl: appEntry.repoUrl,
+                applicationId: appEntry.applicationId,
+                appName: appEntry.appName || appEntry.applicationId,
+                subpath: appEntry.subpath || null,
+                workDir: sourceWorkDir,
+                repoDir: cleanupInfo?.repoDir || sourceWorkDir,
+                appResult: result,
+                evidenceRootDir: evidenceBundlesRoot,
+                latestEvidenceRootDir: latestEvidenceBundlesRoot,
+                snapshotDate,
+                runId: resolvedRunId,
+                taskType: driver.id
+              })
+            : null;
         if (bundleEntry) {
           exportedRepoBundles.set(bundleEntry.repoSlug, bundleEntry);
           ledger.upsertRepoEvidenceBundle({
@@ -1506,7 +1627,7 @@ export async function runDailyCyberOrgScan({
       startedAt: startedAtIso,
       schedulerMode: dagExec.schedulingMode,
       catalogTotalApps: planEntries.length,
-      casSkippedApps: resumedSkippedAppIds.length,
+      casSkippedApps: resumedSkippedAppIds.length + casCacheHits,
       wallClockDurationMs: Math.max(0, Date.now() - Date.parse(startedAtIso)),
       peakConcurrency: controller?.maxConcurrency || 1
     });
@@ -1603,7 +1724,8 @@ export async function runDailyCyberOrgScan({
       executiveDashboardPath = path.join(snapDir, 'EXECUTIVE_DASHBOARD.html');
       latestExecutiveDashboardPath = path.join(resolvedDataDir, 'latest', 'EXECUTIVE_DASHBOARD.html');
       exportExecutiveDashboardHtml(executiveDashboardPath, dashData);
-      exportExecutiveDashboardHtml(latestExecutiveDashboardPath, dashData);
+      fs.mkdirSync(path.dirname(latestExecutiveDashboardPath), { recursive: true });
+      fs.copyFileSync(executiveDashboardPath, latestExecutiveDashboardPath);
 
       const excelMetrics = {
         runId: resolvedRunId,
@@ -1626,7 +1748,8 @@ export async function runDailyCyberOrgScan({
       executiveExcelPath = path.join(snapDir, 'EXECUTIVE_CVE_BREAKDOWN.xlsx');
       latestExecutiveExcelPath = path.join(resolvedDataDir, 'latest', 'EXECUTIVE_CVE_BREAKDOWN.xlsx');
       exportExecutivePortfolioExcel(executiveExcelPath, excelMetrics);
-      exportExecutivePortfolioExcel(latestExecutiveExcelPath, excelMetrics);
+      fs.mkdirSync(path.dirname(latestExecutiveExcelPath), { recursive: true });
+      fs.copyFileSync(executiveExcelPath, latestExecutiveExcelPath);
     } catch {
       // non-fatal
     }
@@ -1689,6 +1812,7 @@ export async function runDailyCyberOrgScan({
       warnings,
       resumedSkippedCount: resumedSkippedAppIds.length,
       resumedSkippedAppIds,
+      casCacheHits,
       perRepoEvidenceBundles,
       notifierStats: notifier.getStats(),
       deadLetterCount: dagExec.deadLetterCount || 0,
@@ -1699,6 +1823,8 @@ export async function runDailyCyberOrgScan({
       pipelineTelemetry: {
         schedulingMode: dagExec.schedulingMode,
         pipelineMode: dagExec.pipelineMode,
+        casCacheHits,
+        resumedSkippedCount: resumedSkippedAppIds.length,
         barrierStallsAvoided: dagExec.barrierStallsAvoided || 0,
         speculativePrefetchedCount: dagExec.speculativePrefetchedCount || 0,
         postScanOverlaps: dagExec.postScanOverlaps || 0,

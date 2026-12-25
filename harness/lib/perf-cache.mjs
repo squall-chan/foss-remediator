@@ -2,6 +2,33 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+/**
+ * Bounded LRU Map (drop-in `Map` replacement) preventing unbounded heap growth across 400+ repo
+ * portfolio runs for shared advisory, Nexus, IQ, Confluence, and parent-discovery caches.
+ */
+export class BoundedLruMap extends Map {
+  constructor(maxEntries = 2000) {
+    super();
+    this.maxEntries = Math.max(16, Number(maxEntries) || 2000);
+  }
+  get(key) {
+    if (!super.has(key)) return undefined;
+    const val = super.get(key);
+    super.delete(key);
+    super.set(key, val);
+    return val;
+  }
+  set(key, val) {
+    if (super.has(key)) super.delete(key);
+    super.set(key, val);
+    if (this.size > this.maxEntries) {
+      const oldest = this.keys().next().value;
+      if (oldest !== undefined) super.delete(oldest);
+    }
+    return this;
+  }
+}
+
 const IN_FLIGHT_BY_CACHE = new WeakMap();
 const DEFAULT_IN_FLIGHT = new Map();
 
@@ -51,6 +78,7 @@ function safeFileSlug(key) {
 }
 
 const _ensuredDirs = new Set();
+const MAX_ENSURED_DIRS = 2000;
 
 /**
  * Concurrency-safe atomic write using a unique PID+nonce temp file + rename.
@@ -61,6 +89,7 @@ export function atomicWriteFileSync(filePath, content) {
   const dir = path.dirname(filePath);
   if (!_ensuredDirs.has(dir) || !fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
+    if (_ensuredDirs.size >= MAX_ENSURED_DIRS) _ensuredDirs.clear();
     _ensuredDirs.add(dir);
   }
   const nonce = crypto.randomBytes(4).toString('hex');

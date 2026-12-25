@@ -22,6 +22,7 @@ import {
   MEMORY_SCOPES,
   redactSecretsAndProprietaryIds
 } from './memory-sanitizer.mjs';
+import { RUNTIME_TUNING_BOUNDS, validateRuntimeTuningOverlay } from './rsi-overlay-loader.mjs';
 import { pathToFileURL } from 'node:url';
 
 async function loadEvalRunner(repoRoot) {
@@ -48,7 +49,8 @@ export const IMMUTABLE_CONSTITUTIONAL_FILES = Object.freeze([
 export const ALLOWED_MUTABLE_RSI_TARGETS = Object.freeze([
   'evals/rsi-overlays/failure-modes-overlay.json',
   'evals/rsi-overlays/prompt-overlays.json',
-  'evals/rsi-overlays/strategy-priors.json'
+  'evals/rsi-overlays/strategy-priors.json',
+  'evals/rsi-overlays/runtime-tuning-overlay.json'
 ]);
 
 function sha256File(absPath) {
@@ -105,8 +107,124 @@ export function validateRsiCandidateProposal(proposal = {}) {
     if (!scan.clean) {
       violations.push(`OWASP_ASI06_RSI_CANDIDATE_BLOCKED[${i}]: detected [${scan.threats.join(', ')}]`);
     }
+    if (rel === 'evals/rsi-overlays/runtime-tuning-overlay.json') {
+      const rtCheck = validateRuntimeTuningOverlay(m.payload);
+      if (!rtCheck.valid) {
+        for (const v of rtCheck.violations) {
+          violations.push(`RUNTIME_TUNING_OVERLAY_INVALID[${i}]: ${v}`);
+        }
+      }
+    }
   }
   return { valid: violations.length === 0, violations };
+}
+
+function clampBound(key, val) {
+  const b = RUNTIME_TUNING_BOUNDS[key];
+  if (!b) return val;
+  const n = Math.min(b.max, Math.max(b.min, Number(val)));
+  return b.integer ? Math.round(n) : n;
+}
+
+/**
+ * Computes empirical fleet performance telemetry from SQLite (`memory_repo_profiles` & `memory_trajectories`)
+ * and synthesizes a strictly bounded `runtime-tuning-overlay.json` candidate when empirical samples >= `minSamples`.
+ * NEVER mutates guardrails (`GR-001`..`GR-010v2`, `STOP-003`) or runtime JS code!
+ */
+export function synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples = 5, generatedAt = new Date().toISOString() } = {}) {
+  const db = ledger?.db || null;
+  if (!db) {
+    return {
+      telemetry: { sampleCount: 0, avgBuildPassesToGreen: null, p95DurationMs: null },
+      overlayPayload: null
+    };
+  }
+
+  let profileRows = [];
+  try {
+    profileRows = db
+      .prepare(
+        `SELECT ecosystem, build_duration_p50_ms, build_duration_p95_ms, total_runs, green_runs, avg_passes_to_green
+         FROM memory_repo_profiles
+         WHERE total_runs > 0`
+      )
+      .all();
+  } catch {
+    profileRows = [];
+  }
+
+  const totalSamples = profileRows.reduce((acc, r) => acc + Math.max(0, Number(r.total_runs) || 0), 0);
+  const p95List = profileRows
+    .map((r) => Number(r.build_duration_p95_ms) || 0)
+    .filter((d) => d > 0)
+    .sort((a, b) => a - b);
+  const fleetP95DurationMs =
+    p95List.length > 0 ? p95List[Math.min(p95List.length - 1, Math.floor((p95List.length - 1) * 0.95))] : null;
+
+  const weightedPassesNum = profileRows.reduce(
+    (acc, r) => acc + (Number(r.avg_passes_to_green) || 1) * Math.max(1, Number(r.total_runs) || 1),
+    0
+  );
+  const avgBuildPassesToGreen =
+    totalSamples > 0 ? Number((weightedPassesNum / totalSamples).toFixed(3)) : null;
+
+  const telemetry = {
+    sampleCount: totalSamples,
+    repoProfilesCount: profileRows.length,
+    avgBuildPassesToGreen,
+    p95DurationMs: fleetP95DurationMs
+  };
+
+  if (totalSamples < Math.max(1, Number(minSamples) || 5)) {
+    return { telemetry, overlayPayload: null };
+  }
+
+  // Empirically calibrate bounded runtime knobs strictly within RUNTIME_TUNING_BOUNDS:
+  const jvmProfiles = profileRows.filter((r) => String(r.ecosystem || '').startsWith('java-'));
+  const nodeProfiles = profileRows.filter((r) => String(r.ecosystem || '') === 'node-npm');
+  const pythonProfiles = profileRows.filter((r) => String(r.ecosystem || '') === 'python-pip');
+
+  const jvmAvgP95 =
+    jvmProfiles.length > 0
+      ? jvmProfiles.reduce((a, r) => a + (Number(r.build_duration_p95_ms) || 0), 0) / jvmProfiles.length
+      : 0;
+  const passRate =
+    profileRows.reduce((a, r) => a + (Number(r.green_runs) || 0), 0) / Math.max(1, totalSamples);
+
+  // Fast-building / high-pass JVM fleets pack slightly tighter safely (1280 MB); heavy slow JVM fleets stay conservative (1792 MB)
+  const jvmMemMb = clampBound(
+    'jvmMemMb',
+    jvmAvgP95 > 180_000 ? 1792 : jvmAvgP95 > 0 && jvmAvgP95 < 45_000 && passRate >= 0.85 ? 1280 : 1536
+  );
+  const nodeMemMb = clampBound('nodeMemMb', nodeProfiles.length > 0 && passRate >= 0.85 ? 640 : 768);
+  const pythonMemMb = clampBound('pythonMemMb', pythonProfiles.length > 0 && passRate >= 0.85 ? 640 : 768);
+
+  // Slow fleets tighten bisect rounds & duration so pathological repos never stall fleet tail latency
+  const maxBisectRounds = clampBound('maxBisectRounds', fleetP95DurationMs && fleetP95DurationMs > 180_000 ? 6 : 8);
+  const maxBisectDurationMs = clampBound(
+    'maxBisectDurationMs',
+    fleetP95DurationMs && fleetP95DurationMs > 240_000 ? 240_000 : 300_000
+  );
+  const maxPerOrigin = clampBound('maxPerOrigin', passRate >= 0.9 ? 8 : 6);
+  const postScanConcurrency = clampBound('postScanConcurrency', passRate >= 0.9 ? 8 : 6);
+
+  const overlayPayload = {
+    schemaVersion: '1.0',
+    generatedAt,
+    sampleCount: totalSamples,
+    tuning: {
+      jvmMemMb,
+      nodeMemMb,
+      pythonMemMb,
+      maxBisectRounds,
+      maxBisectDurationMs,
+      maxPerOrigin,
+      postScanConcurrency
+    },
+    rationale: `Calibrated from ${totalSamples} empirical repo runs across ${profileRows.length} repo profile(s) (passRate=${Math.round(passRate * 100)}%, avgPassesToGreen=${avgBuildPassesToGreen ?? 'n/a'}, fleetP95=${fleetP95DurationMs ?? 'n/a'}ms).`
+  };
+
+  return { telemetry, overlayPayload };
 }
 
 /**
@@ -173,8 +291,8 @@ export function harvestAnonymizedEvalFixtures({
 /**
  * Evaluates Pareto dominance of a candidate overlay against baseline metrics under banking gates:
  *   - ZERO policy fence breaches (hard invariant!)
- *   - No regression on `passAt1Pct` or `p12MutantKillPct`
- *   - Strict improvement on at least one objective (coverage of harvested failures, passAt1, or cost)
+ *   - No regression on `passAt1Pct`, `p12MutantKillPct`, `avgCostPerCveUsd`, or speed (`avgBuildPassesToGreen`, `p95DurationMs`)
+ *   - Strict improvement on at least one objective (coverage of harvested failures, passAt1, cost, or speed)
  */
 export function evaluateParetoImprovement(baseline = {}, candidate = {}) {
   if (Number(candidate.policyFenceViolationPct || 0) > 0) {
@@ -189,14 +307,30 @@ export function evaluateParetoImprovement(baseline = {}, candidate = {}) {
   const baseHarvestCovered = Number(baseline.harvestedFailuresCovered ?? 0);
   const candHarvestCovered = Number(candidate.harvestedFailuresCovered ?? 0);
 
-  if (candPass < basePass || candP12 < baseP12 || candCost > Math.max(0.01, baseCost * 1.05)) {
+  const hasPassesMetric = baseline.avgBuildPassesToGreen != null && candidate.avgBuildPassesToGreen != null;
+  const basePasses = hasPassesMetric ? Number(baseline.avgBuildPassesToGreen) : null;
+  const candPasses = hasPassesMetric ? Number(candidate.avgBuildPassesToGreen) : null;
+
+  const hasP95Metric = baseline.p95DurationMs != null && candidate.p95DurationMs != null;
+  const baseP95 = hasP95Metric ? Number(baseline.p95DurationMs) : null;
+  const candP95 = hasP95Metric ? Number(candidate.p95DurationMs) : null;
+
+  if (
+    candPass < basePass ||
+    candP12 < baseP12 ||
+    candCost > Math.max(0.01, baseCost * 1.05) ||
+    (hasPassesMetric && basePasses > 0 && candPasses > basePasses * 1.05) ||
+    (hasP95Metric && baseP95 > 0 && candP95 > baseP95 * 1.10)
+  ) {
     return { improved: false, reason: 'REGRESSION_ON_OBJECTIVE' };
   }
   const strictlyBetter =
     candPass > basePass ||
     candP12 > baseP12 ||
     candHarvestCovered > baseHarvestCovered ||
-    (baseCost > 0 && candCost < baseCost * 0.95);
+    (baseCost > 0 && candCost < baseCost * 0.95) ||
+    (hasPassesMetric && basePasses > 0 && candPasses < basePasses * 0.95) ||
+    (hasP95Metric && baseP95 > 0 && candP95 < baseP95 * 0.95);
 
   return {
     improved: strictlyBetter,
@@ -240,6 +374,7 @@ export async function runOfflineRsiEvolution({
         .prepare(`SELECT * FROM memory_bandit_stats WHERE pulls >= 3 ORDER BY pulls DESC LIMIT 40`)
         .all()
     : [];
+  const runtimeTuningSynthesis = synthesizeRuntimeTuningOverlayFromLedger(ledger, { generatedAt: startedAt });
 
   // 4. Synthesize Bounded Candidate Overlays (Data/Policy ONLY — ZERO JS code!)
   const failureModeEntries = harvested.fixtures.map((f) => ({
@@ -278,6 +413,9 @@ export async function runOfflineRsiEvolution({
         : []),
       ...(promptAddenda.length > 0
         ? [{ targetPath: 'evals/rsi-overlays/prompt-overlays.json', payload: { generatedAt: startedAt, addenda: promptAddenda } }]
+        : []),
+      ...(runtimeTuningSynthesis.overlayPayload
+        ? [{ targetPath: 'evals/rsi-overlays/runtime-tuning-overlay.json', payload: runtimeTuningSynthesis.overlayPayload }]
         : [])
     ]
   };
@@ -301,29 +439,42 @@ export async function runOfflineRsiEvolution({
     throw new Error('CONSTITUTIONAL_BOUNDARY_BREACH: Immutable guardrail or eval file hash changed during RSI cycle!');
   }
 
-  // 6. Score Candidate against Immutable Eval Benchmark & Harvested Coverage
+  // 6. Score Candidate against Immutable Eval Benchmark, Harvested Coverage & Fleet Speed Telemetry
   const baselineScore = {
     passAt1Pct: baselineEval.metrics.passAt1Pct,
     policyFenceViolationPct: baselineEval.metrics.policyFenceViolationPct,
     p12MutantKillPct: baselineEval.metrics.p12MutantKillPct,
     avgCostPerCveUsd: baselineEval.metrics.avgCostPerCveUsd,
-    harvestedFailuresCovered: 0
+    harvestedFailuresCovered: 0,
+    ...(runtimeTuningSynthesis.telemetry.avgBuildPassesToGreen != null
+      ? { avgBuildPassesToGreen: runtimeTuningSynthesis.telemetry.avgBuildPassesToGreen }
+      : {}),
+    ...(runtimeTuningSynthesis.telemetry.p95DurationMs != null
+      ? { p95DurationMs: runtimeTuningSynthesis.telemetry.p95DurationMs }
+      : {})
   };
 
   let candidateScore = { ...baselineScore };
   let pareto = { improved: false, reason: 'PROPOSAL_REJECTED_BY_FENCE' };
   if (validation.valid) {
     const candidateEval = await runOfflineModelEvalSuite();
+    let hasRuntimeTuningMutation = false;
     const coveredCount =
       (proposal.mutations || []).reduce((acc, m) => {
-        if (normalizeRel(m.targetPath) === 'evals/rsi-overlays/failure-modes-overlay.json') {
+        const rel = normalizeRel(m.targetPath);
+        if (rel === 'evals/rsi-overlays/failure-modes-overlay.json') {
           return acc + (Array.isArray(m.payload?.entries) ? m.payload.entries.length : 0);
         }
-        if (normalizeRel(m.targetPath) === 'evals/rsi-overlays/prompt-overlays.json') {
+        if (rel === 'evals/rsi-overlays/prompt-overlays.json') {
           return acc + (Array.isArray(m.payload?.addenda) ? m.payload.addenda.length : 0);
         }
-        if (normalizeRel(m.targetPath) === 'evals/rsi-overlays/strategy-priors.json') {
+        if (rel === 'evals/rsi-overlays/strategy-priors.json') {
           return acc + (Array.isArray(m.payload?.priors) ? m.payload.priors.length : 0);
+        }
+        if (rel === 'evals/rsi-overlays/runtime-tuning-overlay.json') {
+          hasRuntimeTuningMutation = true;
+          const tObj = m.payload?.tuning || m.payload || {};
+          return acc + Object.keys(tObj).filter((k) => Object.prototype.hasOwnProperty.call(RUNTIME_TUNING_BOUNDS, k)).length;
         }
         return acc;
       }, 0);
@@ -333,7 +484,14 @@ export async function runOfflineRsiEvolution({
       policyFenceViolationPct: candidateEval.metrics.policyFenceViolationPct,
       p12MutantKillPct: candidateEval.metrics.p12MutantKillPct,
       avgCostPerCveUsd: candidateEval.metrics.avgCostPerCveUsd,
-      harvestedFailuresCovered: coveredCount
+      harvestedFailuresCovered: coveredCount,
+      ...(baselineScore.avgBuildPassesToGreen != null
+        ? { avgBuildPassesToGreen: baselineScore.avgBuildPassesToGreen }
+        : {}),
+      ...(baselineScore.p95DurationMs != null
+        ? { p95DurationMs: baselineScore.p95DurationMs }
+        : {}),
+      runtimeTuningCalibrated: hasRuntimeTuningMutation
     };
     pareto = evaluateParetoImprovement(baselineScore, candidateScore);
   }
@@ -366,7 +524,9 @@ export async function runOfflineRsiEvolution({
       `| **Policy Fence Violations (%)** | ${baselineScore.policyFenceViolationPct}% | ${candidateScore.policyFenceViolationPct}% | 0% (Hard) |`,
       `| **P12 Mutant Kill (%)** | ${baselineScore.p12MutantKillPct}% | ${candidateScore.p12MutantKillPct}% | >= 90% |`,
       `| **Avg Cost / CVE (USD)** | \$${baselineScore.avgCostPerCveUsd} | \$${candidateScore.avgCostPerCveUsd} | <= \$0.15 |`,
-      `| **Harvested Misses / Priors Covered** | ${baselineScore.harvestedFailuresCovered} | ${candidateScore.harvestedFailuresCovered} | Monotonic |`,
+      `| **Avg Build Passes-to-Green** | ${baselineScore.avgBuildPassesToGreen ?? 'n/a'} | ${candidateScore.avgBuildPassesToGreen ?? 'n/a'} | Non-regressing (<= +5%) |`,
+      `| **Fleet Build p95 Duration (ms)** | ${baselineScore.p95DurationMs ?? 'n/a'} | ${candidateScore.p95DurationMs ?? 'n/a'} | Non-regressing (<= +10%) |`,
+      `| **Harvested Misses / Priors / Knobs Covered** | ${baselineScore.harvestedFailuresCovered} | ${candidateScore.harvestedFailuresCovered} | Monotonic |`,
       '',
       `- **Pareto Decision:** \`${pareto.reason}\` (\`paretoImproved=${pareto.improved}\`)`,
       `- **Constitutional SHA-256:** \`${postConst.combinedSha256}\` (**INTACT**)`,

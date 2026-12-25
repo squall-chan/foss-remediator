@@ -13,6 +13,7 @@ import {
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { readPersistedSdlcContext } from './sdlc-context.mjs';
 import { buildQuarantineRecoveryPlan } from './nexus-quarantine.mjs';
+import { explainBuildOutcomeConcise } from './build-failure-explainer.mjs';
 import { classifyRemediationTier, inferDependencyTypeLabel, inferUpgradeTypeLabel } from './excel-exporter.mjs';
 
 function readJsonIfExists(filePath) {
@@ -412,8 +413,19 @@ export function writeEvidenceBundle(repoDir, cveId, payload) {
       ? [
           mdTableRow([
             'Real Native Build & Test Execution (`STOP-003`)',
-            buildVerifiedFlag ? '**PASS**' : '**CHECK**',
-            `Build Status: \`${payload.buildStatus || (buildVerifiedFlag ? 'BUILD_PASSED' : 'UNVERIFIED')}\``
+            buildVerifiedFlag ? '**PASS**' : '**FAIL / CHECK**',
+            (() => {
+              const bDiag =
+                payload.buildDiagnosis ||
+                (!buildVerifiedFlag
+                  ? explainBuildOutcomeConcise({
+                      buildStatus: payload.buildStatus || 'BUILD_FAILED',
+                      passed: false,
+                      buildDetail: payload.buildDetail || payload.summary || ''
+                    })
+                  : null);
+              return `Build Status: \`${payload.buildStatus || (buildVerifiedFlag ? 'BUILD_PASSED' : 'UNVERIFIED')}\`${bDiag?.headline ? ` — ${bDiag.headline}` : ''}`;
+            })()
           ])
         ]
       : []),
@@ -1016,6 +1028,32 @@ export function writeHumanReviewReport(
       ? [
           `- **Sonatype IQ Failover Notice:** **${iqSummary.reportsUnreachable}/${iqSummary.reportsReferenced}** Sonatype IQ report(s) were unreachable within 10s (fast-failed via circuit breaker / offline mode). Automatically fell back to external reliable intel sources (OSV.dev, NVD, CISA KEV, FIRST EPSS) and local cache/manifest. To include internal IQ policy waivers offline, run \`cli.mjs prefetch-intel --csv <intake.csv> --out-dir .foss-intel\` outside the sandbox and pass \`--intel-dir .foss-intel --offline\`.`
         ]
+      : []),
+    ...(buildEvidence && !buildEvidence.verified
+      ? (() => {
+          const diag =
+            buildEvidence.diagnosis ||
+            explainBuildOutcomeConcise({
+              buildStatus: buildEvidence.status || buildStatus,
+              passed: false,
+              exitCode: buildEvidence.exitCode,
+              buildDetail: buildEvidence.excerpt || buildDetail || '',
+              baselineBuildPassed: buildEvidence.baselinePassed ?? null
+            });
+          return [
+            '',
+            '## Why Build Failed — Concise Root-Cause Diagnosis',
+            '',
+            '| Field | Explanation |',
+            '| :--- | :--- |',
+            mdTableRow(['Status / Category', `**${diag.status}** (\`${diag.category}\`, exit=\`${buildEvidence.exitCode ?? '?'}\`)`]),
+            mdTableRow(['Root Cause', diag.headline]),
+            ...(diag.rootCauseDetails?.length > 0
+              ? [mdTableRow(['Key Log Evidence', diag.rootCauseDetails.map((d) => `\`${d}\``).join('; ')])]
+              : []),
+            mdTableRow(['Recommended Next Action', diag.recommendedNextAction])
+          ];
+        })()
       : []),
     ...(bomSummary &&
     ((bomSummary.upgradedBoms?.length || 0) > 0 ||

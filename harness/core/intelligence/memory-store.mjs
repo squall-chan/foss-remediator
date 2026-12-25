@@ -10,13 +10,26 @@
  *   5. `rsi_evolution_runs`    — Audit trail for Level-3 offline GEPA reflective evolution PRs
  */
 import crypto from 'node:crypto';
+import { createPreparedStatementCache } from '../../lib/sqlite-optimizer.mjs';
 import {
   buildContextFingerprint,
   MEMORY_SCOPES,
+  sanitizeLearnedRuntimeProfile,
   sanitizeSafeBuildFlags,
+  sanitizeSandboxExternalTestProfile,
   STRATEGY_STATUS,
   validateMemoryAdmission
 } from './memory-sanitizer.mjs';
+
+const _memStmtCaches = new WeakMap();
+function getMemStmtCache(db) {
+  let cache = _memStmtCaches.get(db);
+  if (!cache) {
+    cache = createPreparedStatementCache(db, { maxEntries: 64 });
+    _memStmtCaches.set(db, cache);
+  }
+  return cache;
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -196,6 +209,12 @@ export function initMemoryAndRsiSchema(db) {
       anti_pattern_warning_text
     );
 
+    -- O(log N) B-Tree Rowid Index for memory_strategies_fts Deduplication (eliminates FTS5 full-table DELETE scan!)
+    CREATE TABLE IF NOT EXISTS memory_strategies_fts_keys (
+      strategy_id TEXT PRIMARY KEY,
+      fts_rowid   INTEGER NOT NULL
+    ) WITHOUT ROWID;
+
     -- 3. Per-Repository Operational "Repo DNA" Profiles
     CREATE TABLE IF NOT EXISTS memory_repo_profiles (
       application_id           TEXT PRIMARY KEY,
@@ -307,23 +326,52 @@ export function initMemoryAndRsiSchema(db) {
     ensureColumn(db, 'negative_repair_memory', 'expires_at', 'TEXT');
     ensureColumn(db, 'negative_repair_memory', 'is_transient_infra', 'INTEGER NOT NULL DEFAULT 0');
   }
+
+  // One-time backfill of memory_strategies_fts_keys for existing DBs
+  try {
+    const hasKeyRow = db.prepare('SELECT 1 FROM memory_strategies_fts_keys LIMIT 1').get();
+    if (!hasKeyRow) {
+      const hasFtsRow = db.prepare('SELECT 1 FROM memory_strategies_fts LIMIT 1').get();
+      if (hasFtsRow) {
+        db.exec(`
+          INSERT OR REPLACE INTO memory_strategies_fts_keys (strategy_id, fts_rowid)
+          SELECT strategy_id, rowid FROM memory_strategies_fts WHERE strategy_id IS NOT NULL;
+        `);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
 }
 
 function syncStrategyFts(db, { strategyId, contextFingerprint, ecosystem, packageKey, title, winningPattern, antiPatternWarning }) {
-  db.prepare(`DELETE FROM memory_strategies_fts WHERE strategy_id = ?`).run(strategyId);
-  db.prepare(
-    `INSERT INTO memory_strategies_fts (
-       strategy_id, context_fingerprint, ecosystem, package_key, title, winning_pattern_text, anti_pattern_warning_text
-     ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    strategyId,
-    contextFingerprint || '',
-    ecosystem || 'unknown',
-    packageKey || '',
-    title || '',
-    winningPattern || '',
-    antiPatternWarning || ''
-  );
+  const sc = getMemStmtCache(db);
+  const prev = sc.prepare(`SELECT fts_rowid FROM memory_strategies_fts_keys WHERE strategy_id = ?`).get(strategyId);
+  if (prev && prev.fts_rowid != null) {
+    sc.prepare(`DELETE FROM memory_strategies_fts WHERE rowid = ?`).run(prev.fts_rowid);
+  }
+  const ins = sc
+    .prepare(
+      `INSERT INTO memory_strategies_fts (
+         strategy_id, context_fingerprint, ecosystem, package_key, title, winning_pattern_text, anti_pattern_warning_text
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      strategyId,
+      contextFingerprint || '',
+      ecosystem || 'unknown',
+      packageKey || '',
+      title || '',
+      winningPattern || '',
+      antiPatternWarning || ''
+    );
+  const newRowid = Number(ins?.lastInsertRowid ?? 0);
+  if (newRowid > 0) {
+    sc.prepare(`INSERT OR REPLACE INTO memory_strategies_fts_keys (strategy_id, fts_rowid) VALUES (?, ?)`).run(
+      strategyId,
+      newRowid
+    );
+  }
 }
 
 /**
@@ -952,7 +1000,8 @@ export function createMemoryStore(db) {
     },
 
     /**
-     * Updates Per-Repo Operational "Repo DNA" (build p50/p95, GR-003-safe build flags, test idioms, pass rate).
+     * Updates Per-Repo Operational "Repo DNA" (build p50/p95, GR-003-safe build flags,
+     * verified Pass-1 `learnedRuntime`, STOP-003-verified `learnedSandboxTestFilter`, test idioms, pass rate).
      */
     updateRepoProfile(
       applicationId,
@@ -964,6 +1013,10 @@ export function createMemoryStore(db) {
         passesToGreen = null,
         preferredBuildFlags = [],
         testFrameworkIdioms = null,
+        learnedRuntime = undefined,
+        clearLearnedRuntime = false,
+        learnedSandboxTestFilter = undefined,
+        clearLearnedSandboxTestFilter = false,
         knownParentBomKey = null,
         commitSha = null
       } = {}
@@ -988,6 +1041,32 @@ export function createMemoryStore(db) {
         ...(existing ? safeJsonParse(existing.test_framework_idioms_json, {}) : {}),
         ...(testFrameworkIdioms && typeof testFrameworkIdioms === 'object' ? testFrameworkIdioms : {})
       };
+
+      let rejectedLearnedRuntime = null;
+      if (clearLearnedRuntime === true) {
+        delete mergedIdioms._learnedRuntime;
+      } else if (learnedRuntime !== undefined && learnedRuntime !== null) {
+        const rtCheck = sanitizeLearnedRuntimeProfile(learnedRuntime);
+        if (rtCheck.valid) {
+          mergedIdioms._learnedRuntime = rtCheck.profile;
+        } else {
+          rejectedLearnedRuntime = rtCheck.reason;
+        }
+      }
+
+      let rejectedSandboxTestFilter = null;
+      let rejectedSandboxTests = [];
+      if (clearLearnedSandboxTestFilter === true) {
+        delete mergedIdioms._learnedSandboxTestFilter;
+      } else if (learnedSandboxTestFilter !== undefined && learnedSandboxTestFilter !== null) {
+        const filtCheck = sanitizeSandboxExternalTestProfile(learnedSandboxTestFilter);
+        if (filtCheck.valid) {
+          mergedIdioms._learnedSandboxTestFilter = filtCheck.profile;
+          rejectedSandboxTests = filtCheck.rejectedTests || [];
+        } else {
+          rejectedSandboxTestFilter = filtCheck.reason;
+        }
+      }
 
       const totalRuns = (existing?.total_runs || 0) + (buildPassed != null ? 1 : 0);
       const greenRuns = (existing?.green_runs || 0) + (buildPassed === true ? 1 : 0);
@@ -1046,6 +1125,11 @@ export function createMemoryStore(db) {
         preferredBuildFlags: safeFlags.allowed,
         rejectedUnsafeFlags: safeFlags.rejected,
         testFrameworkIdioms: mergedIdioms,
+        learnedRuntime: mergedIdioms._learnedRuntime || null,
+        rejectedLearnedRuntime,
+        learnedSandboxTestFilter: mergedIdioms._learnedSandboxTestFilter || null,
+        rejectedSandboxTestFilter,
+        rejectedSandboxTests,
         historicalPassRate: passRate,
         avgPassesToGreen: avgPasses
       };
@@ -1055,14 +1139,21 @@ export function createMemoryStore(db) {
       if (!applicationId) return null;
       const r = db.prepare(`SELECT * FROM memory_repo_profiles WHERE application_id = ?`).get(String(applicationId));
       if (!r) return null;
+      const idioms = safeJsonParse(r.test_framework_idioms_json, {}) || {};
+      const rtCheck = idioms._learnedRuntime ? sanitizeLearnedRuntimeProfile(idioms._learnedRuntime) : null;
+      const filtCheck = idioms._learnedSandboxTestFilter
+        ? sanitizeSandboxExternalTestProfile(idioms._learnedSandboxTestFilter)
+        : null;
       return {
         applicationId: r.application_id,
         orgUnit: r.org_unit,
         ecosystem: r.ecosystem,
         buildDurationP50Ms: r.build_duration_p50_ms,
         buildDurationP95Ms: r.build_duration_p95_ms,
-        preferredBuildFlags: safeJsonParse(r.preferred_build_flags_json, []),
-        testFrameworkIdioms: safeJsonParse(r.test_framework_idioms_json, {}),
+        preferredBuildFlags: sanitizeSafeBuildFlags(safeJsonParse(r.preferred_build_flags_json, [])).allowed,
+        testFrameworkIdioms: idioms,
+        learnedRuntime: rtCheck?.valid ? rtCheck.profile : null,
+        learnedSandboxTestFilter: filtCheck?.valid ? filtCheck.profile : null,
         knownParentBomKey: r.known_parent_bom_key,
         totalRuns: r.total_runs,
         greenRuns: r.green_runs,
@@ -1071,6 +1162,170 @@ export function createMemoryStore(db) {
         lastGreenCommitSha: r.last_green_commit_sha,
         updatedAt: r.updated_at
       };
+    },
+
+    /**
+     * Queries fleet-known breaking packages ("poison pills") from episodic failure trajectories and
+     * active non-transient negative repair memory so Stage 0C.1 bisection isolates them in 1 probe!
+     */
+    queryKnownPoisonPills({ ecosystem = null, packageKeys = [], minFailures = 2, limit = 20, nowIsoStr = nowIso() } = {}) {
+      const eco = ecosystem ? String(ecosystem).trim().toLowerCase() : null;
+      const normTargets = Array.from(
+        new Set((packageKeys || []).map((k) => String(k || '').trim().toLowerCase()).filter(Boolean))
+      );
+      if (normTargets.length === 0) return [];
+
+      const counts = new Map();
+      const bump = (pkg, version, source) => {
+        const norm = String(pkg || '').trim().toLowerCase();
+        if (!norm) return;
+        let rec = counts.get(norm);
+        if (!rec) {
+          rec = { packageKey: norm, failureCount: 0, versions: new Set(), sources: new Set() };
+          counts.set(norm, rec);
+        }
+        rec.failureCount += 1;
+        if (version) rec.versions.add(String(version));
+        rec.sources.add(source);
+      };
+
+      const placeholders = normTargets.map(() => '?').join(', ');
+      try {
+        const trajParams = [...normTargets];
+        let trajSql = `SELECT LOWER(package_key) AS pkg, error_archetype
+                       FROM memory_trajectories
+                       WHERE LOWER(package_key) IN (${placeholders})
+                         AND final_outcome IN ('FAILED', 'ESCALATED', 'PARTIAL_QUICK_WINS')`;
+        if (eco) {
+          trajSql += ` AND ecosystem = ?`;
+          trajParams.push(eco);
+        }
+        for (const r of db.prepare(trajSql).all(...trajParams)) {
+          bump(r.pkg, null, `trajectory:${r.error_archetype || 'FAILED'}`);
+        }
+      } catch {
+        // non-fatal
+      }
+
+      try {
+        const negParams = [...normTargets, nowIsoStr];
+        let negSql = `SELECT LOWER(package_key) AS pkg, attempted_version, outcome_type
+                      FROM negative_repair_memory
+                      WHERE LOWER(package_key) IN (${placeholders})
+                        AND COALESCE(is_transient_infra, 0) = 0
+                        AND outcome_type IN ('BUILD_FAILED', 'TEST_FAILED', 'QUARANTINED')
+                        AND (expires_at IS NULL OR expires_at >= ?)`;
+        if (eco) {
+          negSql += ` AND ecosystem = ?`;
+          negParams.push(eco);
+        }
+        for (const r of db.prepare(negSql).all(...negParams)) {
+          bump(r.pkg, r.attempted_version, `negative_memory:${r.outcome_type}`);
+        }
+      } catch {
+        // non-fatal
+      }
+
+      const threshold = Math.max(1, Number(minFailures) || 2);
+      return Array.from(counts.values())
+        .filter((r) => r.failureCount >= threshold)
+        .sort((a, b) => b.failureCount - a.failureCount)
+        .slice(0, Math.max(1, Math.min(50, Number(limit) || 20)))
+        .map((r) => ({
+          packageKey: r.packageKey,
+          failureCount: r.failureCount,
+          versions: Array.from(r.versions),
+          sources: Array.from(r.sources)
+        }));
+    },
+
+    /**
+     * Recalls strictly high-confidence, oracle-verified, ACTIVE executable companion-alignment recipes
+     * (`confidence >= 0.90`, `successCount >= 3`, `consecutiveFailures === 0`, scope-isolated) for
+     * proactive Pre-Pass-1 replay to eliminate predictable companion-skew Pass-1 failures!
+     */
+    recallHighConfidenceProactiveRecipes({
+      ecosystem = null,
+      packageKeys = [],
+      orgUnit = 'default-org',
+      applicationId = null,
+      minConfidence = 0.90,
+      minSuccesses = 3,
+      maxRecipes = 3,
+      nowMs = Date.now()
+    } = {}) {
+      const eco = ecosystem ? String(ecosystem).trim().toLowerCase() : null;
+      const normTargets = Array.from(
+        new Set((packageKeys || []).map((k) => String(k || '').trim().toLowerCase()).filter(Boolean))
+      );
+      if (normTargets.length === 0) return [];
+
+      const nowStr = new Date(nowMs).toISOString();
+      const placeholders = normTargets.map(() => '?').join(', ');
+      const scopeSql = `(
+        (scope = 'REPO' AND scope_key = ?)
+        OR (scope = 'ORG_UNIT' AND scope_key = ?)
+        OR (scope = 'GLOBAL_LIB' AND scope_key = 'global-foss')
+      )`;
+      const params = [
+        Math.max(1, Number(minSuccesses) || 3),
+        nowStr,
+        String(applicationId || '__none__'),
+        String(orgUnit || 'default-org'),
+        ...normTargets
+      ];
+      let sql = `SELECT * FROM memory_strategies
+                 WHERE status = 'ACTIVE'
+                   AND consecutive_failures = 0
+                   AND success_count >= ?
+                   AND executable_recipe_json IS NOT NULL
+                   AND (valid_until IS NULL OR valid_until >= ?)
+                   AND ${scopeSql}
+                   AND LOWER(package_key) IN (${placeholders})`;
+      if (eco) {
+        sql += ` AND ecosystem = ?`;
+        params.push(eco);
+      }
+      sql += ` ORDER BY success_count DESC LIMIT 20`;
+
+      const rows = db.prepare(sql).all(...params);
+      const out = [];
+      for (const row of rows) {
+        const confidence = computeDecayedConfidence({
+          alpha: row.alpha,
+          beta: row.beta,
+          lastVerifiedAt: row.last_verified_at,
+          halfLifeDays: row.half_life_days,
+          nowMs
+        });
+        if (confidence < Number(minConfidence || 0.90)) continue;
+        const recipe = safeJsonParse(row.executable_recipe_json, null);
+        if (!recipe || typeof recipe !== 'object' || !Array.isArray(recipe.changes) || recipe.changes.length === 0) continue;
+        // Never proactively execute recipes carrying arbitrary source fileEdits — version alignments only!
+        if (Array.isArray(recipe.fileEdits) && recipe.fileEdits.length > 0) continue;
+        const validChanges = recipe.changes.filter(
+          (c) => c && typeof c.packageKey === 'string' && c.packageKey.trim() && typeof c.targetVersion === 'string' && c.targetVersion.trim()
+        );
+        if (validChanges.length === 0 || validChanges.length > 5) continue;
+
+        out.push({
+          strategyId: row.strategy_id,
+          ecosystem: row.ecosystem,
+          packageKey: row.package_key,
+          title: row.title,
+          scope: row.scope,
+          scopeKey: row.scope_key,
+          successCount: row.success_count,
+          failureCount: row.failure_count,
+          confidence,
+          executableRecipe: {
+            action: recipe.action || 'ALIGN_COMPANION_OR_TRANSITIVE_MINOR',
+            changes: validChanges
+          }
+        });
+      }
+      out.sort((a, b) => b.confidence - a.confidence || b.successCount - a.successCount);
+      return out.slice(0, Math.max(1, Number(maxRecipes) || 3));
     },
 
     /**

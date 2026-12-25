@@ -7,7 +7,7 @@ import { groupByRepo, parseCiCsvFile } from './csv-intake.mjs';
 import { acquireRepo, acquireRepoAsync } from './repo-manager.mjs';
 import { mapWithConcurrency } from './resilience.mjs';
 import { buildRepoMap, getCoverageMap, queryDependencySlice } from './repo-map.mjs';
-import { buildCodeGraphSqlite, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
+import { buildCodeGraphSqlite, buildCodeGraphSqliteAsync, queryCodeGraphBySymbol, queryMethodParamContext } from './code-graph-sqlite.mjs';
 import { classifyTrack, compareVersions, normalizeScaInput } from './sca-normalizer.mjs';
 import {
   analyzeMajorUpgradeImpact,
@@ -967,7 +967,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
     const det = await detectAdapter(dir);
     // Code-graph actions read/write `.foss-remediator/code-graph.sqlite` directly — skip unused buildRepoMap()!
     if (input.action === 'code-graph-build') {
-      return buildCodeGraphSqlite(dir, { ecosystem: det.ecosystem, profile: det.profile });
+      return buildCodeGraphSqliteAsync(dir, { ecosystem: det.ecosystem, profile: det.profile });
     }
     if (input.action === 'method-param-context') {
       let importPrefixes = input.importPrefixes || [];

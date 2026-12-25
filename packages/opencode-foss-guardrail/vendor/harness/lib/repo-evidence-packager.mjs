@@ -10,6 +10,7 @@ import { mapWithConcurrency } from './resilience.mjs';
 import { getStateDir } from './state-machine.mjs';
 
 const bundleMutex = createKeyedMutex();
+const _evidenceIndexCache = new Map(); // indexPath -> { meta, bySlug: Map }
 
 function safeSlug(str, fallback = 'repo') {
   return String(str || fallback)
@@ -40,14 +41,18 @@ async function copyTreeAndHashAsync(srcDir, dstDir, bundleDir, hashMap) {
   const files = [];
   const walk = async (curSrc, curDst) => {
     const entries = await fsp.readdir(curSrc, { withFileTypes: true });
+    const subDirs = [];
     for (const entry of entries) {
       const s = path.join(curSrc, entry.name);
       const d = path.join(curDst, entry.name);
       if (entry.isDirectory()) {
-        await walk(s, d);
+        subDirs.push({ s, d });
       } else if (entry.isFile()) {
         files.push({ s, d });
       }
+    }
+    if (subDirs.length > 0) {
+      await mapWithConcurrency(subDirs, 8, ({ s, d }) => walk(s, d));
     }
   };
   await walk(srcDir, dstDir);
@@ -61,15 +66,21 @@ async function promoteTreeToLatestAsync(srcDir, dstDir) {
   const files = [];
   const walk = async (curSrc, curDst) => {
     const entries = await fsp.readdir(curSrc, { withFileTypes: true });
+    const subDirs = [];
     for (const entry of entries) {
       const s = path.join(curSrc, entry.name);
       const d = path.join(curDst, entry.name);
       if (entry.isDirectory()) {
-        await fsp.mkdir(d, { recursive: true });
-        await walk(s, d);
+        subDirs.push({ s, d });
       } else if (entry.isFile()) {
         files.push({ s, d });
       }
+    }
+    if (subDirs.length > 0) {
+      await mapWithConcurrency(subDirs, 8, async ({ s, d }) => {
+        await fsp.mkdir(d, { recursive: true });
+        await walk(s, d);
+      });
     }
   };
   await walk(srcDir, dstDir);
@@ -83,23 +94,31 @@ async function promoteTreeToLatestAsync(srcDir, dstDir) {
   });
 }
 
-function collectFilesRecursive(rootDir, baseDir = rootDir, out = []) {
-  if (!fs.existsSync(rootDir)) return out;
-  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
-    const full = path.join(rootDir, entry.name);
-    if (entry.isDirectory()) {
-      collectFilesRecursive(full, baseDir, out);
-    } else if (entry.isFile()) {
-      const rel = path.relative(baseDir, full).replace(/\\/g, '/');
-      if (rel === 'manifest.sha256') continue;
-      out.push({ abs: full, rel });
+async function collectFilesRecursiveAsync(rootDir, baseDir = rootDir, out = []) {
+  try {
+    const entries = await fsp.readdir(rootDir, { withFileTypes: true });
+    const subDirs = [];
+    for (const entry of entries) {
+      const full = path.join(rootDir, entry.name);
+      if (entry.isDirectory()) {
+        subDirs.push(full);
+      } else if (entry.isFile()) {
+        const rel = path.relative(baseDir, full).replace(/\\/g, '/');
+        if (rel === 'manifest.sha256') continue;
+        out.push({ abs: full, rel });
+      }
     }
+    if (subDirs.length > 0) {
+      await mapWithConcurrency(subDirs, 8, (sub) => collectFilesRecursiveAsync(sub, baseDir, out));
+    }
+  } catch {
+    // ignore missing dir
   }
   return out;
 }
 
 async function writeSha256ManifestAsync(bundleDir, precomputedHashes = new Map()) {
-  const files = collectFilesRecursive(bundleDir).sort((a, b) => a.rel.localeCompare(b.rel));
+  const files = (await collectFilesRecursiveAsync(bundleDir)).sort((a, b) => a.rel.localeCompare(b.rel));
   const lines = await mapWithConcurrency(files, 16, async (f) => {
     const cached = precomputedHashes.get(f.rel);
     if (cached) return `${cached}  ${f.rel}`;
@@ -478,7 +497,7 @@ export async function exportRepoEvidencePackage({
       await promoteTreeToLatestAsync(bundleDir, latestBundleDir);
     }
 
-    // Update parent evidence-bundles/index.json cleanly under index-level mutex so concurrent repos never race
+    // Keep an in-memory map per indexPath (eliminates O(N^2) synchronous readFileSync + JSON.parse across 400+ repos!)
     const indexPath = path.join(absRoot, 'index.json');
     const bundleEntry = {
       repoSlug,
@@ -494,19 +513,35 @@ export async function exportRepoEvidencePackage({
       summary
     };
     await bundleMutex.withLock(indexPath, async () => {
-      let indexDoc = { schemaVersion: '1.0.0', snapshotDate, runId, updatedAt: new Date().toISOString(), repositories: [] };
-      if (fs.existsSync(indexPath)) {
-        try {
-          indexDoc = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
-        } catch {
-          // reset corrupt index
+      let cachedIndex = _evidenceIndexCache.get(indexPath);
+      if (!cachedIndex || !fs.existsSync(indexPath)) {
+        const bySlug = new Map();
+        let meta = { schemaVersion: '1.0.0', snapshotDate, runId };
+        if (fs.existsSync(indexPath)) {
+          try {
+            const diskDoc = JSON.parse(await fsp.readFile(indexPath, 'utf8'));
+            meta = {
+              schemaVersion: diskDoc.schemaVersion || '1.0.0',
+              snapshotDate: diskDoc.snapshotDate || snapshotDate,
+              runId: diskDoc.runId || runId
+            };
+            for (const r of diskDoc.repositories || []) {
+              if (r?.repoSlug) bySlug.set(r.repoSlug, r);
+            }
+          } catch {
+            // reset corrupt index
+          }
         }
+        cachedIndex = { meta, bySlug };
+        if (_evidenceIndexCache.size > 32) _evidenceIndexCache.clear();
+        _evidenceIndexCache.set(indexPath, cachedIndex);
       }
-      indexDoc.updatedAt = new Date().toISOString();
-      indexDoc.repositories = [
-        ...(indexDoc.repositories || []).filter((r) => r.repoSlug !== repoSlug),
-        bundleEntry
-      ].sort((a, b) => a.repoSlug.localeCompare(b.repoSlug));
+      cachedIndex.bySlug.set(repoSlug, bundleEntry);
+      const indexDoc = {
+        ...cachedIndex.meta,
+        updatedAt: new Date().toISOString(),
+        repositories: Array.from(cachedIndex.bySlug.values()).sort((a, b) => a.repoSlug.localeCompare(b.repoSlug))
+      };
       atomicWriteFileSync(indexPath, JSON.stringify(indexDoc, null, 2) + '\n');
     });
 

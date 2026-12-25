@@ -374,10 +374,27 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown', profile = null } 
   };
 
   fs.mkdirSync(path.dirname(mapPath), { recursive: true });
-  fs.writeFileSync(mapPath, JSON.stringify(repoMap, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(mapPath, JSON.stringify(repoMap) + '\n', 'utf8');
   // Attach already-read file contents as non-enumerable property so createRepoScanContext starts pre-warmed (0 double disk reads!)
   Object.defineProperty(repoMap, '_rawContents', { value: rawContents, enumerable: false, configurable: true });
   return repoMap;
+}
+
+/**
+ * Non-blocking wrapper around `buildRepoMap()` that yields to the event loop before and after
+ * indexing and lets callers clear cached raw source buffers promptly once scanning completes.
+ */
+export async function buildRepoMapAsync(repoDir, opts = {}) {
+  await new Promise((resolve) => setImmediate(resolve));
+  const map = buildRepoMap(repoDir, opts);
+  await new Promise((resolve) => setImmediate(resolve));
+  return map;
+}
+
+export function clearRepoMapRawContents(repoMap) {
+  if (repoMap && repoMap._rawContents instanceof Map) {
+    repoMap._rawContents.clear();
+  }
 }
 
 /**
@@ -447,6 +464,50 @@ export function createRepoScanContext(repoDir, repoMap = null) {
       const val = computeFn();
       extras.set(slotKey, val);
       return val;
+    },
+    /**
+     * Precomputed O(1) lookup from file stem -> non-test importing file paths, replacing O(F^2)
+     * nested cross-file propagation loops across large repositories.
+     */
+    getStemToImporters() {
+      return this.getOrCompute('__stemToImporters__', () => {
+        const index = new Map();
+        const mapFiles = repoMap?.files || [];
+        const stems = new Set(
+          mapFiles.map((f) => path.basename(f.path, path.extname(f.path))).filter((s) => s && s.length >= 2)
+        );
+        for (const f of mapFiles) {
+          if (String(f.role || '').toLowerCase() === 'test') continue;
+          const imps = f.imports || [];
+          if (imps.length === 0) continue;
+          // Extract trailing path/package tokens plus exact segments from each import statement
+          const matchedStems = new Set();
+          for (const imp of imps) {
+            const raw = String(imp || '');
+            for (const tok of raw.split(/[^A-Za-z0-9_$-]+/)) {
+              if (tok && stems.has(tok)) matchedStems.add(tok);
+            }
+          }
+          for (const st of matchedStems) {
+            let bucket = index.get(st);
+            if (!bucket) {
+              bucket = [];
+              index.set(st, bucket);
+            }
+            bucket.push(f.path);
+          }
+        }
+        return index;
+      });
+    },
+    clear() {
+      rawTextCache.clear();
+      linesCache.clear();
+      strippedLinesCache.clear();
+      extras.clear();
+      if (repoMap && repoMap._rawContents instanceof Map) {
+        repoMap._rawContents.clear();
+      }
     }
   };
 }

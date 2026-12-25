@@ -481,25 +481,50 @@ export function parsePomHierarchy(pomText, { repoDir = null, pomPath = 'pom.xml'
   };
 }
 
+const _bomMatrixCache = new Map(); // cacheKey -> { mtimeSig, matrix }
+
 /**
  * Loads optional custom corporate BOM version matrix overlays (`bom-matrix.json`) and merges
- * with the built-in Spring Boot BOM matrix.
+ * with the built-in Spring Boot BOM matrix (memoized by overlay mtime to avoid repeated deep copies!).
  */
 export function loadBomManagedMatrix(overlayDir = null) {
-  const merged = JSON.parse(JSON.stringify(DEFAULT_BOM_MANAGED_MATRIX));
-  for (const dir of [process.env.FOSS_CATALOG_DIR, overlayDir].filter(Boolean)) {
+  const envDir = process.env.FOSS_CATALOG_DIR || '';
+  const dirs = [envDir, overlayDir].filter(Boolean);
+  if (dirs.length === 0) return DEFAULT_BOM_MANAGED_MATRIX;
+
+  const cacheKey = `${envDir}||${overlayDir || ''}`;
+  const sigParts = [];
+  const existingFiles = [];
+  for (const dir of dirs) {
     const file = path.join(dir, 'bom-matrix.json');
-    if (fs.existsSync(file)) {
-      try {
-        const custom = JSON.parse(fs.readFileSync(file, 'utf8'));
-        for (const [bomKey, versions] of Object.entries(custom || {})) {
-          merged[bomKey] = { ...(merged[bomKey] || {}), ...versions };
-        }
-      } catch {
-        // Ignore malformed custom bom-matrix.json
+    let m = -1;
+    try {
+      m = fs.statSync(file).mtimeMs;
+    } catch {
+      m = -1;
+    }
+    sigParts.push(String(m));
+    if (m >= 0) existingFiles.push(file);
+  }
+  if (existingFiles.length === 0) return DEFAULT_BOM_MANAGED_MATRIX;
+
+  const mtimeSig = sigParts.join('|');
+  const cached = _bomMatrixCache.get(cacheKey);
+  if (cached && cached.mtimeSig === mtimeSig) return cached.matrix;
+
+  const merged = JSON.parse(JSON.stringify(DEFAULT_BOM_MANAGED_MATRIX));
+  for (const file of existingFiles) {
+    try {
+      const custom = JSON.parse(fs.readFileSync(file, 'utf8'));
+      for (const [bomKey, versions] of Object.entries(custom || {})) {
+        merged[bomKey] = { ...(merged[bomKey] || {}), ...versions };
       }
+    } catch {
+      // Ignore malformed custom bom-matrix.json
     }
   }
+  if (_bomMatrixCache.size > 32) _bomMatrixCache.clear();
+  _bomMatrixCache.set(cacheKey, { mtimeSig, matrix: merged });
   return merged;
 }
 
@@ -2038,6 +2063,8 @@ export async function discoverUpgradedParentCandidate({
   fetchImpl = globalThis.fetch,
   nexusQueryFn = null,
   pomFetchFn = null,
+  nexusCache = null,
+  parentDiscoveryCache = null,
   signal = null
 } = {}) {
   if (!parentArtifact?.packageKey || !parentArtifact?.version || parentArtifact.version === 'unknown') {
@@ -2048,54 +2075,119 @@ export async function discoverUpgradedParentCandidate({
   const installedVer = parentArtifact.version;
   const installedP = parseVersion(installedVer);
 
-  const reg =
-    typeof nexusQueryFn === 'function'
-      ? await nexusQueryFn(pkgKey)
-      : await queryNexusAvailableVersions({
-          ecosystem: 'java-maven',
-          packageKey: pkgKey,
-          nexusUrl,
-          nexusUrls,
-          nexusVersionMap,
-          cacheDir: diskCacheDir,
-          fetchImpl,
-          signal
-        });
+  // Fleet-level caching of candidate effective-POM models per (parentKey, installedVersion) so 400 Java repos
+  // sharing 5 corporate Parent POMs fetch & resolve candidate POMs ONCE instead of 400 times!
+  const regSig = [nexusUrl, ...(Array.isArray(nexusUrls) ? nexusUrls : nexusUrls ? [nexusUrls] : [])].filter(Boolean).sort().join('|');
+  const fleetLookupKey = `parent-candidates::${pkgKey.toLowerCase()}::${installedVer}::${minEolMonths}::${enforceCooldown ? 1 : 0}::${isKev ? 1 : 0}::${regSig}`;
 
-  const quarSet = new Set((reg?.quarantinedVersions || []).map(String));
-  const versionTs = reg?.versionTimestamps || {};
-  const nowMs =
-    referenceDate instanceof Date
-      ? referenceDate.getTime()
-      : referenceDate
-        ? new Date(String(referenceDate).includes('T') ? String(referenceDate) : `${referenceDate}T23:59:59Z`).getTime()
-        : Date.now();
-  const rejectedVersions = [];
-  const newerSafe = (reg?.availableVersions || [])
-    .map(String)
-    .filter((v) => compareVersions(v, installedVer) > 0)
-    .filter((v) => {
-      if (quarSet.has(v)) {
-        rejectedVersions.push({ version: v, reason: 'quarantined-in-nexus' });
-        return false;
-      }
-      const eol = evaluateEolHorizon(pkgKey, v, { minEolMonths, referenceDate, eolCatalog });
-      if (eol.safe === false) {
-        rejectedVersions.push({ version: v, reason: 'imminent-eol', eolDate: eol.eolDate, remainingDays: eol.remainingDays });
-        return false;
-      }
-      const pubIso = versionTs[v];
-      if (enforceCooldown && !isKev && pubIso) {
-        const pubMs = Date.parse(pubIso);
-        const ageHours = Number.isNaN(pubMs) ? null : (nowMs - pubMs) / (1000 * 60 * 60);
-        if (ageHours !== null && ageHours < minReleaseAgeHours) {
-          rejectedVersions.push({ version: v, reason: `cooldown-lt-${minReleaseAgeHours}h`, ageHours: Math.max(0, Math.round(ageHours)) });
+  const resolveFleetCandidates = async () => {
+    const reg =
+      typeof nexusQueryFn === 'function'
+        ? await nexusQueryFn(pkgKey)
+        : await queryNexusAvailableVersions({
+            ecosystem: 'java-maven',
+            packageKey: pkgKey,
+            nexusUrl,
+            nexusUrls,
+            nexusVersionMap,
+            cacheDir: diskCacheDir,
+            fetchImpl,
+            cache: nexusCache,
+            signal
+          });
+
+    const quarSet = new Set((reg?.quarantinedVersions || []).map(String));
+    const versionTs = reg?.versionTimestamps || {};
+    const nowMs =
+      referenceDate instanceof Date
+        ? referenceDate.getTime()
+        : referenceDate
+          ? new Date(String(referenceDate).includes('T') ? String(referenceDate) : `${referenceDate}T23:59:59Z`).getTime()
+          : Date.now();
+    const rejectedVersions = [];
+    const newerSafe = (reg?.availableVersions || [])
+      .map(String)
+      .filter((v) => compareVersions(v, installedVer) > 0)
+      .filter((v) => {
+        if (quarSet.has(v)) {
+          rejectedVersions.push({ version: v, reason: 'quarantined-in-nexus' });
           return false;
         }
+        const eol = evaluateEolHorizon(pkgKey, v, { minEolMonths, referenceDate, eolCatalog });
+        if (eol.safe === false) {
+          rejectedVersions.push({ version: v, reason: 'imminent-eol', eolDate: eol.eolDate, remainingDays: eol.remainingDays });
+          return false;
+        }
+        const pubIso = versionTs[v];
+        if (enforceCooldown && !isKev && pubIso) {
+          const pubMs = Date.parse(pubIso);
+          const ageHours = Number.isNaN(pubMs) ? null : (nowMs - pubMs) / (1000 * 60 * 60);
+          if (ageHours !== null && ageHours < minReleaseAgeHours) {
+            rejectedVersions.push({ version: v, reason: `cooldown-lt-${minReleaseAgeHours}h`, ageHours: Math.max(0, Math.round(ageHours)) });
+            return false;
+          }
+        }
+        return true;
+      })
+      .sort(compareVersions);
+
+    if (newerSafe.length === 0) {
+      return {
+        reg,
+        rejectedVersions,
+        newerSafe,
+        candidateModels: []
+      };
+    }
+
+    // Prefer same-major versions first (highest first, up to 3 probes), then next-major only if needed
+    const sameMajor = newerSafe.filter((v) => parseVersion(v).major === installedP.major).reverse();
+    const nextMajor = newerSafe.filter((v) => parseVersion(v).major > installedP.major).reverse();
+    const probeList = [...sameMajor.slice(0, 3), ...nextMajor.slice(0, 2)];
+
+    // Fetch candidate effective POM models in parallel (1 round-trip instead of 5 sequential hops!)
+    const candidateModels = await Promise.all(
+      probeList.map(async (candVer) => {
+        const stubGraph = {
+          parent: { ...parentArtifact, version: candVer },
+          importedBoms: [],
+          properties: {}
+        };
+        const newModel = await resolveEffectivePomChainAsync(stubGraph, {
+          m2RepoDir,
+          pomMap,
+          nexusUrl,
+          nexusUrls,
+          diskCacheDir,
+          fetchImpl,
+          pomFetchFn,
+          signal
+        });
+        return { candVer, newModel };
+      })
+    );
+    return { reg, rejectedVersions, newerSafe, candidateModels };
+  };
+
+  let fleetBundle;
+  if (parentDiscoveryCache && typeof nexusQueryFn !== 'function' && typeof pomFetchFn !== 'function') {
+    if (parentDiscoveryCache.has(fleetLookupKey)) {
+      fleetBundle = await parentDiscoveryCache.get(fleetLookupKey);
+    } else {
+      const p = resolveFleetCandidates();
+      parentDiscoveryCache.set(fleetLookupKey, p);
+      try {
+        fleetBundle = await p;
+      } catch (err) {
+        parentDiscoveryCache.delete(fleetLookupKey);
+        throw err;
       }
-      return true;
-    })
-    .sort(compareVersions);
+    }
+  } else {
+    fleetBundle = await resolveFleetCandidates();
+  }
+
+  const { reg, rejectedVersions, newerSafe, candidateModels } = fleetBundle;
 
   if (newerSafe.length === 0) {
     return {
@@ -2108,27 +2200,7 @@ export async function discoverUpgradedParentCandidate({
     };
   }
 
-  // Prefer same-major versions first (highest first, up to 3 probes), then next-major only if needed
-  const sameMajor = newerSafe.filter((v) => parseVersion(v).major === installedP.major).reverse();
-  const nextMajor = newerSafe.filter((v) => parseVersion(v).major > installedP.major).reverse();
-  const probeList = [...sameMajor.slice(0, 3), ...nextMajor.slice(0, 2)];
-
-  const evaluateCandidate = async (candVer) => {
-    const stubGraph = {
-      parent: { ...parentArtifact, version: candVer },
-      importedBoms: [],
-      properties: {}
-    };
-    const newModel = await resolveEffectivePomChainAsync(stubGraph, {
-      m2RepoDir,
-      pomMap,
-      nexusUrl,
-      nexusUrls,
-      diskCacheDir,
-      fetchImpl,
-      pomFetchFn,
-      signal
-    });
+  const evaluateCandidate = ({ candVer, newModel }) => {
     const diff = diffEffectiveParentModels(
       currentEffectiveModel || { parent: parentArtifact, effectiveManagedVersions: {} },
       newModel
@@ -2161,8 +2233,8 @@ export async function discoverUpgradedParentCandidate({
 
   let bestSameMajor = null;
   let bestMajor = null;
-  for (const candVer of probeList) {
-    const res = await evaluateCandidate(candVer);
+  for (const item of candidateModels) {
+    const res = evaluateCandidate(item);
     if (res.subsumedCount === 0) continue;
     if (res.isSameMajor && !res.diff.javaMajorBump && !res.diff.jakartaTransition) {
       if (!bestSameMajor || res.subsumedCount > bestSameMajor.subsumedCount) bestSameMajor = res;

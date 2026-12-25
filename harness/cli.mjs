@@ -483,7 +483,12 @@ Usage:
       useWorktree: Boolean(opts['use-worktree']),
       mirrorDir: opts['mirror-dir'] ? path.resolve(opts['mirror-dir']) : process.env.FOSS_GIT_MIRROR_DIR || null,
       diskCacheDir: opts['disk-cache-dir'] ? path.resolve(opts['disk-cache-dir']) : process.env.FOSS_DISK_CACHE_DIR || null,
-      enableCasCache: Boolean(opts['cas-cache']) || process.env.FOSS_ENABLE_CAS_CACHE === 'true',
+      enableCasCache:
+        opts['no-cas-cache'] || opts['force-rebuild']
+          ? false
+          : Boolean(opts['cas-cache']) || process.env.FOSS_ENABLE_CAS_CACHE === 'true',
+      maxBisectRounds: opts['max-bisect-rounds'] != null ? Number(opts['max-bisect-rounds']) : undefined,
+      maxBisectDurationMs: opts['max-bisect-duration-ms'] != null ? Number(opts['max-bisect-duration-ms']) : undefined,
       speculativePrefetch: !opts['no-speculative-prefetch'],
       workRoot: opts['work-root'] ? path.resolve(opts['work-root']) : undefined,
       outDir: opts['out-dir'] ? path.resolve(opts['out-dir']) : path.resolve('.foss-remediator/portfolio'),
@@ -1203,7 +1208,11 @@ Usage:
       compressTieredPackages: !opts['no-compress'],
       removeOriginalAfterCompress: !opts['keep-uncompressed'],
       maxAppRetries: opts['max-app-retries'] != null ? Number(opts['max-app-retries']) : 2,
-      resume: Boolean(opts.resume),
+      // Default --cas-cache + --resume ON for daily runs so unchanged repos skip in <5ms instead of rebuilding all repos!
+      resume: !(opts['no-resume'] || opts['force-rebuild']),
+      enableCasCache: !(opts['no-cas-cache'] || opts['force-rebuild']),
+      maxBisectRounds: opts['max-bisect-rounds'] != null ? Number(opts['max-bisect-rounds']) : undefined,
+      maxBisectDurationMs: opts['max-bisect-duration-ms'] != null ? Number(opts['max-bisect-duration-ms']) : undefined,
       evidenceDir: opts['evidence-dir'] ? path.resolve(opts['evidence-dir']) : null,
       notifyWebhookUrl: opts['notify-webhook'] || process.env.FOSS_NOTIFY_WEBHOOK_URL || null,
       notifyFormat: opts['notify-format'] || process.env.FOSS_NOTIFY_FORMAT || 'auto',
@@ -1240,6 +1249,7 @@ Usage:
       equippedSkills: res.equippedSkills,
       warnings: res.warnings,
       resumedSkippedCount: res.resumedSkippedCount || 0,
+      casCacheHits: res.casCacheHits || 0,
       deadLetterCount: res.deadLetterCount || 0,
       dlqStats: res.dlqStats || null,
       retryStrategySummary: res.retryStrategySummary || null,

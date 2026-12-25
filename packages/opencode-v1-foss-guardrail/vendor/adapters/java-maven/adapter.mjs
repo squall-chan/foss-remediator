@@ -1,5 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+
+const _mavenDepTreeCache = new Map(); // sha256(reactorPoms) -> stdout
 import { compactToolOutput } from '../../harness/lib/aci-logger.mjs';
 import { buildMavenAcceleration } from '../../harness/lib/build-accelerator.mjs';
 import { resolveAdaptiveBuildTimeoutMs, spawnAsync } from '../../harness/lib/exec-async.mjs';
@@ -135,21 +138,14 @@ async function runMaven(
   const accel = buildMavenAcceleration({
     args: mergedArgs,
     activeWorkers,
+    localRepoPrefix,
     offline,
     reuseForks,
     skipQualityPlugins,
     isMultiModule: allowParallelReactor && hasPomModules(repoDir),
     isMvnd
   });
-  const fullArgs = buildParallelMavenFlags(repoDir, mergedArgs, {
-    activeWorkers,
-    allowParallelReactor,
-    localRepoPrefix,
-    skipQualityPlugins,
-    offline,
-    reuseForks,
-    isMvnd
-  });
+  const fullArgs = [...mergedArgs, ...accel.extraFlags];
   const isWinCmd = process.platform === 'win32' && exe.toLowerCase().endsWith('.cmd');
   const mergedEnv =
     Object.keys(accel.extraEnv).length > 0 || (runtimeEnv && Object.keys(runtimeEnv).length > 0)
@@ -286,7 +282,18 @@ export async function detect(repoDir) {
   return { matched: false, confidence: 0, buildTool: null, manifests: [] };
 }
 
-export async function inventory(repoDir, { skipMavenExec = false, signal = null, timeoutMs = 300_000, localRepoPrefix = null } = {}) {
+export async function inventory(
+  repoDir,
+  {
+    skipMavenExec = false,
+    signal = null,
+    timeoutMs = 300_000,
+    localRepoPrefix = null,
+    activeWorkers = 1,
+    runtimeEnv = null,
+    extraMavenArgs = null
+  } = {}
+) {
   const pomPath = path.join(repoDir, 'pom.xml');
   const pomText = fs.readFileSync(pomPath, 'utf8');
   const { props: rootProps, deps } = parsePomDependencies(pomText);
@@ -355,16 +362,32 @@ export async function inventory(repoDir, { skipMavenExec = false, signal = null,
   let resolutionSource = 'pom-static';
 
   if (!skipMavenExec) {
-    const tree = await runMaven(repoDir, ['-B', 'dependency:tree', '-DoutputType=text'], 'inventory-tree', {
-      signal,
-      timeoutMs,
-      allowParallelReactor: false,
-      localRepoPrefix
-    });
-    if (tree.ok) {
+    const pomHash = crypto.createHash('sha256').update(pomText);
+    for (const modEntry of reactorPoms) {
+      if (modEntry.depth > 0 && modEntry.pomText) pomHash.update(modEntry.relPomPath).update(modEntry.pomText);
+    }
+    const depTreeKey = `${path.resolve(repoDir)}::${pomHash.digest('hex').slice(0, 16)}`;
+    let treeStdout = _mavenDepTreeCache.get(depTreeKey) ?? null;
+    if (treeStdout == null) {
+      const tree = await runMaven(repoDir, ['-B', 'dependency:tree', '-DoutputType=text'], 'inventory-tree', {
+        signal,
+        timeoutMs,
+        allowParallelReactor: false,
+        activeWorkers,
+        localRepoPrefix,
+        runtimeEnv,
+        extraMavenArgs
+      });
+      if (tree.ok) {
+        treeStdout = tree.stdout || '';
+        if (_mavenDepTreeCache.size > 64) _mavenDepTreeCache.clear();
+        _mavenDepTreeCache.set(depTreeKey, treeStdout);
+      }
+    }
+    if (treeStdout != null) {
       resolutionSource = 'maven-dependency-tree';
       const stack = [];
-      for (const line of tree.stdout.split(/\r?\n/)) {
+      for (const line of treeStdout.split(/\r?\n/)) {
         const clean = line.replace(/^\[INFO\]\s*/, '');
         const match = clean.match(/^([|+\\\s-]*?)([a-zA-Z0-9._-]+):([a-zA-Z0-9._-]+):[a-zA-Z0-9._-]+:([^:\s]+)(?::([a-z]+))?/);
         if (!match) continue;
@@ -444,7 +467,7 @@ function collectResourceFiles(resourcesRoot, acc = []) {
   return acc;
 }
 
-export async function reachability(repoDir, finding, { coConsumers = {}, bomGraph = null } = {}) {
+export async function reachability(repoDir, finding, { coConsumers = {}, bomGraph = null, scanContext = null } = {}) {
   // Fail-closed Parent POM / Imported BOM guard:
   // A <packaging>pom</packaging> parent or BOM has zero .java classes of its own, so static import scanning
   // would find 0 hits. NEVER misclassify a Parent POM or imported BOM as UNREACHABLE (Track A/B)!
@@ -482,16 +505,31 @@ export async function reachability(repoDir, finding, { coConsumers = {}, bomGrap
     };
   }
 
-  const mainRoot = path.join(repoDir, 'src', 'main');
-  const files = collectJavaFiles(mainRoot);
-  const resourceFiles = collectResourceFiles(path.join(mainRoot, 'resources'));
-  // Recursive multi-level Maven reachability: walk ALL nested `<modules>` src/main & resources!
-  for (const modEntry of collectReactorPomFiles(repoDir)) {
-    if (modEntry.depth === 0 || !modEntry.dirRel) continue;
-    const subMain = path.join(repoDir, modEntry.dirRel, 'src', 'main');
-    collectJavaFiles(subMain, files);
-    collectResourceFiles(path.join(subMain, 'resources'), resourceFiles);
-  }
+  const { files, resourceFiles } = scanContext
+    ? scanContext.getOrCompute('__java_maven_reach_files__', () => {
+        const mainRoot = path.join(repoDir, 'src', 'main');
+        const fList = collectJavaFiles(mainRoot);
+        const rList = collectResourceFiles(path.join(mainRoot, 'resources'));
+        for (const modEntry of collectReactorPomFiles(repoDir)) {
+          if (modEntry.depth === 0 || !modEntry.dirRel) continue;
+          const subMain = path.join(repoDir, modEntry.dirRel, 'src', 'main');
+          collectJavaFiles(subMain, fList);
+          collectResourceFiles(path.join(subMain, 'resources'), rList);
+        }
+        return { files: fList, resourceFiles: rList };
+      })
+    : (() => {
+        const mainRoot = path.join(repoDir, 'src', 'main');
+        const fList = collectJavaFiles(mainRoot);
+        const rList = collectResourceFiles(path.join(mainRoot, 'resources'));
+        for (const modEntry of collectReactorPomFiles(repoDir)) {
+          if (modEntry.depth === 0 || !modEntry.dirRel) continue;
+          const subMain = path.join(repoDir, modEntry.dirRel, 'src', 'main');
+          collectJavaFiles(subMain, fList);
+          collectResourceFiles(path.join(subMain, 'resources'), rList);
+        }
+        return { files: fList, resourceFiles: rList };
+      })();
   const explicitPrefixes = (finding.importPrefixes || []).filter(Boolean);
   const derivedPrefixes = explicitPrefixes.length > 0 ? [] : deriveFallbackJavaPrefixes(finding.packageKey);
   const importPrefixes = explicitPrefixes.length > 0 ? explicitPrefixes : derivedPrefixes;
@@ -522,9 +560,14 @@ export async function reachability(repoDir, finding, { coConsumers = {}, bomGrap
 
   for (const absFile of files) {
     const rel = normalizeRelPath(path.relative(repoDir, absFile));
-    const raw = fs.readFileSync(absFile, 'utf8');
-    const codeOnly = /\.(java|kt)$/i.test(absFile) ? stripJavaCommentsPreservingLines(raw) : raw;
-    const lines = codeOnly.split(/\r?\n/);
+    const ext = path.extname(absFile).toLowerCase();
+    const lines = scanContext
+      ? (/\.(java|kt)$/i.test(absFile) ? scanContext.getStrippedLines(rel, ext) : scanContext.getLines(rel)) || []
+      : (() => {
+          const raw = fs.readFileSync(absFile, 'utf8');
+          const codeOnly = /\.(java|kt)$/i.test(absFile) ? stripJavaCommentsPreservingLines(raw) : raw;
+          return codeOnly.split(/\r?\n/);
+        })();
     let fileImportsPackage = false;
 
     for (let i = 0; i < lines.length; i++) {
@@ -554,7 +597,7 @@ export async function reachability(repoDir, finding, { coConsumers = {}, bomGrap
   // Scan non-code Spring/XML/YAML/properties/SPI resources under src/main/resources
   for (const absRes of resourceFiles) {
     const rel = normalizeRelPath(path.relative(repoDir, absRes));
-    const lines = fs.readFileSync(absRes, 'utf8').split(/\r?\n/);
+    const lines = scanContext ? scanContext.getLines(rel) || [] : fs.readFileSync(absRes, 'utf8').split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (importPrefixes.some((p) => line.includes(p))) {

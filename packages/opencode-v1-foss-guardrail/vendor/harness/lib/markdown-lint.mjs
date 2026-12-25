@@ -86,23 +86,23 @@ export function normalizeMarkdown(input) {
     const prevIsList = /^\s*(?:[-*+]|\d+\.)\s+/.test(prev);
     const isRule = /^---+$/.test(line);
 
-    if (isHeading && out.length > 0 && prev !== '') {
+    if (isHeading && out.length > 0 && out[out.length - 1] !== '') {
       out.push('');
     }
-    if (isTable && !prevIsTable && out.length > 0 && prev !== '') {
+    if (isTable && !prevIsTable && out.length > 0 && out[out.length - 1] !== '') {
       out.push('');
     }
-    if (!isTable && prevIsTable && line !== '') {
+    if (!isTable && prevIsTable && line !== '' && out[out.length - 1] !== '') {
       out.push('');
     }
-    if (isRule && out.length > 0 && prev !== '') {
+    if (isRule && out.length > 0 && out[out.length - 1] !== '') {
       out.push('');
     }
-    if (isList && !prevIsList && out.length > 0 && prev !== '' && !/^>\s?/.test(prev)) {
+    if (isList && !prevIsList && out.length > 0 && out[out.length - 1] !== '' && !/^>\s?/.test(prev)) {
       // Allow heading -> list with blank line for strict MD022/MD032 compliance
       out.push('');
     }
-    if (line === '' && (out.length === 0 || prev === '')) {
+    if (line === '' && (out.length === 0 || out[out.length - 1] === '')) {
       continue;
     }
 

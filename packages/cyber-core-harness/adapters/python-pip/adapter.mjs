@@ -150,7 +150,7 @@ export async function inventory(repoDir) {
   return { format: 'cyclonedx-1.5', resolutionSource, components, coConsumers: {} };
 }
 
-export async function reachability(repoDir, finding, { coConsumers = {} } = {}) {
+export async function reachability(repoDir, finding, { coConsumers = {}, scanContext = null } = {}) {
   const normPkg = finding.packageKey ? String(finding.packageKey).toLowerCase().replace(/-/g, '_') : null;
   const prefixes = (
     finding.importPrefixes?.length ? finding.importPrefixes : [finding.packageKey, normPkg]
@@ -180,51 +180,76 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   let reflectionHitCount = 0;
   let templateSymbolCount = 0;
 
-  const walk = (d) => {
-    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
-      if (PY_IGNORE_DIRS.has(e.name)) continue;
-      const full = path.join(d, e.name);
-      if (e.isDirectory()) walk(full);
-      else if (e.name.endsWith('.py')) {
-        const rel = normalizeRelPath(path.relative(repoDir, full));
-        if (/(^|\/)tests?\//i.test(rel) || /(^|\/)test_[^/]+\.py$/i.test(rel)) continue;
-        const raw = fs.readFileSync(full, 'utf8');
-        const rawLines = raw.split(/\r?\n/);
-        const codeLines = stripPythonComments(raw).split(/\r?\n/);
-        let imp = false;
-        codeLines.forEach((line, idx) => {
-          const isImportLine = prefixImportRegexes.some((re) => re.test(line));
-          if (isImportLine) {
-            imp = true;
-            packageReferenceCount++;
-            evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'import-or-ref' });
-          }
-          if (refRes.some((re) => re.test(line))) {
-            reflectionHitCount++;
-            evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'reflection-or-config-sink' });
-          }
-          if (imp && !isImportLine && symRes.some((re) => re.test(line))) {
-            symbolMatchCount++;
-            evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'vulnerable-symbol' });
-          }
-        });
-      } else if (/\.(html|htm|jinja|jinja2|j2)$/i.test(e.name) && symRes.length > 0) {
-        // Scan Jinja2 / HTML template files for template-filter vulnerabilities (e.g., |xmlattr CVE-2024-34064)
-        const rel = normalizeRelPath(path.relative(repoDir, full));
-        if (/(^|\/)tests?\//i.test(rel)) continue;
-        const rawLines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
-        rawLines.forEach((line, idx) => {
-          if (symRes.some((re) => re.test(line))) {
-            templateSymbolCount++;
-            symbolMatchCount++;
-            packageReferenceCount++;
-            evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'template-vulnerable-symbol' });
-          }
-        });
+  const collectPyFiles = () => {
+    const pyFiles = [];
+    const tplFiles = [];
+    const walk = (d) => {
+      for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+        if (PY_IGNORE_DIRS.has(e.name)) continue;
+        const full = path.join(d, e.name);
+        if (e.isDirectory()) walk(full);
+        else if (e.name.endsWith('.py')) {
+          const rel = normalizeRelPath(path.relative(repoDir, full));
+          if (/(^|\/)tests?\//i.test(rel) || /(^|\/)test_[^/]+\.py$/i.test(rel)) continue;
+          pyFiles.push({ full, rel });
+        } else if (/\.(html|htm|jinja|jinja2|j2)$/i.test(e.name)) {
+          const rel = normalizeRelPath(path.relative(repoDir, full));
+          if (/(^|\/)tests?\//i.test(rel)) continue;
+          tplFiles.push({ full, rel });
+        }
       }
-    }
+    };
+    walk(repoDir);
+    return { pyFiles, tplFiles };
   };
-  walk(repoDir);
+
+  const { pyFiles, tplFiles } = scanContext
+    ? scanContext.getOrCompute('__python_pip_reach_files__', collectPyFiles)
+    : collectPyFiles();
+
+  for (const { full, rel } of pyFiles) {
+    let rawLines;
+    let codeLines;
+    if (scanContext) {
+      rawLines = scanContext.getLines(rel) || [];
+      codeLines = scanContext.getStrippedLines(rel, '.py') || rawLines;
+    } else {
+      const raw = fs.readFileSync(full, 'utf8');
+      rawLines = raw.split(/\r?\n/);
+      codeLines = stripPythonComments(raw).split(/\r?\n/);
+    }
+    let imp = false;
+    codeLines.forEach((line, idx) => {
+      const isImportLine = prefixImportRegexes.some((re) => re.test(line));
+      if (isImportLine) {
+        imp = true;
+        packageReferenceCount++;
+        evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'import-or-ref' });
+      }
+      if (refRes.some((re) => re.test(line))) {
+        reflectionHitCount++;
+        evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'reflection-or-config-sink' });
+      }
+      if (imp && !isImportLine && symRes.some((re) => re.test(line))) {
+        symbolMatchCount++;
+        evidence.push({ file: rel, line: idx + 1, snippet: rawLines[idx].trim(), kind: 'vulnerable-symbol' });
+      }
+    });
+  }
+
+  if (symRes.length > 0) {
+    for (const { full, rel } of tplFiles) {
+      const rawLines = scanContext ? scanContext.getLines(rel) || [] : fs.readFileSync(full, 'utf8').split(/\r?\n/);
+      rawLines.forEach((line, idx) => {
+        if (symRes.some((re) => re.test(line))) {
+          templateSymbolCount++;
+          symbolMatchCount++;
+          packageReferenceCount++;
+          evidence.push({ file: rel, line: idx + 1, snippet: line.trim(), kind: 'template-vulnerable-symbol' });
+        }
+      });
+    }
+  }
 
   const transitiveParents = coConsumers[finding.packageKey] || [];
   const status =
@@ -303,7 +328,7 @@ export async function remediate(repoDir, plan) {
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }
 
-export async function verify(repoDir, { verifyExploits = true, failFast = false, activeWorkers = 1, runtimeEnv = null, signal = null, timeoutMs = null } = {}) {
+export async function verify(repoDir, { verifyExploits = true, failFast = false, activeWorkers = 1, runtimeEnv = null, extraTestArgs = null, signal = null, timeoutMs = null } = {}) {
   const testsDir = path.join(repoDir, 'tests');
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
   if (!fs.existsSync(testsDir)) {
@@ -345,7 +370,8 @@ export async function verify(repoDir, { verifyExploits = true, failFast = false,
     };
   }
   const { pytestArgs } = buildPythonAcceleration({ repoDir, activeWorkers, failFast });
-  const run = await runPytest(repoDir, pytestArgs, { phase: 'verify', env, runtimeEnv, activeWorkers, signal, timeoutMs });
+  const finalPytestArgs = Array.isArray(extraTestArgs) && extraTestArgs.length > 0 ? [...pytestArgs, ...extraTestArgs] : pytestArgs;
+  const run = await runPytest(repoDir, finalPytestArgs, { phase: 'verify', env, runtimeEnv, activeWorkers, signal, timeoutMs });
   const hasExploitTests = verifyExploits && repoHasPythonExploitTests(repoDir);
   return {
     compiled: run.exitCode === 0,

@@ -7,6 +7,49 @@ import { fetchWithResilience } from './resilience.mjs';
 const ADVISORY_TTL_MS = 24 * 60 * 60 * 1000; // 24h persistent disk TTL for external advisories / KEV / EPSS
 const _kevFileSetCache = new Map(); // path -> { mtimeMs, set }
 
+/**
+ * Top 5 Most Reliable External Sources (Principle #2 / GR-009):
+ * Queried ONLY when internal Nexus / Artifactory servers cannot supply a qualifying fix
+ * meeting the Sonatype IQ advisory minimum requirement. External fixes are strictly record-only.
+ */
+export const TOP_5_RELIABLE_EXTERNAL_SOURCES = Object.freeze([
+  Object.freeze({
+    rank: 1,
+    id: 'osv.dev',
+    name: 'OSV.dev (Google Open Source Vulnerabilities)',
+    kind: 'advisory',
+    url: 'https://api.osv.dev'
+  }),
+  Object.freeze({
+    rank: 2,
+    id: 'nvd.nist.gov',
+    name: 'NVD CVE API v2 (NIST)',
+    kind: 'advisory',
+    url: 'https://services.nvd.nist.gov'
+  }),
+  Object.freeze({
+    rank: 3,
+    id: 'github.com/advisories',
+    name: 'GitHub Security Advisories (GHSA)',
+    kind: 'advisory',
+    url: 'https://api.github.com/advisories'
+  }),
+  Object.freeze({
+    rank: 4,
+    id: 'cisa.gov/kev',
+    name: 'CISA Known Exploited Vulnerabilities (KEV)',
+    kind: 'threat-intel',
+    url: 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog'
+  }),
+  Object.freeze({
+    rank: 5,
+    id: 'canonical-upstream-registries',
+    name: 'Canonical Upstream Package Registries (Maven Central, npmjs, PyPI, Go Proxy, NuGet, crates.io, RubyGems, Packagist)',
+    kind: 'registry',
+    url: 'https://repo1.maven.org/maven2'
+  })
+]);
+
 function getCachedKevSet(kevPath) {
   if (!kevPath || !fs.existsSync(kevPath)) return null;
   const st = fs.statSync(kevPath);
@@ -148,6 +191,73 @@ export function parseNvdAdvisory(nvdJson) {
     severity: metric?.baseSeverity ? String(metric.baseSeverity).toUpperCase() : null,
     fixedVersions: Array.from(fixedVersions).sort(compareVersions),
     references
+  };
+}
+
+/**
+ * Extracts fixed versions, severity, CVSS, and references from GitHub Security Advisories (GHSA)
+ * REST API (`GET https://api.github.com/advisories?cve_id=<CVE>`). Top-5 Reliable Source #3.
+ */
+export function parseGhsaAdvisory(ghsaJson, { packageKey = null, ecosystem = null } = {}) {
+  const list = Array.isArray(ghsaJson) ? ghsaJson : ghsaJson ? [ghsaJson] : [];
+  if (list.length === 0) return null;
+  const targetEco = mapOsvEcosystem(ecosystem);
+  const targetPkgLower = packageKey ? String(packageKey).toLowerCase() : null;
+  const fixedVersions = new Set();
+  const references = new Set();
+  let summary = null;
+  let severity = null;
+  let cvss = null;
+  let matchedPackage = null;
+  let cveId = null;
+
+  for (const adv of list) {
+    if (!adv || typeof adv !== 'object') continue;
+    if (!cveId && adv.cve_id) cveId = String(adv.cve_id).toUpperCase();
+    if (!summary && (adv.summary || adv.description)) {
+      summary = String(adv.summary || adv.description).slice(0, 1200);
+    }
+    if (!severity && adv.severity) severity = String(adv.severity).toUpperCase();
+    if (cvss == null && adv.cvss?.score != null) cvss = Number(adv.cvss.score);
+    if (adv.html_url) references.add(adv.html_url);
+    for (const ref of adv.references || []) {
+      if (typeof ref === 'string') references.add(ref);
+      else if (ref?.url) references.add(ref.url);
+    }
+
+    for (const vuln of adv.vulnerabilities || []) {
+      const pkgName = vuln.package?.name || null;
+      const pkgEco = vuln.package?.ecosystem || null;
+      const ecoMatch = !targetEco || !pkgEco || pkgEco.toLowerCase() === targetEco.toLowerCase();
+      const pkgMatch =
+        !targetPkgLower ||
+        !pkgName ||
+        pkgName.toLowerCase() === targetPkgLower ||
+        (targetPkgLower.includes(':') && pkgName.toLowerCase() === targetPkgLower.split(':')[1]);
+      if (!ecoMatch || !pkgMatch) continue;
+      if (pkgName && !matchedPackage) matchedPackage = pkgName;
+      if (vuln.first_patched_version) fixedVersions.add(String(vuln.first_patched_version).trim());
+    }
+  }
+
+  // Fallback: if strict eco/pkg filter returned no patched versions, collect any first_patched_version
+  if (fixedVersions.size === 0) {
+    for (const adv of list) {
+      for (const vuln of adv?.vulnerabilities || []) {
+        if (vuln?.first_patched_version) fixedVersions.add(String(vuln.first_patched_version).trim());
+      }
+    }
+  }
+
+  return {
+    source: 'github.com/advisories',
+    cveId,
+    summary,
+    severity,
+    cvss,
+    packageKey: matchedPackage || packageKey,
+    fixedVersions: Array.from(fixedVersions).filter(Boolean).sort(compareVersions),
+    references: Array.from(references).filter(Boolean).slice(0, 6)
   };
 }
 
@@ -447,6 +557,37 @@ export async function lookupReliableCveFix(
       }
     }
 
+    // 2c. GitHub Security Advisories (GHSA — Top-5 Reliable Source #3, queried ONLY if OSV + NVD found 0 fixes)
+    if (fixedSet.size === 0) {
+      try {
+        const ghHeaders = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+        if (env.GITHUB_TOKEN) ghHeaders.Authorization = `Bearer ${env.GITHUB_TOKEN}`;
+        const resp = await fetchWithResilience(
+          `https://api.github.com/advisories?cve_id=${encodeURIComponent(upper)}`,
+          { method: 'GET', headers: ghHeaders },
+          { fetchImpl, timeoutMs, maxAttempts: 2, baseDelayMs: 300, maxDelayMs: 2000, circuitBreaker, signal }
+        );
+        if (resp.ok) {
+          const ghsaJson = JSON.parse(await resp.text());
+          const parsed = parseGhsaAdvisory(ghsaJson, { packageKey, ecosystem });
+          if (parsed && (parsed.fixedVersions.length > 0 || parsed.summary)) {
+            for (const v of parsed.fixedVersions) fixedSet.add(v);
+            if (parsed.packageKey && !resolvedPackageKey) resolvedPackageKey = parsed.packageKey;
+            if (parsed.summary && !summary) summary = parsed.summary;
+            if (parsed.severity && !severity) severity = parsed.severity;
+            if (parsed.cvss != null && cvss == null) cvss = parsed.cvss;
+            references.push(...parsed.references);
+            sources.push('github.com/advisories');
+            liveHit = true;
+          }
+        } else {
+          warnings.push(`github.com/advisories returned HTTP ${resp.status} for ${upper}`);
+        }
+      } catch (err) {
+        warnings.push(`github.com/advisories lookup unavailable for ${upper}: ${err.name === 'AbortError' ? 'timeout' : err.message}`);
+      }
+    }
+
     if (liveHit) {
       status = 'EXTERNAL_SOURCE_VERIFIED';
     } else if (catalogEntry) {
@@ -476,6 +617,7 @@ export async function lookupReliableCveFix(
     epss: threatIntel.epss,
     epssPercentile: threatIntel.epssPercentile,
     epssSource: threatIntel.epssSource,
+    top5ReliableExternalSources: TOP_5_RELIABLE_EXTERNAL_SOURCES.map((s) => s.id),
     references: Array.from(new Set(references)).slice(0, 6),
     warnings
   };

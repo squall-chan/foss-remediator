@@ -21,6 +21,12 @@ import { estimateTokensFromText, selectModelForTask } from './inference-router.m
 import { detectRetiredOrChangedMethodImpacts } from './major-upgrade-failure-modes.mjs';
 import { buildNexusMinorCandidateLadder, queryNexusAvailableVersions } from './nexus-registry.mjs';
 import { mapWithConcurrency } from './resilience.mjs';
+import {
+  detectRuntimeMismatchFromBuildLog,
+  discoverInstalledPolyglotRuntimes,
+  runtimeKindForEcosystem,
+  selectBestMatchingRuntime
+} from './runtime-resolver.mjs';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
 import { readPersistedSdlcContext } from './sdlc-context.mjs';
 import { getStateDir, normalizeRelPath, TRACKS } from './state-machine.mjs';
@@ -40,6 +46,7 @@ export const DYNAMIC_PIVOTS = Object.freeze({
   PIVOT_SYNTHESIZE_MISSING_TESTS: 'PIVOT_SYNTHESIZE_MISSING_TESTS',
   PIVOT_CODEMOD_OR_ADAPTER: 'PIVOT_CODEMOD_OR_ADAPTER',
   PIVOT_EXTEND_BUILD_TIMEOUT: 'PIVOT_EXTEND_BUILD_TIMEOUT',
+  PIVOT_SWITCH_BUILD_RUNTIME: 'PIVOT_SWITCH_BUILD_RUNTIME',
   PIVOT_PORTFOLIO_DAG_MUTATION: 'PIVOT_PORTFOLIO_DAG_MUTATION',
   TERMINATE_PARTIAL_OR_ESCALATE: 'TERMINATE_PARTIAL_OR_ESCALATE'
 });
@@ -464,6 +471,10 @@ export async function runDynamicRemediationLoop({
   maxFullBuildRounds = null,
   enableFastSyntaxPrecheck = true,
   buildTimeoutMs = null,
+  maxAdaptiveTimeoutRetries = 2,
+  installedJdks = null,
+  installedRuntimesByKind = null,
+  initialRuntimeEnv = null,
   sdlcContext = null,
   minEolMonths = 3,
   referenceDate = new Date().toISOString().slice(0, 10),
@@ -488,6 +499,11 @@ export async function runDynamicRemediationLoop({
     requestedTimeoutMs: buildTimeoutMs,
     repoProfile
   }).timeoutMs;
+  let activeRuntimeEnv = initialRuntimeEnv ? { ...initialRuntimeEnv } : {};
+  let selectedJdkMajor = null;
+  let selectedRuntimeInfo = null;
+  const adaptiveTimeoutHistory = [];
+  const runtimeSwitchHistory = [];
   const passRecords = [];
   let passNumber = 0;
   let lastPassId = null;
@@ -624,7 +640,183 @@ export async function runDynamicRemediationLoop({
     };
   }
 
-  // Pass 1 failed: lazily build SQLite code graph + hydrate Nexus candidate menu in parallel!
+  // Pass 1 failed: check 0-token Adaptive Runtime Switch & Adaptive Build Timeout BEFORE treating as code failure!
+  const isTimeoutResult = (res) =>
+    Boolean(
+      res?.timedOut ||
+        res?.exitCode === 124 ||
+        /timed?\s*out|stalled with no output|APP_TIMEOUT|exceeded hard ceiling/i.test(`${res?.error || ''}\n${res?.output || ''}`)
+    );
+
+  // ── Pass 1.5A (0-Token Polyglot Dynamic Runtime Switch): auto-detect JDK/Node/Python/.NET/Go/Rust/Ruby/PHP mismatch & pivot scoped env! ──
+  if (typeof buildProbe === 'function') {
+    const rtCheck = detectRuntimeMismatchFromBuildLog(`${curBuildRes?.error || ''}\n${curBuildRes?.output || ''}`);
+    const targetReqVer = rtCheck.requiredVersion || (rtCheck.requiredMajor != null ? String(rtCheck.requiredMajor) : null);
+    if (rtCheck.mismatched && rtCheck.runtimeKind && targetReqVer) {
+      const availRts =
+        installedRuntimesByKind?.[rtCheck.runtimeKind] ||
+        (rtCheck.runtimeKind === 'jdk' ? installedJdks : null) ||
+        discoverInstalledPolyglotRuntimes({ runtimeKind: rtCheck.runtimeKind });
+      const rtSelection = selectBestMatchingRuntime({
+        runtimeKind: rtCheck.runtimeKind,
+        requiredVersion: targetReqVer,
+        installedRuntimes: availRts
+      });
+      if (rtSelection.matched && rtSelection.selectedRuntime) {
+        activeRuntimeEnv = { ...activeRuntimeEnv, ...rtSelection.scopedEnv };
+        selectedRuntimeInfo = {
+          runtimeKind: rtCheck.runtimeKind,
+          version: rtSelection.selectedRuntime.version,
+          home: rtSelection.selectedRuntime.home
+        };
+        if (rtCheck.runtimeKind === 'jdk') {
+          selectedJdkMajor = rtSelection.selectedRuntime.major ?? Number(rtSelection.selectedRuntime.version);
+        }
+        runtimeSwitchHistory.push({
+          runtimeKind: rtCheck.runtimeKind,
+          fromVersion: rtCheck.detectedCurrentMajor != null ? String(rtCheck.detectedCurrentMajor) : null,
+          toVersion: rtSelection.selectedRuntime.version,
+          signal: rtCheck.matchedSignal,
+          home: rtSelection.selectedRuntime.home
+        });
+        passNumber += 1;
+        const rtRetryRes = await buildProbe({
+          passNumber,
+          action: DYNAMIC_PIVOTS.PIVOT_SWITCH_BUILD_RUNTIME,
+          timeoutMs: activeBuildTimeoutMs,
+          runtimeEnv: activeRuntimeEnv,
+          switchedRuntimeKind: rtCheck.runtimeKind,
+          switchedRuntimeVersion: rtSelection.selectedRuntime.version,
+          switchedJdkMajor: selectedJdkMajor
+        });
+        if (rtRetryRes?.passed) {
+          const rtTag = `${String(rtCheck.runtimeKind).toUpperCase()}_${rtSelection.selectedRuntime.version}`;
+          persistPass({
+            passNumber,
+            activeCves: currentActiveCves.map((c) => c.cveId),
+            strategyState: 'BUILD_RUNTIME_SWITCHED',
+            actionTaken: DYNAMIC_PIVOTS.PIVOT_SWITCH_BUILD_RUNTIME,
+            actorRole: 'DETERMINISTIC_CORE',
+            buildExitCode: 0,
+            buildStatus: 'BUILD_PASSED_AFTER_RUNTIME_SWITCH',
+            pivotDirective: DYNAMIC_PIVOTS.PIVOT_SWITCH_BUILD_RUNTIME,
+            pivotRationale: `Auto-switched scoped per-subprocess ${rtCheck.runtimeKind} runtime to ${rtSelection.selectedRuntime.version} (${rtSelection.selectedRuntime.home}) after detecting "${rtCheck.matchedSignal}".`,
+            deltaSummary: `Polyglot runtime pivot to ${rtCheck.runtimeKind} ${rtSelection.selectedRuntime.version} resolved build cleanly at 0 LLM tokens!`
+          });
+          return {
+            recovered: true,
+            buildStatus: 'BUILD_PASSED_AFTER_RUNTIME_SWITCH',
+            recoveredBy: `DYNAMIC_RUNTIME_SWITCH_${rtTag}`,
+            finalStrategyState: 'BUILD_RUNTIME_SWITCHED',
+            selectedJdkMajor,
+            selectedRuntime: selectedRuntimeInfo,
+            activeRuntimeEnv,
+            runtimeSwitchHistory,
+            adaptiveTimeoutHistory,
+            passesExecuted: passNumber,
+            analysisId: effectiveAnalysisId,
+            passRecords,
+            updatedTargetVersions,
+            breakingCveIds: [],
+            escalatedTrackDCves,
+            preservedCleanCves,
+            dagMutations
+          };
+        }
+        curBuildRes = rtRetryRes;
+      }
+    }
+  }
+
+  // ── Pass 1.5B (0-Token Adaptive Build Timeout Adjustment): NEVER immediately fail on a single build timeout! ──
+  // When an explicit `architectCallback` is supplied, let @foss-remediation-architect inspect `isBuildTimeoutFailure`
+  // and issue `PIVOT_EXTEND_BUILD_TIMEOUT` dynamically; in headless/0-token mode, auto-scale 1.5x -> 2.0x immediately!
+  if (typeof buildProbe === 'function' && typeof architectCallback !== 'function' && isTimeoutResult(curBuildRes) && Number(maxAdaptiveTimeoutRetries) > 0) {
+    const multipliers = [1.5, 2.0];
+    let timeoutAttempts = 0;
+    const hardCeiling = 3_600_000;
+    while (timeoutAttempts < Math.min(Number(maxAdaptiveTimeoutRetries), multipliers.length) && isTimeoutResult(curBuildRes)) {
+      const prevTimeout = activeBuildTimeoutMs;
+      const mult = multipliers[timeoutAttempts];
+      activeBuildTimeoutMs = Math.min(hardCeiling, Math.max(prevTimeout + 1000, Math.round(prevTimeout * mult)));
+      timeoutAttempts += 1;
+      adaptiveTimeoutHistory.push({ attempt: timeoutAttempts, fromMs: prevTimeout, toMs: activeBuildTimeoutMs, multiplier: mult });
+      passNumber += 1;
+      persistPass({
+        passNumber,
+        activeCves: currentActiveCves.map((c) => c.cveId),
+        strategyState: 'BUILD_TIMED_OUT_ADAPTING',
+        actionTaken: DYNAMIC_PIVOTS.PIVOT_EXTEND_BUILD_TIMEOUT,
+        actorRole: 'DETERMINISTIC_CORE',
+        buildExitCode: 124,
+        buildStatus: 'BUILD_TIMED_OUT_ADAPTING',
+        pivotDirective: DYNAMIC_PIVOTS.PIVOT_EXTEND_BUILD_TIMEOUT,
+        pivotRationale: `Adaptive build timeout extension #${timeoutAttempts}: scaled ${prevTimeout}ms -> ${activeBuildTimeoutMs}ms (${mult}x) instead of treating slow build as terminal failure.`,
+        deltaSummary: `Retrying build with expanded adaptive timeout ${activeBuildTimeoutMs}ms.`
+      });
+      const retryRes = await buildProbe({
+        passNumber,
+        action: DYNAMIC_PIVOTS.PIVOT_EXTEND_BUILD_TIMEOUT,
+        timeoutMs: activeBuildTimeoutMs,
+        runtimeEnv: activeRuntimeEnv,
+        adaptiveTimeoutAttempt: timeoutAttempts
+      });
+      if (retryRes?.passed) {
+        persistPass({
+          passNumber: passNumber + 1,
+          activeCves: currentActiveCves.map((c) => c.cveId),
+          strategyState: 'BUILD_TIMEOUT_EXTENDED',
+          actionTaken: DYNAMIC_PIVOTS.PIVOT_EXTEND_BUILD_TIMEOUT,
+          actorRole: 'DETERMINISTIC_CORE',
+          buildExitCode: 0,
+          buildStatus: 'BUILD_PASSED_AFTER_ADAPTIVE_TIMEOUT',
+          pivotDirective: DYNAMIC_PIVOTS.PIVOT_EXTEND_BUILD_TIMEOUT,
+          deltaSummary: `Build succeeded cleanly after adaptive timeout expansion to ${activeBuildTimeoutMs}ms!`
+        });
+        return {
+          recovered: true,
+          buildStatus: 'BUILD_PASSED_AFTER_ADAPTIVE_TIMEOUT',
+          recoveredBy: 'ADAPTIVE_BUILD_TIMEOUT',
+          finalStrategyState: 'BUILD_TIMEOUT_EXTENDED',
+          adaptedBuildTimeoutMs: activeBuildTimeoutMs,
+          adaptiveTimeoutHistory,
+          runtimeSwitchHistory,
+          passesExecuted: passNumber + 1,
+          analysisId: effectiveAnalysisId,
+          passRecords,
+          updatedTargetVersions,
+          breakingCveIds: [],
+          escalatedTrackDCves,
+          preservedCleanCves,
+          dagMutations
+        };
+      }
+      curBuildRes = retryRes;
+      if (activeBuildTimeoutMs >= hardCeiling) break;
+    }
+
+    if (isTimeoutResult(curBuildRes)) {
+      return {
+        recovered: false,
+        partialQuickWinsPreserved: false,
+        buildStatus: 'BUILD_TIMEOUT_EXHAUSTED',
+        finalStrategyState: 'BUILD_TIMEOUT_EXHAUSTED',
+        adaptedBuildTimeoutMs: activeBuildTimeoutMs,
+        adaptiveTimeoutHistory,
+        runtimeSwitchHistory,
+        passesExecuted: passNumber,
+        analysisId: effectiveAnalysisId,
+        passRecords,
+        updatedTargetVersions,
+        breakingCveIds: [],
+        preservedCleanCves,
+        escalatedTrackDCves,
+        dagMutations
+      };
+    }
+  }
+
+  // Pass 1 failed deterministically: lazily build SQLite code graph + hydrate Nexus candidate menu in parallel!
   ensureCodeGraphBuilt();
   await mapWithConcurrency(currentActiveCves, 8, (c) =>
     enrichNexusMenuForPackage(c.packageKey, c.installedVersion || '0.0.0', c.minFixFloor || c.targetVersion || null)
@@ -1228,6 +1420,23 @@ export async function runDynamicRemediationLoop({
         strategyState = 'BUILD_TIMEOUT_EXTENDED';
         const mult = Math.max(1.25, Math.min(3.0, Number(directive.timeoutMultiplier || 1.75)));
         activeBuildTimeoutMs = Math.min(3_600_000, Math.round(activeBuildTimeoutMs * mult));
+      } else if (pivot === DYNAMIC_PIVOTS.PIVOT_SWITCH_BUILD_RUNTIME) {
+        strategyState = 'BUILD_RUNTIME_SWITCHED';
+        const reqKind = directive.runtimeKind || runtimeKindForEcosystem(ecosystem) || 'jdk';
+        const reqVer = directive.requiredRuntimeVersion ?? directive.requiredJdkMajor ?? directive.jdkMajor ?? directive.nodeMajor ?? directive.pythonVersion ?? null;
+        if (reqKind && reqVer != null) {
+          const availRts =
+            installedRuntimesByKind?.[reqKind] ||
+            (reqKind === 'jdk' ? installedJdks : null) ||
+            discoverInstalledPolyglotRuntimes({ runtimeKind: reqKind });
+          const rtSel = selectBestMatchingRuntime({ runtimeKind: reqKind, requiredVersion: String(reqVer), installedRuntimes: availRts });
+          if (rtSel.matched && rtSel.selectedRuntime) {
+            activeRuntimeEnv = { ...activeRuntimeEnv, ...rtSel.scopedEnv };
+            selectedRuntimeInfo = { runtimeKind: reqKind, version: rtSel.selectedRuntime.version, home: rtSel.selectedRuntime.home };
+            if (reqKind === 'jdk') selectedJdkMajor = rtSel.selectedRuntime.major ?? Number(rtSel.selectedRuntime.version);
+            runtimeSwitchHistory.push({ runtimeKind: reqKind, toVersion: rtSel.selectedRuntime.version, home: rtSel.selectedRuntime.home, source: 'ARCHITECT_PIVOT' });
+          }
+        }
       } else if (pivot === DYNAMIC_PIVOTS.PIVOT_PORTFOLIO_DAG_MUTATION) {
         strategyState = 'PORTFOLIO_DAG_MUTATED';
         const mut = {
@@ -1297,7 +1506,7 @@ export async function runDynamicRemediationLoop({
         fullBuildRoundsUsed += 1;
         probeRes =
           typeof buildProbe === 'function'
-            ? await buildProbe({ passNumber, action: pivot, directive, timeoutMs: activeBuildTimeoutMs })
+            ? await buildProbe({ passNumber, action: pivot, directive, timeoutMs: activeBuildTimeoutMs, runtimeEnv: activeRuntimeEnv })
             : { passed: false, error: 'No buildProbe supplied' };
       }
 

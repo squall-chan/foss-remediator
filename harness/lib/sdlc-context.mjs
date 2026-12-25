@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchWithResilience, mapWithConcurrency } from './resilience.mjs';
+import { extractToolchainAndNexusFromText } from './runtime-resolver.mjs';
 import { getStateDir } from './state-machine.mjs';
 
 const REPO_CONTEXT_CANDIDATES = [
@@ -484,6 +485,7 @@ function extractPagePayload(rawData, fallbackUrl) {
     const cleanText = /<[a-z][\s\S]*>/i.test(trimmed) ? stripConfluenceHtml(trimmed) : trimmed;
     const titleMatch = cleanText.match(/^#{1,3}\s+(.+)$/m);
     const directives = extractAgentDirectives(cleanText).sdlcDirectives;
+    const toolchainHints = extractToolchainAndNexusFromText(cleanText, { sourceLabel: `confluence:${fallbackUrl || 'page'}` });
     return {
       title: titleMatch ? titleMatch[1].trim() : path.basename(fallbackUrl || 'Confluence Page'),
       spaceKey: null,
@@ -491,7 +493,8 @@ function extractPagePayload(rawData, fallbackUrl) {
       url: fallbackUrl,
       fullText: cleanText,
       excerpt: cleanText.slice(0, 1800),
-      sdlcDirectives: directives
+      sdlcDirectives: directives,
+      toolchainHints
     };
   }
 
@@ -507,6 +510,7 @@ function extractPagePayload(rawData, fallbackUrl) {
     '';
   const cleanText = /<[a-z][\s\S]*>/i.test(storage) ? stripConfluenceHtml(storage) : String(storage);
   const directives = extractAgentDirectives(cleanText).sdlcDirectives;
+  const toolchainHints = extractToolchainAndNexusFromText(cleanText, { sourceLabel: `confluence:${page.title || fallbackUrl || 'page'}` });
 
   return {
     id: page.id || null,
@@ -516,7 +520,8 @@ function extractPagePayload(rawData, fallbackUrl) {
     url: fallbackUrl,
     fullText: cleanText,
     excerpt: cleanText.slice(0, 1800),
-    sdlcDirectives: directives
+    sdlcDirectives: directives,
+    toolchainHints
   };
 }
 
@@ -710,12 +715,42 @@ export async function loadSdlcContext(
   const allDirectives = [];
   const allConfluenceUrls = new Set();
   const allNexusUrls = new Set();
+  const agentNexusUrls = new Set();
+  const confluenceNexusUrls = new Set();
+  const toolchainInstructionsFromAgentMd = [];
+  const agentToolchainHints = {
+    jdkMajor: null,
+    javaHome: null,
+    nodeMajor: null,
+    pythonVersion: null,
+    dotnetVersion: null,
+    mavenSettingsPath: null,
+    extraMavenArgs: [],
+    customBuildCommand: null
+  };
   let mentionsConfluenceMcp = false;
 
   const agentFiles = files.map((f) => {
     const ext = extractAgentDirectives(f.content);
+    const tc = extractToolchainAndNexusFromText(f.content, { sourceLabel: f.relPath });
     for (const u of ext.confluenceUrls) allConfluenceUrls.add(u);
-    for (const nu of ext.nexusUrls || []) allNexusUrls.add(nu);
+    for (const nu of [...(ext.nexusUrls || []), ...(tc.nexusUrls || [])]) {
+      allNexusUrls.add(nu);
+      agentNexusUrls.add(nu);
+    }
+    if (tc.jdkMajor != null && agentToolchainHints.jdkMajor == null) agentToolchainHints.jdkMajor = tc.jdkMajor;
+    if (tc.javaHome && !agentToolchainHints.javaHome) agentToolchainHints.javaHome = tc.javaHome;
+    if (tc.nodeMajor != null && agentToolchainHints.nodeMajor == null) agentToolchainHints.nodeMajor = tc.nodeMajor;
+    if (tc.pythonVersion && !agentToolchainHints.pythonVersion) agentToolchainHints.pythonVersion = tc.pythonVersion;
+    if (tc.dotnetVersion && !agentToolchainHints.dotnetVersion) agentToolchainHints.dotnetVersion = tc.dotnetVersion;
+    if (tc.mavenSettingsPath && !agentToolchainHints.mavenSettingsPath) agentToolchainHints.mavenSettingsPath = tc.mavenSettingsPath;
+    if (tc.customBuildCommand && !agentToolchainHints.customBuildCommand) agentToolchainHints.customBuildCommand = tc.customBuildCommand;
+    for (const ma of tc.extraMavenArgs || []) {
+      if (!agentToolchainHints.extraMavenArgs.includes(ma)) agentToolchainHints.extraMavenArgs.push(ma);
+    }
+    if (tc.setupNotes.length > 0 || tc.customBuildCommand || tc.mavenSettingsPath || tc.jdkMajor != null) {
+      toolchainInstructionsFromAgentMd.push(f.content);
+    }
     if (ext.mentionsConfluenceMcp) mentionsConfluenceMcp = true;
     for (const d of ext.sdlcDirectives) {
       if (!allDirectives.includes(d)) allDirectives.push(d);
@@ -725,10 +760,17 @@ export async function loadSdlcContext(
       scope: f.scope,
       bytes: f.bytes,
       confluenceUrls: ext.confluenceUrls,
-      nexusUrls: ext.nexusUrls || [],
+      nexusUrls: Array.from(new Set([...(ext.nexusUrls || []), ...(tc.nexusUrls || [])])),
       directiveCount: ext.sdlcDirectives.length
     };
   });
+
+  // Also include any explicit env/Confluence setup guide URLs supplied via CONFLUENCE_SETUP_URLS
+  if (env?.CONFLUENCE_SETUP_URLS) {
+    for (const u of String(env.CONFLUENCE_SETUP_URLS).split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean)) {
+      allConfluenceUrls.add(u);
+    }
+  }
 
   const hasAuth = Boolean(
     env.CONFLUENCE_PAT ||
@@ -739,6 +781,16 @@ export async function loadSdlcContext(
 
   const confluencePages = [];
   const warnings = [];
+  const confluenceToolchainHints = {
+    jdkMajor: null,
+    javaHome: null,
+    nodeMajor: null,
+    pythonVersion: null,
+    dotnetVersion: null,
+    mavenSettingsPath: null,
+    extraMavenArgs: [],
+    customBuildCommand: null
+  };
   const uniqueConfluenceUrls = Array.from(allConfluenceUrls);
   const fetchedPages = await mapWithConcurrency(uniqueConfluenceUrls, 12, (url) =>
     fetchConfluencePage(url, {
@@ -755,6 +807,21 @@ export async function loadSdlcContext(
   );
   for (const res of fetchedPages) {
     if (res.loaded && res.page) {
+      const th = res.page.toolchainHints || extractToolchainAndNexusFromText(res.page.fullText || res.page.excerpt || '', { sourceLabel: res.page.title || res.url });
+      for (const nu of th.nexusUrls || []) {
+        allNexusUrls.add(nu);
+        confluenceNexusUrls.add(nu);
+      }
+      if (th.jdkMajor != null && confluenceToolchainHints.jdkMajor == null) confluenceToolchainHints.jdkMajor = th.jdkMajor;
+      if (th.javaHome && !confluenceToolchainHints.javaHome) confluenceToolchainHints.javaHome = th.javaHome;
+      if (th.nodeMajor != null && confluenceToolchainHints.nodeMajor == null) confluenceToolchainHints.nodeMajor = th.nodeMajor;
+      if (th.pythonVersion && !confluenceToolchainHints.pythonVersion) confluenceToolchainHints.pythonVersion = th.pythonVersion;
+      if (th.dotnetVersion && !confluenceToolchainHints.dotnetVersion) confluenceToolchainHints.dotnetVersion = th.dotnetVersion;
+      if (th.mavenSettingsPath && !confluenceToolchainHints.mavenSettingsPath) confluenceToolchainHints.mavenSettingsPath = th.mavenSettingsPath;
+      if (th.customBuildCommand && !confluenceToolchainHints.customBuildCommand) confluenceToolchainHints.customBuildCommand = th.customBuildCommand;
+      for (const ma of th.extraMavenArgs || []) {
+        if (!confluenceToolchainHints.extraMavenArgs.includes(ma)) confluenceToolchainHints.extraMavenArgs.push(ma);
+      }
       confluencePages.push({
         url: res.url,
         source: res.source,
@@ -762,6 +829,7 @@ export async function loadSdlcContext(
         spaceKey: res.page.spaceKey,
         version: res.page.version,
         sdlcDirectives: res.page.sdlcDirectives,
+        toolchainHints: th,
         excerpt: res.page.excerpt
       });
       for (const d of res.page.sdlcDirectives || []) {
@@ -780,19 +848,24 @@ export async function loadSdlcContext(
   }
 
   const context = {
-    schemaVersion: '1.0.0',
+    schemaVersion: '1.1.0',
     generatedAt: new Date().toISOString(),
     repoDir: absRepo,
     agentFiles,
     mentionsConfluenceMcp,
     confluenceUrls: Array.from(allConfluenceUrls),
     nexusUrls: Array.from(allNexusUrls),
+    agentNexusUrls: Array.from(agentNexusUrls),
+    confluenceNexusUrls: Array.from(confluenceNexusUrls),
+    agentToolchainHints,
+    confluenceToolchainHints,
+    toolchainInstructionsFromAgentMd,
     confluencePages,
     sdlcDirectives: allDirectives.slice(0, 30),
     warnings,
     agentGuidance:
       allConfluenceUrls.size > 0 && confluencePages.some((p) => p.loaded === false)
-        ? 'Agent.md references internal Confluence SDLC page(s) not fetched locally. If a Confluence MCP server is enabled, read those page(s) via MCP to align branch naming, Jira/CAB tickets, and merge gates; or provide CONFLUENCE_PAT / --confluence-map.'
+        ? 'Agent.md references internal Confluence SDLC/setup page(s) not fetched locally. If a Confluence MCP server is enabled, read those page(s) via MCP to align toolchain setup, internal Nexus URLs, branch naming, and merge gates; or provide CONFLUENCE_PAT / --confluence-map.'
         : null
   };
 

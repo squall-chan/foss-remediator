@@ -6,6 +6,163 @@ import { fetchWithResilience } from './resilience.mjs';
 
 const NEXUS_TTL_MS = 6 * 60 * 60 * 1000; // 6h persistent disk TTL for Nexus/Artifactory availability snapshots
 const _originRestUnsupported = new Set(); // Remember Artifactory/raw mirror origins returning 404/405 for Nexus REST v1
+const _originHealthState = new Map(); // origin -> { ewmaMs, consecutiveFailures, openUntilMs, successCount, failureCount, rateLimitedUntilMs }
+const _originSemaphores = new Map(); // origin -> { active, max, queue }
+
+const DEFAULT_MAX_CONCURRENT_PER_ORIGIN = Math.max(2, Number(process.env.FOSS_NEXUS_MAX_PER_ORIGIN) || 6);
+const ORIGIN_CIRCUIT_THRESHOLD = 3;
+const ORIGIN_CIRCUIT_COOLDOWN_MS = 30_000;
+
+function extractOriginKey(rawUrl) {
+  try {
+    return new URL(String(rawUrl || '')).origin.toLowerCase();
+  } catch {
+    return String(rawUrl || '').trim().toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+export function resetMultiNexusOriginHealth() {
+  _originHealthState.clear();
+  _originSemaphores.clear();
+  _originRestUnsupported.clear();
+}
+
+export function getMultiNexusHealthSnapshot() {
+  const now = Date.now();
+  const out = {};
+  for (const [origin, st] of _originHealthState.entries()) {
+    out[origin] = {
+      ewmaMs: Math.round(st.ewmaMs),
+      consecutiveFailures: st.consecutiveFailures,
+      successCount: st.successCount,
+      failureCount: st.failureCount,
+      circuitOpen: now < st.openUntilMs,
+      rateLimited: now < st.rateLimitedUntilMs
+    };
+  }
+  return out;
+}
+
+function getOrCreateOriginHealth(rawUrl) {
+  const origin = extractOriginKey(rawUrl);
+  let st = _originHealthState.get(origin);
+  if (!st) {
+    st = { ewmaMs: 120, consecutiveFailures: 0, openUntilMs: 0, rateLimitedUntilMs: 0, successCount: 0, failureCount: 0 };
+    _originHealthState.set(origin, st);
+  }
+  return st;
+}
+
+function isOriginCircuitOpen(rawUrl, now = Date.now()) {
+  const st = _originHealthState.get(extractOriginKey(rawUrl));
+  if (!st) return false;
+  return now < st.openUntilMs || now < st.rateLimitedUntilMs;
+}
+
+function recordOriginOutcome(rawUrl, { ok = true, latencyMs = 100, rateLimited = false, retryAfterMs = null } = {}) {
+  const st = getOrCreateOriginHealth(rawUrl);
+  const now = Date.now();
+  if (ok) {
+    st.successCount += 1;
+    st.consecutiveFailures = 0;
+    st.openUntilMs = 0;
+    st.ewmaMs = st.successCount === 1 ? Math.max(1, latencyMs) : st.ewmaMs * 0.7 + Math.max(1, latencyMs) * 0.3;
+  } else {
+    st.failureCount += 1;
+    st.consecutiveFailures += 1;
+    if (rateLimited) {
+      st.rateLimitedUntilMs = now + Math.min(60_000, Math.max(5_000, Number(retryAfterMs) || 15_000));
+    } else if (st.consecutiveFailures >= ORIGIN_CIRCUIT_THRESHOLD) {
+      st.openUntilMs = now + ORIGIN_CIRCUIT_COOLDOWN_MS;
+    }
+  }
+}
+
+/**
+ * Per-origin bounded async semaphore: prevents `N parallel apps × K mirrors` from flooding
+ * any single internal Nexus host while preserving full cross-origin parallelism!
+ */
+export async function withOriginSemaphore(rawUrl, fn, maxPerOrigin = DEFAULT_MAX_CONCURRENT_PER_ORIGIN) {
+  const origin = extractOriginKey(rawUrl);
+  const cap = Math.max(1, Number(maxPerOrigin) || DEFAULT_MAX_CONCURRENT_PER_ORIGIN);
+  let sem = _originSemaphores.get(origin);
+  if (!sem) {
+    sem = { active: 0, max: cap, queue: [] };
+    _originSemaphores.set(origin, sem);
+  } else {
+    sem.max = cap;
+  }
+  if (sem.active >= sem.max) {
+    await new Promise((resolve) => sem.queue.push(resolve));
+  }
+  sem.active += 1;
+  try {
+    return await fn();
+  } finally {
+    sem.active -= 1;
+    const next = sem.queue.shift();
+    if (next) next();
+  }
+}
+
+const ECO_URL_HINTS = Object.freeze({
+  'java-maven': /(?:\/|^)(?:maven|m2|libs-|jcenter|central|releases|snapshots|java)(?:[-_/]|$)/i,
+  'java-gradle': /(?:\/|^)(?:maven|m2|gradle|libs-|jcenter|central|releases|java)(?:[-_/]|$)/i,
+  'node-npm': /(?:\/|^)(?:npm|node|yarn|pnpm)(?:[-_/]|$)/i,
+  'python-pip': /(?:\/|^)(?:pypi|pip|python|simple)(?:[-_/]|$)/i,
+  'dotnet-nuget': /(?:\/|^)(?:nuget|v3-flatcontainer|dotnet)(?:[-_/]|$)/i,
+  'go-mod': /(?:\/|^)(?:go|goproxy|golang)(?:[-_/]|$)/i,
+  'rust-cargo': /(?:\/|^)(?:cargo|crates)(?:[-_/]|$)/i,
+  'ruby-bundler': /(?:\/|^)(?:rubygems?|gems?|bundler)(?:[-_/]|$)/i,
+  'php-composer': /(?:\/|^)(?:composer|packagist|php)(?:[-_/]|$)/i
+});
+
+/**
+ * Filters and ranks multiple internal Nexus/Artifactory URLs by ecosystem path affinity + EWMA health:
+ *   - Generic / root / multi-format URLs (no explicit foreign ecosystem token in path) stay eligible for ALL ecosystems.
+ *   - Explicitly typed foreign URLs (e.g. `/repository/npm-group` when querying Maven) are skipped to eliminate wasted 404 noise.
+ *   - Ranks healthy origins fastest-EWMA-first, placing tripped/slow origins last.
+ */
+export function filterAndRankRegistriesForEcosystem(urls = [], ecosystem = null) {
+  const unique = Array.from(new Set((urls || []).map((u) => String(u || '').trim().replace(/\/+$/, '')).filter(Boolean)));
+  if (unique.length <= 1) return unique;
+  const eco = String(ecosystem || '').toLowerCase();
+  const matchingHint = ECO_URL_HINTS[eco] || null;
+  const otherHints = Object.entries(ECO_URL_HINTS)
+    .filter(([k]) => {
+      if (!eco) return false;
+      if (k === eco) return false;
+      if ((eco === 'java-maven' && k === 'java-gradle') || (eco === 'java-gradle' && k === 'java-maven')) return false;
+      return true;
+    })
+    .map(([, re]) => re);
+
+  const filtered = matchingHint
+    ? unique.filter((rawUrl) => {
+        let pathname = rawUrl;
+        try {
+          pathname = new URL(rawUrl).pathname || '/';
+        } catch {
+          pathname = rawUrl;
+        }
+        if (matchingHint.test(pathname)) return true;
+        // Keep generic / root / multi-format URLs unless path explicitly names another ecosystem!
+        const explicitlyForeign = otherHints.some((re) => re.test(pathname));
+        return !explicitlyForeign;
+      })
+    : unique;
+
+  const candidates = filtered.length > 0 ? filtered : unique;
+  const now = Date.now();
+  return [...candidates].sort((a, b) => {
+    const aOpen = isOriginCircuitOpen(a, now) ? 1 : 0;
+    const bOpen = isOriginCircuitOpen(b, now) ? 1 : 0;
+    if (aOpen !== bOpen) return aOpen - bOpen;
+    const ha = _originHealthState.get(extractOriginKey(a));
+    const hb = _originHealthState.get(extractOriginKey(b));
+    return (ha?.ewmaMs ?? 120) - (hb?.ewmaMs ?? 120);
+  });
+}
 
 function buildNexusAuthHeaders(env = process.env) {
   const headers = { Accept: 'application/json' };
@@ -112,6 +269,7 @@ export function isPublicRegistryUrl(rawUrl) {
 export function discoverInternalRegistryUrls({
   repoDir = null,
   sdlcContext = null,
+  toolchainSetup = null,
   nexusUrl = null,
   nexusUrls = null,
   m2SettingsPath = process.env.FOSS_M2_SETTINGS_XML || null,
@@ -127,7 +285,10 @@ export function discoverInternalRegistryUrls({
     discovered.add(cleaned);
   };
 
+  for (const u of toolchainSetup?.nexusUrls || []) addIfInternal(u);
+  for (const u of sdlcContext?.agentNexusUrls || []) addIfInternal(u);
   for (const u of sdlcContext?.nexusUrls || []) addIfInternal(u);
+  for (const u of sdlcContext?.confluenceNexusUrls || []) addIfInternal(u);
   if (sdlcContext?.cyberToolUrls?.nexus) addIfInternal(sdlcContext.cyberToolUrls.nexus);
 
   const extractXmlRepoUrls = (xml) => {
@@ -240,7 +401,7 @@ async function querySingleRegistryUrl({
     searchUrl = `${resolvedNexusUrl}/service/rest/v1/search?name=${encodeURIComponent(pkg)}&sort=version`;
   }
 
-  if (!_originRestUnsupported.has(resolvedNexusUrl)) {
+  if (!_originRestUnsupported.has(resolvedNexusUrl) && !isPublicRegistryUrl(resolvedNexusUrl)) {
     try {
       let pageUrl = searchUrl;
       let pages = 0;
@@ -487,10 +648,13 @@ export async function queryNexusAvailableVersions({
   circuitBreaker = null,
   signal = null,
   env = process.env,
-  cache = null
+  cache = null,
+  maxPerOrigin = DEFAULT_MAX_CONCURRENT_PER_ORIGIN,
+  useOriginHealthCircuit = true
 } = {}) {
   const pkg = String(packageKey || '').trim();
-  const resolvedUrls = parseNexusUrls({ nexusUrl, nexusUrls, env });
+  const rawUrls = parseNexusUrls({ nexusUrl, nexusUrls, env });
+  const resolvedUrls = filterAndRankRegistriesForEcosystem(rawUrls, ecosystem);
   const cacheKey = `${ecosystem || ''}::${pkg.toLowerCase()}::${resolvedUrls.join('|')}`;
 
   return withSingleFlight(cache, cacheKey, async () => {
@@ -541,9 +705,45 @@ export async function queryNexusAvailableVersions({
 
     const headers = buildNexusAuthHeaders(env);
     const perRegistry = await Promise.all(
-      resolvedUrls.map((url) =>
-        querySingleRegistryUrl({ ecosystem, pkg, resolvedNexusUrl: url, headers, fetchImpl, timeoutMs, circuitBreaker, signal, maxAttempts })
-      )
+      resolvedUrls.map(async (url) => {
+        if (useOriginHealthCircuit && isOriginCircuitOpen(url)) {
+          return {
+            queried: false,
+            registryUrl: url,
+            source: 'origin-circuit-open',
+            availableVersions: [],
+            quarantinedVersions: [],
+            versionTimestamps: {},
+            skippedCircuitOpen: true,
+            latencyMs: 0,
+            errors: [`${url}: skipped while per-origin circuit breaker is open`]
+          };
+        }
+        return withOriginSemaphore(
+          url,
+          async () => {
+            const t0 = Date.now();
+            const r = await querySingleRegistryUrl({
+              ecosystem,
+              pkg,
+              resolvedNexusUrl: url,
+              headers,
+              fetchImpl,
+              timeoutMs,
+              circuitBreaker,
+              signal,
+              maxAttempts
+            });
+            const latencyMs = Date.now() - t0;
+            const rateLimited = (r.errors || []).some((e) => /\bHTTP 429\b/i.test(String(e)));
+            if (useOriginHealthCircuit) {
+              recordOriginOutcome(url, { ok: Boolean(r.queried), latencyMs, rateLimited });
+            }
+            return { ...r, latencyMs };
+          },
+          maxPerOrigin
+        );
+      })
     );
 
     const succeeded = perRegistry.filter((r) => r.queried);
@@ -553,21 +753,31 @@ export async function queryNexusAvailableVersions({
     const availSet = new Set();
     const mergedTimestamps = {};
     const registrySources = [];
+    const versionRegistryMap = {};
 
-    for (const r of succeeded) {
+    // Sort succeeded responses fastest-first so `versionRegistryMap[ver][0]` is the fastest healthy internal mirror!
+    const succeededByLatency = [...succeeded].sort((a, b) => (a.latencyMs ?? 9999) - (b.latencyMs ?? 9999));
+
+    for (const r of succeededByLatency) {
       for (const q of r.quarantinedVersions || []) quarSet.add(String(q));
-      for (const a of r.availableVersions || []) availSet.add(String(a));
+      for (const a of r.availableVersions || []) {
+        const av = String(a);
+        availSet.add(av);
+        if (!versionRegistryMap[av]) versionRegistryMap[av] = [];
+        if (!versionRegistryMap[av].includes(r.registryUrl)) versionRegistryMap[av].push(r.registryUrl);
+      }
       Object.assign(mergedTimestamps, r.versionTimestamps || {});
       registrySources.push({
         url: r.registryUrl,
         source: r.source,
         availableCount: (r.availableVersions || []).length,
         quarantinedCount: (r.quarantinedVersions || []).length,
+        latencyMs: r.latencyMs ?? null,
         notFound: Boolean(r.packageNotFoundInNexus)
       });
     }
 
-    const checkedRegistries = succeeded.map((r) => r.registryUrl);
+    const checkedRegistries = succeededByLatency.map((r) => r.registryUrl);
     const unreachableRegistries = failed.map((r) => r.registryUrl);
     const allInternalRegistriesVerified = resolvedUrls.length > 0 && unreachableRegistries.length === 0;
     const allConfirmedNotFound =
@@ -576,6 +786,7 @@ export async function queryNexusAvailableVersions({
     if (succeeded.length > 0) {
       // Fail-safe across multiple corporate Nexus registries: if ANY internal Nexus Firewall quarantined a version, exclude it!
       const availableVersions = Array.from(availSet).filter((v) => !quarSet.has(v)).sort(compareVersions);
+      for (const qv of quarSet) delete versionRegistryMap[qv];
       const res = {
         queried: true,
         source: succeeded.length > 1 ? `multi-registry(${succeeded.map((s) => s.source).join('+')})` : succeeded[0].source,
@@ -583,6 +794,8 @@ export async function queryNexusAvailableVersions({
         availableVersions,
         quarantinedVersions: Array.from(quarSet).sort(compareVersions),
         versionTimestamps: mergedTimestamps,
+        versionRegistryMap,
+        rankedHealthyRegistries: checkedRegistries,
         configuredRegistries: resolvedUrls,
         checkedRegistries,
         unreachableRegistries,
@@ -805,7 +1018,9 @@ export function buildExternalPackageUrl(ecosystem, packageKey, version = null) {
 /**
  * Best-effort public registry lookup (Maven Central / npmjs / PyPI / Go Proxy / NuGet / crates.io /
  * RubyGems / Packagist) used ONLY when internal Nexus/Artifactory cannot supply a non-quarantined fix
- * version and network access is allowed. Never modifies internal builds; records verified external version + URL.
+ * version satisfying the IQ advisory minimum requirement. Never modifies internal builds; records
+ * BOTH latest external minor AND latest external major versions + their clickable upstream package URLs.
+ * Supports single-flight coalescing via `cache` to eliminate duplicate external requests under high parallelism.
  */
 export async function queryExternalPublicRegistryFix({
   ecosystem,
@@ -816,18 +1031,30 @@ export async function queryExternalPublicRegistryFix({
   fetchImpl = globalThis.fetch,
   timeoutMs = 6000,
   circuitBreaker = null,
-  signal = null
+  signal = null,
+  cache = null
 } = {}) {
   const pkg = String(packageKey || '').trim();
   const eco = String(ecosystem || '').toLowerCase() || (pkg.includes(':') ? 'java-maven' : '');
-  const fallbackUrl = buildExternalPackageUrl(eco, pkg, minFixFloor || null);
+  const instP = installedVersion ? parseVersion(installedVersion) : null;
+  const floorP = minFixFloor ? parseVersion(minFixFloor) : null;
+  const fallbackIsSameMajor = Boolean(instP && floorP && floorP.major === instP.major);
+  const fallbackIsHigherMajor = Boolean(instP && floorP && floorP.major > instP.major);
+  const fallbackUrl = minFixFloor ? buildExternalPackageUrl(eco, pkg, minFixFloor) : null;
+
   if (!pkg || !allowNetwork || typeof fetchImpl !== 'function') {
+    const extMinor = fallbackIsSameMajor ? minFixFloor : null;
+    const extMajor = fallbackIsHigherMajor ? minFixFloor : null;
     return {
       queried: false,
       source: 'external-registry-not-queried',
       packageKey: pkg,
       externalFixVersion: minFixFloor || null,
       externalFixUrl: fallbackUrl,
+      externalLatestMinorVersion: extMinor,
+      externalLatestMajorVersion: extMajor,
+      externalMinorPackageUrl: extMinor ? buildExternalPackageUrl(eco, pkg, extMinor) : null,
+      externalMajorPackageUrl: extMajor ? buildExternalPackageUrl(eco, pkg, extMajor) : null,
       availableVersions: []
     };
   }
@@ -843,30 +1070,22 @@ export async function queryExternalPublicRegistryFix({
   else if (eco === 'php-composer') publicRegUrl = 'https://repo.packagist.org';
 
   if (!publicRegUrl) {
+    const extMinor = fallbackIsSameMajor ? minFixFloor : null;
+    const extMajor = fallbackIsHigherMajor ? minFixFloor : null;
     return {
       queried: false,
       source: 'external-registry-unsupported-ecosystem',
       packageKey: pkg,
       externalFixVersion: minFixFloor || null,
       externalFixUrl: fallbackUrl,
+      externalLatestMinorVersion: extMinor,
+      externalLatestMajorVersion: extMajor,
+      externalMinorPackageUrl: extMinor ? buildExternalPackageUrl(eco, pkg, extMinor) : null,
+      externalMajorPackageUrl: extMajor ? buildExternalPackageUrl(eco, pkg, extMajor) : null,
       availableVersions: []
     };
   }
 
-  const res = await querySingleRegistryUrl({
-    ecosystem: eco,
-    pkg,
-    resolvedNexusUrl: publicRegUrl,
-    headers: { Accept: 'application/json, application/xml, text/plain, */*' },
-    fetchImpl,
-    timeoutMs,
-    circuitBreaker,
-    signal,
-    maxAttempts: 2
-  });
-
-  const avail = (res.availableVersions || []).filter((v) => !isPrereleaseVersion(v));
-  const instP = installedVersion ? parseVersion(installedVersion) : null;
   // P0-3 Guard: NEVER fabricate an "external fix" from installedVersion when no advisory confirms a fix floor!
   if (!minFixFloor) {
     return {
@@ -875,17 +1094,65 @@ export async function queryExternalPublicRegistryFix({
       packageKey: pkg,
       externalFixVersion: null,
       externalFixUrl: null,
-      availableVersions: avail
+      externalLatestMinorVersion: null,
+      externalLatestMajorVersion: null,
+      externalMinorPackageUrl: null,
+      externalMajorPackageUrl: null,
+      availableVersions: []
     };
   }
+
+  const sfKey = `external-pub::${eco}::${pkg.toLowerCase()}`;
+  const res = await withSingleFlight(cache, sfKey, () =>
+    querySingleRegistryUrl({
+      ecosystem: eco,
+      pkg,
+      resolvedNexusUrl: publicRegUrl,
+      headers: { Accept: 'application/json, application/xml, text/plain, */*' },
+      fetchImpl,
+      timeoutMs,
+      circuitBreaker,
+      signal,
+      maxAttempts: 2
+    })
+  );
+
+  const avail = (res.availableVersions || []).filter((v) => !isPrereleaseVersion(v)).sort(compareVersions);
   const floor = minFixFloor;
   const qualifies = avail.filter((v) => compareVersions(v, floor) >= 0 && (!installedVersion || compareVersions(v, installedVersion) > 0));
-  const sameMajor = instP ? qualifies.filter((v) => parseVersion(v).major === instP.major) : [];
+  const sameMajorQualifying = instP ? qualifies.filter((v) => parseVersion(v).major === instP.major) : [];
+  const higherMajorQualifying = instP ? qualifies.filter((v) => parseVersion(v).major > instP.major) : [];
+  // Also track latest available same-major & higher-major externally (even if only one meets the advisory floor,
+  // record the exact latest external minor and latest external major + clickable URLs for full developer visibility!)
+  const allSameMajorExt = instP
+    ? avail.filter((v) => parseVersion(v).major === instP.major && (!installedVersion || compareVersions(v, installedVersion) > 0))
+    : [];
+  const allHigherMajorExt = instP
+    ? avail.filter((v) => parseVersion(v).major > instP.major)
+    : [];
+
+  const externalLatestMinorVersion =
+    sameMajorQualifying.length > 0
+      ? sameMajorQualifying[sameMajorQualifying.length - 1]
+      : allSameMajorExt.length > 0
+        ? allSameMajorExt[allSameMajorExt.length - 1]
+        : fallbackIsSameMajor
+          ? minFixFloor
+          : null;
+  const externalLatestMajorVersion =
+    higherMajorQualifying.length > 0
+      ? higherMajorQualifying[higherMajorQualifying.length - 1]
+      : allHigherMajorExt.length > 0
+        ? allHigherMajorExt[allHigherMajorExt.length - 1]
+        : fallbackIsHigherMajor
+          ? minFixFloor
+          : null;
+
   const chosen =
-    sameMajor.length > 0
-      ? sameMajor[sameMajor.length - 1]
-      : qualifies.length > 0
-        ? qualifies[qualifies.length - 1]
+    sameMajorQualifying.length > 0
+      ? sameMajorQualifying[sameMajorQualifying.length - 1]
+      : higherMajorQualifying.length > 0
+        ? higherMajorQualifying[higherMajorQualifying.length - 1]
         : minFixFloor;
 
   return {
@@ -894,6 +1161,16 @@ export async function queryExternalPublicRegistryFix({
     packageKey: pkg,
     externalFixVersion: chosen,
     externalFixUrl: chosen ? buildExternalPackageUrl(eco, pkg, chosen) : null,
+    externalLatestMinorVersion,
+    externalLatestMajorVersion,
+    externalMinorPackageUrl: externalLatestMinorVersion ? buildExternalPackageUrl(eco, pkg, externalLatestMinorVersion) : null,
+    externalMajorPackageUrl: externalLatestMajorVersion ? buildExternalPackageUrl(eco, pkg, externalLatestMajorVersion) : null,
+    externalMinorMeetsAdvisoryFloor: Boolean(
+      externalLatestMinorVersion && compareVersions(externalLatestMinorVersion, floor) >= 0
+    ),
+    externalMajorMeetsAdvisoryFloor: Boolean(
+      externalLatestMajorVersion && compareVersions(externalLatestMajorVersion, floor) >= 0
+    ),
     availableVersions: avail
   };
 }
@@ -916,17 +1193,21 @@ export async function verifyVersionAcrossAllInternalNexus({
   timeoutMs = 6000,
   circuitBreaker = null,
   signal = null,
-  env = process.env
+  env = process.env,
+  cache = null,
+  maxPerOrigin = DEFAULT_MAX_CONCURRENT_PER_ORIGIN,
+  useOriginHealthCircuit = true
 } = {}) {
   const pkg = String(packageKey || '').trim();
   const ver = String(version || '').trim();
   const eco = String(ecosystem || '').toLowerCase() || (pkg.includes(':') ? 'java-maven' : '');
   const resolvedUrls = parseNexusUrls({ nexusUrl, nexusUrls, env }).filter((u) => !isPublicRegistryUrl(u));
-  const mergedConfigured = Array.from(
-    new Set([
+  const mergedConfigured = filterAndRankRegistriesForEcosystem(
+    [
       ...resolvedUrls,
       ...((nexusInfo?.configuredRegistries || []).filter((u) => u && u !== 'offline-map' && !isPublicRegistryUrl(u)))
-    ])
+    ],
+    eco
   );
 
   const quarSet = new Set([
@@ -1086,42 +1367,63 @@ export async function verifyVersionAcrossAllInternalNexus({
     return { regUrl: base, reachable: sawReachableResponse, foundVer, quarantined, errors };
   };
 
-  const probes = await Promise.all(mergedConfigured.map(probeOneRegistry));
-  const checkedRegistries = [];
-  const unreachableRegistries = [];
-  let foundVersion = foundInInventory || null;
-  let foundRegistryUrl = foundInInventory ? nexusInfo?.registrySources?.[0]?.url || null : null;
+  const probeSfKey = `verify-all-nexus::${eco}::${pkg.toLowerCase()}::${ver}::${mergedConfigured.join('|')}`;
+  return withSingleFlight(cache, probeSfKey, async () => {
+    const probes = await Promise.all(
+      mergedConfigured.map((regUrl) => {
+        if (useOriginHealthCircuit && isOriginCircuitOpen(regUrl)) {
+          return { regUrl, reachable: false, foundVer: null, quarantined: false, errors: [`${regUrl}: circuit open`] };
+        }
+        return withOriginSemaphore(
+          regUrl,
+          async () => {
+            const t0 = Date.now();
+            const r = await probeOneRegistry(regUrl);
+            if (useOriginHealthCircuit) {
+              recordOriginOutcome(regUrl, { ok: Boolean(r.reachable), latencyMs: Date.now() - t0 });
+            }
+            return r;
+          },
+          maxPerOrigin
+        );
+      })
+    );
+    const checkedRegistries = [];
+    const unreachableRegistries = [];
+    let foundVersion = foundInInventory || null;
+    let foundRegistryUrl = foundInInventory ? nexusInfo?.versionRegistryMap?.[foundInInventory]?.[0] || nexusInfo?.registrySources?.[0]?.url || null : null;
 
-  for (const p of probes) {
-    if (p.reachable) checkedRegistries.push(p.regUrl);
-    else unreachableRegistries.push(p.regUrl);
-    if (p.quarantined) quarantinedInInternal = true;
-    if (p.foundVer && !foundVersion) {
-      foundVersion = p.foundVer;
-      foundRegistryUrl = p.regUrl;
+    for (const p of probes) {
+      if (p.reachable) checkedRegistries.push(p.regUrl);
+      else unreachableRegistries.push(p.regUrl);
+      if (p.quarantined) quarantinedInInternal = true;
+      if (p.foundVer && !foundVersion) {
+        foundVersion = p.foundVer;
+        foundRegistryUrl = p.regUrl;
+      }
     }
-  }
 
-  // Fail-safe across all internal Nexus servers: if ANY internal Nexus server quarantined it, never promote!
-  const foundInInternal = Boolean(foundVersion && !quarantinedInInternal);
-  const allInternalRegistriesVerified = mergedConfigured.length > 0 && unreachableRegistries.length === 0;
-  const confirmedAbsentInAllInternal = !foundInInternal && allInternalRegistriesVerified;
+    // Fail-safe across all internal Nexus servers: if ANY internal Nexus server quarantined it, never promote!
+    const foundInInternal = Boolean(foundVersion && !quarantinedInInternal);
+    const allInternalRegistriesVerified = mergedConfigured.length > 0 && unreachableRegistries.length === 0;
+    const confirmedAbsentInAllInternal = !foundInInternal && allInternalRegistriesVerified;
 
-  return {
-    directProbeExecuted: true,
-    packageKey: pkg,
-    version: ver,
-    foundInInternal,
-    quarantinedInInternal,
-    foundVersion: foundInInternal ? foundVersion : null,
-    foundRegistryUrl: foundInInternal ? foundRegistryUrl : null,
-    totalConfiguredRegistries: mergedConfigured.length,
-    configuredRegistries: mergedConfigured,
-    checkedRegistries,
-    unreachableRegistries,
-    allInternalRegistriesVerified,
-    confirmedAbsentInAllInternal
-  };
+    return {
+      directProbeExecuted: true,
+      packageKey: pkg,
+      version: ver,
+      foundInInternal,
+      quarantinedInInternal,
+      foundVersion: foundInInternal ? foundVersion : null,
+      foundRegistryUrl: foundInInternal ? foundRegistryUrl : null,
+      totalConfiguredRegistries: mergedConfigured.length,
+      configuredRegistries: mergedConfigured,
+      checkedRegistries,
+      unreachableRegistries,
+      allInternalRegistriesVerified,
+      confirmedAbsentInAllInternal
+    };
+  });
 }
 
 /**
@@ -1159,13 +1461,18 @@ export function evaluateInternalMeetsAdvisoryMinimum({
   const latestInternalVersion = eolSafe.length > 0 ? eolSafe[eolSafe.length - 1] : null;
   const sameMajorSafe =
     installed != null ? eolSafe.filter((v) => parseVersion(v).major === installed.major) : [];
+  const higherMajorSafe =
+    installed != null ? eolSafe.filter((v) => parseVersion(v).major > installed.major) : [];
   const latestInternalSameMajorVersion = sameMajorSafe.length > 0 ? sameMajorSafe[sameMajorSafe.length - 1] : null;
+  const latestInternalHigherMajorVersion = higherMajorSafe.length > 0 ? higherMajorSafe[higherMajorSafe.length - 1] : null;
 
   if (!advisoryMinRequirement) {
     return {
       advisoryMinRequirement: null,
       latestInternalVersion,
       latestInternalSameMajorVersion,
+      internalLatestMinorVersion: latestInternalSameMajorVersion,
+      internalLatestMajorVersion: latestInternalHigherMajorVersion,
       latestInternalRawVersion,
       internalMeetsAdvisoryRequirement: false,
       internalMeetsSameMajorRequirement: false,
@@ -1196,6 +1503,8 @@ export function evaluateInternalMeetsAdvisoryMinimum({
     advisoryMinRequirement: String(advisoryMinRequirement),
     latestInternalVersion,
     latestInternalSameMajorVersion,
+    internalLatestMinorVersion: latestInternalSameMajorVersion,
+    internalLatestMajorVersion: latestInternalHigherMajorVersion,
     latestInternalRawVersion,
     internalMeetsAdvisoryRequirement: meetsOverall,
     internalMeetsSameMajorRequirement: meetsSameMajor,
@@ -1235,6 +1544,7 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
   fetchImpl = globalThis.fetch,
   circuitBreaker = null,
   signal = null,
+  externalCache = null,
   env = process.env
 } = {}) {
   if (!reconciliation || reconciliation.selectedVersion || !packageKey) {
@@ -1243,6 +1553,11 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
   if (reconciliation.status !== 'RELIABLE_FIX_MISSING_IN_NEXUS' && reconciliation.status !== 'NO_FIX_AVAILABLE') {
     return reconciliation;
   }
+
+  const appendReasoning = (base, step) => [
+    ...(Array.isArray(base) ? base : []),
+    step
+  ];
 
   // Anti-False-No-Fix Guard: If internal Sonatype IQ ALREADY reported a minimum fix version (`iqMinFixVersion`),
   // verify it directly across ALL configured internal Nexus servers FIRST before ever falling back to external!
@@ -1287,6 +1602,7 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
           fetchImpl,
           circuitBreaker,
           signal,
+          cache: externalCache,
           env
         })
       : {
@@ -1314,15 +1630,18 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
 
     if (iqProbe.foundInInternal && !iqProbe.quarantinedInInternal && iqProbe.foundVersion && eol.safe) {
       const foundMajor = parseVersion(iqProbe.foundVersion).major;
+      const isSameMaj = instMajor !== null && foundMajor === instMajor;
       return {
         ...reconciliation,
         status: 'CONFIRMED_IN_INTERNAL_NEXUS_DIRECT_PROBE',
         selectedVersion: iqProbe.foundVersion,
-        upgradeKind: instMajor !== null && foundMajor === instMajor ? 'SAME_MAJOR' : 'MAJOR',
+        upgradeKind: isSameMaj ? 'SAME_MAJOR' : 'MAJOR',
         selectedEolDate: eol.eolDate,
         iqMinFixVersion: effectiveIqMin,
         latestInternalVersion: iqProbe.foundVersion,
-        latestInternalSameMajorVersion: internalGapCheck.latestInternalSameMajorVersion,
+        latestInternalSameMajorVersion: isSameMaj ? iqProbe.foundVersion : internalGapCheck.latestInternalSameMajorVersion,
+        internalLatestMinorVersion: isSameMaj ? iqProbe.foundVersion : internalGapCheck.internalLatestMinorVersion,
+        internalLatestMajorVersion: !isSameMaj ? iqProbe.foundVersion : internalGapCheck.internalLatestMajorVersion,
         advisoryMinRequirement: effectiveIqMin,
         internalMeetsAdvisoryRequirement: true,
         externalLookupTriggered: false,
@@ -1330,11 +1649,21 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
         externalFixVersion: null,
         externalFixUpgradeKind: 'NONE',
         externalFixUrl: null,
+        externalLatestMinorVersion: null,
+        externalLatestMajorVersion: null,
+        externalMinorPackageUrl: null,
+        externalMajorPackageUrl: null,
+        externalTierCategory: 'NONE',
         externalRegistryUrl: null,
         externalAdvisoryUrls: [],
         externalFixRecordOnly: false,
         foundInternalRegistryUrl: iqProbe.foundRegistryUrl,
         internalNexusExhaustion: iqProbe,
+        triageReasoning: appendReasoning(reconciliation.triageReasoning, {
+          stage: 'DIRECT_INTERNAL_NEXUS_PROBE',
+          decision: 'PROMOTED_INTERNAL',
+          detail: `Direct exact-version probe located ${packageKey}@${iqProbe.foundVersion} in internal Nexus ${iqProbe.foundRegistryUrl}; skipped external lookup.`
+        }),
         note: `Direct exact-version double-check confirmed Sonatype IQ minimum fix ${packageKey}@${iqProbe.foundVersion} IS available (non-quarantined) in internal Nexus ${iqProbe.foundRegistryUrl}.`
       };
     }
@@ -1343,15 +1672,18 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
     // (e.g., Nexus unconfigured, offline, unindexed, or one/more internal servers unreachable), NEVER falsely report "no-fix internal"!
     if (!iqProbe.quarantinedInInternal && !iqProbe.confirmedAbsentInAllInternal && eol.safe) {
       const iqMajor = parseVersion(effectiveIqMin).major;
+      const isSameMaj = instMajor !== null && iqMajor === instMajor;
       return {
         ...reconciliation,
         status: 'INTERNAL_SONATYPE_IQ_MIN_FIX_PRESERVED',
         selectedVersion: effectiveIqMin,
-        upgradeKind: instMajor !== null && iqMajor === instMajor ? 'SAME_MAJOR' : 'MAJOR',
+        upgradeKind: isSameMaj ? 'SAME_MAJOR' : 'MAJOR',
         selectedEolDate: eol.eolDate,
         iqMinFixVersion: effectiveIqMin,
         latestInternalVersion: internalGapCheck.latestInternalVersion || effectiveIqMin,
-        latestInternalSameMajorVersion: internalGapCheck.latestInternalSameMajorVersion,
+        latestInternalSameMajorVersion: isSameMaj ? effectiveIqMin : internalGapCheck.latestInternalSameMajorVersion,
+        internalLatestMinorVersion: isSameMaj ? (internalGapCheck.internalLatestMinorVersion || effectiveIqMin) : internalGapCheck.internalLatestMinorVersion,
+        internalLatestMajorVersion: !isSameMaj ? (internalGapCheck.internalLatestMajorVersion || effectiveIqMin) : internalGapCheck.internalLatestMajorVersion,
         advisoryMinRequirement: effectiveIqMin,
         internalMeetsAdvisoryRequirement: true,
         externalLookupTriggered: false,
@@ -1359,10 +1691,20 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
         externalFixVersion: null,
         externalFixUpgradeKind: 'NONE',
         externalFixUrl: null,
+        externalLatestMinorVersion: null,
+        externalLatestMajorVersion: null,
+        externalMinorPackageUrl: null,
+        externalMajorPackageUrl: null,
+        externalTierCategory: 'NONE',
         externalRegistryUrl: null,
         externalAdvisoryUrls: [],
         externalFixRecordOnly: false,
         internalNexusExhaustion: iqProbe,
+        triageReasoning: appendReasoning(reconciliation.triageReasoning, {
+          stage: 'ANTI_FALSE_NO_FIX_GUARD',
+          decision: 'PRESERVED_INTERNAL_IQ_MIN_FIX',
+          detail: `Preserved internal IQ minimum fix ${packageKey}@${effectiveIqMin} because it is not quarantined and not confirmed absent across all configured internal Nexus servers.`
+        }),
         note: `Preserved internal Sonatype IQ minimum fix ${packageKey}@${effectiveIqMin} (not quarantined and not confirmed absent across all internal Nexus servers — avoided false no-fix internal report).`
       };
     }
@@ -1372,6 +1714,10 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
   // perform best-effort external lookup via reliable sources + double-check across ALL internal Nexus servers!
   let extFixVer = reconciliation.externalFixVersion || null;
   let extFixUrl = reconciliation.externalFixUrl || null;
+  let extLatestMinor = reconciliation.externalLatestMinorVersion || null;
+  let extLatestMajor = reconciliation.externalLatestMajorVersion || null;
+  let extMinorUrl = reconciliation.externalMinorPackageUrl || null;
+  let extMajorUrl = reconciliation.externalMajorPackageUrl || null;
   let externalRegistrySource = reconciliation.externalRegistrySource || null;
   let externalLookupTriggered = false;
   const externalLookupReason = effectiveIqMin
@@ -1390,15 +1736,24 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
         allowNetwork: true,
         fetchImpl,
         circuitBreaker,
-        signal
+        signal,
+        cache: externalCache
       });
       if (pubLookup?.externalFixVersion) extFixVer = pubLookup.externalFixVersion;
       if (pubLookup?.externalFixUrl) extFixUrl = pubLookup.externalFixUrl;
+      if (pubLookup?.externalLatestMinorVersion) extLatestMinor = pubLookup.externalLatestMinorVersion;
+      if (pubLookup?.externalLatestMajorVersion) extLatestMajor = pubLookup.externalLatestMajorVersion;
+      if (pubLookup?.externalMinorPackageUrl) extMinorUrl = pubLookup.externalMinorPackageUrl;
+      if (pubLookup?.externalMajorPackageUrl) extMajorUrl = pubLookup.externalMajorPackageUrl;
       if (pubLookup?.source) externalRegistrySource = pubLookup.source;
     } catch {
       // best-effort; never abort triage
     }
   }
+
+  // Ensure both external minor & major URLs are populated when versions are known
+  if (extLatestMinor && !extMinorUrl) extMinorUrl = buildExternalPackageUrl(ecosystem, packageKey, extLatestMinor);
+  if (extLatestMajor && !extMajorUrl) extMajorUrl = buildExternalPackageUrl(ecosystem, packageKey, extLatestMajor);
 
   // Mandatory double-check across ALL configured internal Nexus servers before marking External Record-Only!
   let exhaustion = null;
@@ -1422,21 +1777,39 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
       if (eol.safe) {
         const instMajor = installedVersion ? parseVersion(installedVersion).major : null;
         const foundMajor = parseVersion(exhaustion.foundVersion).major;
+        const isSameMaj = instMajor !== null && foundMajor === instMajor;
         return {
           ...reconciliation,
           status: 'CONFIRMED_IN_INTERNAL_NEXUS_DIRECT_PROBE',
           selectedVersion: exhaustion.foundVersion,
-          upgradeKind: instMajor !== null && foundMajor === instMajor ? 'SAME_MAJOR' : 'MAJOR',
+          upgradeKind: isSameMaj ? 'SAME_MAJOR' : 'MAJOR',
           selectedEolDate: eol.eolDate,
           iqMinFixVersion: effectiveIqMin || null,
+          latestInternalVersion: exhaustion.foundVersion,
+          latestInternalSameMajorVersion: isSameMaj ? exhaustion.foundVersion : internalGapCheck.latestInternalSameMajorVersion,
+          internalLatestMinorVersion: isSameMaj ? exhaustion.foundVersion : internalGapCheck.internalLatestMinorVersion,
+          internalLatestMajorVersion: !isSameMaj ? exhaustion.foundVersion : internalGapCheck.internalLatestMajorVersion,
+          internalMeetsAdvisoryRequirement: true,
+          externalLookupTriggered: false,
+          externalLookupReason: 'PROMOTED_BACK_TO_INTERNAL_AFTER_ALL_NEXUS_DOUBLE_CHECK',
           externalFixVersion: null,
           externalFixUpgradeKind: 'NONE',
           externalFixUrl: null,
+          externalLatestMinorVersion: null,
+          externalLatestMajorVersion: null,
+          externalMinorPackageUrl: null,
+          externalMajorPackageUrl: null,
+          externalTierCategory: 'NONE',
           externalRegistryUrl: null,
           externalAdvisoryUrls: [],
           externalFixRecordOnly: false,
           foundInternalRegistryUrl: exhaustion.foundRegistryUrl,
           internalNexusExhaustion: exhaustion,
+          triageReasoning: appendReasoning(reconciliation.triageReasoning, {
+            stage: 'ALL_INTERNAL_NEXUS_DOUBLE_CHECK',
+            decision: 'PROMOTED_TO_INTERNAL',
+            detail: `Exact-version probe confirmed ${packageKey}@${exhaustion.foundVersion} IS present & non-quarantined in internal Nexus ${exhaustion.foundRegistryUrl}; promoted from external back to internal.`
+          }),
           note: `Direct exact-version double-check confirmed ${packageKey}@${exhaustion.foundVersion} IS available (non-quarantined) in internal Nexus ${exhaustion.foundRegistryUrl}; promoted from external candidate back to internal fix.`
         };
       }
@@ -1465,7 +1838,29 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
   if (!extFixUrl && extFixVer) {
     extFixUrl = buildExternalPackageUrl(ecosystem, packageKey, extFixVer);
   }
-  const resolvedExtUrl = extFixUrl || (extFixVer ? (advisoryReferences || [])[0] || null : null);
+  const resolvedExtUrl = extFixUrl || extMinorUrl || extMajorUrl || (extFixVer ? (advisoryReferences || [])[0] || null : null);
+
+  // Classify external-sourced tier category for separate record-only external tiers (`quick-wins-external/` vs `track-D-external/`)!
+  const instMaj = installedVersion ? parseVersion(installedVersion).major : null;
+  const extMinorQualifies = Boolean(
+    extLatestMinor &&
+      (!confirmedFixFloor || compareVersions(extLatestMinor, confirmedFixFloor) >= 0) &&
+      evaluateEolHorizon(packageKey, extLatestMinor, { referenceDate, minEolMonths, eolCatalog }).safe
+  );
+  const extMajorQualifies = Boolean(
+    extLatestMajor &&
+      (!confirmedFixFloor || compareVersions(extLatestMajor, confirmedFixFloor) >= 0) &&
+      evaluateEolHorizon(packageKey, extLatestMajor, { referenceDate, minEolMonths, eolCatalog }).safe
+  );
+  let externalTierCategory = 'EXTERNAL_TRACK_E_NOFIX_EOL';
+  if (extMinorQualifies || (extFixVer && instMaj != null && parseVersion(extFixVer).major === instMaj)) {
+    externalTierCategory = 'EXTERNAL_QUICK_WIN';
+  } else if (extMajorQualifies || (extFixVer && instMaj != null && parseVersion(extFixVer).major > instMaj)) {
+    externalTierCategory = 'EXTERNAL_TRACK_D_MAJOR';
+  } else if (!extFixVer && !extLatestMinor && !extLatestMajor && !resolvedExtUrl) {
+    externalTierCategory = 'EXTERNAL_TRACK_E_NOFIX_EOL';
+  }
+
   const partialWarn =
     exhaustion && exhaustion.unreachableRegistries?.length > 0
       ? ` WARNING: ${exhaustion.unreachableRegistries.length}/${exhaustion.totalConfiguredRegistries} internal Nexus server(s) unreachable (${exhaustion.unreachableRegistries.join(', ')}) — cannot confirm absence across all internal registries.`
@@ -1479,15 +1874,27 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
     iqMinFixVersion: effectiveIqMin || null,
     latestInternalVersion: internalGapCheck.latestInternalVersion,
     latestInternalSameMajorVersion: internalGapCheck.latestInternalSameMajorVersion,
+    internalLatestMinorVersion: internalGapCheck.internalLatestMinorVersion,
+    internalLatestMajorVersion: internalGapCheck.internalLatestMajorVersion,
     advisoryMinRequirement: internalGapCheck.advisoryMinRequirement || confirmedFixFloor || null,
     internalMeetsAdvisoryRequirement: false,
-    externalLookupTriggered: Boolean(externalLookupTriggered || extFixVer),
+    externalLookupTriggered: Boolean(externalLookupTriggered || extFixVer || extLatestMinor || extLatestMajor),
     externalLookupReason,
     externalFixVersion: extFixVer,
     externalFixUrl: resolvedExtUrl,
-    externalFixRecordOnly: Boolean(extFixVer || resolvedExtUrl),
+    externalLatestMinorVersion: extLatestMinor,
+    externalLatestMajorVersion: extLatestMajor,
+    externalMinorPackageUrl: extMinorUrl,
+    externalMajorPackageUrl: extMajorUrl,
+    externalTierCategory: Boolean(extFixVer || extLatestMinor || extLatestMajor || resolvedExtUrl) ? externalTierCategory : 'EXTERNAL_TRACK_E_NOFIX_EOL',
+    externalFixRecordOnly: Boolean(extFixVer || extLatestMinor || extLatestMajor || resolvedExtUrl),
     externalRegistrySource,
     internalNexusExhaustion: exhaustion,
+    triageReasoning: appendReasoning(reconciliation.triageReasoning, {
+      stage: 'EXTERNAL_RECORD_ONLY_GATE',
+      decision: externalTierCategory,
+      detail: `Internal latest minor=${internalGapCheck.internalLatestMinorVersion || 'none'}, major=${internalGapCheck.internalLatestMajorVersion || 'none'} cannot satisfy IQ target=${effectiveIqMin || confirmedFixFloor || 'none'} (${externalLookupReason}). Recorded external minor=${extLatestMinor || 'none'}, major=${extLatestMajor || 'none'} strictly as RECORD-ONLY in ${externalTierCategory === 'EXTERNAL_QUICK_WIN' ? 'quick-wins-external/' : 'track-D-external/'}.`
+    }),
     note: `${reconciliation.note || ''}${partialWarn}`.trim()
   };
 }
@@ -1711,12 +2118,45 @@ export function reconcileFixWithNexus({
     allowPrerelease: allowPre
   });
 
+  const buildTriageReasoning = (outcomeDecision, summaryLine) => {
+    const steps = [
+      {
+        stage: 'INPUT_BASELINE',
+        decision: 'ANALYZED',
+        detail: `${packageKey || 'unknown'} installed=${installedVersion || 'unknown'}, IQ/advisory min floor=${minAdvisoryFloor || 'none'}, internal Nexus queried=${nexusQueried} (${(nexusInfo?.availableVersions || []).length} avail, ${nexusQuarSet.size} quarantined).`
+      },
+      {
+        stage: 'INTERNAL_NEXUS_COVERAGE',
+        decision: internalCoverage.internalMeetsAdvisoryRequirement ? 'INTERNAL_SATISFIES_ADVISORY' : internalCoverage.gapReason,
+        detail: `Internal latest minor=${internalCoverage.internalLatestMinorVersion || 'none'}, latest major=${internalCoverage.internalLatestMajorVersion || 'none'}${rejectedImminentEol.length ? `; rejected ${rejectedImminentEol.length} imminent-EOL (<${minEolMonths}m)` : ''}${unavailableOrQuarantinedInNexus.length ? `; rejected ${unavailableOrQuarantinedInNexus.length} unavailable/quarantined/cooldown` : ''}.`
+      },
+      {
+        stage: 'RECONCILIATION_VERDICT',
+        decision: outcomeDecision,
+        detail: summaryLine
+      }
+    ];
+    return steps;
+  };
+
   if (matchedPick.chosen) {
     // An internal/reconciled fix version WAS found -> NEVER query or emit an external-only fix!
     const highestReliable = reliableOnlyPick.chosen?.version || matchedPick.chosen.version;
     const expandedToNewer = nexusQueried && matchedPick.chosen.source?.startsWith('nexus-expanded');
     const downgradedForNexus =
       nexusQueried && !expandedToNewer && compareVersions(matchedPick.chosen.version, highestReliable) < 0;
+    const chosenIsSameMajor = matchedPick.upgradeKind === 'SAME_MAJOR';
+    const resolvedInternalMinor =
+      internalCoverage.internalLatestMinorVersion || (chosenIsSameMajor ? matchedPick.chosen.version : null);
+    const resolvedInternalMajor =
+      internalCoverage.internalLatestMajorVersion || (!chosenIsSameMajor ? matchedPick.chosen.version : null);
+    const verdictNote = expandedToNewer
+      ? `Minimum reliable fix ${minSameMajorFixFloor || highestReliable} was superseded/unavailable in Nexus; sourced latest non-quarantined EOL-safe Nexus release ${matchedPick.chosen.version} (ladder: ${sameMajorCandidateLadder.join(', ') || majorCandidateLadder.join(', ')}).`
+      : downgradedForNexus
+        ? `Advisory recommends ${highestReliable}, which is unavailable/quarantined in internal Nexus; selected best available non-quarantined internal Nexus fix ${matchedPick.chosen.version}.`
+        : nexusQueried
+          ? `Confirmed ${matchedPick.chosen.version} in both reliable advisory source and internal Nexus (non-quarantined).`
+          : `Selected ${matchedPick.chosen.version} from reliable advisory source (internal Nexus search not configured/offline).`;
     return {
       status: nexusQueried
         ? expandedToNewer
@@ -1726,10 +2166,20 @@ export function reconcileFixWithNexus({
             : 'MATCHED_RELIABLE_AND_NEXUS'
         : 'RELIABLE_SOURCE_ONLY',
       selectedVersion: matchedPick.chosen.version,
+      selectedRegistryUrl:
+        nexusInfo?.versionRegistryMap?.[matchedPick.chosen.version]?.[0] ||
+        nexusInfo?.rankedHealthyRegistries?.[0] ||
+        nexusInfo?.registrySources?.[0]?.url ||
+        null,
+      winningRegistryUrls:
+        nexusInfo?.versionRegistryMap?.[matchedPick.chosen.version] ||
+        (nexusInfo?.rankedHealthyRegistries?.length ? [nexusInfo.rankedHealthyRegistries[0]] : []),
       upgradeKind: matchedPick.upgradeKind,
       selectedEolDate: matchedPick.chosen.eolDate,
       latestInternalVersion: internalCoverage.latestInternalVersion || matchedPick.chosen.version,
-      latestInternalSameMajorVersion: internalCoverage.latestInternalSameMajorVersion,
+      latestInternalSameMajorVersion: resolvedInternalMinor,
+      internalLatestMinorVersion: resolvedInternalMinor,
+      internalLatestMajorVersion: resolvedInternalMajor,
       advisoryMinRequirement: minAdvisoryFloor,
       internalMeetsAdvisoryRequirement: true,
       externalLookupTriggered: false,
@@ -1737,6 +2187,11 @@ export function reconcileFixWithNexus({
       externalFixVersion: null,
       externalFixUpgradeKind: 'NONE',
       externalFixUrl: null,
+      externalLatestMinorVersion: null,
+      externalLatestMajorVersion: null,
+      externalMinorPackageUrl: null,
+      externalMajorPackageUrl: null,
+      externalTierCategory: 'NONE',
       externalRegistryUrl: null,
       externalAdvisoryUrls: [],
       externalFixRecordOnly: false,
@@ -1750,18 +2205,26 @@ export function reconcileFixWithNexus({
       unavailableOrQuarantinedInNexus,
       supplyChainWarnings,
       rejectedImminentEol,
-      note: expandedToNewer
-        ? `Minimum reliable fix ${minSameMajorFixFloor || highestReliable} was superseded/unavailable in Nexus; sourced latest non-quarantined EOL-safe Nexus release ${matchedPick.chosen.version} (ladder: ${sameMajorCandidateLadder.join(', ') || majorCandidateLadder.join(', ')}).`
-        : downgradedForNexus
-          ? `Advisory recommends ${highestReliable}, which is unavailable/quarantined in internal Nexus; selected best available non-quarantined internal Nexus fix ${matchedPick.chosen.version}.`
-          : nexusQueried
-            ? `Confirmed ${matchedPick.chosen.version} in both reliable advisory source and internal Nexus (non-quarantined).`
-            : `Selected ${matchedPick.chosen.version} from reliable advisory source (internal Nexus search not configured/offline).`
+      triageReasoning: buildTriageReasoning(`SELECTED_INTERNAL_${matchedPick.upgradeKind}`, verdictNote),
+      note: verdictNote
     };
   }
 
   // ONLY when NO internal fix is available in internal Nexus/repo:
-  // Record best-effort external fix version + clickable URL strictly as RECORD-ONLY (selectedVersion = null, NEVER applied!)
+  // Record best-effort external minor & major versions + clickable URLs strictly as RECORD-ONLY (selectedVersion = null, NEVER applied!)
+  const externalSameMajorCands = eolSafeReliable.filter((c) => parseVersion(c.version).major === installed.major);
+  const externalHigherMajorCands = eolSafeReliable.filter((c) => parseVersion(c.version).major > installed.major);
+  const externalLatestMinorVersion =
+    externalSameMajorCands.length > 0 ? externalSameMajorCands[externalSameMajorCands.length - 1].version : null;
+  const externalLatestMajorVersion =
+    externalHigherMajorCands.length > 0 ? externalHigherMajorCands[externalHigherMajorCands.length - 1].version : null;
+  const externalMinorPackageUrl = externalLatestMinorVersion
+    ? buildExternalPackageUrl(ecosystem, packageKey, externalLatestMinorVersion)
+    : null;
+  const externalMajorPackageUrl = externalLatestMajorVersion
+    ? buildExternalPackageUrl(ecosystem, packageKey, externalLatestMajorVersion)
+    : null;
+
   const externalFixVersion = reliableOnlyPick.chosen?.version || null;
   const externalFixUpgradeKind = reliableOnlyPick.chosen ? reliableOnlyPick.upgradeKind : 'NONE';
   const externalRegistryUrl = externalFixVersion ? buildExternalPackageUrl(ecosystem, packageKey, externalFixVersion) : null;
@@ -1769,8 +2232,16 @@ export function reconcileFixWithNexus({
     new Set((advisoryReferences || []).filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u.trim())).map((u) => u.trim()))
   );
   const externalFixUrl = externalRegistryUrl || externalAdvisoryUrls[0] || null;
+  const externalTierCategory = externalLatestMinorVersion
+    ? 'EXTERNAL_QUICK_WIN'
+    : externalLatestMajorVersion
+      ? 'EXTERNAL_TRACK_D_MAJOR'
+      : 'EXTERNAL_TRACK_E_NOFIX_EOL';
 
   const blockedByNexusGap = (nexusQueried || nexusConfirmedMissing || Boolean(strictInternalOnly)) && eolSafeReliable.length > 0;
+  const gapNote = blockedByNexusGap
+    ? `No internal Nexus fix is available. RECORD-ONLY external reliable fix: minor=${externalLatestMinorVersion || 'none'}, major=${externalLatestMajorVersion || 'none'}${externalFixUrl ? ` (${externalFixUrl})` : ''} — NOT applied to manifests/code; request internal Nexus mirror sync / quarantine review.`
+    : 'No internal or upstream EOL-safe fix exists — route to Track E remediation plan + seam tests.';
   return {
     status: blockedByNexusGap ? 'RELIABLE_FIX_MISSING_IN_NEXUS' : 'NO_FIX_AVAILABLE',
     selectedVersion: null,
@@ -1778,6 +2249,8 @@ export function reconcileFixWithNexus({
     selectedEolDate: null,
     latestInternalVersion: internalCoverage.latestInternalVersion,
     latestInternalSameMajorVersion: internalCoverage.latestInternalSameMajorVersion,
+    internalLatestMinorVersion: internalCoverage.internalLatestMinorVersion,
+    internalLatestMajorVersion: internalCoverage.internalLatestMajorVersion,
     advisoryMinRequirement: minAdvisoryFloor,
     internalMeetsAdvisoryRequirement: false,
     externalLookupTriggered: Boolean(externalFixVersion || externalFixUrl),
@@ -1785,9 +2258,14 @@ export function reconcileFixWithNexus({
     externalFixVersion,
     externalFixUpgradeKind,
     externalFixUrl,
+    externalLatestMinorVersion,
+    externalLatestMajorVersion,
+    externalMinorPackageUrl,
+    externalMajorPackageUrl,
+    externalTierCategory,
     externalRegistryUrl,
     externalAdvisoryUrls,
-    externalFixRecordOnly: Boolean(externalFixVersion || externalFixUrl),
+    externalFixRecordOnly: Boolean(externalFixVersion || externalFixUrl || externalLatestMinorVersion || externalLatestMajorVersion),
     reliableCandidateVersions: eolSafeReliable.map((c) => c.version),
     nexusAvailableVersions: nexusInfo?.availableVersions || [],
     nexusQuarantinedVersions: Array.from(nexusQuarSet),
@@ -1797,9 +2275,8 @@ export function reconcileFixWithNexus({
     minSameMajorFixFloor,
     unavailableOrQuarantinedInNexus,
     rejectedImminentEol,
-    note: blockedByNexusGap
-      ? `No internal Nexus fix is available. RECORD-ONLY external reliable fix: ${externalFixVersion || eolSafeReliable[0].version}${externalFixUrl ? ` (${externalFixUrl})` : ''} — NOT applied to manifests/code; request internal Nexus mirror sync / quarantine review.`
-      : 'No internal or upstream EOL-safe fix exists — route to Track E remediation plan + seam tests.'
+    triageReasoning: buildTriageReasoning(blockedByNexusGap ? externalTierCategory : 'NO_FIX_AVAILABLE', gapNote),
+    note: gapNote
   };
 }
 

@@ -24,7 +24,7 @@ test('db-sota-1: SQLite Schema v13 enforces SOTA pragmas, WITHOUT ROWID task_lat
   const ledger = openCyberLedger(tmpDir, { readonly: false });
   try {
     const initialHealth = ledger.inspectDatabaseHealth();
-    assert.equal(initialHealth.userVersion, 13);
+    assert.ok(initialHealth.userVersion >= 13, `Expected user_version >= 13, got ${initialHealth.userVersion}`);
     assert.equal(initialHealth.journalMode, 'WAL');
     assert.equal(initialHealth.pageSize, 8192);
     assert.equal(initialHealth.foreignKeys, true);

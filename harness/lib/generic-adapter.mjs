@@ -293,14 +293,14 @@ function parseManifestInventory(repoDir, profile, manifests) {
 async function runShellCommand(
   repoDir,
   cmdLine,
-  { phase = 'generic-cmd', ecosystem = 'default', env = {}, activeWorkers = 1, offline = false, signal = null, timeoutMs = null } = {}
+  { phase = 'generic-cmd', ecosystem = 'default', env = {}, runtimeEnv = null, activeWorkers = 1, offline = false, signal = null, timeoutMs = null } = {}
 ) {
   const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem, phase: 'build', requestedTimeoutMs: timeoutMs });
   const accel = buildGenericToolchainAcceleration({ ecosystem, cmdLine, repoDir, activeWorkers, offline });
   const isWin = process.platform === 'win32';
   const spawnOpts = {
     cwd: repoDir,
-    env: { ...accel.extraEnv, ...process.env, ...env },
+    env: { ...accel.extraEnv, ...process.env, ...(runtimeEnv || {}), ...env },
     maxBuffer: 15 * 1024 * 1024,
     signal,
     timeoutMs: adaptive.timeoutMs,
@@ -318,7 +318,7 @@ async function runShellCommand(
     rawStderr: res.stderr || '',
     exitCode: res.status ?? 1
   });
-  return { exitCode: res.status ?? 1, earlyAborted: Boolean(res.earlyAborted), digest, compactText: formatDigestText(digest) };
+  return { exitCode: res.status ?? 1, timedOut: Boolean(res.timedOut), earlyAborted: Boolean(res.earlyAborted), digest, compactText: formatDigestText(digest) };
 }
 
 /**
@@ -460,7 +460,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       };
     },
 
-    async characterize(repoDir, { activeWorkers = 1, offline = false, signal = null, timeoutMs = null } = {}) {
+    async characterize(repoDir, { activeWorkers = 1, offline = false, runtimeEnv = null, signal = null, timeoutMs = null } = {}) {
       const cmd = profile.commands?.test;
       if (!cmd) {
         return {
@@ -471,8 +471,8 @@ export function createGenericAdapter(ecosystemId, profile) {
           message: 'No test command configured in ecosystem profile — static verification alone is not allowed.'
         };
       }
-      const res = await runShellCommand(repoDir, cmd, { phase: 'characterize', ecosystem: ecosystemId, activeWorkers, offline, signal, timeoutMs });
-      return { passed: res.exitCode === 0, exitCode: res.exitCode, logPath: res.digest.logPath, digest: res.compactText };
+      const res = await runShellCommand(repoDir, cmd, { phase: 'characterize', ecosystem: ecosystemId, activeWorkers, offline, runtimeEnv, signal, timeoutMs });
+      return { passed: res.exitCode === 0, exitCode: res.exitCode, timedOut: Boolean(res.timedOut), logPath: res.digest.logPath, digest: res.compactText };
     },
 
     async remediate(repoDir, plan) {
@@ -530,7 +530,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
     },
 
-    async verify(repoDir, { verifyExploits = true, activeWorkers = 1, offline = false, signal = null, timeoutMs = null } = {}) {
+    async verify(repoDir, { verifyExploits = true, activeWorkers = 1, offline = false, runtimeEnv = null, signal = null, timeoutMs = null } = {}) {
       const buildCmd = profile.commands?.build || null;
       const testCmd = profile.commands?.test || null;
       if (!buildCmd && !testCmd) {
@@ -547,7 +547,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
       // Execute test command (which compiles & tests in Go/Rust/.NET/Gradle) when distinct from compile-only buildCmd
       const primaryCmd = testCmd || buildCmd;
-      const res = await runShellCommand(repoDir, primaryCmd, { phase: 'verify', ecosystem: ecosystemId, env, activeWorkers, offline, signal, timeoutMs });
+      const res = await runShellCommand(repoDir, primaryCmd, { phase: 'verify', ecosystem: ecosystemId, env, runtimeEnv, activeWorkers, offline, signal, timeoutMs });
       // Require >= 1 actual exploit/removal proof test in repo before asserting exploitBlocked: true
       let hasExploitProofTest = false;
       if (verifyExploits && res.exitCode === 0) {
@@ -578,6 +578,7 @@ export function createGenericAdapter(ecosystemId, profile) {
       return {
         compiled: res.exitCode === 0,
         testsPassed: res.exitCode === 0,
+        timedOut: Boolean(res.timedOut),
         exploitBlocked: Boolean(res.exitCode === 0 && hasExploitProofTest),
         exitCode: res.exitCode,
         logPath: res.digest.logPath,

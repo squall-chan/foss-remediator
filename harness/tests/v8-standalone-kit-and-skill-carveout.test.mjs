@@ -1021,12 +1021,17 @@ test('carveout-11: Distilled lite-package.mjs emits cumulative Tier 2 PR_DESCRIP
     assert.equal(vex.openvex.statements[0].status, 'not_affected');
     assert.ok(fs.existsSync(vexPath));
 
-    // 3. Pure-Node POSIX USTAR .tar.gz fallback works cleanly and removes original folder
+    // 3. Pure-Node POSIX USTAR .tar.gz fallback works cleanly and removes original folder (NO archive.sha256 sidecar!)
+    const t2Rep = fs.readFileSync(exp.reportPath, 'utf8');
+    assert.match(t2Rep, /## 0\. Report Metadata Summary/);
+    assert.match(t2Rep, /Structured Change Explanation & Rationale/);
     const arch = archiveWorkspaceLite({ workspaceDir: outRoot, forcePureNode: true });
     assert.equal(arch.ok, true);
     assert.equal(arch.method, 'pure-node-ustar-gzip-level9');
     assert.ok(fs.existsSync(arch.archivePath));
-    assert.ok(fs.existsSync(arch.sha256Path));
+    assert.equal(arch.sha256Path, null);
+    assert.equal(fs.existsSync(`${arch.archivePath}.sha256`), false);
+    assert.match(arch.sha256, /^[a-f0-9]{64}$/);
     assert.equal(fs.existsSync(outRoot), false);
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
@@ -1066,6 +1071,209 @@ test('carveout-12: Distilled lite-install.mjs handles OpenCode v1 singular vs. v
     assert.ok(fs.existsSync(path.join(projDir, '.opencode', 'commands', 'foss-run.md')));
     const excl = fs.readFileSync(path.join(projDir, '.git', 'info', 'exclude'), 'utf8');
     assert.match(excl, /\.foss-remediator\//);
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('carveout-13: 70%-distilled opencode-kit supports polyglot runtime auto-switch, cohesive Maven pinning, public Track D codemods, 0-token Tier-1 bisect/ladder recovery & Parent-First local batch waves', async () => {
+  const scriptsDir = path.join(ROOT, 'packages', 'foss-remediator-opencode-kit', '.opencode', 'skills', 'foss-remediator', 'scripts');
+  const { clearLiteRuntimeCache, discoverInstalledRuntimesLite, resolveToolchainLite, recommendFastBuildCommandLite } = await import(
+    `file:///${path.join(scriptsDir, 'lite-runtime.mjs').replace(/\\/g, '/')}`
+  );
+  const { verifyBuildLiteAsync } = await import(`file:///${path.join(scriptsDir, 'lite-gate.mjs').replace(/\\/g, '/')}`);
+  const { applyTier1RemediationsLite, applyPublicCodemodsLite, recoverTier1BatchLite } = await import(
+    `file:///${path.join(scriptsDir, 'lite-remediate.mjs').replace(/\\/g, '/')}`
+  );
+  const { buildParentFirstWavesLite, runLocalBatchLite } = await import(
+    `file:///${path.join(scriptsDir, 'lite-batch.mjs').replace(/\\/g, '/')}`
+  );
+
+  const tmpBase = mkTmp('foss-kit-70pct-');
+  try {
+    // 1. lite-runtime.mjs: cached discovery, 4-tier precedence (User > Repo > Agent.md > Host), zero process.env mutation & fast build flags
+    const nodesRoot = path.join(tmpBase, 'nodes');
+    const node18 = path.join(nodesRoot, 'v18.20.4');
+    const node22 = path.join(nodesRoot, 'v22.12.0');
+    for (const nh of [node18, node22]) {
+      const binDir = process.platform === 'win32' ? nh : path.join(nh, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(path.join(binDir, process.platform === 'win32' ? 'node.exe' : 'node'), 'stub', 'utf8');
+    }
+    clearLiteRuntimeCache();
+    const list1 = discoverInstalledRuntimesLite({ runtimeKind: 'node', scanDirs: [nodesRoot], env: {} });
+    const list2 = discoverInstalledRuntimesLite({ runtimeKind: 'node', scanDirs: [nodesRoot], env: {} });
+    assert.equal(list1, list2, 'Runtime discovery cache should memoize repeated lookups');
+    assert.deepEqual(list1.map((r) => r.major), [18, 22]);
+
+    const webRepo = path.join(tmpBase, 'web-app');
+    fs.mkdirSync(webRepo, { recursive: true });
+    fs.writeFileSync(path.join(webRepo, 'package.json'), JSON.stringify({ name: 'web-app', engines: { node: '>=22.0.0' } }), 'utf8');
+    const prevNodeHome = process.env.NODE_HOME;
+    const tcRepo = resolveToolchainLite({ repoDir: webRepo, ecosystem: 'node-npm', installedRuntimesByKind: { node: list1 }, env: { PATH: '/usr/bin' } });
+    assert.equal(tcRepo.precedenceSource, 'REPO_CONFIG');
+    assert.equal(tcRepo.scopedEnv.NODE_HOME, node22);
+    assert.equal(process.env.NODE_HOME, prevNodeHome);
+    const tcUser = resolveToolchainLite({ repoDir: webRepo, ecosystem: 'node-npm', userInstructions: 'Use Node 18', installedRuntimesByKind: { node: list1 }, env: { PATH: '/usr/bin' } });
+    assert.equal(tcUser.precedenceSource, 'USER_INSTRUCTION');
+    assert.equal(tcUser.scopedEnv.NODE_HOME, node18);
+    assert.match(recommendFastBuildCommandLite({ repoDir: webRepo, ecosystem: 'java-maven', offline: true }).command, /-T 1C.*-o/);
+
+    // 2. lite-gate.mjs: automatic 0-token polyglot runtime auto-switch on Node EBADENGINE mismatch + 2-stage fastCmd fail-fast
+    let calls = 0;
+    const rtSwitchRes = await verifyBuildLiteAsync(webRepo, {
+      cmd: 'npm test',
+      ecosystem: 'node-npm',
+      nodeHome: node18,
+      installedRuntimesByKind: { node: list1 },
+      processRunner: async (_c, _a, opts) => {
+        calls += 1;
+        if (calls === 1) {
+          assert.equal(opts.env.NODE_HOME, node18);
+          return { status: 1, stdout: '', stderr: 'The engine "node" is incompatible with this module. Expected version ">=22.0.0".', durationMs: 25, timedOut: false };
+        }
+        assert.equal(opts.env.NODE_HOME, node22);
+        return { status: 0, stdout: 'Tests: 11 passed, 11 total', stderr: '', durationMs: 30, timedOut: false };
+      }
+    });
+    assert.equal(rtSwitchRes.ok, true);
+    assert.equal(rtSwitchRes.status, 'VERIFIED_AFTER_RUNTIME_SWITCH');
+    assert.equal(rtSwitchRes.runtimeSwitched?.runtimeKind, 'node');
+    assert.equal(rtSwitchRes.runtimeSwitched?.toVersion, '22');
+
+    // 2-stage fastCmd fail-fast prevents running slow full cmd when targeted check fails
+    let fullCalled = false;
+    const fastFail = await verifyBuildLiteAsync(webRepo, {
+      fastCmd: 'npm test -- fast',
+      cmd: 'npm test -- full',
+      processRunner: async (c) => {
+        if (String(c).includes('full')) fullCalled = true;
+        return { status: 1, stdout: '', stderr: 'AssertionError: fast test failed', durationMs: 10, timedOut: false };
+      }
+    });
+    assert.equal(fastFail.ok, false);
+    assert.equal(fastFail.failedAtFastStage, true);
+    assert.equal(fullCalled, false);
+
+    // 3. lite-remediate.mjs: cohesive Maven family sibling sync, public Track D codemod & 0-token Tier-1 batch bisect recovery
+    const javaRepo = path.join(tmpBase, 'java-svc');
+    fs.mkdirSync(path.join(javaRepo, 'src', 'main', 'java'), { recursive: true });
+    fs.writeFileSync(
+      path.join(javaRepo, 'pom.xml'),
+      [
+        '<project>',
+        '  <dependencies>',
+        '    <dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-databind</artifactId><version>2.14.0</version></dependency>',
+        '    <dependency><groupId>com.fasterxml.jackson.core</groupId><artifactId>jackson-core</artifactId><version>2.14.0</version></dependency>',
+        '    <dependency><groupId>org.apache.commons</groupId><artifactId>commons-text</artifactId><version>1.9</version></dependency>',
+        '  </dependencies>',
+        '</project>'
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(javaRepo, 'src', 'main', 'java', 'Loader.java'),
+      'import org.yaml.snakeyaml.Yaml;\nimport org.yaml.snakeyaml.constructor.Constructor;\nclass Loader { Object load(String s) { return new Yaml(new Constructor(Map.class)).load(s); } }\n',
+      'utf8'
+    );
+
+    const cohRes = applyTier1RemediationsLite({
+      repoDir: javaRepo,
+      allowUnsealed: true,
+      findings: [
+        { cveId: 'CVE-2026-1', packageKey: 'com.fasterxml.jackson.core:jackson-databind', ecosystem: 'java-maven', installedVersion: '2.14.0', selectedVersion: '2.17.2', tier: 'TIER_1', track: 'MINOR_OR_PATCH_UPGRADE' }
+      ]
+    });
+    assert.equal(cohRes.ok, true);
+    const syncedPom = fs.readFileSync(path.join(javaRepo, 'pom.xml'), 'utf8');
+    assert.ok(syncedPom.includes('<artifactId>jackson-databind</artifactId><version>2.17.2</version>'));
+    assert.ok(syncedPom.includes('<artifactId>jackson-core</artifactId><version>2.17.2</version>'), 'Cohesive Maven family sibling must stay synchronized');
+
+    const codemodRes = applyPublicCodemodsLite({ repoDir: javaRepo, packageKey: 'org.yaml:snakeyaml', allowUnsealed: true });
+    assert.equal(codemodRes.ok, true);
+    assert.equal(codemodRes.matched, true);
+    assert.ok(codemodRes.recipesApplied.includes('snakeyaml-2x-loader-options'));
+    const adaptedJava = fs.readFileSync(path.join(javaRepo, 'src', 'main', 'java', 'Loader.java'), 'utf8');
+    assert.ok(adaptedJava.includes('new Constructor(Map.class, new LoaderOptions())'));
+    assert.ok(adaptedJava.includes('import org.yaml.snakeyaml.LoaderOptions;'));
+
+    // Reset pom.xml and test 0-token Tier-1 Binary-Search Batch Bisect (`CVE-BAD` breaks build; `CVE-GOOD` preserved cleanly!)
+    fs.writeFileSync(
+      path.join(javaRepo, 'pom.xml'),
+      [
+        '<project><dependencies>',
+        '  <dependency><groupId>org.apache.commons</groupId><artifactId>commons-text</artifactId><version>1.9</version></dependency>',
+        '  <dependency><groupId>com.vendor</groupId><artifactId>fragile-lib</artifactId><version>1.0.0</version></dependency>',
+        '</dependencies></project>'
+      ].join('\n'),
+      'utf8'
+    );
+    const bisectRes = await recoverTier1BatchLite({
+      repoDir: javaRepo,
+      allowUnsealed: true,
+      cmd: 'mvn test',
+      ecosystem: 'java-maven',
+      findings: [
+        { cveId: 'CVE-GOOD', packageKey: 'org.apache.commons:commons-text', ecosystem: 'java-maven', installedVersion: '1.9', selectedVersion: '1.12.0', tier: 'TIER_1', track: 'MINOR_OR_PATCH_UPGRADE' },
+        { cveId: 'CVE-BAD', packageKey: 'com.vendor:fragile-lib', ecosystem: 'java-maven', installedVersion: '1.0.0', selectedVersion: '1.4.0', tier: 'TIER_1', track: 'MINOR_OR_PATCH_UPGRADE' }
+      ],
+      buildVerifier: async (dir) => {
+        const xml = fs.readFileSync(path.join(dir, 'pom.xml'), 'utf8');
+        if (xml.includes('1.4.0')) return { ok: false, status: 'BUILD_FAILED' };
+        return { ok: true, status: 'VERIFIED' };
+      }
+    });
+    assert.equal(bisectRes.ok, true);
+    assert.equal(bisectRes.mode, 'PARTIAL_QUICK_WINS_PRESERVED_BY_BISECT');
+    assert.deepEqual(bisectRes.preservedCleanCves, ['CVE-GOOD']);
+    assert.deepEqual(bisectRes.isolatedBreakingCves, ['CVE-BAD']);
+    const finalPom = fs.readFileSync(path.join(javaRepo, 'pom.xml'), 'utf8');
+    assert.ok(finalPom.includes('1.12.0') && !finalPom.includes('1.4.0'));
+
+    // 4. lite-batch.mjs: Parent-POM-first topological waves + shared cross-repo single-flight Nexus cache
+    const parentDir = path.join(tmpBase, 'corp-parent');
+    const childA = path.join(tmpBase, 'svc-a');
+    const childB = path.join(tmpBase, 'svc-b');
+    for (const d of [parentDir, childA, childB]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(parentDir, 'pom.xml'), '<project><groupId>com.corp</groupId><artifactId>corp-parent</artifactId><version>1.0.0</version></project>', 'utf8');
+    const childPom = '<project><parent><groupId>com.corp</groupId><artifactId>corp-parent</artifactId><version>1.0.0</version></parent><artifactId>svc</artifactId></project>';
+    fs.writeFileSync(path.join(childA, 'pom.xml'), childPom, 'utf8');
+    fs.writeFileSync(path.join(childB, 'pom.xml'), childPom, 'utf8');
+
+    const waves = buildParentFirstWavesLite([childA, childB, parentDir]);
+    assert.equal(waves.length, 2);
+    assert.equal(waves[0].length, 1);
+    assert.equal(waves[0][0].repoSlug, 'corp-parent');
+    assert.equal(waves[1].length, 2);
+
+    let nexusHits = 0;
+    const batchOut = await runLocalBatchLite({
+      repos: [
+        { repoDir: childA, rows: [{ cveId: 'CVE-2026-9001', packageKey: 'org.apache.commons:commons-text', installedVersion: '1.9', internalFixedVersions: ['1.10.0'], severity: 'HIGH' }] },
+        { repoDir: childB, rows: [{ cveId: 'CVE-2026-9001', packageKey: 'org.apache.commons:commons-text', installedVersion: '1.9', internalFixedVersions: ['1.10.0'], severity: 'HIGH' }] },
+        { repoDir: parentDir, rows: [] }
+      ],
+      concurrency: 2,
+      nexusUrls: ['https://nexus.internal'],
+      enforceEol: false,
+      enforceCooldown: false,
+      outDir: path.join(tmpBase, 'batch-out'),
+      fetchImpl: async (url) => {
+        if (String(url).includes('maven-metadata.xml')) {
+          nexusHits += 1;
+          return { ok: true, status: 200, text: async () => '<metadata><versioning><versions><version>1.9</version><version>1.12.0</version></versions></versioning></metadata>' };
+        }
+        return { ok: false, status: 404, text: async () => '' };
+      }
+    });
+    assert.equal(batchOut.ok, true);
+    assert.equal(batchOut.waveCount, 2);
+    assert.equal(nexusHits, 1, 'Cross-repo shared single-flight cache must query Nexus ONCE for identical package across childA and childB');
+    assert.equal(batchOut.totals.tier1QuickWins, 2);
+    assert.ok(fs.existsSync(batchOut.summaryPath));
+    const sumMd = fs.readFileSync(batchOut.summaryPath, 'utf8');
+    assert.match(sumMd, /## 2\. Per-Repository Wave & Tier Breakdown Table/);
+    assert.ok(!/\b(?:RED|AMBER|GREEN)\b/.test(sumMd), 'Batch summary must never invent RAG status colors');
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }

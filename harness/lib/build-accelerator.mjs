@@ -11,6 +11,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isPublicRegistryUrl, filterAndRankRegistriesForEcosystem } from './nexus-registry.mjs';
 import { computePerWorkerThreadBudget } from './runtime-context.mjs';
 
 const FORBIDDEN_GR003_RE =
@@ -162,6 +163,7 @@ export function buildMavenAcceleration({
     extraFlags.push('-Daether.enhancedLocalRepository.split=true');
     extraFlags.push('-Daether.enhancedLocalRepository.splitLocal=true');
     extraFlags.push('-Daether.enhancedLocalRepository.splitRemote=true');
+    extraFlags.push('-Daether.enhancedLocalRepository.splitRemoteRepository=true');
   }
 
   // Only skip non-test style/report plugins on intermediate OODA trials — NEVER skip tests (GR-003)!
@@ -500,5 +502,174 @@ export function buildGenericToolchainAcceleration({
     extraEnv,
     applied,
     threadBudget: budget
+  };
+}
+
+function xmlEscape(val) {
+  return String(val || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * Contention-Free Multi-Nexus Build Overlay (`buildMultiNexusBuildOverlay`):
+ * Synthesizes scoped per-subprocess build routing across MULTIPLE internal Nexus / Artifactory sources
+ * ordered **winning-registry-first -> fastest-healthy-first** WITHOUT mutating `~/.m2/settings.xml`,
+ * `~/.npmrc`, `~/.config/pip/pip.conf`, or tracked repo manifests!
+ *
+ * Strictly honors Tier-1 User Instruction precedence (`userMavenSettingsPath` or explicit `-s` ALWAYS wins!).
+ */
+export function buildMultiNexusBuildOverlay({
+  ecosystem,
+  repoDir = null,
+  internalNexusUrls = [],
+  winningRegistryUrls = [],
+  userMavenSettingsPath = null,
+  existingMavenArgs = [],
+  stateDir = null
+} = {}) {
+  const eco = String(ecosystem || '').toLowerCase();
+  const cleanInternal = (urls) =>
+    Array.from(
+      new Set(
+        (urls || [])
+          .map((u) => String(u || '').trim().replace(/\/+$/, ''))
+          .filter((u) => u && /^https?:\/\//i.test(u) && !isPublicRegistryUrl(u))
+      )
+    );
+
+  const ranked = filterAndRankRegistriesForEcosystem(cleanInternal(internalNexusUrls), eco);
+  const winners = filterAndRankRegistriesForEcosystem(cleanInternal(winningRegistryUrls), eco);
+  const orderedRegistries = Array.from(new Set([...winners, ...ranked]));
+
+  if (orderedRegistries.length === 0) {
+    return {
+      applied: false,
+      ecosystem: eco,
+      orderedRegistries: [],
+      extraEnv: {},
+      extraMavenArgs: [],
+      extraDotnetArgs: [],
+      ephemeralConfigPath: null,
+      reason: 'No internal multi-Nexus URLs supplied.'
+    };
+  }
+
+  const extraEnv = {};
+  const extraMavenArgs = [];
+  const extraDotnetArgs = [];
+  let ephemeralConfigPath = null;
+  const resolvedStateDir = stateDir || (repoDir ? path.join(path.resolve(repoDir), '.foss-remediator') : null);
+
+  if (eco === 'java-maven') {
+    const hasExplicitUserSettings =
+      Boolean(userMavenSettingsPath) ||
+      (existingMavenArgs || []).some((a) => a === '-s' || a === '--settings' || String(a).startsWith('--settings='));
+    if (orderedRegistries.length >= 2) {
+      // Split remote artifacts by remote repo ID so multi-Nexus concurrent builds have 0 `_remote.repositories` clashes!
+      extraMavenArgs.push('-Daether.enhancedLocalRepository.splitRemoteRepository=true');
+    }
+    if (!hasExplicitUserSettings && resolvedStateDir) {
+      fs.mkdirSync(resolvedStateDir, { recursive: true });
+      ephemeralConfigPath = path.join(resolvedStateDir, 'multi-nexus-settings.xml');
+      const repoXml = orderedRegistries
+        .map((url, idx) => {
+          const id = `foss-internal-nexus-${idx + 1}`;
+          return [
+            '        <repository>',
+            `          <id>${id}</id>`,
+            `          <url>${xmlEscape(url)}</url>`,
+            '          <releases><enabled>true</enabled><updatePolicy>never</updatePolicy></releases>',
+            '          <snapshots><enabled>false</enabled></snapshots>',
+            '        </repository>'
+          ].join('\n');
+        })
+        .join('\n');
+      const pluginRepoXml = orderedRegistries
+        .map((url, idx) => {
+          const id = `foss-internal-nexus-plugin-${idx + 1}`;
+          return [
+            '        <pluginRepository>',
+            `          <id>${id}</id>`,
+            `          <url>${xmlEscape(url)}</url>`,
+            '          <releases><enabled>true</enabled><updatePolicy>never</updatePolicy></releases>',
+            '          <snapshots><enabled>false</enabled></snapshots>',
+            '        </pluginRepository>'
+          ].join('\n');
+        })
+        .join('\n');
+      const settingsXml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">',
+        '  <profiles>',
+        '    <profile>',
+        '      <id>foss-multi-nexus-ordered</id>',
+        '      <repositories>',
+        repoXml,
+        '      </repositories>',
+        '      <pluginRepositories>',
+        pluginRepoXml,
+        '      </pluginRepositories>',
+        '    </profile>',
+        '  </profiles>',
+        '  <activeProfiles>',
+        '    <activeProfile>foss-multi-nexus-ordered</activeProfile>',
+        '  </activeProfiles>',
+        '</settings>',
+        ''
+      ].join('\n');
+      fs.writeFileSync(ephemeralConfigPath, settingsXml, 'utf8');
+      extraMavenArgs.push('-s', ephemeralConfigPath);
+    }
+  } else if (eco === 'python-pip') {
+    const primary = orderedRegistries[0];
+    const extras = orderedRegistries.slice(1);
+    extraEnv.PIP_INDEX_URL = primary;
+    extraEnv.UV_INDEX_URL = primary;
+    if (extras.length > 0) {
+      extraEnv.PIP_EXTRA_INDEX_URL = extras.join(' ');
+      extraEnv.UV_EXTRA_INDEX_URL = extras.join(' ');
+    }
+  } else if (eco === 'node-npm') {
+    extraEnv.npm_config_registry = orderedRegistries[0];
+    extraEnv.npm_config_prefer_offline = 'true';
+    extraEnv.npm_config_fetch_retries = '1';
+  } else if (eco === 'go-mod') {
+    // Comma-separated internal mirror fallback chain terminated with `,off` (zero silent public escape!)
+    extraEnv.GOPROXY = `${orderedRegistries.join(',')},off`;
+  } else if (eco === 'dotnet-nuget') {
+    if (resolvedStateDir) {
+      fs.mkdirSync(resolvedStateDir, { recursive: true });
+      ephemeralConfigPath = path.join(resolvedStateDir, 'multi-nexus-nuget.config');
+      const srcs = orderedRegistries
+        .map((url, idx) => `    <add key="foss-internal-nuget-${idx + 1}" value="${xmlEscape(url)}" />`)
+        .join('\n');
+      const nugetXml = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<configuration>',
+        '  <packageSources>',
+        '    <clear />',
+        srcs,
+        '  </packageSources>',
+        '</configuration>',
+        ''
+      ].join('\n');
+      fs.writeFileSync(ephemeralConfigPath, nugetXml, 'utf8');
+      extraDotnetArgs.push('--configfile', ephemeralConfigPath);
+    }
+  }
+
+  return {
+    applied: true,
+    ecosystem: eco,
+    orderedRegistries,
+    primaryRegistryUrl: orderedRegistries[0],
+    extraEnv,
+    extraMavenArgs,
+    extraDotnetArgs,
+    ephemeralConfigPath,
+    reason: `Scoped multi-Nexus overlay ordered winning-first -> fastest-healthy-first across ${orderedRegistries.length} internal registry(ies).`
   };
 }

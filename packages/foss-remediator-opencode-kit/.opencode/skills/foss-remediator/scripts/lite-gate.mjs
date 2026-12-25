@@ -35,6 +35,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  buildMultiNexusBuildOverlayLite,
+  discoverInstalledRuntimesLite,
+  resolveToolchainLite,
+  selectBestMatchingRuntimeLite
+} from './lite-runtime.mjs';
+import {
   buildSanitizedEnv,
   isLockfilePath,
   isSecretPath,
@@ -627,8 +633,49 @@ function finalizeBuildResult(absRepo, { cmd, tier, logPath, res, durationMs, tim
   };
 }
 
-function buildAcceleratedBuildEnv(absRepo) {
+function buildAcceleratedBuildEnv(
+  absRepo,
+  { javaHome = null, nodeHome = null, pythonHome = null, dotnetRoot = null, goRoot = null, rustToolchain = null, runtimeBin = null } = {}
+) {
   const env = buildSanitizedEnv(process.env);
+  const sep = process.platform === 'win32' ? ';' : ':';
+  const prependBin = (dir) => {
+    if (!dir) return;
+    env.PATH = env.PATH ? `${dir}${sep}${env.PATH}` : dir;
+  };
+  if (javaHome && String(javaHome).trim()) {
+    const jh = String(javaHome).trim();
+    env.JAVA_HOME = jh;
+    prependBin(path.join(jh, 'bin'));
+  }
+  if (nodeHome && String(nodeHome).trim()) {
+    const nh = String(nodeHome).trim();
+    env.NODE_HOME = nh;
+    const bin = process.platform === 'win32' && !fs.existsSync(path.join(nh, 'bin', 'node.exe')) ? nh : path.join(nh, 'bin');
+    prependBin(bin);
+  }
+  if (pythonHome && String(pythonHome).trim()) {
+    const ph = String(pythonHome).trim();
+    env.PYTHON_HOME = ph;
+    const bin = process.platform === 'win32' && fs.existsSync(path.join(ph, 'python.exe')) ? ph : path.join(ph, 'bin');
+    prependBin(bin);
+  }
+  if (dotnetRoot && String(dotnetRoot).trim()) {
+    const dr = String(dotnetRoot).trim();
+    env.DOTNET_ROOT = dr;
+    prependBin(dr);
+  }
+  if (goRoot && String(goRoot).trim()) {
+    const gr = String(goRoot).trim();
+    env.GOROOT = gr;
+    prependBin(path.join(gr, 'bin'));
+  }
+  if (rustToolchain && String(rustToolchain).trim()) {
+    env.RUSTUP_TOOLCHAIN = String(rustToolchain).trim();
+  }
+  if (runtimeBin && String(runtimeBin).trim()) {
+    prependBin(String(runtimeBin).trim());
+  }
   if (!env.NODE_COMPILE_CACHE) {
     env.NODE_COMPILE_CACHE = path.join(absRepo, '.foss-remediator', 'node-compile-cache');
   }
@@ -644,10 +691,66 @@ function buildAcceleratedBuildEnv(absRepo) {
   return env;
 }
 
+export function detectRuntimeMismatchLite(output) {
+  const txt = String(output || '');
+  const m1 = txt.match(/class file (?:has wrong )?version\s+(\d+)\.\d+/i);
+  if (m1) {
+    const req = Math.max(8, Number(m1[1]) - 44);
+    return { mismatched: true, runtimeKind: 'jdk', requiredVersion: String(req), requiredJdkMajor: req, signal: m1[0] };
+  }
+  const m2 = txt.match(/(?:invalid\s+(?:target|source)\s+release|release\s+version)\s*:?\s*(?:1\.)?(8|11|17|21|22|23|24)/i);
+  if (m2) {
+    return { mismatched: true, runtimeKind: 'jdk', requiredVersion: String(Number(m2[1])), requiredJdkMajor: Number(m2[1]), signal: m2[0] };
+  }
+  const mNode =
+    txt.match(/The engine "node" is incompatible[^\n]*Expected version[^\d]*(\d{2})/i) ||
+    txt.match(/EBADENGINE[^\n]*wanted:\s*\{[^}]*node["']?\s*:\s*["'][^"'\d]*(\d{2})/i) ||
+    txt.match(/Unsupported engine[^\n]*node[^\d]*(\d{2})/i) ||
+    txt.match(/requires\s+Node(?:\.js)?\s*(?:>=|\^|~|v)?\s*(\d{2})/i);
+  if (mNode) {
+    return { mismatched: true, runtimeKind: 'node', requiredVersion: mNode[1], requiredJdkMajor: null, signal: mNode[0] };
+  }
+  const mPy =
+    txt.match(/requires\s+a\s+different\s+Python:[^\n]*not\s+in\s+['"][^'"]*?(3\.\d+)/i) ||
+    txt.match(/requires\s+Python\s*(?:>=|~=|==)?\s*(3\.\d+)/i) ||
+    txt.match(/Python\s+(3\.\d+)\s+(?:or\s+(?:higher|later|newer))\s+is\s+required/i);
+  if (mPy) {
+    return { mismatched: true, runtimeKind: 'python', requiredVersion: mPy[1], requiredJdkMajor: null, signal: mPy[0] };
+  }
+  const mNet = txt.match(/NETSDK1045[^\n]*targeting\s+\.NET\s+(\d+\.\d+)/i);
+  if (mNet) {
+    return { mismatched: true, runtimeKind: 'dotnet', requiredVersion: mNet[1], requiredJdkMajor: null, signal: mNet[0] };
+  }
+  const mGo = txt.match(/requires\s+[Gg]o\s*(?:>=)?\s*(1\.\d+)/i);
+  if (mGo) {
+    return { mismatched: true, runtimeKind: 'go', requiredVersion: mGo[1], requiredJdkMajor: null, signal: mGo[0] };
+  }
+  const mRust = txt.match(/requires\s+rustc\s+(1\.\d+(?:\.\d+)?)/i);
+  if (mRust) {
+    return { mismatched: true, runtimeKind: 'rust', requiredVersion: mRust[1], requiredJdkMajor: null, signal: mRust[0] };
+  }
+  return { mismatched: false, runtimeKind: null, requiredVersion: null, requiredJdkMajor: null, signal: null };
+}
+
 /**
  * Synchronous real build verifier (sanitized + SOTA accelerated env, adaptive timeout, STOP-003, GR-003).
  */
-export function verifyBuildLite(repoDir, { cmd, tier = '1', logPath = null, timeoutMin = 20 } = {}) {
+export function verifyBuildLite(
+  repoDir,
+  {
+    cmd,
+    tier = '1',
+    logPath = null,
+    timeoutMin = 20,
+    javaHome = null,
+    nodeHome = null,
+    pythonHome = null,
+    dotnetRoot = null,
+    goRoot = null,
+    rustToolchain = null,
+    runtimeBin = null
+  } = {}
+) {
   const absRepo = path.resolve(repoDir);
   if (!cmd || !String(cmd).trim()) {
     return { ok: false, ruleId: 'STOP-003', error: '--cmd is required to execute real build verification.' };
@@ -663,7 +766,7 @@ export function verifyBuildLite(repoDir, { cmd, tier = '1', logPath = null, time
   const timeoutInfo = resolveAdaptiveTimeoutMs(absRepo, timeoutMin);
   const raw = spawnSync(cmd, [], {
     cwd: absRepo,
-    env: buildAcceleratedBuildEnv(absRepo),
+    env: buildAcceleratedBuildEnv(absRepo, { javaHome, nodeHome, pythonHome, dotnetRoot, goRoot, rustToolchain, runtimeBin }),
     timeout: timeoutInfo.timeoutMs,
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
@@ -690,44 +793,181 @@ export function verifyBuildLite(repoDir, { cmd, tier = '1', logPath = null, time
 
 /**
  * Streaming async real build verifier:
- *   - sanitized environment (GR-004)
+ *   - sanitized environment (GR-004) + scoped per-subprocess polyglot runtime pins (`--java-home`,
+ *     `--node-home`, `--python-home`, `--dotnet-root`, `--go-root`, `--rust-toolchain`, `--runtime-bin`)
  *   - instant (< 2s) streaming early-abort on Nexus 403 quarantine / 401 auth errors
- *   - activity-aware rolling idle deadline calibrated from `.foss-remediator/local-memory.json`
+ *   - adaptive timeout expansion (1.5x -> 2.0x up to 60m) instead of immediately failing on a single build timeout
+ *   - deterministic polyglot runtime mismatch diagnosis (`runtimeMismatch`)
  */
 export async function verifyBuildLiteAsync(
   repoDir,
-  { cmd, tier = '1', logPath = null, timeoutMin = 20, idleTimeoutMin = null } = {}
+  {
+    cmd,
+    fastCmd = null,
+    tier = '1',
+    ecosystem = null,
+    userInstructions = null,
+    logPath = null,
+    timeoutMin = 20,
+    idleTimeoutMin = null,
+    javaHome = null,
+    nodeHome = null,
+    pythonHome = null,
+    dotnetRoot = null,
+    goRoot = null,
+    rustToolchain = null,
+    runtimeBin = null,
+    autoSwitchRuntime = true,
+    installedRuntimesByKind = null,
+    internalNexusUrls = [],
+    winningRegistryUrls = [],
+    maxAdaptiveTimeoutRetries = 2,
+    processRunner = runProcessStreaming
+  } = {}
 ) {
   const absRepo = path.resolve(repoDir);
   if (!cmd || !String(cmd).trim()) {
     return { ok: false, ruleId: 'STOP-003', error: '--cmd is required to execute real build verification.' };
   }
-  if (SKIP_FLAG_RE.test(cmd)) {
-    return { ok: false, ruleId: 'GR-003', error: `Blocked forbidden test-skip or destructive flag in command: ${cmd}` };
+  if (SKIP_FLAG_RE.test(cmd) || (fastCmd && SKIP_FLAG_RE.test(fastCmd))) {
+    return { ok: false, ruleId: 'GR-003', error: `Blocked forbidden test-skip or destructive flag in command: ${fastCmd || cmd}` };
   }
   if (/\bcompileall\b|\bpy_compile\b/i.test(cmd)) {
     return { ok: false, ruleId: 'STOP-003', error: 'Syntax-only compileall/py_compile cannot satisfy STOP-003; run a real test runner (testsExecuted >= 1).' };
   }
 
+  const runtimeOpts = { javaHome, nodeHome, pythonHome, dotnetRoot, goRoot, rustToolchain, runtimeBin };
+  let effectiveEnv = buildAcceleratedBuildEnv(absRepo, runtimeOpts);
+  const hasExplicitRuntimePin = Boolean(javaHome || nodeHome || pythonHome || dotnetRoot || goRoot || rustToolchain || runtimeBin);
+  if (!hasExplicitRuntimePin && ecosystem) {
+    const resolvedTc = resolveToolchainLite({
+      repoDir: absRepo,
+      ecosystem,
+      userInstructions,
+      installedRuntimesByKind,
+      env: effectiveEnv
+    });
+    if (resolvedTc.matched && resolvedTc.scopedEnv) {
+      effectiveEnv = { ...effectiveEnv, ...resolvedTc.scopedEnv };
+    }
+  }
+  if (ecosystem && (internalNexusUrls.length > 0 || winningRegistryUrls.length > 0)) {
+    const multiOverlay = buildMultiNexusBuildOverlayLite({
+      ecosystem,
+      repoDir: absRepo,
+      internalNexusUrls,
+      winningRegistryUrls,
+      userMavenSettingsPath: /\s(?:-s|--settings)(?:\s|=)/.test(cmd) ? 'explicit-in-cmd' : null
+    });
+    if (multiOverlay.applied) {
+      effectiveEnv = { ...effectiveEnv, ...(multiOverlay.extraEnv || {}) };
+    }
+  }
+
   const timeoutInfo = resolveAdaptiveTimeoutMs(absRepo, timeoutMin);
-  const idleMs = idleTimeoutMin ? Math.max(30_000, Number(idleTimeoutMin) * 60_000) : timeoutInfo.idleTimeoutMs;
-  const res = await runProcessStreaming(cmd, [], {
-    cwd: absRepo,
-    env: buildAcceleratedBuildEnv(absRepo),
-    shell: true,
-    sanitizeEnv: false,
-    idleTimeoutMs: idleMs,
-    maxTimeoutMs: timeoutInfo.timeoutMs,
-    abortOnPattern: STREAM_ABORT_RE
-  });
-  return finalizeBuildResult(absRepo, {
+  let curMaxMs = timeoutInfo.timeoutMs;
+  let curIdleMs = idleTimeoutMin ? Math.max(30_000, Number(idleTimeoutMin) * 60_000) : timeoutInfo.idleTimeoutMs;
+  const hardCeilingMs = 60 * 60_000;
+  const multipliers = [1.5, 2.0];
+  let adaptiveRetriesUsed = 0;
+  let runtimeSwitched = null;
+
+  // Stage 1 (Optional Principle #15 2-Stage Fast Inner Check): fail fast on targeted tests before full suite!
+  if (fastCmd && String(fastCmd).trim()) {
+    const fastRes = await processRunner(fastCmd, [], {
+      cwd: absRepo,
+      env: effectiveEnv,
+      shell: true,
+      sanitizeEnv: false,
+      idleTimeoutMs: Math.min(curIdleMs, 5 * 60_000),
+      maxTimeoutMs: Math.min(curMaxMs, 10 * 60_000),
+      abortOnPattern: STREAM_ABORT_RE
+    });
+    if (fastRes.status !== 0 && !fastRes.timedOut) {
+      const fastFinalized = finalizeBuildResult(absRepo, {
+        cmd: fastCmd,
+        tier,
+        logPath,
+        res: fastRes,
+        durationMs: fastRes.durationMs,
+        timeoutInfo: { ...timeoutInfo, timeoutMs: curMaxMs }
+      });
+      return {
+        ...fastFinalized,
+        failedAtFastStage: true,
+        adaptiveRetriesUsed: 0,
+        runtimeSwitched: null,
+        runtimeMismatch: detectRuntimeMismatchLite(`${fastRes.stdout || ''}\n${fastRes.stderr || ''}`)
+      };
+    }
+  }
+
+  const runFullOnce = (envObj) =>
+    processRunner(cmd, [], {
+      cwd: absRepo,
+      env: envObj,
+      shell: true,
+      sanitizeEnv: false,
+      idleTimeoutMs: curIdleMs,
+      maxTimeoutMs: curMaxMs,
+      abortOnPattern: STREAM_ABORT_RE
+    });
+
+  let res = await runFullOnce(effectiveEnv);
+
+  // Automatic 0-Token Polyglot Runtime Switch (`PIVOT_SWITCH_BUILD_RUNTIME`) on version mismatch!
+  if (autoSwitchRuntime && res.status !== 0 && !res.timedOut) {
+    const mm = detectRuntimeMismatchLite(`${res.stdout || ''}\n${res.stderr || ''}`);
+    if (mm.mismatched && mm.runtimeKind && mm.requiredVersion) {
+      const avail =
+        installedRuntimesByKind?.[mm.runtimeKind] ||
+        (mm.runtimeKind !== 'rust' ? discoverInstalledRuntimesLite({ runtimeKind: mm.runtimeKind }) : []);
+      const sel = selectBestMatchingRuntimeLite({
+        runtimeKind: mm.runtimeKind,
+        requiredVersion: mm.requiredVersion,
+        installedRuntimes: avail,
+        baseEnv: effectiveEnv
+      });
+      if (sel.matched && sel.selectedRuntime) {
+        effectiveEnv = { ...effectiveEnv, ...sel.scopedEnv };
+        const retryRes = await runFullOnce(effectiveEnv);
+        runtimeSwitched = {
+          runtimeKind: mm.runtimeKind,
+          toVersion: sel.selectedRuntime.version,
+          home: sel.selectedRuntime.home,
+          signal: mm.signal,
+          succeeded: retryRes.status === 0
+        };
+        res = retryRes;
+      }
+    }
+  }
+
+  // Adaptive Build Timeout Expansion (1.5x -> 2.0x up to 60m) instead of immediately failing on timeout!
+  while (res.timedOut && adaptiveRetriesUsed < Math.min(Number(maxAdaptiveTimeoutRetries || 0), multipliers.length) && curMaxMs < hardCeilingMs) {
+    const mult = multipliers[adaptiveRetriesUsed];
+    curMaxMs = Math.min(hardCeilingMs, Math.round(curMaxMs * mult));
+    curIdleMs = Math.min(curMaxMs, Math.round(curIdleMs * mult));
+    adaptiveRetriesUsed += 1;
+    res = await runFullOnce(effectiveEnv);
+  }
+
+  const finalized = finalizeBuildResult(absRepo, {
     cmd,
     tier,
     logPath,
     res,
     durationMs: res.durationMs,
-    timeoutInfo
+    timeoutInfo: { ...timeoutInfo, timeoutMs: curMaxMs }
   });
+  const runtimeMismatch = detectRuntimeMismatchLite(`${res.stdout || ''}\n${res.stderr || ''}`);
+  return {
+    ...finalized,
+    status: finalized.ok && runtimeSwitched?.succeeded ? 'VERIFIED_AFTER_RUNTIME_SWITCH' : finalized.status,
+    adaptiveRetriesUsed,
+    runtimeSwitched,
+    runtimeMismatch
+  };
 }
 
 /**
@@ -767,7 +1007,33 @@ export async function verifyAllLite(
   const syntaxFiles = blast.changedNonTest.map((f) => f.file).concat(testFiles);
   const syntax = syntaxFiles.length > 0 ? syntaxCheckLite(absRepo, syntaxFiles) : { ok: true, checkedCount: 0, results: [], errors: [] };
 
-  const build = await verifyBuildLiteAsync(absRepo, { cmd, tier, logPath, timeoutMin });
+  let inferredEco = null;
+  let inferredNexusUrls = [];
+  let inferredWinningUrls = [];
+  if (triageJsonPath && fs.existsSync(path.resolve(triageJsonPath))) {
+    try {
+      const td = JSON.parse(fs.readFileSync(path.resolve(triageJsonPath), 'utf8'));
+      inferredEco = td.ecosystem || null;
+      inferredNexusUrls = td.configuredInternalNexusUrls || [];
+      inferredWinningUrls = [
+        ...new Set(
+          (td.findings || []).flatMap((f) => [f.selectedRegistryUrl, ...(f.winningRegistryUrls || [])].filter(Boolean))
+        )
+      ];
+    } catch {
+      // ignore invalid triage json
+    }
+  }
+
+  const build = await verifyBuildLiteAsync(absRepo, {
+    cmd,
+    tier,
+    ecosystem: inferredEco,
+    internalNexusUrls: inferredNexusUrls,
+    winningRegistryUrls: inferredWinningUrls,
+    logPath,
+    timeoutMin
+  });
 
   const mutation =
     mutateFile && mutateLine
@@ -853,8 +1119,19 @@ async function main() {
   } else if (sub === 'verify-build') {
     result = await verifyBuildLiteAsync(repoDir, {
       cmd: flags.cmd,
+      fastCmd: flags['fast-cmd'] || null,
       tier: flags.tier || '1',
+      ecosystem: flags.ecosystem || null,
+      userInstructions: flags['user-instructions'] || null,
       logPath: flags.log || null,
+      javaHome: flags['java-home'] || null,
+      nodeHome: flags['node-home'] || null,
+      pythonHome: flags['python-home'] || null,
+      dotnetRoot: flags['dotnet-root'] || null,
+      goRoot: flags['go-root'] || null,
+      rustToolchain: flags['rust-toolchain'] || null,
+      runtimeBin: flags['runtime-bin'] || null,
+      autoSwitchRuntime: !flags['no-auto-runtime'],
       timeoutMin: Number(flags['timeout-min'] || 20),
       idleTimeoutMin: flags['idle-timeout-min'] ? Number(flags['idle-timeout-min']) : null
     });

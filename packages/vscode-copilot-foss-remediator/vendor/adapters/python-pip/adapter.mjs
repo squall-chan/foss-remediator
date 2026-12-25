@@ -44,13 +44,13 @@ function stripPythonComments(source) {
   return noDoc.replace(/(["'])(?:\\.|(?!\1).)*\1|#[^\r\n]*/g, (m, q) => (q ? m : ''));
 }
 
-async function runPytest(repoDir, args, { phase = 'pytest', env = {}, activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
+async function runPytest(repoDir, args, { phase = 'pytest', env = {}, runtimeEnv = null, activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
   const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'python-pip', phase: 'build', requestedTimeoutMs: timeoutMs });
   const py = resolvePythonExecutable(repoDir);
   const accel = buildPythonAcceleration({ repoDir, activeWorkers });
   const res = await spawnAsync(py, ['-m', 'pytest', ...args], {
     cwd: repoDir,
-    env: { ...accel.extraEnv, ...process.env, ...env },
+    env: { ...accel.extraEnv, ...process.env, ...(runtimeEnv || {}), ...env },
     maxBuffer: 15 * 1024 * 1024,
     signal,
     timeoutMs: adaptive.timeoutMs,
@@ -67,6 +67,7 @@ async function runPytest(repoDir, args, { phase = 'pytest', env = {}, activeWork
   });
   return {
     exitCode: res.status ?? 1,
+    timedOut: Boolean(res.timedOut),
     stdout: res.stdout || '',
     stderr: res.stderr || '',
     digest,
@@ -248,7 +249,7 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   };
 }
 
-export async function characterize(repoDir, { activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
+export async function characterize(repoDir, { activeWorkers = 1, runtimeEnv = null, signal = null, timeoutMs = null } = {}) {
   const testsDir = path.join(repoDir, 'tests');
   if (!fs.existsSync(testsDir)) {
     return {
@@ -260,8 +261,8 @@ export async function characterize(repoDir, { activeWorkers = 1, signal = null, 
     };
   }
   const { pytestArgs } = buildPythonAcceleration({ repoDir, activeWorkers });
-  const run = await runPytest(repoDir, pytestArgs, { phase: 'characterize', activeWorkers, signal, timeoutMs });
-  return { passed: run.exitCode === 0, exitCode: run.exitCode, realBuildExecuted: true, logPath: run.digest.logPath, digest: run.compactText };
+  const run = await runPytest(repoDir, pytestArgs, { phase: 'characterize', activeWorkers, runtimeEnv, signal, timeoutMs });
+  return { passed: run.exitCode === 0, exitCode: run.exitCode, timedOut: Boolean(run.timedOut), realBuildExecuted: true, logPath: run.digest.logPath, digest: run.compactText };
 }
 
 export async function remediate(repoDir, plan) {
@@ -302,7 +303,7 @@ export async function remediate(repoDir, plan) {
   return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
 }
 
-export async function verify(repoDir, { verifyExploits = true, failFast = false, activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
+export async function verify(repoDir, { verifyExploits = true, failFast = false, activeWorkers = 1, runtimeEnv = null, signal = null, timeoutMs = null } = {}) {
   const testsDir = path.join(repoDir, 'tests');
   const env = verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {};
   if (!fs.existsSync(testsDir)) {
@@ -314,7 +315,7 @@ export async function verify(repoDir, { verifyExploits = true, failFast = false,
       ['-m', 'compileall', '-q', '-x', '(\\.venv|venv|\\.git|node_modules|__pycache__|\\.foss-remediator|\\.tox)', '.'],
       {
         cwd: repoDir,
-        env: { ...process.env, ...env },
+        env: { ...process.env, ...(runtimeEnv || {}), ...env },
         maxBuffer: 15 * 1024 * 1024,
         signal,
         timeoutMs: adaptive.timeoutMs,
@@ -336,6 +337,7 @@ export async function verify(repoDir, { verifyExploits = true, failFast = false,
       testsPassed: false,
       testsExecuted: 0,
       noTestsFound: true,
+      timedOut: Boolean(compileRes.timedOut),
       exploitBlocked: false,
       exitCode: ok ? 1 : (compileRes.status ?? 1),
       logPath: digest.logPath,
@@ -343,11 +345,12 @@ export async function verify(repoDir, { verifyExploits = true, failFast = false,
     };
   }
   const { pytestArgs } = buildPythonAcceleration({ repoDir, activeWorkers, failFast });
-  const run = await runPytest(repoDir, pytestArgs, { phase: 'verify', env, activeWorkers, signal, timeoutMs });
+  const run = await runPytest(repoDir, pytestArgs, { phase: 'verify', env, runtimeEnv, activeWorkers, signal, timeoutMs });
   const hasExploitTests = verifyExploits && repoHasPythonExploitTests(repoDir);
   return {
     compiled: run.exitCode === 0,
     testsPassed: run.exitCode === 0,
+    timedOut: Boolean(run.timedOut),
     exploitBlocked: Boolean(run.exitCode === 0 && hasExploitTests),
     exitCode: run.exitCode,
     logPath: run.digest.logPath,

@@ -34,6 +34,7 @@ import { acquireRepo, acquireRepoAsync, slugifyRepoUrl } from './repo-manager.mj
 import { buildRepoMap, createRepoScanContext, queryDependencySlice } from './repo-map.mjs';
 import { execFileAsync, resolveAdaptiveBuildTimeoutMs } from './exec-async.mjs';
 import { runSleepConsolidation } from '../core/intelligence/memory-consolidator.mjs';
+import { buildMultiNexusBuildOverlay } from './build-accelerator.mjs';
 import {
   buildPlaybookKey,
   computeAppCasKey,
@@ -41,8 +42,15 @@ import {
   loadMigrationPlaybook,
   saveCasAppResult,
   saveMigrationPlaybook,
-  suggestZeroTokenCodemod
+  suggestZeroTokenCodemod,
+  withSingleFlight
 } from './perf-cache.mjs';
+import {
+  detectRuntimeMismatchFromBuildLog,
+  discoverInstalledPolyglotRuntimes,
+  resolveInternalToolchainSetup,
+  selectBestMatchingRuntime
+} from './runtime-resolver.mjs';
 import { classifyTrack, compareVersions, isConcreteVersion, normalizeScaInput, parseVersion } from './sca-normalizer.mjs';
 import { computeMinFixVersions, enrichCsvRowsWithSonatypeIq } from './sonatype-iq.mjs';
 import { createIqDiscoveryCoordinator } from './sonatype-iq-scanner.mjs';
@@ -195,8 +203,14 @@ export async function runAppBuildAndPatchPhase({
   parentOnlyStrict = false,
   sharedAdvisoryCache = null,
   sharedNexusCache = null,
+  sharedExternalCache = null,
   sharedIqCache = null,
   sharedConfluenceCache = null,
+  userToolchainInstructions = null,
+  cliToolchain = null,
+  installedJdks = null,
+  installedRuntimesByKind = null,
+  maxAdaptiveTimeoutRetries = 2,
   quarantineRegistry = null,
   networkCircuitBreaker = null,
   enforceCooldown = true,
@@ -285,6 +299,19 @@ export async function runAppBuildAndPatchPhase({
     repoProfile: repoDnaProfile
   }).timeoutMs;
   const effectiveBuildTimeoutMs = buildTimeoutMs ?? adaptiveBaseTimeoutMs;
+  let activeRuntimeEnv = {};
+  let activeExtraMavenArgs = [];
+  let resolvedToolchainSetup = resolveInternalToolchainSetup({
+    repoDir,
+    ecosystem: det.ecosystem,
+    userInstructions: userToolchainInstructions,
+    cliToolchain,
+    bomGraph: inv.bomGraph || null,
+    installedJdks,
+    installedRuntimesByKind
+  });
+  activeRuntimeEnv = { ...(resolvedToolchainSetup.scopedEnv || {}) };
+  activeExtraMavenArgs = [...(resolvedToolchainSetup.extraMavenArgs || [])];
 
   // Principle: NEVER rely on static verification alone — default verifyBuild=true attempts real native build & tests
   const effectiveBaselineProbe =
@@ -297,12 +324,15 @@ export async function runAppBuildAndPatchPhase({
               signal: probeArgs.signal || signal,
               timeoutMs: probeArgs.timeoutMs ?? effectiveBuildTimeoutMs,
               activeWorkers,
-              localRepoPrefix
+              localRepoPrefix,
+              runtimeEnv: probeArgs.runtimeEnv ?? activeRuntimeEnv,
+              extraMavenArgs: probeArgs.extraMavenArgs ?? activeExtraMavenArgs
             });
             return {
               passed: Boolean(c?.passed),
               blueprint: Boolean(c?.blueprint),
               realBuildExecuted: c?.realBuildExecuted !== false && !c?.blueprint,
+              timedOut: Boolean(c?.timedOut),
               exitCode: c?.exitCode ?? (c?.passed ? 0 : 1),
               durationMs: Date.now() - t0,
               logPath: c?.logPath || c?.digest?.logPath || null,
@@ -332,6 +362,8 @@ export async function runAppBuildAndPatchPhase({
               installPomOverlay: !isTrial && Boolean(hasDownstreamDependents),
               activeWorkers,
               localRepoPrefix,
+              runtimeEnv: probeArgs.runtimeEnv ?? probeArgs?.recoveryMeta?.runtimeEnv ?? activeRuntimeEnv,
+              extraMavenArgs: probeArgs.extraMavenArgs ?? activeExtraMavenArgs,
               timeoutMs: probeArgs.timeoutMs ?? probeArgs?.recoveryMeta?.timeoutMs ?? effectiveBuildTimeoutMs,
               signal: probeArgs.signal || signal
             });
@@ -340,6 +372,7 @@ export async function runAppBuildAndPatchPhase({
               passed,
               compiled: v?.compiled !== false,
               testsPassed: Boolean(v?.testsPassed),
+              timedOut: Boolean(v?.timedOut),
               exitCode: v?.exitCode ?? (passed ? 0 : 1),
               durationMs: Date.now() - t0,
               logPath: v?.logPath || v?.digest?.logPath || null,
@@ -376,6 +409,7 @@ export async function runAppBuildAndPatchPhase({
   const stageAStartedAt = Date.now();
   const advisoryCache = sharedAdvisoryCache || new Map();
   const nexusCache = sharedNexusCache || new Map();
+  const externalCache = sharedExternalCache || new Map();
 
   const runBaselineStage = async () => {
     let detectedQuarantine = null;
@@ -652,13 +686,27 @@ export async function runAppBuildAndPatchPhase({
       }
     }
 
-    // Step 1B: Query ALL configured & repo-discovered internal Nexus / Artifactory registries FIRST
+    // Re-evaluate 4-tier toolchain setup precedence WITH fetched Confluence setup guides & effective N-level parent POM!
+    const toolchainSetup = resolveInternalToolchainSetup({
+      repoDir,
+      ecosystem: det.ecosystem,
+      userInstructions: userToolchainInstructions,
+      cliToolchain,
+      sdlcContext,
+      bomGraph: inv.bomGraph || null,
+      effectiveParentModel,
+      installedJdks,
+      installedRuntimesByKind
+    });
+
+    // Step 1B: Query ALL configured, repo-discovered, AND Confluence-discovered internal Nexus / Artifactory registries FIRST
     // BEFORE deciding whether any finding requires an external reliable-source lookup!
     const discoveredInternalNexusUrls = offline
       ? []
       : discoverInternalRegistryUrls({
           repoDir,
           sdlcContext,
+          toolchainSetup,
           nexusUrl,
           nexusUrls
         });
@@ -787,6 +835,7 @@ export async function runAppBuildAndPatchPhase({
 
     return {
       sdlcContext,
+      toolchainSetup,
       iqEnriched,
       effectiveParentModel,
       effectiveRows,
@@ -809,6 +858,7 @@ export async function runAppBuildAndPatchPhase({
   const { detectedQuarantine, baselineBuildFailed, baselineBuildPassed, baselineBuildDetail, baselineLogPath } = baselineOut;
   const {
     sdlcContext,
+    toolchainSetup,
     iqEnriched,
     effectiveParentModel,
     findings,
@@ -822,6 +872,13 @@ export async function runAppBuildAndPatchPhase({
     discoveredInternalNexusUrls,
     effectiveAllowLiveAdvisory
   } = intelOut;
+
+  // Apply finalized 4-tier toolchain setup (including Confluence setup guides & inherited parent <java.version>) for post-patch builds!
+  if (toolchainSetup) {
+    resolvedToolchainSetup = toolchainSetup;
+    activeRuntimeEnv = { ...(toolchainSetup.scopedEnv || {}) };
+    activeExtraMavenArgs = [...(toolchainSetup.extraMavenArgs || [])];
+  }
 
   // ============================================================================
   // CONCURRENT STAGE B (`mapWithConcurrency: 16`):
@@ -956,25 +1013,30 @@ export async function runAppBuildAndPatchPhase({
       (nexusReconciliation.status === 'RELIABLE_FIX_MISSING_IN_NEXUS' || nexusReconciliation.status === 'NO_FIX_AVAILABLE') &&
       finding.packageKey
     ) {
-      nexusReconciliation = await finalizeExternalFixWithAllNexusDoubleCheck({
-        reconciliation: nexusReconciliation,
-        ecosystem: det.ecosystem,
-        packageKey: finding.packageKey,
-        installedVersion: finding.installedVersion,
-        iqMinFixVersion: iqMinMeta.iqMinFixVersion,
-        internalIqVersions,
-        advisoryReferences: advisoryInfo.references || [],
-        nexusInfo,
-        nexusUrls: discoveredInternalNexusUrls,
-        quarantinedVersions: sharedQVers,
-        allowExternalNetwork: Boolean(effectiveAllowLiveAdvisory || nexusFetchImpl),
-        offline,
-        minEolMonths,
-        referenceDate,
-        fetchImpl: nexusFetchImpl || advisoryFetchImpl || globalThis.fetch,
-        circuitBreaker: networkCircuitBreaker,
-        signal
-      });
+      // Single-flight deduplication across duplicate CVEs on the same (ecosystem, packageKey, installedVersion, iqMinFixVersion)
+      const extFinalSfKey = `ext-finalize::${det.ecosystem || ''}::${String(finding.packageKey).toLowerCase()}::${finding.installedVersion || ''}::${iqMinMeta.iqMinFixVersion || nexusReconciliation.minSameMajorFixFloor || ''}`;
+      nexusReconciliation = await withSingleFlight(externalCache, extFinalSfKey, () =>
+        finalizeExternalFixWithAllNexusDoubleCheck({
+          reconciliation: nexusReconciliation,
+          ecosystem: det.ecosystem,
+          packageKey: finding.packageKey,
+          installedVersion: finding.installedVersion,
+          iqMinFixVersion: iqMinMeta.iqMinFixVersion,
+          internalIqVersions,
+          advisoryReferences: advisoryInfo.references || [],
+          nexusInfo,
+          nexusUrls: discoveredInternalNexusUrls,
+          quarantinedVersions: sharedQVers,
+          allowExternalNetwork: Boolean(effectiveAllowLiveAdvisory || nexusFetchImpl),
+          offline,
+          minEolMonths,
+          referenceDate,
+          fetchImpl: nexusFetchImpl || advisoryFetchImpl || globalThis.fetch,
+          circuitBreaker: networkCircuitBreaker,
+          signal,
+          externalCache
+        })
+      );
     }
 
     if (nexusReconciliation && (iqMinMeta.iqMinFixVersion || iqMinMeta.iqMinSameMajorFixVersion || iqMinMeta.iqRecommendedVersions || capturedIqAdvisory)) {
@@ -1069,6 +1131,36 @@ export async function runAppBuildAndPatchPhase({
     };
   });
   const stageBWallMs = Date.now() - stageBStartedAt;
+
+  // Contention-Free Multi-Nexus Build Overlay:
+  // Order all internal Nexus/Artifactory sources winning-registry-first -> fastest-healthy-first for the build
+  // subprocesses WITHOUT mutating user dotfiles or repo files (strictly honoring Tier-1 user `-s` settings!).
+  if (!offline && discoveredInternalNexusUrls.length > 0) {
+    const winningRegistryUrls = [];
+    for (const t of triagedItems) {
+      if (t.nexusReconciliation?.selectedRegistryUrl) {
+        winningRegistryUrls.push(t.nexusReconciliation.selectedRegistryUrl);
+      }
+      for (const u of t.nexusReconciliation?.winningRegistryUrls || []) {
+        winningRegistryUrls.push(u);
+      }
+    }
+    const multiNexusOverlay = buildMultiNexusBuildOverlay({
+      ecosystem: det.ecosystem,
+      repoDir,
+      internalNexusUrls: discoveredInternalNexusUrls,
+      winningRegistryUrls,
+      userMavenSettingsPath: resolvedToolchainSetup?.mavenSettingsPath || null,
+      existingMavenArgs: activeExtraMavenArgs,
+      stateDir: getStateDir(repoDir)
+    });
+    if (multiNexusOverlay.applied) {
+      activeRuntimeEnv = { ...activeRuntimeEnv, ...(multiNexusOverlay.extraEnv || {}) };
+      for (const flag of multiNexusOverlay.extraMavenArgs || []) {
+        if (!activeExtraMavenArgs.includes(flag)) activeExtraMavenArgs.push(flag);
+      }
+    }
+  }
 
   // Early Parent BOM Static Unblock: if this repo is a Parent BOM with downstream dependents AND triage determined
   // it cannot be Quick-Win patched (all Track D/E or 0 Quick Wins), immediately notify downstream consumers BEFORE
@@ -1910,9 +2002,87 @@ export async function runAppBuildAndPatchPhase({
         buildStatus = postQ.quarantined ? 'BUILD_BLOCKED_QUARANTINE' : 'BUILD_FAILED';
         buildDetail = String(postRes?.error || postRes?.output || 'Build failed after best-effort Quick Wins.').slice(0, 300);
 
+        // Adaptive Runtime Switch & Adaptive Build Timeout (ALWAYS active even outside OODA mode —
+        // never falsely treat a JDK mismatch or slow-repo build timeout as a terminal code failure!)
+        let effectivePostRes = postRes;
+        if (!enableDynamicOodaLoop && typeof architectCallback !== 'function') {
+          const isBuildTimeout = (r) =>
+            Boolean(
+              r?.timedOut ||
+                r?.exitCode === 124 ||
+                /timed?\s*out|stalled with no output|APP_TIMEOUT|exceeded hard ceiling/i.test(`${r?.error || ''}\n${r?.output || ''}`)
+            );
+          const rtCheck = detectRuntimeMismatchFromBuildLog(`${effectivePostRes?.error || ''}\n${effectivePostRes?.output || ''}`);
+          const targetReqVer = rtCheck.requiredVersion || (rtCheck.requiredMajor != null ? String(rtCheck.requiredMajor) : null);
+          if (rtCheck.mismatched && rtCheck.runtimeKind && targetReqVer) {
+            const availRts =
+              installedRuntimesByKind?.[rtCheck.runtimeKind] ||
+              (rtCheck.runtimeKind === 'jdk' ? installedJdks : null) ||
+              discoverInstalledPolyglotRuntimes({ runtimeKind: rtCheck.runtimeKind });
+            const rtSel = selectBestMatchingRuntime({ runtimeKind: rtCheck.runtimeKind, requiredVersion: targetReqVer, installedRuntimes: availRts });
+            if (rtSel.matched && rtSel.selectedRuntime) {
+              activeRuntimeEnv = { ...activeRuntimeEnv, ...rtSel.scopedEnv };
+              progress?.appStage({ appName, stage: 'RUNTIME_SWITCH', detail: `Switching scoped ${rtCheck.runtimeKind} runtime to ${rtSel.selectedRuntime.version}` });
+              const rtRetry = await effectivePostBuildProbe({
+                repoUrl,
+                appName,
+                repoDir,
+                ecosystem: det.ecosystem,
+                cves: preliminaryCves,
+                runtimeEnv: activeRuntimeEnv,
+                timeoutMs: effectiveBuildTimeoutMs,
+                signal
+              });
+              if (rtRetry?.passed) {
+                buildVerified = true;
+                buildStatus = 'BUILD_PASSED_AFTER_RUNTIME_SWITCH';
+                buildDetail = `Auto-switched scoped ${rtCheck.runtimeKind} runtime to ${rtSel.selectedRuntime.version} (${rtSel.selectedRuntime.home}) and passed native build & tests.`;
+                buildExitCode = 0;
+                effectivePostRes = rtRetry;
+              } else {
+                effectivePostRes = rtRetry;
+              }
+            }
+          }
+
+          if (!buildVerified && isBuildTimeout(effectivePostRes) && Number(maxAdaptiveTimeoutRetries) > 0) {
+            let curTimeout = effectiveBuildTimeoutMs;
+            const mults = [1.5, 2.0];
+            for (let ti = 0; ti < Math.min(Number(maxAdaptiveTimeoutRetries), mults.length); ti++) {
+              curTimeout = Math.min(3_600_000, Math.max(curTimeout + 1000, Math.round(curTimeout * mults[ti])));
+              progress?.appStage({ appName, stage: 'ADAPTIVE_TIMEOUT', detail: `Retry #${ti + 1} with expanded timeout ${curTimeout}ms` });
+              const tRetry = await effectivePostBuildProbe({
+                repoUrl,
+                appName,
+                repoDir,
+                ecosystem: det.ecosystem,
+                cves: preliminaryCves,
+                runtimeEnv: activeRuntimeEnv,
+                timeoutMs: curTimeout,
+                adaptiveTimeoutAttempt: ti + 1,
+                signal
+              });
+              if (tRetry?.passed) {
+                buildVerified = true;
+                buildStatus = 'BUILD_PASSED_AFTER_ADAPTIVE_TIMEOUT';
+                buildDetail = `Build passed after adaptive timeout expansion to ${curTimeout}ms (attempt #${ti + 1}).`;
+                buildExitCode = 0;
+                effectivePostRes = tRetry;
+                break;
+              }
+              effectivePostRes = tRetry;
+              if (!isBuildTimeout(tRetry)) break;
+            }
+            if (!buildVerified && isBuildTimeout(effectivePostRes)) {
+              buildStatus = 'BUILD_TIMEOUT_EXHAUSTED';
+              buildDetail = `Build timed out even after adaptive timeout expansion to ${curTimeout}ms (distinct from compile/test code failure).`;
+            }
+          }
+        }
+
         // Dynamic LLM-Reasoned OODA Loop (when architectCallback / enableDynamicOodaLoop is active)
         // OR Thoughtworks 4-Stage Best-Effort Build-Failure Recovery:
-        if (enableDynamicOodaLoop || typeof architectCallback === 'function') {
+        if (!buildVerified && (enableDynamicOodaLoop || typeof architectCallback === 'function')) {
           const oodaActiveCves = plannedWorkItems.map((w) => ({
             cveId: w.finding.cveId,
             packageKey: w.finding.packageKey,
@@ -1930,9 +2100,13 @@ export async function runAppBuildAndPatchPhase({
             snapshotDate: referenceDate,
             adapter: det.adapter,
             activeCves: oodaActiveCves,
-            initialBuildResult: postRes,
+            initialBuildResult: effectivePostRes,
             prePatchSnapshot,
             buildTimeoutMs: effectiveBuildTimeoutMs,
+            maxAdaptiveTimeoutRetries,
+            installedJdks,
+            installedRuntimesByKind,
+            initialRuntimeEnv: activeRuntimeEnv,
             buildProbe: (meta) =>
               effectivePostBuildProbe({
                 repoUrl,
@@ -1941,6 +2115,7 @@ export async function runAppBuildAndPatchPhase({
                 ecosystem: det.ecosystem,
                 cves: preliminaryCves,
                 timeoutMs: meta?.timeoutMs ?? effectiveBuildTimeoutMs,
+                runtimeEnv: meta?.runtimeEnv ?? activeRuntimeEnv,
                 recoveryMeta: meta,
                 signal
               }),
@@ -1952,7 +2127,6 @@ export async function runAppBuildAndPatchPhase({
             repoMap,
             architectCallback,
             remediatorCallback,
-            buildTimeoutMs,
             sdlcContext,
             minEolMonths,
             referenceDate,
@@ -1971,6 +2145,10 @@ export async function runAppBuildAndPatchPhase({
                 if (pc) pc.targetVersion = newVer;
               }
             }
+          } else if (buildRecovery?.buildStatus === 'BUILD_TIMEOUT_EXHAUSTED') {
+            buildVerified = false;
+            buildStatus = 'BUILD_TIMEOUT_EXHAUSTED';
+            buildDetail = `Build timed out after adaptive extensions up to ${buildRecovery.adaptedBuildTimeoutMs || effectiveBuildTimeoutMs}ms.`;
           } else if (buildRecovery?.partialQuickWinsPreserved) {
             buildVerified = true;
             buildStatus = 'BUILD_PASSED_PARTIAL_QUICK_WINS';
@@ -1994,7 +2172,7 @@ export async function runAppBuildAndPatchPhase({
               }
             }
           }
-        } else if (enableBuildRecovery) {
+        } else if (!buildVerified && buildStatus !== 'BUILD_TIMEOUT_EXHAUSTED' && enableBuildRecovery) {
           const recoveryAppliedCves = plannedWorkItems.map((w) => ({
             cveId: w.finding.cveId,
             packageKey: w.finding.packageKey,
@@ -3048,6 +3226,8 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         advisoryStatus: advisoryInfo?.status || null,
         nexusComparisonStatus: nexusReconciliation?.status || null,
         internalLatestVersion: nexusReconciliation?.latestInternalVersion || null,
+        internalLatestMinorVersion: nexusReconciliation?.internalLatestMinorVersion || nexusReconciliation?.latestInternalSameMajorVersion || null,
+        internalLatestMajorVersion: nexusReconciliation?.internalLatestMajorVersion || null,
         internalMeetsAdvisoryMin:
           nexusReconciliation?.internalMeetsAdvisoryRequirement != null
             ? Boolean(nexusReconciliation.internalMeetsAdvisoryRequirement)
@@ -3056,7 +3236,13 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         externalLookupReason: nexusReconciliation?.externalLookupReason || null,
         externalFixVersion: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalFixVersion || null : null,
         externalFixUrl: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalFixUrl || null : null,
+        externalLatestMinorVersion: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalLatestMinorVersion || null : null,
+        externalLatestMajorVersion: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalLatestMajorVersion || null : null,
+        externalMinorPackageUrl: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalMinorPackageUrl || null : null,
+        externalMajorPackageUrl: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalMajorPackageUrl || null : null,
+        externalTierCategory: !nexusReconciliation?.selectedVersion ? nexusReconciliation?.externalTierCategory || 'NONE' : 'NONE',
         externalFixRecordOnly: Boolean(!nexusReconciliation?.selectedVersion && nexusReconciliation?.externalFixRecordOnly),
+        triageReasoning: Array.isArray(nexusReconciliation?.triageReasoning) ? nexusReconciliation.triageReasoning : [],
         internalNexusExhaustion: nexusReconciliation?.internalNexusExhaustion || null,
         externalAdvisoryUrl: !nexusReconciliation?.selectedVersion ? (advisoryInfo?.references || [])[0] || null : null,
         bomRole: bomRole?.role || null,
@@ -3120,6 +3306,8 @@ export async function finalizeAppPostRemediationPhase(ctx) {
                 iqMinFixVersion: nexusReconciliation.iqMinFixVersion || iqMinMeta?.iqMinFixVersion || null,
                 iqMinSameMajorFixVersion: nexusReconciliation.iqMinSameMajorFixVersion || iqMinMeta?.iqMinSameMajorFixVersion || null,
                 latestInternalVersion: nexusReconciliation.latestInternalVersion || null,
+                internalLatestMinorVersion: nexusReconciliation.internalLatestMinorVersion || nexusReconciliation.latestInternalSameMajorVersion || null,
+                internalLatestMajorVersion: nexusReconciliation.internalLatestMajorVersion || null,
                 advisoryMinRequirement: nexusReconciliation.advisoryMinRequirement || iqMinMeta?.iqMinFixVersion || null,
                 internalMeetsAdvisoryRequirement: Boolean(nexusReconciliation.internalMeetsAdvisoryRequirement),
                 externalLookupTriggered: Boolean(nexusReconciliation.externalLookupTriggered),
@@ -3127,7 +3315,13 @@ export async function finalizeAppPostRemediationPhase(ctx) {
                 iqAdvisory: iqAdvisory || nexusReconciliation.iqAdvisory || null,
                 externalFixVersion: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalFixVersion || null : null,
                 externalFixUrl: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalFixUrl || null : null,
+                externalLatestMinorVersion: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalLatestMinorVersion || null : null,
+                externalLatestMajorVersion: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalLatestMajorVersion || null : null,
+                externalMinorPackageUrl: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalMinorPackageUrl || null : null,
+                externalMajorPackageUrl: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalMajorPackageUrl || null : null,
+                externalTierCategory: !nexusReconciliation.selectedVersion ? nexusReconciliation.externalTierCategory || 'NONE' : 'NONE',
                 externalFixRecordOnly: Boolean(!nexusReconciliation.selectedVersion && nexusReconciliation.externalFixRecordOnly),
+                triageReasoning: Array.isArray(nexusReconciliation.triageReasoning) ? nexusReconciliation.triageReasoning : [],
                 internalNexusExhaustion: nexusReconciliation.internalNexusExhaustion || null,
                 note: nexusReconciliation.note
               }

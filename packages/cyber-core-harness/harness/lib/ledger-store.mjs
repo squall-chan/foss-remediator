@@ -273,10 +273,18 @@ function buildSingleAppBreakdown(app, { includeFindings = true } = {}) {
             iqAdvisorySummary: f.iqAdvisorySummary || f.iqAdvisory?.summary || null,
             iqVulnerableVersionRange: f.iqVulnerableVersionRange || f.iqAdvisory?.vulnerableVersionRange || null,
             internalLatestVersion: f.internalLatestVersion || null,
+            internalLatestMinorVersion: f.internalLatestMinorVersion || null,
+            internalLatestMajorVersion: f.internalLatestMajorVersion || null,
             internalMeetsAdvisoryMin: f.internalMeetsAdvisoryMin != null ? Boolean(f.internalMeetsAdvisoryMin) : null,
             externalFixVersion: f.externalFixVersion || null,
             externalFixUrl: f.externalFixUrl || null,
+            externalLatestMinorVersion: f.externalLatestMinorVersion || null,
+            externalLatestMajorVersion: f.externalLatestMajorVersion || null,
+            externalMinorPackageUrl: f.externalMinorPackageUrl || null,
+            externalMajorPackageUrl: f.externalMajorPackageUrl || null,
+            externalTierCategory: f.externalTierCategory || 'NONE',
             externalFixRecordOnly: Boolean(f.externalFixRecordOnly),
+            triageReasoning: f.triageReasoning || null,
             severity: normalizeSeverityKey(f.severity),
             cvss: f.cvss ?? null,
             kev: Boolean(f.kev),
@@ -420,7 +428,7 @@ function ensureColumn(db, tableName, colName, colDef) {
   }
 }
 
-const LEDGER_SCHEMA_VERSION = 13;
+const LEDGER_SCHEMA_VERSION = 14;
 
 function initSchema(db, { sqliteStrategy = null } = {}) {
   applySotaSqlitePragmas(db, { readonly: false, sqliteStrategy });
@@ -583,10 +591,18 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
   ensureColumn(db, 'findings', 'iq_vulnerable_version_range', 'TEXT');
   ensureColumn(db, 'findings', 'iq_advisory_json', 'TEXT');
   ensureColumn(db, 'findings', 'internal_latest_version', 'TEXT');
+  ensureColumn(db, 'findings', 'internal_latest_minor_version', 'TEXT');
+  ensureColumn(db, 'findings', 'internal_latest_major_version', 'TEXT');
   ensureColumn(db, 'findings', 'internal_meets_advisory_min', 'INTEGER');
   ensureColumn(db, 'findings', 'external_fix_version', 'TEXT');
   ensureColumn(db, 'findings', 'external_fix_url', 'TEXT');
+  ensureColumn(db, 'findings', 'external_latest_minor_version', 'TEXT');
+  ensureColumn(db, 'findings', 'external_latest_major_version', 'TEXT');
+  ensureColumn(db, 'findings', 'external_minor_package_url', 'TEXT');
+  ensureColumn(db, 'findings', 'external_major_package_url', 'TEXT');
+  ensureColumn(db, 'findings', 'external_tier_category', 'TEXT');
   ensureColumn(db, 'findings', 'external_fix_record_only', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'findings', 'triage_reasoning_json', 'TEXT');
   ensureColumn(db, 'findings', 'internal_nexus_exhaustion_json', 'TEXT');
   ensureColumn(db, 'findings', 'blast_risk_tier', 'TEXT');
   ensureColumn(db, 'findings', 'blast_score', 'INTEGER');
@@ -844,10 +860,18 @@ function initSchema(db, { sqliteStrategy = null } = {}) {
       f.iq_advisory_summary,
       f.iq_vulnerable_version_range,
       f.internal_latest_version,
+      f.internal_latest_minor_version,
+      f.internal_latest_major_version,
       f.internal_meets_advisory_min,
       f.external_fix_version,
       f.external_fix_url,
+      f.external_latest_minor_version,
+      f.external_latest_major_version,
+      f.external_minor_package_url,
+      f.external_major_package_url,
+      f.external_tier_category,
       f.external_fix_record_only,
+      f.triage_reasoning_json,
       f.nexus_status,
       f.severity,
       f.cvss,
@@ -1389,7 +1413,7 @@ export function openCyberLedger(
     }
     const fCols = includeBlobs
       ? '*'
-      : `application_id, finding_id, resource_key, package_key, installed_version, target_version, iq_min_fix_version, iq_min_same_major_fix_version, iq_advisory_source, iq_advisory_url, iq_advisory_summary, iq_vulnerable_version_range, internal_latest_version, internal_meets_advisory_min, external_fix_version, external_fix_url, external_fix_record_only, severity, cvss, kev, epss, cwe, ssvc_decision, reachability, track, status, cleared, pr_ready, first_seen_date, age_days, iq_policy_action, iq_report_url, blast_risk_tier, blast_score, confidence_score, advisory_status, nexus_status, recommended_action, plain_english_summary, evidence_path, deep_dive_path, proposal_path, vex_path`;
+      : `application_id, finding_id, resource_key, package_key, installed_version, target_version, iq_min_fix_version, iq_min_same_major_fix_version, iq_advisory_source, iq_advisory_url, iq_advisory_summary, iq_vulnerable_version_range, internal_latest_version, internal_latest_minor_version, internal_latest_major_version, internal_meets_advisory_min, external_fix_version, external_fix_url, external_latest_minor_version, external_latest_major_version, external_minor_package_url, external_major_package_url, external_tier_category, external_fix_record_only, triage_reasoning_json, severity, cvss, kev, epss, cwe, ssvc_decision, reachability, track, status, cleared, pr_ready, first_seen_date, age_days, iq_policy_action, iq_report_url, blast_risk_tier, blast_score, confidence_score, advisory_status, nexus_status, recommended_action, plain_english_summary, evidence_path, deep_dive_path, proposal_path, vex_path`;
 
     const allFindingRows = stmtCache
       .prepare(`SELECT ${fCols} FROM findings WHERE ${fConds.join(' AND ')} ORDER BY application_id, finding_id, resource_key`)
@@ -1474,10 +1498,18 @@ export function openCyberLedger(
           iqVulnerableVersionRange: f.iq_vulnerable_version_range || null,
           iqAdvisory: includeBlobs ? safeJsonParse(f.iq_advisory_json, null) : null,
           internalLatestVersion: f.internal_latest_version || null,
+          internalLatestMinorVersion: f.internal_latest_minor_version || null,
+          internalLatestMajorVersion: f.internal_latest_major_version || null,
           internalMeetsAdvisoryMin: f.internal_meets_advisory_min != null ? Boolean(f.internal_meets_advisory_min) : null,
           externalFixVersion: f.external_fix_version || null,
           externalFixUrl: f.external_fix_url || null,
+          externalLatestMinorVersion: f.external_latest_minor_version || null,
+          externalLatestMajorVersion: f.external_latest_major_version || null,
+          externalMinorPackageUrl: f.external_minor_package_url || null,
+          externalMajorPackageUrl: f.external_major_package_url || null,
+          externalTierCategory: f.external_tier_category || 'NONE',
           externalFixRecordOnly: Boolean(f.external_fix_record_only),
+          triageReasoning: safeJsonParse(f.triage_reasoning_json, null),
           internalNexusExhaustion: includeBlobs ? safeJsonParse(f.internal_nexus_exhaustion_json, null) : null,
           severity: f.severity,
           cvss: f.cvss,
@@ -1862,8 +1894,12 @@ export function openCyberLedger(
            iq_min_fix_version, iq_min_same_major_fix_version, iq_recommended_versions_json,
            external_fix_version, external_fix_url, external_fix_record_only, internal_nexus_exhaustion_json,
            iq_advisory_source, iq_advisory_url, iq_advisory_summary, iq_vulnerable_version_range,
-           iq_advisory_json, internal_latest_version, internal_meets_advisory_min
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           iq_advisory_json, internal_latest_version, internal_meets_advisory_min,
+           internal_latest_minor_version, internal_latest_major_version,
+           external_latest_minor_version, external_latest_major_version,
+           external_minor_package_url, external_major_package_url,
+           external_tier_category, triage_reasoning_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
 
       for (const f of findings) {
@@ -1972,7 +2008,27 @@ export function openCyberLedger(
             ? (f.internalMeetsAdvisoryMin ? 1 : 0)
             : f.detail?.nexusReconciliation?.internalMeetsAdvisoryRequirement != null
               ? (f.detail.nexusReconciliation.internalMeetsAdvisoryRequirement ? 1 : 0)
-              : null
+              : null,
+          f.internalLatestMinorVersion || f.detail?.nexusReconciliation?.internalLatestMinorVersion || f.detail?.nexusReconciliation?.latestInternalSameMajorVersion || null,
+          f.internalLatestMajorVersion || f.detail?.nexusReconciliation?.internalLatestMajorVersion || null,
+          !f.targetVersion && !f.detail?.nexusReconciliation?.selectedVersion
+            ? (f.externalLatestMinorVersion || f.detail?.nexusReconciliation?.externalLatestMinorVersion || null)
+            : null,
+          !f.targetVersion && !f.detail?.nexusReconciliation?.selectedVersion
+            ? (f.externalLatestMajorVersion || f.detail?.nexusReconciliation?.externalLatestMajorVersion || null)
+            : null,
+          !f.targetVersion && !f.detail?.nexusReconciliation?.selectedVersion
+            ? (f.externalMinorPackageUrl || f.detail?.nexusReconciliation?.externalMinorPackageUrl || null)
+            : null,
+          !f.targetVersion && !f.detail?.nexusReconciliation?.selectedVersion
+            ? (f.externalMajorPackageUrl || f.detail?.nexusReconciliation?.externalMajorPackageUrl || null)
+            : null,
+          !f.targetVersion && !f.detail?.nexusReconciliation?.selectedVersion
+            ? (f.externalTierCategory || f.detail?.nexusReconciliation?.externalTierCategory || 'NONE')
+            : 'NONE',
+          Array.isArray(f.triageReasoning || f.detail?.nexusReconciliation?.triageReasoning)
+            ? JSON.stringify(f.triageReasoning || f.detail?.nexusReconciliation?.triageReasoning)
+            : null
         );
       }
 

@@ -120,7 +120,9 @@ async function runMaven(
     skipQualityPlugins = false,
     offline = false,
     reuseForks = true,
-    fastFailOnQuarantine = true
+    fastFailOnQuarantine = true,
+    runtimeEnv = null,
+    extraMavenArgs = null
   } = {}
 ) {
   const adaptive = resolveAdaptiveBuildTimeoutMs({
@@ -129,8 +131,9 @@ async function runMaven(
     requestedTimeoutMs: timeoutMs
   });
   const { exe, isMvnd } = resolveMavenExecutable(repoDir);
+  const mergedArgs = Array.isArray(extraMavenArgs) && extraMavenArgs.length > 0 ? [...extraMavenArgs, ...args] : args;
   const accel = buildMavenAcceleration({
-    args,
+    args: mergedArgs,
     activeWorkers,
     offline,
     reuseForks,
@@ -138,7 +141,7 @@ async function runMaven(
     isMultiModule: allowParallelReactor && hasPomModules(repoDir),
     isMvnd
   });
-  const fullArgs = buildParallelMavenFlags(repoDir, args, {
+  const fullArgs = buildParallelMavenFlags(repoDir, mergedArgs, {
     activeWorkers,
     allowParallelReactor,
     localRepoPrefix,
@@ -148,9 +151,13 @@ async function runMaven(
     isMvnd
   });
   const isWinCmd = process.platform === 'win32' && exe.toLowerCase().endsWith('.cmd');
+  const mergedEnv =
+    Object.keys(accel.extraEnv).length > 0 || (runtimeEnv && Object.keys(runtimeEnv).length > 0)
+      ? { ...process.env, ...accel.extraEnv, ...(runtimeEnv || {}) }
+      : process.env;
   const spawnOpts = {
     cwd: repoDir,
-    env: Object.keys(accel.extraEnv).length > 0 ? { ...process.env, ...accel.extraEnv } : process.env,
+    env: mergedEnv,
     maxBuffer: 15 * 1024 * 1024,
     signal,
     timeoutMs: adaptive.timeoutMs,
@@ -601,17 +608,20 @@ export async function reachability(repoDir, finding, { coConsumers = {}, bomGrap
   };
 }
 
-export async function characterize(repoDir, { testClass = null, signal = null, timeoutMs = null, activeWorkers = 1, localRepoPrefix = null } = {}) {
+export async function characterize(repoDir, { testClass = null, signal = null, timeoutMs = null, activeWorkers = 1, localRepoPrefix = null, runtimeEnv = null, extraMavenArgs = null } = {}) {
   if (!testClass && isPomOnlyParentRepo(repoDir)) {
     const run = await runMaven(repoDir, ['-B', 'validate'], 'characterize-pom-only', {
       signal,
       timeoutMs: timeoutMs != null ? Math.min(timeoutMs, 180_000) : 180_000,
       activeWorkers,
-      localRepoPrefix
+      localRepoPrefix,
+      runtimeEnv,
+      extraMavenArgs
     });
     return {
       passed: run.ok,
       exitCode: run.exitCode,
+      timedOut: Boolean(run.timedOut),
       pomOnlyFastPath: true,
       earlyAborted: run.earlyAborted,
       earlyAbortMatch: run.earlyAbortMatch,
@@ -620,10 +630,11 @@ export async function characterize(repoDir, { testClass = null, signal = null, t
   }
   const args = ['-B', 'test'];
   if (testClass) args.push(`-Dtest=${testClass}`);
-  const run = await runMaven(repoDir, args, 'characterize', { signal, timeoutMs, activeWorkers, localRepoPrefix });
+  const run = await runMaven(repoDir, args, 'characterize', { signal, timeoutMs, activeWorkers, localRepoPrefix, runtimeEnv, extraMavenArgs });
   return {
     passed: run.ok,
     exitCode: run.exitCode,
+    timedOut: Boolean(run.timedOut),
     earlyAborted: run.earlyAborted,
     earlyAbortMatch: run.earlyAbortMatch,
     digest: run.digest
@@ -634,17 +645,20 @@ export async function characterize(repoDir, { testClass = null, signal = null, t
  * Fast 3–8s Maven dependency pre-resolution gate (`dependency:resolve -DincludeScope=test`)
  * that catches Nexus 403 quarantine or missing transitive POMs BEFORE javac / Spring Boot tests start!
  */
-export async function resolveDependencies(repoDir, { signal = null, timeoutMs = 180_000, activeWorkers = 1, localRepoPrefix = null } = {}) {
+export async function resolveDependencies(repoDir, { signal = null, timeoutMs = 180_000, activeWorkers = 1, localRepoPrefix = null, runtimeEnv = null, extraMavenArgs = null } = {}) {
   const run = await runMaven(repoDir, ['-B', 'dependency:resolve', '-DincludeScope=test'], 'pre-resolve', {
     signal,
     timeoutMs,
     activeWorkers,
     localRepoPrefix,
+    runtimeEnv,
+    extraMavenArgs,
     fastFailOnQuarantine: true
   });
   return {
     ok: run.ok,
     exitCode: run.exitCode,
+    timedOut: Boolean(run.timedOut),
     earlyAborted: run.earlyAborted,
     earlyAbortMatch: run.earlyAbortMatch,
     stdout: run.stdout,
@@ -1228,6 +1242,8 @@ export async function verify(
     installPomOverlay = false,
     localRepoPrefix = null,
     activeWorkers = 1,
+    runtimeEnv = null,
+    extraMavenArgs = null,
     signal = null,
     timeoutMs = null
   } = {}
@@ -1240,13 +1256,16 @@ export async function verify(
       signal,
       timeoutMs: timeoutMs != null ? Math.min(timeoutMs, 180_000) : 180_000,
       activeWorkers,
-      localRepoPrefix
+      localRepoPrefix,
+      runtimeEnv,
+      extraMavenArgs
     });
     return {
       compiled: run.ok,
       testsPassed: run.ok,
       exploitBlocked: run.ok && verifyExploits,
       pomOnlyFastPath: true,
+      timedOut: Boolean(run.timedOut),
       exitCode: run.exitCode,
       earlyAborted: run.earlyAborted,
       earlyAbortMatch: run.earlyAbortMatch,
@@ -1266,7 +1285,9 @@ export async function verify(
     localRepoPrefix,
     skipQualityPlugins,
     offline,
-    reuseForks
+    reuseForks,
+    runtimeEnv,
+    extraMavenArgs
   });
   const combinedOut = `${run.stdout || ''}\n${run.stderr || ''}\n${run.digest?.summaryLines?.join('\n') || ''}`;
   const testsRunMatches = Array.from(combinedOut.matchAll(/Tests run:\s*(\d+)/gi));
@@ -1288,6 +1309,7 @@ export async function verify(
     testsPassed: compileOnly ? false : run.ok && !explicitlyZeroTests,
     testsExecuted: totalTestsRun,
     exploitBlocked: !compileOnly && run.ok && !explicitlyZeroTests && hasExploitTests,
+    timedOut: Boolean(run.timedOut),
     exitCode: run.exitCode,
     earlyAborted: run.earlyAborted,
     earlyAbortMatch: run.earlyAbortMatch,

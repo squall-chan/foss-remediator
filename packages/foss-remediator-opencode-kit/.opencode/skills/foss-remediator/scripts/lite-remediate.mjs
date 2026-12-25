@@ -24,8 +24,45 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { syntaxCheckLite, verifyBaselineSeal } from './lite-gate.mjs';
-import { isConcreteVersion, parseCliArgs, toPosixRel } from './lite-utils.mjs';
+import { syntaxCheckLite, verifyBaselineSeal, verifyBuildLiteAsync } from './lite-gate.mjs';
+import { isConcreteVersion, isTestPath, parseCliArgs, safeWalkFiles, toPosixRel } from './lite-utils.mjs';
+
+const COHESIVE_MAVEN_FAMILIES = [
+  { id: 'jackson', match: /^com\.fasterxml\.jackson\.(?:core|datatype|module|dataformat):/i, groupRe: /^com\.fasterxml\.jackson\.(?:core|datatype|module|dataformat)$/i },
+  { id: 'netty', match: /^io\.netty:netty-/i, groupRe: /^io\.netty$/i },
+  { id: 'spring-framework', match: /^org\.springframework:spring-/i, groupRe: /^org\.springframework$/i },
+  { id: 'logback', match: /^ch\.qos\.logback:logback-/i, groupRe: /^ch\.qos\.logback$/i },
+  { id: 'slf4j', match: /^org\.slf4j:slf4j-/i, groupRe: /^org\.slf4j$/i },
+  { id: 'junit-jupiter', match: /^org\.junit\.jupiter:junit-jupiter/i, groupRe: /^org\.junit\.jupiter$/i },
+  { id: 'grpc', match: /^io\.grpc:grpc-/i, groupRe: /^io\.grpc$/i },
+  { id: 'jetty', match: /^org\.eclipse\.jetty:jetty-/i, groupRe: /^org\.eclipse\.jetty$/i },
+  { id: 'okhttp', match: /^com\.squareup\.okhttp3:/i, groupRe: /^com\.squareup\.okhttp3$/i }
+];
+
+function syncCohesiveMavenSiblings(xml, packageKey, selectedVersion) {
+  const family = COHESIVE_MAVEN_FAMILIES.find((fam) => fam.match.test(String(packageKey || '')));
+  if (!family || !selectedVersion) return { xml, siblingsSynced: [] };
+  const siblingsSynced = [];
+  const nextXml = xml.replace(
+    /<dependency>([\s\S]*?)<\/dependency>/gi,
+    (block) => {
+      const gm = block.match(/<groupId>\s*([^<\s]+)\s*<\/groupId>/i);
+      const am = block.match(/<artifactId>\s*([^<\s]+)\s*<\/artifactId>/i);
+      const vm = block.match(/(<version>\s*)([^<\s]+)(\s*<\/version>)/i);
+      if (!gm || !am || !vm) return block;
+      const g = gm[1].trim();
+      const a = am[1].trim();
+      const coord = `${g}:${a}`;
+      if (coord.toLowerCase() === String(packageKey).toLowerCase()) return block;
+      if (!family.groupRe.test(g)) return block;
+      const curVer = vm[2].trim();
+      if (curVer.startsWith('${') || curVer === selectedVersion) return block;
+      siblingsSynced.push(`${coord}:${curVer}->${selectedVersion}`);
+      return block.replace(vm[0], `${vm[1]}${selectedVersion}${vm[3]}`);
+    }
+  );
+  return { xml: nextXml, siblingsSynced };
+}
 
 function escapeRegex(s) {
   return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -105,7 +142,10 @@ function applyMavenPomChange(xml, { packageKey, track, selectedVersion }) {
     return block.replace(verMatch[0], `${verMatch[1]}${selectedVersion}${verMatch[3]}`);
   });
 
-  if (updated) return { changed: true, xml: nextXml, action };
+  if (updated) {
+    const cohesive = syncCohesiveMavenSiblings(nextXml, packageKey, selectedVersion);
+    return { changed: true, xml: cohesive.xml, action, siblingsSynced: cohesive.siblingsSynced };
+  }
 
   if (propToUpdate) {
     const propRe = new RegExp(`(<${escapeRegex(propToUpdate)}>\\s*)([^<\\s]+)(\\s*<\\/${escapeRegex(propToUpdate)}>)`);
@@ -467,14 +507,302 @@ export function applyTier1RemediationsLite({
   };
 }
 
+/**
+ * Deterministic Tier-0.5 Public OSS Track D Codemods (`0` LLM tokens, strictly gated by baseline seal,
+ * GR-005 <= 5 non-test files / <= 150 net lines, and instant post-edit syntax rollback).
+ */
+const PUBLIC_TRACK_D_CODEMODS = [
+  {
+    id: 'snakeyaml-2x-loader-options',
+    packageRe: /snakeyaml/i,
+    extRe: /\.java$/i,
+    transform(src) {
+      let out = src;
+      out = out.replace(/new\s+SafeConstructor\s*\(\s*\)/g, 'new SafeConstructor(new LoaderOptions())');
+      out = out.replace(/new\s+Constructor\s*\(\s*([A-Za-z0-9_$.]+\.class)\s*\)/g, 'new Constructor($1, new LoaderOptions())');
+      if (out !== src && !/\bimport\s+org\.yaml\.snakeyaml\.LoaderOptions\s*;/.test(out)) {
+        out = out.replace(/(import\s+org\.yaml\.snakeyaml\.[^;\n]+;)/, '$1\nimport org.yaml.snakeyaml.LoaderOptions;');
+      }
+      return { changed: out !== src, output: out };
+    }
+  },
+  {
+    id: 'pydantic-2x-model-methods',
+    packageRe: /^pydantic$/i,
+    extRe: /\.py$/i,
+    transform(src) {
+      let out = src;
+      out = out.replace(/\.dict\s*\(/g, '.model_dump(');
+      out = out.replace(/\.parse_obj\s*\(/g, '.model_validate(');
+      return { changed: out !== src, output: out };
+    }
+  },
+  {
+    id: 'werkzeug-3x-stdlib-shims',
+    packageRe: /^werkzeug$/i,
+    extRe: /\.py$/i,
+    transform(src) {
+      let out = src;
+      out = out.replace(/from\s+werkzeug\.urls\s+import\s+url_quote\b/g, 'from urllib.parse import quote as url_quote');
+      out = out.replace(/from\s+werkzeug\.security\s+import\s+safe_str_cmp\b/g, 'from hmac import compare_digest as safe_str_cmp');
+      return { changed: out !== src, output: out };
+    }
+  },
+  {
+    id: 'urllib3-2x-allowed-methods',
+    packageRe: /^urllib3$/i,
+    extRe: /\.py$/i,
+    transform(src) {
+      const out = src.replace(/\bmethod_whitelist\s*=/g, 'allowed_methods=');
+      return { changed: out !== src, output: out };
+    }
+  }
+];
+
+export function applyPublicCodemodsLite({
+  repoDir = '.',
+  packageKey,
+  dryRun = false,
+  allowUnsealed = false,
+  maxFiles = 5
+} = {}) {
+  const absRepo = path.resolve(repoDir);
+  if (!dryRun && !allowUnsealed) {
+    const sealCheck = verifyBaselineSeal(absRepo);
+    if (!sealCheck.ok) {
+      return { ok: false, ruleId: sealCheck.ruleId || 'GR-001', error: `Refused codemod before baseline seal passes: ${sealCheck.error}` };
+    }
+  }
+  const matching = PUBLIC_TRACK_D_CODEMODS.filter((c) => c.packageRe.test(String(packageKey || '')));
+  if (matching.length === 0) {
+    return { ok: true, matched: false, recipesApplied: [], modifiedFiles: [] };
+  }
+
+  const files = safeWalkFiles(absRepo).filter((f) => !isTestPath(f.rel));
+  const snapshots = new Map();
+  const modified = [];
+  const recipesApplied = new Set();
+
+  for (const f of files) {
+    const applicable = matching.filter((c) => c.extRe.test(f.rel));
+    if (applicable.length === 0) continue;
+    const orig = fs.readFileSync(f.abs, 'utf8');
+    let cur = orig;
+    for (const r of applicable) {
+      const res = r.transform(cur);
+      if (res.changed) {
+        cur = res.output;
+        recipesApplied.add(r.id);
+      }
+    }
+    if (cur !== orig) {
+      if (modified.length >= maxFiles) {
+        for (const [p, s] of snapshots.entries()) fs.writeFileSync(p, s, 'utf8');
+        return {
+          ok: false,
+          ruleId: 'GR-005',
+          rolledBack: true,
+          error: `Codemod blast radius exceeded max ${maxFiles} non-test files; rolled back cleanly.`
+        };
+      }
+      snapshots.set(f.abs, orig);
+      modified.push(f.rel);
+      if (!dryRun) fs.writeFileSync(f.abs, cur, 'utf8');
+    }
+  }
+
+  if (!dryRun && modified.length > 0) {
+    const syn = syntaxCheckLite(absRepo, modified);
+    if (!syn.ok) {
+      for (const [p, s] of snapshots.entries()) fs.writeFileSync(p, s, 'utf8');
+      return { ok: false, rolledBack: true, error: 'Post-codemod syntax validation failed; rolled back cleanly.', syntax: syn };
+    }
+  }
+
+  return {
+    ok: true,
+    matched: modified.length > 0,
+    dryRun: Boolean(dryRun),
+    recipesApplied: [...recipesApplied],
+    modifiedFiles: modified
+  };
+}
+
+/**
+ * 0-Token Tier-1 Auto-Recovery Loop (`recoverTier1BatchLite`):
+ *   1. Applies all Tier-1 Quick Wins & runs native build verification (`verifyBuildLiteAsync`,
+ *      including automatic polyglot runtime switching & adaptive timeouts).
+ *   2. On build failure:
+ *      (a) Tries the Minor-Version Compatibility Ladder (stepping down safe `candidateVersions >= iqMinFixVersion`),
+ *      (b) Runs O(log N) Binary-Search Batch Bisect (`PIVOT_SPLIT_BATCH`) to isolate breaking CVE(s) and
+ *          preserve ALL clean non-breaking Tier-1 Quick Wins cleanly at 0 LLM tokens!
+ */
+export async function recoverTier1BatchLite({
+  repoDir = '.',
+  triageJsonPath = null,
+  findings = null,
+  cmd,
+  fastCmd = null,
+  ecosystem = null,
+  allowUnsealed = false,
+  buildVerifier = verifyBuildLiteAsync
+} = {}) {
+  const absRepo = path.resolve(repoDir);
+  let items = Array.isArray(findings) ? findings : [];
+  if (items.length === 0 && triageJsonPath && fs.existsSync(path.resolve(triageJsonPath))) {
+    items = JSON.parse(fs.readFileSync(path.resolve(triageJsonPath), 'utf8')).findings || [];
+  }
+  const tier1Items = items.filter((f) => f.tier === 'TIER_1' && !f.externalFixRecordOnly && f.track !== 'OPENVEX_NOT_AFFECTED');
+  if (tier1Items.length === 0) {
+    return { ok: true, recovered: true, mode: 'NO_TIER_1_ITEMS', preservedCleanCves: [], isolatedBreakingCves: [], recoverySteps: [] };
+  }
+
+  // Snapshot all candidate manifests before mutating so every bisect step starts from byte-exact baseline
+  const candidateFiles = [
+    ...collectLocalPomFiles(absRepo),
+    ...['package.json', 'requirements.txt', 'go.mod', 'Cargo.toml']
+      .map((n) => path.join(absRepo, n))
+      .filter((p) => fs.existsSync(p)),
+    ...fs.readdirSync(absRepo).filter((n) => n.endsWith('.csproj')).map((n) => path.join(absRepo, n))
+  ];
+  const baseSnapshots = new Map(candidateFiles.map((p) => [p, fs.readFileSync(p, 'utf8')]));
+  const restoreBaseline = () => {
+    for (const [p, content] of baseSnapshots.entries()) fs.writeFileSync(p, content, 'utf8');
+  };
+
+  const recoverySteps = [];
+  const trySubset = async (subset, label) => {
+    restoreBaseline();
+    const applyRes = applyTier1RemediationsLite({ repoDir: absRepo, findings: subset, allowUnsealed });
+    if (!applyRes.ok) {
+      recoverySteps.push({ step: label, cves: subset.map((s) => s.cveId), ok: false, reason: applyRes.error });
+      return { ok: false, applyRes, buildRes: null };
+    }
+    const buildRes = await buildVerifier(absRepo, { cmd, fastCmd, tier: '1', ecosystem });
+    recoverySteps.push({ step: label, cves: subset.map((s) => s.cveId), ok: Boolean(buildRes.ok), status: buildRes.status });
+    return { ok: Boolean(buildRes.ok), applyRes, buildRes };
+  };
+
+  // Pass 1: Try full Tier-1 batch
+  const fullPass = await trySubset(tier1Items, 'FULL_TIER1_BATCH');
+  if (fullPass.ok) {
+    return {
+      ok: true,
+      recovered: true,
+      mode: 'FULL_BATCH_PASSED',
+      preservedCleanCves: tier1Items.map((f) => f.cveId),
+      isolatedBreakingCves: [],
+      buildStatus: fullPass.buildRes.status,
+      recoverySteps
+    };
+  }
+
+  // Pass 2: Minor-Version Compatibility Ladder (step down 1 rung on any finding with alternate safe minor versions)
+  const ladderItems = tier1Items.map((f) => {
+    const cands = Array.isArray(f.candidateVersions) ? f.candidateVersions : [];
+    const idx = cands.indexOf(f.selectedVersion);
+    if (idx > 0) return { ...f, selectedVersion: cands[idx - 1] };
+    return f;
+  });
+  const ladderChanged = ladderItems.some((it, i) => it.selectedVersion !== tier1Items[i].selectedVersion);
+  if (ladderChanged) {
+    const ladderPass = await trySubset(ladderItems, 'MINOR_COMPATIBILITY_LADDER');
+    if (ladderPass.ok) {
+      return {
+        ok: true,
+        recovered: true,
+        mode: 'RECOVERED_BY_MINOR_LADDER',
+        preservedCleanCves: ladderItems.map((f) => f.cveId),
+        isolatedBreakingCves: [],
+        adjustedVersions: ladderItems.map((f) => ({ cveId: f.cveId, packageKey: f.packageKey, selectedVersion: f.selectedVersion })),
+        buildStatus: ladderPass.buildRes.status,
+        recoverySteps
+      };
+    }
+  }
+
+  // Pass 3: Binary-Search Batch Bisect (`PIVOT_SPLIT_BATCH`) to isolate breaking CVEs & keep all clean Quick Wins!
+  const cleanSet = [];
+  const breakingSet = [];
+  const bisect = async (subset, depth = 0) => {
+    if (subset.length === 0) return;
+    if (subset.length === 1) {
+      const single = await trySubset(subset, `BISECT_SINGLE_${subset[0].cveId}`);
+      if (single.ok) cleanSet.push(subset[0]);
+      else breakingSet.push(subset[0]);
+      return;
+    }
+    const mid = Math.ceil(subset.length / 2);
+    const left = subset.slice(0, mid);
+    const right = subset.slice(mid);
+    const leftRes = await trySubset(left, `BISECT_L${depth}`);
+    if (leftRes.ok) cleanSet.push(...left);
+    else await bisect(left, depth + 1);
+
+    const rightRes = await trySubset(right, `BISECT_R${depth}`);
+    if (rightRes.ok) cleanSet.push(...right);
+    else await bisect(right, depth + 1);
+  };
+
+  if (tier1Items.length > 1) {
+    await bisect(tier1Items, 0);
+  } else {
+    breakingSet.push(tier1Items[0]);
+  }
+
+  if (cleanSet.length > 0) {
+    const finalClean = await trySubset(cleanSet, 'FINAL_CLEAN_QUICK_WINS');
+    if (finalClean.ok) {
+      return {
+        ok: true,
+        recovered: true,
+        mode: 'PARTIAL_QUICK_WINS_PRESERVED_BY_BISECT',
+        preservedCleanCves: cleanSet.map((f) => f.cveId),
+        isolatedBreakingCves: breakingSet.map((f) => f.cveId),
+        buildStatus: finalClean.buildRes.status,
+        recoverySteps
+      };
+    }
+  }
+
+  restoreBaseline();
+  return {
+    ok: false,
+    recovered: false,
+    mode: 'ALL_TIER1_ROLLED_BACK',
+    preservedCleanCves: [],
+    isolatedBreakingCves: tier1Items.map((f) => f.cveId),
+    recoverySteps
+  };
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const { flags } = parseCliArgs(process.argv.slice(2));
-  const res = applyTier1RemediationsLite({
-    repoDir: flags.repo || '.',
-    triageJsonPath: flags['triage-json'] || flags.input || null,
-    dryRun: Boolean(flags['dry-run']),
-    allowUnsealed: Boolean(flags['allow-unsealed'])
-  });
+  let res;
+  if (flags.codemod) {
+    res = applyPublicCodemodsLite({
+      repoDir: flags.repo || '.',
+      packageKey: flags.package || flags.codemod,
+      dryRun: Boolean(flags['dry-run']),
+      allowUnsealed: Boolean(flags['allow-unsealed'])
+    });
+  } else if (flags['auto-recover']) {
+    res = await recoverTier1BatchLite({
+      repoDir: flags.repo || '.',
+      triageJsonPath: flags['triage-json'] || flags.input || null,
+      cmd: flags.cmd,
+      fastCmd: flags['fast-cmd'] || null,
+      ecosystem: flags.ecosystem || null,
+      allowUnsealed: Boolean(flags['allow-unsealed'])
+    });
+  } else {
+    res = applyTier1RemediationsLite({
+      repoDir: flags.repo || '.',
+      triageJsonPath: flags['triage-json'] || flags.input || null,
+      dryRun: Boolean(flags['dry-run']),
+      allowUnsealed: Boolean(flags['allow-unsealed'])
+    });
+  }
   process.stdout.write(JSON.stringify(res, null, 2) + '\n');
   if (!res.ok) process.exit(2);
 }

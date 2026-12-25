@@ -306,8 +306,6 @@ export function compressRepoBundleExtreme(
   }
 
   const archiveSha256 = crypto.createHash('sha256').update(archiveBuf).digest('hex');
-  const checksumPath = path.join(parentDir, `${slug}.archive.sha256`);
-  fs.writeFileSync(checksumPath, `${archiveSha256}  ${path.basename(archivePath)}\n`, 'utf8');
 
   let originalRemoved = false;
   if (removeOriginal) {
@@ -322,7 +320,7 @@ export function compressRepoBundleExtreme(
   return {
     repoSlug: slug,
     archivePath,
-    checksumPath,
+    checksumPath: null,
     archiveSha256,
     compressionMethod,
     fileCountArchived: allFiles.length,
@@ -418,8 +416,6 @@ export async function compressRepoBundleExtremeAsync(
   }
 
   const archiveSha256 = crypto.createHash('sha256').update(archiveBuf).digest('hex');
-  const checksumPath = path.join(parentDir, `${slug}.archive.sha256`);
-  await fs.promises.writeFile(checksumPath, `${archiveSha256}  ${path.basename(archivePath)}\n`, 'utf8');
 
   let originalRemoved = false;
   if (removeOriginal) {
@@ -434,7 +430,7 @@ export async function compressRepoBundleExtremeAsync(
   return {
     repoSlug: slug,
     archivePath,
-    checksumPath,
+    checksumPath: null,
     archiveSha256,
     compressionMethod,
     fileCountArchived: allFiles.length,
@@ -488,15 +484,19 @@ function renderTier1ReportMd({
   }
 
   lines.push(
-    `- **Repository:** \`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | branch \`${branch}\`)`,
-    `- **Scope:** Dead Dependency Removals (Track B) + Minor/Patch Upgrades (Track C) + OpenVEX (Track A)`,
-    `- **Tier 1 Findings:** **${findings.length}** | **Isolated Build Status:** **${buildResult.status}** (exit=\`${buildResult.exitCode}\` | log: [\`tier-1-build.log\`](./tier-1-build.log))`,
-    `- **PR-Ready Package Folder:** [\`pr-package/\`](./pr-package/) (${modifiedFiles.length} modified file(s), ${testFiles.length} organized test file(s))`,
+    '## 0. Tier 1 Metadata & Scope Summary',
     '',
-    '## 1. Detailed Package & Upgrade Change Table',
+    '| Attribute | Value |',
+    '| :--- | :--- |',
+    mdTableRow(['Repository / Branch', `\`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | branch \`${branch}\`)`]),
+    mdTableRow(['Remediation Scope', 'Dead Dependency Removals (Track B) + Same-Major Minor/Patch Upgrades (Track C) + OpenVEX (Track A)']),
+    mdTableRow(['Tier 1 Findings / Build Status', `**${findings.length}** finding(s) | **${buildResult.status}** (exit=\`${buildResult.exitCode}\` | log: [\`tier-1-build.log\`](./tier-1-build.log))`]),
+    mdTableRow(['PR-Ready Package Folder', `[\`pr-package/\`](./pr-package/) (${modifiedFiles.length} modified file(s), ${testFiles.length} organized test file(s))`]),
     '',
-    '| Fully Qualified Package Name | Type | Upgrade | Change (From -> To) | CVE IDs | Severity | Status |',
-    '| :--- | :--- | :--- | :--- | :--- | :---: | :---: |'
+    '## 1. Detailed Package & Upgrade Change Table (Structured Explanation)',
+    '',
+    '| Fully Qualified Package Name | Type | Upgrade | Change (From -> To) | CVE IDs | Severity | Structured Change Explanation & Rationale | Status |',
+    '| :--- | :--- | :--- | :--- | :--- | :---: | :--- | :---: |'
   );
 
   if (findings.length > 0) {
@@ -513,6 +513,12 @@ function renderTier1ReportMd({
     for (const row of byPkg.values()) {
       const fromV = row.installedVersion || '-';
       const toV = row.track === TRACKS.DEAD_DEPENDENCY_REMOVAL ? 'REMOVED' : row.targetVersion || 'Unchanged (OpenVEX)';
+      const explanation =
+        row.track === TRACKS.DEAD_DEPENDENCY_REMOVAL
+          ? '5-layer reachability verified zero code/runtime references; safely pruned unused dependency from manifest.'
+          : row.track === TRACKS.OPENVEX_NOT_AFFECTED
+            ? 'Vulnerable symbol unreachable in execution graph; attested via OpenVEX without mutating runtime code.'
+            : `Same-major internal Nexus minor/patch upgrade (\`${fromV} -> ${toV}\`) meeting IQ advisory minimum with zero breaking API changes.`;
       lines.push(
         mdTableRow([
           `\`${row.packageKey || '-'}\``,
@@ -521,12 +527,13 @@ function renderTier1ReportMd({
           `\`${fromV} -> ${toV}\``,
           Array.from(row.cveIds).map((c) => `\`${c}\``).join(', '),
           `**${String(row.severity || 'UNKNOWN').toUpperCase()}**${row.kev ? ' (KEV)' : ''}`,
+          explanation,
           `**${row.status || (row.cleared ? 'CLEARED' : 'OPEN')}**`
         ])
       );
     }
   } else {
-    lines.push(mdTableRow(['-', '-', 'No Tier 1 quick wins applicable', '-', '-', '-', '-']));
+    lines.push(mdTableRow(['-', '-', 'No Tier 1 quick wins applicable', '-', '-', '-', 'No internal Tier 1 quick-win manifest edits required.', '-']));
   }
 
   lines.push(
@@ -549,11 +556,25 @@ function renderTier1ReportMd({
         })
       : [mdTableRow(['-', '-', '-', '-', '-', '-'])]),
     '',
-    '## 3. Developer Follow-Up Steps (Tier 1)',
-    '1. Create branch `chore/foss-tier1-quick-wins` from `main`.',
-    '2. Apply `pr-package/changes.patch` (or copy `pr-package/modified-files/` and `pr-package/tests/tier-1-quick-wins/`).',
-    '3. Inspect [`tier-1-build.log`](./tier-1-build.log) and run your local CI build to confirm exit `0`.',
-    '4. Open PR #1 (**Quick Wins**) for rapid peer review and merge immediately — no breaking API changes.',
+    '## 3. Modified Files & Artifacts Explanation Table',
+    '',
+    '| File Path | Category | Package Location | Change Explanation |',
+    '| :--- | :--- | :--- | :--- |',
+    ...(modifiedFiles.length > 0 || testFiles.length > 0
+      ? [
+          ...modifiedFiles.map((f) => mdTableRow([`\`${f}\``, 'Manifest / Config', `\`pr-package/modified-files/${f}\``, 'Updated dependency versions / pruned unused dependency for Tier 1 Quick Wins.'])),
+          ...testFiles.map((f) => mdTableRow([`\`${f}\``, 'Verification Test', `\`pr-package/tests/tier-1-quick-wins/${f}\``, 'Confirms Tier 1 Quick Wins preserve baseline behavior cleanly.']))
+        ]
+      : [mdTableRow(['_None_', '-', '`pr-package/changes.patch`', 'No file diffs emitted for Tier 1.'])]),
+    '',
+    '## 4. Developer Follow-Up Steps (Tier 1)',
+    '',
+    '| Step | Action | Artifact / Command | Expected Outcome |',
+    '| :---: | :--- | :--- | :--- |',
+    mdTableRow(['1', 'Create isolated quick-wins branch', '`git checkout -b chore/foss-tier1-quick-wins main`', 'Clean branch off `main`']),
+    mdTableRow(['2', 'Apply Tier 1 patch & tests', '`pr-package/changes.patch` + `pr-package/tests/tier-1-quick-wins/`', 'Only Tier 1 manifest/config & test diffs applied']),
+    mdTableRow(['3', 'Inspect build log & run local CI', '[`tier-1-build.log`](./tier-1-build.log)', 'Real native build exits `0` (`testsExecuted >= 1`)']),
+    mdTableRow(['4', 'Open & merge PR #1 (Quick Wins)', '[`PR_DESCRIPTION.md`](./PR_DESCRIPTION.md)', 'Immediate low-risk vulnerability reduction']),
     ''
   );
   return normalizeMarkdown(lines.join('\n'));
@@ -579,26 +600,37 @@ function renderTier2ReportMd({
     '',
     `> **Developer Quick-Start (Cumulative with Tier 1):** This Tier 2 PR-ready package **ALREADY INCLUDES ALL ${tier1Findings.length} Tier 1 Quick-Win fix(es)** PLUS **${tier2Findings.length} Track D Major Version Upgrade(s)** with call-site line-level surrounding code, library major-upgrade failure modes, retired-method code adaptations, Confluence architecture context, and richly commented SOTA tests. Tackle this PR separately from Tier 3 (No-Fix/EOL).`,
     '',
-    `- **Repository:** \`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | branch \`${branch}\`)`,
-    `- **Includes Tier 1 Fixes:** **YES** (${tier1Findings.length} Tier 1 item(s) bundled as baseline inside \`pr-package/\`)`,
-    `- **Track D Major Items:** **${tier2Findings.length}** | **Isolated Build Status:** **${buildResult.status}** (exit=\`${buildResult.exitCode}\` | log: [\`tier-2-build.log\`](./tier-2-build.log))`,
-    `- **Test Synthesis Status (\`Principle #10 / GR-010v2\`):** **${testSynthesisStatus}** (Zero static templates; ${testFiles.length} organized LLM-synthesized test file(s))`,
+    '## 0. Tier 2 Metadata & Cumulative Scope Summary',
+    '',
+    '| Attribute | Value |',
+    '| :--- | :--- |',
+    mdTableRow(['Repository / Branch', `\`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | branch \`${branch}\`)`]),
+    mdTableRow(['Cumulative Baseline', `Includes ALL **${tier1Findings.length}** Tier 1 Quick-Win fix(es) inside \`pr-package/\``]),
+    mdTableRow(['Track D Major Items / Build Status', `**${tier2Findings.length}** finding(s) | **${buildResult.status}** (exit=\`${buildResult.exitCode}\` | log: [\`tier-2-build.log\`](./tier-2-build.log))`]),
+    mdTableRow(['Test Synthesis Status (`Principle #10 / GR-010v2`)', `**${testSynthesisStatus}** (Zero static templates; ${testFiles.length} organized LLM-synthesized test file(s))`]),
     ...(tier2AutomationSummary
       ? [
-          `- **Computation-First vs. Inference ROI:** ${tier2AutomationSummary.deterministicCodemodMatches} deterministic Tier-0.5/distilled codemod match(es) (\`0\` tokens) | ${tier2AutomationSummary.llmInvocations} bounded LLM remediation call(s)`
+          mdTableRow([
+            'Computation-First vs. Inference ROI',
+            `${tier2AutomationSummary.deterministicCodemodMatches} deterministic Tier-0.5/distilled codemod match(es) (\`0\` tokens) | ${tier2AutomationSummary.llmInvocations} bounded LLM remediation call(s)`
+          ])
         ]
       : []),
-    `- **Full LLM Context Bundle:** [\`tier-2-llm-context.json\`](./tier-2-llm-context.json) | **PR-Ready Package:** [\`pr-package/\`](./pr-package/) (${modifiedFiles.length} modified file(s), ${testFiles.length} organized test file(s))`,
+    mdTableRow(['Context & PR-Ready Package', `[\`tier-2-llm-context.json\`](./tier-2-llm-context.json) | [\`pr-package/\`](./pr-package/) (${modifiedFiles.length} modified file(s), ${testFiles.length} test file(s))`]),
     '',
     '## 1. Track D Major Upgrade & CVE ID Breakdown Table',
     '',
-    '| CVE ID | Fully Qualified Package Name | Type | Upgrade | Change (From -> To) | Severity | Failure Modes | Retired Methods | Status |',
-    '| :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: |'
+    '| CVE ID | Fully Qualified Package Name | Type | Upgrade | Change (From -> To) | Severity | Failure Modes | Retired Methods | Structured Change Summary | Status |',
+    '| :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :--- | :---: |'
   ];
 
   if (tier2Findings.length > 0) {
     for (const f of tier2Findings) {
       const pkt = tier2Packets.find((p) => p.cveId === (f.cveId || f.findingId));
+      const retiredNames = (pkt?.retiredMethods || []).slice(0, 2).map((r) => `\`${r.symbol}\``).join(', ');
+      const changeSummary = retiredNames
+        ? `Major upgrade with call-site adaptation for retired/changed API (${retiredNames}) + SOTA parity tests.`
+        : `Major version upgrade (\`${f.installedVersion || '-'} -> ${f.targetVersion || '?'}\`) guarded by call-site failure-mode parity tests.`;
       lines.push(
         mdTableRow([
           `\`${f.cveId || f.findingId}\``,
@@ -609,41 +641,83 @@ function renderTier2ReportMd({
           `**${String(f.severity || 'UNKNOWN').toUpperCase()}**${f.kev ? ' (KEV)' : ''}`,
           String(pkt?.failureModes?.length ?? 0),
           String(pkt?.retiredMethods?.length ?? 0),
+          changeSummary,
           `**${f.status || 'MAJOR_UPGRADE_READY'}**`
         ])
       );
     }
   } else {
-    lines.push(mdTableRow(['-', '-', '-', 'No Track D major upgrades', '-', '-', '0', '0', '-']));
+    lines.push(mdTableRow(['-', '-', '-', 'No Track D major upgrades', '-', '-', '0', '0', 'No internal Track D major upgrades required.', '-']));
+  }
+
+  lines.push(
+    '',
+    '## 2. Structured Code, Call-Site & Retired-Method Change Explanation Table',
+    '',
+    '| CVE ID | Package & Version Change | Impacted Call-Site(s) | Retired / Changed API | Concrete Code Change Explanation | Before -> After Snippet |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- |'
+  );
+  let emittedStructuredChangeRows = 0;
+  for (const pkt of tier2Packets) {
+    const csList = (pkt.callSites || []).slice(0, 3).map((cs) => `\`${cs.file}:${cs.line || '?'}\``).join(', ') || 'Manifest / transitive';
+    if ((pkt.retiredMethods || []).length > 0) {
+      for (const rm of pkt.retiredMethods) {
+        const beforeAfter =
+          rm.codeExampleBefore && rm.codeExampleAfter
+            ? `\`${rm.codeExampleBefore.replace(/\n/g, ' ')}\` -> \`${rm.codeExampleAfter.replace(/\n/g, ' ')}\``
+            : '-';
+        lines.push(
+          mdTableRow([
+            `\`${pkt.cveId}\``,
+            `\`${pkt.packageKey}\` (\`${pkt.installedVersion || '?'} -> ${pkt.targetVersion || '?'}\`)`,
+            csList,
+            `\`${rm.symbol}\` (\`${rm.changeKind}\`)`,
+            `${rm.reason} Fix: ${rm.concreteFixStrategy}`,
+            beforeAfter
+          ])
+        );
+        emittedStructuredChangeRows += 1;
+      }
+    } else {
+      lines.push(
+        mdTableRow([
+          `\`${pkt.cveId}\``,
+          `\`${pkt.packageKey}\` (\`${pkt.installedVersion || '?'} -> ${pkt.targetVersion || '?'}\`)`,
+          csList,
+          'None detected statically',
+          'Updated dependency version & synthesized call-site behavioral parity tests covering major-upgrade failure modes.',
+          '-'
+        ])
+      );
+      emittedStructuredChangeRows += 1;
+    }
+  }
+  if (emittedStructuredChangeRows === 0) {
+    lines.push(mdTableRow(['-', 'No Track D code adaptations', '-', '-', '-', '-']));
   }
 
   if (sdlcContext && ((sdlcContext.confluencePages || []).length > 0 || (sdlcContext.sdlcDirectives || []).length > 0)) {
-    lines.push('', '## 2. Repository Confluence Architecture & SDLC Context', '');
+    lines.push(
+      '',
+      '## 3. Repository Confluence Architecture & SDLC Context Table',
+      '',
+      '| Source / Document | Architecture / SDLC Directive | Reference |',
+      '| :--- | :--- | :--- |'
+    );
     for (const p of (sdlcContext.confluencePages || []).slice(0, 5)) {
-      lines.push(`- **${p.title || 'Confluence Page'}**${p.url ? ` (${p.url})` : ''}: ${String(p.excerpt || p.summary || 'See architecture page').slice(0, 260)}`);
+      lines.push(mdTableRow([`**${p.title || 'Confluence Page'}**`, String(p.excerpt || p.summary || 'See architecture page').slice(0, 260), p.url || '-']));
     }
     for (const d of (sdlcContext.sdlcDirectives || []).slice(0, 6)) {
-      lines.push(`- **Directive:** ${d}`);
+      lines.push(mdTableRow(['SDLC Directive', String(d), '`Agent.md` / Confluence']));
     }
   }
 
-  lines.push('', '## 3. Per-CVE Call-Site Surrounding Code, Failure Modes & Retired-Method Fixes', '');
+  lines.push('', '## 4. Per-CVE Failure Modes & Call-Site Surrounding Code', '');
   if (tier2Packets.length === 0) {
-    lines.push('- No Track D major upgrades required in this repository.');
+    lines.push('| CVE ID | Notes |', '| :--- | :--- |', mdTableRow(['-', 'No Track D major upgrades required in this repository.']));
   } else {
     for (const pkt of tier2Packets) {
       lines.push(`### \`${pkt.cveId}\` — \`${pkt.packageKey}\` (\`${pkt.installedVersion || '?'} -> ${pkt.targetVersion || '?'}\`)`, '');
-      if ((pkt.retiredMethods || []).length > 0) {
-        lines.push('#### Retired / Changed Library Methods & Required Fixes', '');
-        for (const rm of pkt.retiredMethods) {
-          lines.push(`- **\`${rm.symbol}\`** (\`${rm.changeKind}\`): ${rm.reason}`);
-          lines.push(`  - **Fix Strategy:** ${rm.concreteFixStrategy}`);
-          if (rm.codeExampleBefore && rm.codeExampleAfter) {
-            lines.push(`  - **Before -> After:** \`${rm.codeExampleBefore.replace(/\n/g, ' ')}\` -> \`${rm.codeExampleAfter.replace(/\n/g, ' ')}\``);
-          }
-        }
-        lines.push('');
-      }
       if ((pkt.failureModes || []).length > 0) {
         lines.push('#### Library CVE Major-Upgrade Failure Modes', '');
         lines.push('| Code | Severity | Category | Failure Mechanism & Required Test Assertion |');
@@ -674,11 +748,14 @@ function renderTier2ReportMd({
   }
 
   lines.push(
-    '## 4. Developer Follow-Up Steps (Tier 2 — Major Upgrades)',
-    '1. Create branch `feat/foss-tier2-major-upgrades` from `main` (note: Tier 1 fixes are already bundled cleanly inside `pr-package/`).',
-    '2. Review each CVE\'s retired-method fixes and surrounding call-site code above, then inspect `pr-package/tests/tier-2-track-d-major/`.',
-    '3. Verify isolated Tier 2 build evidence in [`tier-2-build.log`](./tier-2-build.log) and run `cli.mjs ci-gate` to confirm behavioral parity.',
-    '4. Request Senior / Tech Lead & QA sign-off before merging to production.',
+    '## 5. Developer Follow-Up Steps (Tier 2 — Major Upgrades)',
+    '',
+    '| Step | Action | Artifact / Command | Expected Outcome |',
+    '| :---: | :--- | :--- | :--- |',
+    mdTableRow(['1', 'Create Tier 2 major-upgrade branch', '`git checkout -b feat/foss-tier2-major-upgrades main`', 'Clean branch ready for cumulative Tier 1 + Track D patch']),
+    mdTableRow(['2', 'Review structured change table & SOTA tests', 'Section 2 table + `pr-package/tests/tier-2-track-d-major/`', 'Retired-method fixes and behavioral parity confirmed']),
+    mdTableRow(['3', 'Verify isolated build & CI gate', '[`tier-2-build.log`](./tier-2-build.log) + `cli.mjs ci-gate`', 'Real build exits `0` with all parity checks green']),
+    mdTableRow(['4', 'Request Tech Lead & QA sign-off', '[`PR_DESCRIPTION.md`](./PR_DESCRIPTION.md)', 'Approved production rollout for major version upgrades']),
     ''
   );
   return normalizeMarkdown(lines.join('\n'));
@@ -702,11 +779,15 @@ function renderTier3ReportMd({
     '',
     `> **Developer Quick-Start (Includes Tier 1 ONLY — Excludes Tier 2):** This Tier 3 package **INCLUDES ALL ${tier1Findings.length} Tier 1 Quick-Win fix(es)** and **INTENTIONALLY EXCLUDES Tier 2 Major Upgrades** so No-Fix / EOL library removal or replacement can be reviewed and merged independently without cross-contamination.`,
     '',
-    `- **Repository:** \`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | branch \`${branch}\`)`,
-    `- **Includes Tier 1 Fixes:** **YES** (${tier1Findings.length} item(s)) | **Excludes Tier 2 Major Upgrades:** **YES (Isolated)**`,
-    `- **Track E No-Fix / EOL Items:** **${tier3Findings.length}** | **Isolated Build Status:** **${buildResult.status}** (exit=\`${buildResult.exitCode}\` | log: [\`tier-3-build.log\`](./tier-3-build.log))`,
-    `- **Test Synthesis Status (\`Principle #10 / GR-010v2\`):** **${testSynthesisStatus}** (Zero static templates; ${testFiles.length} organized seam/removal test file(s))`,
-    `- **Strategy & Elicitation JSON:** [\`tier-3-strategy.json\`](./tier-3-strategy.json) | **PR-Ready Package:** [\`pr-package/\`](./pr-package/) (${modifiedFiles.length} modified file(s), ${testFiles.length} organized test file(s))`,
+    '## 0. Tier 3 Metadata & Isolation Summary',
+    '',
+    '| Attribute | Value |',
+    '| :--- | :--- |',
+    mdTableRow(['Repository / Branch', `\`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | branch \`${branch}\`)`]),
+    mdTableRow(['Isolation Guarantee', `Includes Tier 1 Fixes (**${tier1Findings.length}** item(s)) | **Excludes Tier 2** Major Upgrades (Isolated)`]),
+    mdTableRow(['Track E No-Fix / EOL Items', `**${tier3Findings.length}** finding(s) | Isolated Build Status: **${buildResult.status}** (exit=\`${buildResult.exitCode}\` | log: [\`tier-3-build.log\`](./tier-3-build.log))`]),
+    mdTableRow(['Test Synthesis Status (`Principle #10 / GR-010v2`)', `**${testSynthesisStatus}** (Zero static templates; ${testFiles.length} organized seam/removal test file(s))`]),
+    mdTableRow(['Strategy & PR-Ready Package', `[\`tier-3-strategy.json\`](./tier-3-strategy.json) | [\`pr-package/\`](./pr-package/) (${modifiedFiles.length} modified file(s), ${testFiles.length} test file(s))`]),
     '',
     '## 1. Track E No-Fix / EOL CVE ID Breakdown & Remove-or-Replace Table',
     '',
@@ -734,33 +815,49 @@ function renderTier3ReportMd({
     lines.push(mdTableRow(['-', '-', '-', '-', '-', 'No Track E No-Fix/EOL items', '-', '-']));
   }
 
-  lines.push('', '## 2. Context-Specific Remove or Replace Analysis', '');
+  lines.push(
+    '',
+    '## 2. Structured Remove-or-Replace Change Explanation Table',
+    '',
+    '| CVE ID | Package & Version | Impacted Call-Sites | Remove vs. Replace Assessment | Recommended Path (`GR-008`) | Interim Virtual Patch / Seam Change | External Fix (Record-Only — NOT Applied) |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
+  );
   if (tier3Strategies.length === 0) {
-    lines.push('- No Track E No-Fix/EOL items detected in this repository.');
+    lines.push(mdTableRow(['-', 'No Track E No-Fix/EOL items', '-', '-', '-', '-', '-']));
   } else {
     for (const st of tier3Strategies) {
-      lines.push(`### \`${st.cveId}\` — \`${st.packageKey}@${st.installedVersion || '?'}\``, '');
-      if (st.externalFixVersion || st.externalFixUrl) {
-        lines.push(`- **External Reliable Fix (Record-Only — NOT Applied; No Internal Fix Available):** \`${st.externalFixVersion || 'See URL'}\`${st.externalFixUrl ? ` — ${st.externalFixUrl}` : ''} *(Recorded for internal Nexus mirror sync / quarantine unblock only; NOT applied to manifests or source code)*`);
-      }
-      lines.push(`- **Remove vs. Replace Assessment:** ${st.removeVsReplaceAnalysis}`);
-      lines.push(`- **Recommended Path:** ${st.recommendedStrategy}`);
-      if ((st.callSites || []).length > 0) {
-        lines.push(`- **Impacted Call Sites:** ${st.callSites.map((c) => `\`${c}\``).join(', ')}`);
-      }
-      if ((st.virtualPatches?.shims || []).length > 0) {
-        lines.push(`- **Interim Deployable Virtual-Patch Shims (saved in \`pr-package/virtual-patches/\`):** ${st.virtualPatches.shims.map((s) => `\`${s.kind}\``).join(', ')}`);
-      }
-      lines.push('');
+      const extInfo =
+        st.externalFixVersion || st.externalFixUrl
+          ? `${st.externalFixVersion ? `\`${st.externalFixVersion}\`` : 'Ref'}${st.externalFixUrl ? ` ([Link](${st.externalFixUrl}))` : ''} *(Record-Only)*`
+          : '-';
+      const csText = (st.callSites || []).length > 0 ? st.callSites.map((c) => `\`${c}\``).join(', ') : 'None statically detected';
+      const shimsText = (st.virtualPatches?.shims || []).length > 0
+        ? st.virtualPatches.shims.map((s) => `\`${s.kind}\``).join(', ') + ' (`pr-package/virtual-patches/`)'
+        : 'Micro-seam wrapper prep';
+      lines.push(
+        mdTableRow([
+          `\`${st.cveId}\``,
+          `\`${st.packageKey}@${st.installedVersion || '?'}\``,
+          csText,
+          st.removeVsReplaceAnalysis || 'Requires human-approved remove or micro-seam replacement plan.',
+          st.recommendedStrategy || 'Option 1: Replace behind micro-seam wrapper',
+          shimsText,
+          extInfo
+        ])
+      );
     }
   }
 
   lines.push(
+    '',
     '## 3. Developer & Architect Follow-Up Steps (Tier 3 — No-Fix / EOL)',
-    '1. Create branch `chore/foss-tier3-nofix-eol` from `main` (includes Tier 1 Quick Wins; does NOT bundle Tier 2 major upgrades).',
-    '2. Share this report and `tier-3-strategy.json` with Tech Lead / Application Architect & AppSec to approve Option 1–5 (`GR-008`).',
-    '3. If immediate risk reduction is needed before Option 1 completes, deploy the interim compensating control shims from `pr-package/virtual-patches/`.',
-    '4. Lock behavior using the richly commented seam/wire-contract tests in `pr-package/tests/tier-3-track-e-nofix-eol/` and verify [`tier-3-build.log`](./tier-3-build.log).',
+    '',
+    '| Step | Action | Artifact / Command | Expected Outcome |',
+    '| :---: | :--- | :--- | :--- |',
+    mdTableRow(['1', 'Create isolated Tier 3 branch', '`git checkout -b chore/foss-tier3-nofix-eol main`', 'Bundles Tier 1 Quick Wins ONLY (**Excludes Tier 2**)']),
+    mdTableRow(['2', 'Obtain Tech Lead / Architect & AppSec sign-off', 'Section 2 table + `tier-3-strategy.json`', 'Approved Option 1–5 (`GR-008`) before invasive replacement']),
+    mdTableRow(['3', 'Deploy interim compensating controls if urgent', '`pr-package/virtual-patches/`', 'Immediate runtime protection while replacement proceeds']),
+    mdTableRow(['4', 'Verify seam tests & isolated Tier 3 build', '`pr-package/tests/tier-3-track-e-nofix-eol/` + [`tier-3-build.log`](./tier-3-build.log)', 'Wire-contract behavioral parity verified']),
     ''
   );
   return normalizeMarkdown(lines.join('\n'));
@@ -945,22 +1042,229 @@ function renderTierPrDescriptionMd({
   return normalizeMarkdown(lines.join('\n'));
 }
 
-function renderRepoTieredGuideMd({ repoSlug, gitRepoUrl, ecosystem, branch, snapshotDate, findings, t1, t2, t3, excelFileName }) {
+function extractExternalTierMeta(f) {
+  const nr = f?.detail?.nexusReconciliation || f?.nexusReconciliation || {};
+  const isExternalOnly = Boolean(
+    !f?.targetVersion &&
+      (f?.externalFixRecordOnly ||
+        nr.externalFixRecordOnly ||
+        f?.externalLatestMinorVersion ||
+        f?.externalLatestMajorVersion ||
+        nr.externalLatestMinorVersion ||
+        nr.externalLatestMajorVersion ||
+        f?.externalFixVersion ||
+        nr.externalFixVersion)
+  );
+  if (!isExternalOnly) return { isExternalOnly: false, externalTierCategory: 'NONE' };
+
+  const installedVersion = f?.installedVersion || '-';
+  const iqMinFixVersion = f?.iqMinFixVersion || nr.iqMinFixVersion || nr.advisoryMinRequirement || '-';
+  const internalLatestMinorVersion = f?.internalLatestMinorVersion || nr.internalLatestMinorVersion || nr.latestInternalSameMajorVersion || 'None';
+  const internalLatestMajorVersion = f?.internalLatestMajorVersion || nr.internalLatestMajorVersion || 'None';
+  const externalLatestMinorVersion = f?.externalLatestMinorVersion || nr.externalLatestMinorVersion || null;
+  const externalLatestMajorVersion = f?.externalLatestMajorVersion || nr.externalLatestMajorVersion || null;
+  const externalMinorPackageUrl = f?.externalMinorPackageUrl || nr.externalMinorPackageUrl || null;
+  const externalMajorPackageUrl = f?.externalMajorPackageUrl || nr.externalMajorPackageUrl || null;
+  const externalFixVersion = f?.externalFixVersion || nr.externalFixVersion || externalLatestMinorVersion || externalLatestMajorVersion || null;
+  const externalFixUrl = f?.externalFixUrl || nr.externalFixUrl || externalMinorPackageUrl || externalMajorPackageUrl || null;
+  const externalTierCategory =
+    f?.externalTierCategory ||
+    nr.externalTierCategory ||
+    (externalLatestMinorVersion ? 'EXTERNAL_QUICK_WIN' : externalLatestMajorVersion ? 'EXTERNAL_TRACK_D_MAJOR' : 'EXTERNAL_TRACK_E_NOFIX_EOL');
+  const triageReasoning = Array.isArray(f?.triageReasoning)
+    ? f.triageReasoning
+    : Array.isArray(nr.triageReasoning)
+      ? nr.triageReasoning
+      : [];
+
+  return {
+    isExternalOnly: true,
+    cveId: f?.cveId || f?.findingId || 'UNKNOWN',
+    packageKey: f?.packageKey || f?.resourceKey || '-',
+    severity: String(f?.severity || 'UNKNOWN').toUpperCase(),
+    kev: Boolean(f?.kev),
+    installedVersion,
+    iqMinFixVersion,
+    internalLatestMinorVersion,
+    internalLatestMajorVersion,
+    externalLatestMinorVersion,
+    externalLatestMajorVersion,
+    externalMinorPackageUrl,
+    externalMajorPackageUrl,
+    externalFixVersion,
+    externalFixUrl,
+    externalTierCategory,
+    triageReasoning
+  };
+}
+
+function renderExternalTier8ColTable(rows = []) {
+  const out = [
+    '| CVE ID | Package (FQN) | Installed | IQ Target Fixed | Latest Minor (Internal) | Latest Major (Internal) | Latest Minor (External) | Latest Major (External) | External Minor URL | External Major URL |',
+    '| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |'
+  ];
+  if (rows.length === 0) {
+    out.push(mdTableRow(['-', 'None in this external tier', '-', '-', '-', '-', '-', '-', '-', '-']));
+    return out;
+  }
+  for (const r of rows) {
+    out.push(
+      mdTableRow([
+        `\`${r.cveId}\``,
+        `\`${r.packageKey}\``,
+        `\`${r.installedVersion}\``,
+        `\`${r.iqMinFixVersion}\``,
+        `\`${r.internalLatestMinorVersion}\``,
+        `\`${r.internalLatestMajorVersion}\``,
+        r.externalLatestMinorVersion ? `\`${r.externalLatestMinorVersion}\`` : '-',
+        r.externalLatestMajorVersion ? `\`${r.externalLatestMajorVersion}\`` : '-',
+        r.externalMinorPackageUrl ? `[Minor Pkg](${r.externalMinorPackageUrl})` : '-',
+        r.externalMajorPackageUrl ? `[Major Pkg](${r.externalMajorPackageUrl})` : '-'
+      ])
+    );
+  }
+  return out;
+}
+
+function renderDedicatedExternalTierReportMd({
+  tierKey,
+  tierTitle,
+  scopeSummary,
+  repoSlug,
+  gitRepoUrl,
+  ecosystem,
+  branch,
+  items = [],
+  nextSteps = []
+}) {
   const lines = [
-    `# Repository 3-Tier PR-Ready Remediation Guide — \`${repoSlug}\``,
+    `# ${tierTitle} (\`${repoSlug}\`)`,
     '',
-    `- **Git Repository:** \`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | branch \`${branch}\` | date \`${snapshotDate}\`)`,
-    `- **Excel CVE ID Breakdown:** [\`${excelFileName}\`](./${excelFileName})`,
-    `- **Integrity Manifest:** [\`manifest.sha256\`](./manifest.sha256)`,
+    `> **STRICT INTERNAL-FIRST & RECORD-ONLY POLICY (\`Principle #2 / GR-009\`):** Every item in \`${tierKey}/\` was queried from external public upstream registries **ONLY** after confirming that NO non-quarantined, EOL-safe version across ALL configured internal Nexus/Artifactory servers met the Sonatype IQ advisory minimum fix requirement. **NONE of these external versions have been applied to Tier 1, Tier 2, or Tier 3 manifests/code.**`,
     '',
-    '## 1. Three-Tier PR-Ready Delivery Matrix',
+    '## 0. External Tier Metadata Summary',
     '',
-    '| Tier | PR-Ready Folder | Scope & Inheritance | CVEs | Isolated Build Status | Build Log | PR Description (Table) | Detailed Report |',
+    '| Attribute | Value |',
+    '| :--- | :--- |',
+    mdTableRow(['Repository / Branch', `\`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | branch \`${branch}\`)`]),
+    mdTableRow(['External Tier & Scope', `\`${tierKey}\` — ${scopeSummary}`]),
+    mdTableRow(['Findings / Mutation Policy', `**${items.length}** finding(s) | Applied to Repo: **NO (Strictly Record-Only)**`]),
+    mdTableRow(['Onboarding Artifacts', '[`external-onboarding-manifest.json`](./external-onboarding-manifest.json) | [`PR_DESCRIPTION.md`](./PR_DESCRIPTION.md)']),
+    '',
+    '## 1. Complete 8-Column Internal vs. External Version & URL Matrix',
+    '',
+    ...renderExternalTier8ColTable(items),
+    '',
+    '## 2. Structured Triage Reasoning & External Change Explanation Table',
+    '',
+    '| CVE ID | Package (FQN) | Category | Decision Stage | Decision | Structured Explanation (Why Internal Missed IQ Minimum & Next Step) |',
+    '| :--- | :--- | :--- | :--- | :---: | :--- |'
+  ];
+
+  if (items.length === 0) {
+    lines.push(mdTableRow(['-', `Zero \`${tierKey}\` findings`, '`NONE`', 'INTERNAL_SATISFIED', '**PASS**', 'Internal Nexus/Artifactory satisfied all qualifying advisories in this category.']));
+  } else {
+    for (const item of items) {
+      if (item.triageReasoning.length > 0) {
+        for (const step of item.triageReasoning) {
+          lines.push(
+            mdTableRow([
+              `\`${item.cveId}\``,
+              `\`${item.packageKey}\``,
+              `\`${item.externalTierCategory}\``,
+              `\`${step.stage}\``,
+              `**${step.decision}**`,
+              step.detail
+            ])
+          );
+        }
+      } else {
+        lines.push(
+          mdTableRow([
+            `\`${item.cveId}\``,
+            `\`${item.packageKey}\``,
+            `\`${item.externalTierCategory}\``,
+            '`EXTERNAL_RECORD_ONLY_GATE`',
+            '**RECORD_ONLY**',
+            `Internal Nexus lacked a qualifying version for IQ target \`${item.iqMinFixVersion}\`; recorded external minor=\`${item.externalLatestMinorVersion || 'none'}\`, major=\`${item.externalLatestMajorVersion || 'none'}\` strictly as record-only.`
+          ])
+        );
+      }
+    }
+  }
+
+  lines.push(
+    '',
+    `## 3. Developer & Platform Ops Follow-Up Steps (\`${tierKey}\`)`,
+    '',
+    '| Step | Action |',
+    '| :---: | :--- |',
+    ...nextSteps.map((s, idx) => mdTableRow([String(idx + 1), String(s).replace(/^\d+\.\s*/, '')])),
+    ''
+  );
+  return normalizeMarkdown(lines.join('\n'));
+}
+
+function renderDedicatedExternalTierPrDescriptionMd({
+  tierKey,
+  tierTitle,
+  reportFile,
+  repoSlug,
+  gitRepoUrl,
+  ecosystem,
+  branch,
+  items = []
+}) {
+  const lines = [
+    `## Nexus Onboarding & Governance Ticket — ${tierTitle} (\`${repoSlug}\`)`,
+    '',
+    `> **STRICTLY RECORD-ONLY (ZERO CODE / MANIFEST MUTATIONS):** Every row below belongs strictly to \`${tierKey}/\` and was verified absent or quarantined across internal Nexus registries relative to the Sonatype IQ advisory minimum fix requirement. Mirror or unblock these artifacts internally before opening a remediation PR.`,
+    '',
+    '### 1. Request Metadata',
+    '',
+    '| Attribute | Value |',
+    '| :--- | :--- |',
+    mdTableRow(['Repository / Branch', `\`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | base \`${branch}\`)`]),
+    mdTableRow(['External Tier Folder', `\`${tierKey}/\``]),
+    mdTableRow(['Isolation Guarantee', '**Zero edits applied to Tier 1 / Tier 2 / Tier 3 manifests or source files**']),
+    mdTableRow(['Detailed Report', `[\`${reportFile}\`](./${reportFile})`]),
+    mdTableRow(['Machine-Readable Manifest', '[`external-onboarding-manifest.json`](./external-onboarding-manifest.json)']),
+    '',
+    '### 2. Complete 8-Column Internal vs. External Version & URL Matrix',
+    '',
+    ...renderExternalTier8ColTable(items),
+    '',
+    '### 3. Governance Sign-Off Checklist',
+    '- [ ] Verified external upstream artifact provenance & checksums before internal Nexus import',
+    '- [ ] Confirmed Sonatype IQ Firewall policy clearance for mirrored version(s)',
+    ...(tierKey === 'track-D-external'
+      ? ['- [ ] Scheduled Track D major-upgrade impact review & LLM SOTA behavioral-parity test synthesis once mirrored internally']
+      : ['- [ ] Re-ran `foss-remediator` post-import to auto-promote into Tier 1 Quick Wins with verified native build']),
+    ''
+  ];
+  return normalizeMarkdown(lines.join('\n'));
+}
+
+function renderRepoTieredGuideMd({ repoSlug, gitRepoUrl, ecosystem, branch, snapshotDate, findings, t1, t2, t3, qwExt, tdExt, excelFileName }) {
+  const lines = [
+    `# Repository Tiered PR-Ready Remediation Guide — \`${repoSlug}\``,
+    '',
+    '## 0. Repository & Deliverable Metadata',
+    '',
+    '| Attribute | Value |',
+    '| :--- | :--- |',
+    mdTableRow(['Git Repository / Branch', `\`${gitRepoUrl || repoSlug}\` (\`${ecosystem}\` | branch \`${branch}\` | date \`${snapshotDate}\`)`]),
+    mdTableRow(['Excel CVE ID Breakdown', `[\`${excelFileName}\`](./${excelFileName})`]),
+    mdTableRow(['Internal File Checksums', '[`manifest.sha256`](./manifest.sha256) *(no external `archive.sha256` sidecar written)*']),
+    '',
+    '## 1. Tiered PR-Ready & External-Sourced Delivery Matrix',
+    '',
+    '| Tier | Folder | Scope & Inheritance | CVEs | Isolated Build Status | Build Log | PR Description (Table) | Detailed Report |',
     '| :--- | :--- | :--- | :---: | :---: | :--- | :--- | :--- |',
     mdTableRow([
       '**Tier 1**',
       '[`tier-1-quick-wins/`](./tier-1-quick-wins/)',
-      'Dead Dependency Removals + Minor/Patch Upgrades + OpenVEX (Quick Wins ONLY)',
+      'Internal Dead Dependency Removals + Minor/Patch Upgrades + OpenVEX (Quick Wins ONLY)',
       String(t1.findings.length),
       `**${t1.buildStatus}**`,
       '[`tier-1-build.log`](./tier-1-quick-wins/tier-1-build.log)',
@@ -970,7 +1274,7 @@ function renderRepoTieredGuideMd({ repoSlug, gitRepoUrl, ecosystem, branch, snap
     mdTableRow([
       '**Tier 2**',
       '[`tier-2-track-d-major/`](./tier-2-track-d-major/)',
-      '**Tier 1 fixes** + Track D Major Upgrades, Retired-Method Fixes & SOTA Tests',
+      '**Tier 1 fixes** + Internal Track D Major Upgrades, Retired-Method Fixes & SOTA Tests',
       String(t2.findings.length),
       `**${t2.buildStatus}**`,
       '[`tier-2-build.log`](./tier-2-track-d-major/tier-2-build.log)',
@@ -987,32 +1291,66 @@ function renderRepoTieredGuideMd({ repoSlug, gitRepoUrl, ecosystem, branch, snap
       '[`PR_DESCRIPTION.md`](./tier-3-track-e-nofix-eol/PR_DESCRIPTION.md)',
       '[`TIER_3_TRACK_E_NOFIX_EOL_REPORT.md`](./tier-3-track-e-nofix-eol/TIER_3_TRACK_E_NOFIX_EOL_REPORT.md)'
     ]),
+    mdTableRow([
+      '**`quick-wins-external`**',
+      '[`quick-wins-external/`](./quick-wins-external/)',
+      '**Record-Only External Quick Wins** (Same-Major Minor/Patch missing internally — **NOT Applied**; Nexus mirror onboarding)',
+      String(qwExt?.items?.length || 0),
+      '**RECORD_ONLY_NOT_APPLIED**',
+      '-',
+      '[`PR_DESCRIPTION.md`](./quick-wins-external/PR_DESCRIPTION.md)',
+      '[`QUICK_WINS_EXTERNAL_REPORT.md`](./quick-wins-external/QUICK_WINS_EXTERNAL_REPORT.md)'
+    ]),
+    mdTableRow([
+      '**`track-D-external`**',
+      '[`track-D-external/`](./track-D-external/)',
+      '**Record-Only External Track D Major** (Major upgrades missing internally — **NOT Applied**; Nexus mirror + Track D planning)',
+      String(tdExt?.items?.length || 0),
+      '**RECORD_ONLY_NOT_APPLIED**',
+      '-',
+      '[`PR_DESCRIPTION.md`](./track-D-external/PR_DESCRIPTION.md)',
+      '[`TRACK_D_EXTERNAL_REPORT.md`](./track-D-external/TRACK_D_EXTERNAL_REPORT.md)'
+    ]),
     '',
     '## 2. Complete Repository CVE ID Breakdown',
     '',
-    '| CVE ID | Tier | Fully Qualified Package Name | Type | Upgrade | Change (From -> To) | Severity | Status |',
-    '| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :---: |',
+    '| CVE ID | Tier | Fully Qualified Package Name | Type | Upgrade | Installed | IQ Target | Int Minor / Major | Ext Minor / Major | Severity | Status |',
+    '| :--- | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |',
     ...(findings.length > 0
       ? findings.map((f) => {
           const tier = classifyRemediationTier(f);
-          const toV = f.track === TRACKS.DEAD_DEPENDENCY_REMOVAL ? 'REMOVED' : f.targetVersion || 'N/A';
+          const nr = f.detail?.nexusReconciliation || f.nexusReconciliation || {};
+          const iqMin = f.iqMinFixVersion || nr.iqMinFixVersion || '-';
+          const intPair = `${f.internalLatestMinorVersion || nr.internalLatestMinorVersion || '-'} / ${f.internalLatestMajorVersion || nr.internalLatestMajorVersion || '-'}`;
+          const isExt = !f.targetVersion && Boolean(f.externalFixRecordOnly || nr.externalFixRecordOnly || f.externalLatestMinorVersion || f.externalLatestMajorVersion || nr.externalLatestMinorVersion || nr.externalLatestMajorVersion);
+          const extPair = isExt
+            ? `${f.externalLatestMinorVersion || nr.externalLatestMinorVersion || '-'} / ${f.externalLatestMajorVersion || nr.externalLatestMajorVersion || '-'}`
+            : '-';
           return mdTableRow([
             `\`${f.cveId || f.findingId}\``,
             tier.tierLabel,
             `\`${f.packageKey || '-'}\``,
             inferDependencyTypeLabel(f),
             inferUpgradeTypeLabel(f),
-            `\`${f.installedVersion || '-'} -> ${toV}\``,
+            `\`${f.installedVersion || '-'}\``,
+            `\`${iqMin}\``,
+            `\`${intPair}\``,
+            `\`${extPair}\``,
             `**${String(f.severity || 'UNKNOWN').toUpperCase()}**${f.kev ? ' (KEV)' : ''}`,
             `**${f.status || f.phase || 'OPEN'}**`
           ]);
         })
-      : [mdTableRow(['-', '-', '-', '-', '-', '-', '-', '-'])]),
+      : [mdTableRow(['-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-'])]),
     '',
-    '## 3. Recommended PR Execution Sequence',
-    '1. **Merge Tier 1 First (`tier-1-quick-wins/`):** Immediate low-risk vulnerability reduction.',
-    '2. **Review & Merge Tier 2 (`tier-2-track-d-major/`):** Major upgrades + retired-method fixes + SOTA tests (already rebased on Tier 1).',
-    '3. **Review & Decide Tier 3 (`tier-3-track-e-nofix-eol/`):** Independent from Tier 2; approve Option 1–5 (`GR-008`) or deploy interim virtual patches.',
+    '## 3. Recommended Execution & Change Rollout Sequence',
+    '',
+    '| Order | Tier / Folder | Structured Explanation of Changes & Merge Strategy | Gate / Pre-Condition |',
+    '| :---: | :--- | :--- | :--- |',
+    mdTableRow(['1', '**Tier 1 (`tier-1-quick-wins/`)**', 'Internal dead dependency removals + same-major minor/patch bumps + OpenVEX; zero breaking API drift.', '`tier-1-build.log` exit `0`']),
+    mdTableRow(['2', '**Tier 2 (`tier-2-track-d-major/`)**', 'Cumulative Tier 1 + internal Track D major upgrades, retired-method code adaptations & SOTA parity tests.', '`tier-2-build.log` exit `0` + Tech Lead / QA review']),
+    mdTableRow(['3', '**Tier 3 (`tier-3-track-e-nofix-eol/`)**', 'Includes Tier 1 ONLY (strictly excludes Tier 2) + Track E No-Fix/EOL remove/replace strategy & interim virtual patches.', 'AppSec / Architect sign-off (`GR-008`)']),
+    mdTableRow(['4', '**`quick-wins-external/`**', 'Record-only external same-major minor/patch versions missing internally (zero edits applied); submit for Nexus mirror sync.', 'Internal Nexus import -> re-run to auto-promote to Tier 1']),
+    mdTableRow(['5', '**`track-D-external/`**', 'Record-only external major upgrades missing internally (zero edits applied); submit to Nexus governance & schedule Track D review.', 'Internal Nexus import + Track D migration plan']),
     ''
   ];
   return normalizeMarkdown(lines.join('\n'));
@@ -1074,10 +1412,26 @@ export async function buildTieredPrPackagesForRepo({
   fs.rmSync(repoOutputDir, { recursive: true, force: true });
   fs.mkdirSync(repoOutputDir, { recursive: true });
 
+  // Single-pass classification into internal Tiers 1/2/3 AND separate external tiers (quick-wins-external / track-D-external)
   const allFindings = Array.isArray(findings) ? findings : [];
-  const tier1Findings = allFindings.filter((f) => classifyRemediationTier(f).tierNumber === 1);
-  const tier2Findings = allFindings.filter((f) => classifyRemediationTier(f).tierNumber === 2);
-  const tier3Findings = allFindings.filter((f) => classifyRemediationTier(f).tierNumber === 3);
+  const tier1Findings = [];
+  const tier2Findings = [];
+  const tier3Findings = [];
+  const quickWinsExternalItems = [];
+  const trackDExternalItems = [];
+  const trackEExternalItems = [];
+  for (const f of allFindings) {
+    const tNum = classifyRemediationTier(f).tierNumber;
+    if (tNum === 1) tier1Findings.push(f);
+    else if (tNum === 2) tier2Findings.push(f);
+    else tier3Findings.push(f);
+    const extMeta = extractExternalTierMeta(f);
+    if (extMeta.isExternalOnly) {
+      if (extMeta.externalTierCategory === 'EXTERNAL_QUICK_WIN') quickWinsExternalItems.push(extMeta);
+      else if (extMeta.externalTierCategory === 'EXTERNAL_TRACK_D_MAJOR') trackDExternalItems.push(extMeta);
+      else trackEExternalItems.push(extMeta);
+    }
+  }
 
   const runOrFormatBuild = async (tierName, probeFn, explicitLog, explicitStatus, applicableCount) => {
     if (typeof probeFn === 'function') {
@@ -1744,6 +2098,154 @@ export async function buildTieredPrPackagesForRepo({
   );
 
   // =========================================================================
+  // SEPARATE EXTERNAL-SOURCED TIERS (STRICTLY RECORD-ONLY — NEVER APPLIED!):
+  //   - `quick-wins-external/` : Same-major external minor/patch upgrades missing internally
+  //   - `track-D-external/`    : Higher-major external upgrades missing internally
+  // ZERO mutations to Tier 1/2/3 `pr-package/` folders!
+  // =========================================================================
+  const qwExtDir = path.join(repoOutputDir, 'quick-wins-external');
+  const tdExtDir = path.join(repoOutputDir, 'track-D-external');
+  fs.mkdirSync(qwExtDir, { recursive: true });
+  fs.mkdirSync(tdExtDir, { recursive: true });
+
+  await Promise.all([
+    fs.promises.writeFile(
+      path.join(qwExtDir, 'QUICK_WINS_EXTERNAL_REPORT.md'),
+      renderDedicatedExternalTierReportMd({
+        tierKey: 'quick-wins-external',
+        tierTitle: 'External-Sourced Tier — quick-wins-external (Record-Only — NOT Applied)',
+        scopeSummary: 'Same-major external minor/patch fixes missing or quarantined in internal Nexus',
+        repoSlug: slug,
+        gitRepoUrl: repoUrl,
+        ecosystem,
+        branch,
+        items: quickWinsExternalItems,
+        nextSteps: [
+          '1. Submit `quick-wins-external/external-onboarding-manifest.json` to your internal Nexus / Artifact Governance team for fast-track mirror sync or quarantine unblock.',
+          '2. Because these are same-major minor/patch fixes, once mirrored internally they carry low breaking-change risk.',
+          '3. Re-run `foss-remediator` after Nexus import to automatically promote them into `tier-1-quick-wins/` with full native build & test verification.'
+        ]
+      }),
+      'utf8'
+    ),
+    fs.promises.writeFile(
+      path.join(qwExtDir, 'PR_DESCRIPTION.md'),
+      renderDedicatedExternalTierPrDescriptionMd({
+        tierKey: 'quick-wins-external',
+        tierTitle: 'quick-wins-external (Record-Only)',
+        reportFile: 'QUICK_WINS_EXTERNAL_REPORT.md',
+        repoSlug: slug,
+        gitRepoUrl: repoUrl,
+        ecosystem,
+        branch,
+        items: quickWinsExternalItems
+      }),
+      'utf8'
+    ),
+    fs.promises.writeFile(
+      path.join(qwExtDir, 'external-onboarding-manifest.json'),
+      JSON.stringify(
+        {
+          schemaVersion: '1.1.0',
+          tier: 'quick-wins-external',
+          recordOnly: true,
+          appliedToRepo: false,
+          repoSlug: slug,
+          gitRepoUrl: repoUrl || null,
+          ecosystem,
+          generatedAt: new Date().toISOString(),
+          count: quickWinsExternalItems.length,
+          items: quickWinsExternalItems
+        },
+        null,
+        2
+      ) + '\n',
+      'utf8'
+    ),
+    fs.promises.writeFile(
+      path.join(qwExtDir, 'quick-wins-external-manifest.json'),
+      JSON.stringify(
+        {
+          tier: 'quick-wins-external',
+          recordOnly: true,
+          appliedToManifests: false,
+          findingCount: quickWinsExternalItems.length
+        },
+        null,
+        2
+      ) + '\n',
+      'utf8'
+    ),
+    fs.promises.writeFile(
+      path.join(tdExtDir, 'TRACK_D_EXTERNAL_REPORT.md'),
+      renderDedicatedExternalTierReportMd({
+        tierKey: 'track-D-external',
+        tierTitle: 'External-Sourced Tier — track-D-external (Record-Only — NOT Applied)',
+        scopeSummary: 'Higher-major external version upgrades missing or quarantined in internal Nexus',
+        repoSlug: slug,
+        gitRepoUrl: repoUrl,
+        ecosystem,
+        branch,
+        items: trackDExternalItems,
+        nextSteps: [
+          '1. Submit `track-D-external/external-onboarding-manifest.json` to your internal Nexus / Artifact Governance team for major-version onboarding review.',
+          '2. Review breaking-API migration scope with Application Tech Lead & QA before importing into internal Nexus.',
+          '3. Once available internally, re-run `foss-remediator` so it routes cleanly into `tier-2-track-d-major/` with LLM-synthesized SOTA behavioral-parity tests (`P1`–`P12`).'
+        ]
+      }),
+      'utf8'
+    ),
+    fs.promises.writeFile(
+      path.join(tdExtDir, 'PR_DESCRIPTION.md'),
+      renderDedicatedExternalTierPrDescriptionMd({
+        tierKey: 'track-D-external',
+        tierTitle: 'track-D-external (Record-Only)',
+        reportFile: 'TRACK_D_EXTERNAL_REPORT.md',
+        repoSlug: slug,
+        gitRepoUrl: repoUrl,
+        ecosystem,
+        branch,
+        items: trackDExternalItems
+      }),
+      'utf8'
+    ),
+    fs.promises.writeFile(
+      path.join(tdExtDir, 'external-onboarding-manifest.json'),
+      JSON.stringify(
+        {
+          schemaVersion: '1.1.0',
+          tier: 'track-D-external',
+          recordOnly: true,
+          appliedToRepo: false,
+          repoSlug: slug,
+          gitRepoUrl: repoUrl || null,
+          ecosystem,
+          generatedAt: new Date().toISOString(),
+          count: trackDExternalItems.length,
+          items: trackDExternalItems
+        },
+        null,
+        2
+      ) + '\n',
+      'utf8'
+    ),
+    fs.promises.writeFile(
+      path.join(tdExtDir, 'track-D-external-manifest.json'),
+      JSON.stringify(
+        {
+          tier: 'track-D-external',
+          recordOnly: true,
+          appliedToManifests: false,
+          findingCount: trackDExternalItems.length
+        },
+        null,
+        2
+      ) + '\n',
+      'utf8'
+    )
+  ]);
+
+  // =========================================================================
   // Top-Level Repo Guide + Excel CVE ID Breakdown + Integrity Manifest
   // =========================================================================
   const excelFileName = `${slug}-cve-breakdown.xlsx`;
@@ -1758,7 +2260,9 @@ export async function buildTieredPrPackagesForRepo({
     tiers: {
       tier1: { buildStatus: t1Build.status },
       tier2: { buildStatus: t2Build.status },
-      tier3: { buildStatus: t3Build.status }
+      tier3: { buildStatus: t3Build.status },
+      quickWinsExternal: { findingCount: quickWinsExternalItems.length, recordOnly: true },
+      trackDExternal: { findingCount: trackDExternalItems.length, recordOnly: true }
     },
     findings: allFindings
   });
@@ -1776,18 +2280,23 @@ export async function buildTieredPrPackagesForRepo({
       t1: { findings: tier1Findings, buildStatus: t1Build.status },
       t2: { findings: tier2Findings, buildStatus: t2Build.status },
       t3: { findings: tier3Findings, buildStatus: t3Build.status },
+      qwExt: { items: quickWinsExternalItems },
+      tdExt: { items: trackDExternalItems },
       excelFileName
     }),
     'utf8'
   );
 
-  // Compute SHA-256 manifest for all files in /workspace/{repoSlug}
+  // Compute SHA-256 manifest in parallel async batches (non-blocking I/O)
   const bundleFiles = collectFilesRecursive(repoOutputDir).sort((a, b) => a.rel.localeCompare(b.rel));
-  const manifestLines = bundleFiles.map((f) => {
-    const h = crypto.createHash('sha256').update(fs.readFileSync(f.abs)).digest('hex');
-    return `${h}  ${f.rel}`;
-  });
-  fs.writeFileSync(path.join(repoOutputDir, 'manifest.sha256'), manifestLines.join('\n') + '\n', 'utf8');
+  const manifestLines = await Promise.all(
+    bundleFiles.map(async (f) => {
+      const buf = await fs.promises.readFile(f.abs);
+      const h = crypto.createHash('sha256').update(buf).digest('hex');
+      return `${h}  ${f.rel}`;
+    })
+  );
+  await fs.promises.writeFile(path.join(repoOutputDir, 'manifest.sha256'), manifestLines.join('\n') + '\n', 'utf8');
 
   // Non-blocking Extreme Compression + Original Cleanup (never blocks parallel Node.js event loop!)
   let compression = null;
@@ -1835,6 +2344,26 @@ export async function buildTieredPrPackagesForRepo({
         includesTier1: true,
         includesTier2: false,
         includesTier3: true
+      },
+      quickWinsExternal: {
+        folderName: 'quick-wins-external',
+        findingCount: quickWinsExternalItems.length,
+        recordOnly: true,
+        appliedToManifests: false
+      },
+      trackDExternal: {
+        folderName: 'track-D-external',
+        findingCount: trackDExternalItems.length,
+        recordOnly: true,
+        appliedToManifests: false
+      },
+      externalSummary: {
+        totalExternalFindings: quickWinsExternalItems.length + trackDExternalItems.length + trackEExternalItems.length,
+        quickWinsExternalCount: quickWinsExternalItems.length,
+        trackDExternalCount: trackDExternalItems.length,
+        trackEExternalCount: trackEExternalItems.length,
+        recordOnly: true,
+        appliedToManifests: false
       }
     },
     compression

@@ -267,7 +267,7 @@ test('v7-4 (Req 4): CVE ID Breakdown is emitted in both GFM-valid Markdown repor
     assert.ok(revMd.includes('`CVE-2023-1001`') && revMd.includes('`CVE-2022-1471`'));
     assert.equal(validateMarkdownFormat(revMd).valid, true);
 
-    // 4b. Per-Repo Excel .xlsx workbook is valid OOXML ZIP with all 5 sheets & CVE IDs
+    // 4b. Per-Repo Excel .xlsx workbook is valid OOXML ZIP with all 7 sheets (incl. quick-wins-external & track-D-external) & CVE IDs
     const xlsxPath = path.join(tmpDir, 'payments-api-cve-breakdown.xlsx');
     const xlRes = exportRepoCveBreakdownExcel(xlsxPath, {
       repoSlug: 'bank-payments-api',
@@ -284,7 +284,9 @@ test('v7-4 (Req 4): CVE ID Breakdown is emitted in both GFM-valid Markdown repor
         { cveId: 'CVE-2020-9999', packageKey: 'commons-httpclient:commons-httpclient', installedVersion: '3.1', track: TRACKS.NO_FIX_REMEDIATION_PLAN, severity: 'HIGH', cleared: false }
       ]
     });
-    assert.equal(xlRes.sheetNames.length, 5);
+    assert.equal(xlRes.sheetNames.length, 7);
+    assert.ok(xlRes.sheetNames.includes('quick-wins-external'));
+    assert.ok(xlRes.sheetNames.includes('track-D-external'));
     const zipEntries = inspectXlsxZipEntries(xlsxPath);
     assert.ok(zipEntries['[Content_Types].xml'], 'XLSX must contain [Content_Types].xml');
     assert.ok(zipEntries['xl/workbook.xml'].includes('CVE ID Breakdown'));
@@ -442,17 +444,23 @@ test('v7-5 & v7-6 (Req 5 & 6): 3-Tier PR-Ready packages under /workspace/{repoSl
       'Tier 3 MUST NOT include Tier 2 major upgrade files!'
     );
 
-    // Verify Tier 1 detail table columns, Tier 2 call-site/failure-mode/retired-method/Confluence content, Tier 3 remove/replace & virtual patches
+    // Verify Tier 1 detail table columns, Tier 2 call-site/failure-mode/retired-method/Confluence structured tables, Tier 3 remove/replace table & Repo Guide table
     const t1Md = fs.readFileSync(t1ReportPath, 'utf8');
     const t2Md = fs.readFileSync(t2ReportPath, 'utf8');
     const t3Md = fs.readFileSync(t3ReportPath, 'utf8');
+    const guideMd = fs.readFileSync(path.join(outDir, 'REPO_TIERED_REMEDIATION_GUIDE.md'), 'utf8');
     assert.ok(t1Md.includes('| Fully Qualified Package Name | Type | Upgrade | Change (From -> To) |'));
+    assert.ok(t1Md.includes('Structured Change Explanation & Rationale'));
     assert.ok(t1Md.includes('`org.apache.commons:commons-text`') && t1Md.includes('`1.9 -> 1.10.0`'));
+    assert.ok(t2Md.includes('Structured Code, Call-Site & Retired-Method Change Explanation Table'));
     assert.ok(t2Md.includes('Remittance Core Arch') && t2Md.includes('LoaderOptions') && t2Md.includes('>>> L   1'));
+    assert.ok(t3Md.includes('Structured Remove-or-Replace Change Explanation Table'));
     assert.ok(t3Md.includes('Remove vs. Replace Assessment') && t3Md.includes('Excludes Tier 2'));
+    assert.ok(guideMd.includes('Recommended Execution & Change Rollout Sequence'));
     assert.equal(validateMarkdownFormat(t1Md).valid, true);
     assert.equal(validateMarkdownFormat(t2Md).valid, true);
     assert.equal(validateMarkdownFormat(t3Md).valid, true);
+    assert.equal(validateMarkdownFormat(guideMd).valid, true);
 
     // Verify structurally organized tests in each tier have rich structured developer comments passing GR-010v2 comment audit
     for (const [tierFolder, testRel] of [
@@ -465,10 +473,12 @@ test('v7-5 & v7-6 (Req 5 & 6): 3-Tier PR-Ready packages under /workspace/{repoSl
       assert.equal(commentAudit.passed, true, `Organized test ${testRel} must carry rich structured developer comments`);
     }
 
-    // Verify Extreme Compression + Original Directory Removal to save space
+    // Verify Extreme Compression + Original Directory Removal to save space (NO archive.sha256 sidecar written!)
     const comp = compressRepoBundleExtreme(outDir, { removeOriginal: true });
     assert.ok(fs.existsSync(comp.archivePath), 'Compressed archive must exist');
-    assert.ok(fs.existsSync(comp.checksumPath), 'Archive SHA-256 checksum file must exist');
+    assert.equal(comp.checksumPath, null, 'No archive.sha256 sidecar file should be written');
+    assert.equal(fs.existsSync(path.join(wsRoot, `${unpacked.repoSlug}.archive.sha256`)), false, 'archive.sha256 sidecar MUST NOT exist on disk');
+    assert.match(comp.archiveSha256, /^[a-f0-9]{64}$/, 'In-memory archive SHA-256 digest must still be returned');
     assert.equal(comp.originalRemoved, true, 'Original uncompressed output folder MUST be removed after verified compression');
     assert.equal(fs.existsSync(outDir), false, 'Uncompressed repo directory must no longer exist on disk');
     assert.ok(comp.compressedBytes < comp.originalBytes, 'Extreme compression must reduce footprint');
@@ -619,11 +629,12 @@ test('v7-8 (Principles & Inferential-Computational ROI Alignment): 0-token Tier-
     );
     assert.ok(modJava.includes('new SafeConstructor(new LoaderOptions())'), '0-token codemod output must be materialized in Tier 2 PR package');
 
-    // 4. Async non-blocking extreme compression verifies archive + removes uncompressed dir
+    // 4. Async non-blocking extreme compression verifies archive + removes uncompressed dir (no archive.sha256 sidecar!)
     const asyncComp = await compressRepoBundleExtremeAsync(pkgOut.workspaceOutputDir, { removeOriginal: true, preferNative: false });
     assert.equal(asyncComp.originalRemoved, true);
     assert.ok(fs.existsSync(asyncComp.archivePath));
-    assert.ok(fs.existsSync(asyncComp.checksumPath));
+    assert.equal(asyncComp.checksumPath, null);
+    assert.match(asyncComp.archiveSha256, /^[a-f0-9]{64}$/);
 
     // 5. Dynamic OODA loop propagates updatedTargetVersions cleanly on pivot recovery
     const oodaRepo = path.join(tmpRoot, 'ooda-repo');

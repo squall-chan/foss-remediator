@@ -245,12 +245,11 @@ Organize per-repository deliverables cleanly with reports, **copy-paste-ready ta
 ### Independent Adversarial Review & Verified Archive Cleanup
 
 1. **Adversarial Review (`@foss-review-summarizer`):** For Track D/E, recovered builds, or `blastScore > 4`, invoke read-only `@foss-review-summarizer` to audit `git diff`, build logs, seal hashes, and generated test files and emit `EXECUTIVE_REVIEW_BRIEF.md`.
-2. **Extreme Archive Compression & Verified Cleanup:** Compress `/workspace/{repoSlug}` with the strongest available compressor, verify the archive integrity and SHA-256 digest **before** deleting the uncompressed folder:
+2. **Extreme Archive Compression & Verified Cleanup (No `archive.sha256` Sidecar):** Compress `/workspace/{repoSlug}` with the strongest available compressor and verify archive readability **before** deleting the uncompressed folder (do not write an `archive.sha256` sidecar file):
    ```bash
    # Prefer xz -9e, fallback to zstd --ultra -22, fallback to gzip -9
    tar -C /workspace -cJf "/workspace/${repoSlug}.tar.xz" "${repoSlug}" \
      && tar -tJf "/workspace/${repoSlug}.tar.xz" >/dev/null \
-     && sha256sum "/workspace/${repoSlug}.tar.xz" > "/workspace/${repoSlug}.tar.xz.sha256" \
      && rm -rf "/workspace/${repoSlug}"
    ```
 3. **Human-in-the-Loop Stop:** Present the per-tier PR readiness status, `EXECUTIVE_REVIEW_BRIEF.md`, any Corporate Parent Escalation XML patches, and any Record-Only External Fix URLs requiring Nexus onboarding, then stop cleanly for human PR & CAB sign-off.

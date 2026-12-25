@@ -415,6 +415,48 @@ function normalizeFindingForExcel(f, ctx = {}) {
   const changeStr = f.track === TRACKS.OPENVEX_NOT_AFFECTED ? `${fromVer} (Unchanged — OpenVEX)` : `${fromVer} -> ${toVer}`;
   const reachStr = typeof f.reachability === 'object' ? f.reachability?.status || 'UNKNOWN' : f.reachability || 'UNKNOWN';
   const epssVal = f.epss ?? f.advisoryInfo?.epss;
+  const nr = f.detail?.nexusReconciliation || f.nexusReconciliation || {};
+  const isExternalOnly = Boolean(
+    !f.targetVersion &&
+      (f.externalFixRecordOnly ||
+        nr.externalFixRecordOnly ||
+        f.externalLatestMinorVersion ||
+        f.externalLatestMajorVersion ||
+        nr.externalLatestMinorVersion ||
+        nr.externalLatestMajorVersion ||
+        (f.track === TRACKS.NO_FIX_REMEDIATION_PLAN && (f.externalFixVersion || nr.externalFixVersion)))
+  );
+  const iqMinFixVersion =
+    f.iqMinFixVersion || nr.iqMinFixVersion || nr.advisoryMinRequirement || f.iqDetail?.recommendedVersions?.minFixVersion || '';
+  const internalLatestMinorVersion =
+    f.internalLatestMinorVersion || nr.internalLatestMinorVersion || nr.latestInternalSameMajorVersion || '';
+  const internalLatestMajorVersion =
+    f.internalLatestMajorVersion || nr.internalLatestMajorVersion || '';
+  const externalLatestMinorVersion = isExternalOnly
+    ? f.externalLatestMinorVersion || nr.externalLatestMinorVersion || ''
+    : '';
+  const externalLatestMajorVersion = isExternalOnly
+    ? f.externalLatestMajorVersion || nr.externalLatestMajorVersion || ''
+    : '';
+  const externalMinorPackageUrl = isExternalOnly
+    ? f.externalMinorPackageUrl || nr.externalMinorPackageUrl || ''
+    : '';
+  const externalMajorPackageUrl = isExternalOnly
+    ? f.externalMajorPackageUrl || nr.externalMajorPackageUrl || ''
+    : '';
+  const externalTierCategory = isExternalOnly
+    ? f.externalTierCategory || nr.externalTierCategory || (externalLatestMinorVersion ? 'EXTERNAL_QUICK_WIN' : externalLatestMajorVersion ? 'EXTERNAL_TRACK_D_MAJOR' : 'EXTERNAL_TRACK_E_NOFIX_EOL')
+    : 'NONE';
+  const reasoningArr = Array.isArray(f.triageReasoning)
+    ? f.triageReasoning
+    : Array.isArray(nr.triageReasoning)
+      ? nr.triageReasoning
+      : [];
+  const triageReasoningSummary =
+    reasoningArr.length > 0
+      ? reasoningArr.map((r) => `[${r.stage}: ${r.decision}] ${r.detail}`).join(' | ')
+      : nr.note || '';
+
   return {
     cveId: String(f.cveId || f.findingId || 'UNKNOWN').toUpperCase(),
     repoSlug: ctx.repoSlug || f.repoSlug || f.appName || '-',
@@ -427,6 +469,15 @@ function normalizeFindingForExcel(f, ctx = {}) {
     depType: inferDependencyTypeLabel(f),
     upgradeType: inferUpgradeTypeLabel(f),
     fromVersion: fromVer,
+    iqMinFixVersion,
+    internalLatestMinorVersion,
+    internalLatestMajorVersion,
+    externalLatestMinorVersion,
+    externalLatestMajorVersion,
+    externalMinorPackageUrl,
+    externalMajorPackageUrl,
+    externalTierCategory,
+    isExternalOnly,
     toVersion: toVer,
     change: changeStr,
     severity: String(f.severity || 'UNKNOWN').toUpperCase(),
@@ -439,17 +490,10 @@ function normalizeFindingForExcel(f, ctx = {}) {
     cleared: f.cleared ? 'YES' : 'NO',
     buildStatus: f.tierBuildStatus || ctx.buildStatus || '-',
     prReady: f.prReady ? 'YES' : 'NO',
-    externalFixVersion:
-      f.track === TRACKS.NO_FIX_REMEDIATION_PLAN ||
-      Boolean(f.externalFixRecordOnly || f.detail?.nexusReconciliation?.externalFixRecordOnly || f.nexusReconciliation?.externalFixRecordOnly)
-        ? f.externalFixVersion || f.detail?.nexusReconciliation?.externalFixVersion || f.nexusReconciliation?.externalFixVersion || ''
-        : '',
-    externalFixUrl:
-      f.track === TRACKS.NO_FIX_REMEDIATION_PLAN ||
-      Boolean(f.externalFixRecordOnly || f.detail?.nexusReconciliation?.externalFixRecordOnly || f.nexusReconciliation?.externalFixRecordOnly)
-        ? f.externalFixUrl || f.detail?.nexusReconciliation?.externalFixUrl || f.nexusReconciliation?.externalFixUrl || ''
-        : '',
+    externalFixVersion: isExternalOnly ? f.externalFixVersion || nr.externalFixVersion || externalLatestMinorVersion || externalLatestMajorVersion || '' : '',
+    externalFixUrl: isExternalOnly ? f.externalFixUrl || nr.externalFixUrl || externalMinorPackageUrl || externalMajorPackageUrl || '' : '',
     iqReportUrl: f.iqReportUrl || f.sonatypeIqReport || ctx.iqReportUrl || '',
+    triageReasoningSummary,
     nextStep: f.plainEnglishSummary || f.recommendedAction || ''
   };
 }
@@ -464,7 +508,15 @@ const CVE_BREAKDOWN_COLUMNS = [
   { header: 'Fully Qualified Package Name', key: 'packageFqn', width: 38 },
   { header: 'Type', key: 'depType', width: 18 },
   { header: 'Upgrade', key: 'upgradeType', width: 28 },
-  { header: 'From Version', key: 'fromVersion', width: 15 },
+  { header: 'Installed Version', key: 'fromVersion', width: 16 },
+  { header: 'IQ Advisory Target Fixed', key: 'iqMinFixVersion', width: 20 },
+  { header: 'Latest Minor (Internal)', key: 'internalLatestMinorVersion', width: 20 },
+  { header: 'Latest Major (Internal)', key: 'internalLatestMajorVersion', width: 20 },
+  { header: 'Latest Minor (External)', key: 'externalLatestMinorVersion', width: 20 },
+  { header: 'Latest Major (External)', key: 'externalLatestMajorVersion', width: 20 },
+  { header: 'External Minor URL (Record-Only)', key: 'externalMinorPackageUrl', width: 44 },
+  { header: 'External Major URL (Record-Only)', key: 'externalMajorPackageUrl', width: 44 },
+  { header: 'External Tier Category', key: 'externalTierCategory', width: 26 },
   { header: 'To Version', key: 'toVersion', width: 18 },
   { header: 'Change (From -> To)', key: 'change', width: 26 },
   { header: 'Severity', key: 'severity', width: 12 },
@@ -480,6 +532,7 @@ const CVE_BREAKDOWN_COLUMNS = [
   { header: 'External Fix Version (Record-Only)', key: 'externalFixVersion', width: 28 },
   { header: 'External Fix URL (Record-Only)', key: 'externalFixUrl', width: 44 },
   { header: 'Sonatype IQ Report URL', key: 'iqReportUrl', width: 34 },
+  { header: 'Harness Triage Reasoning', key: 'triageReasoningSummary', width: 52 },
   { header: 'Developer Next Step', key: 'nextStep', width: 48 }
 ];
 
@@ -515,6 +568,8 @@ export function exportRepoCveBreakdownExcel(
   const t1Rows = rows.filter((r) => r.tierNumber === 1);
   const t2Rows = rows.filter((r) => r.tierNumber === 2);
   const t3Rows = rows.filter((r) => r.tierNumber === 3);
+  const qwExtRows = rows.filter((r) => r.isExternalOnly && r.externalTierCategory === 'EXTERNAL_QUICK_WIN');
+  const tdExtRows = rows.filter((r) => r.isExternalOnly && r.externalTierCategory === 'EXTERNAL_TRACK_D_MAJOR');
 
   const summaryRows = [
     { metric: 'Repository Slug', value: repoSlug, detail: gitRepoUrl || '-' },
@@ -523,6 +578,8 @@ export function exportRepoCveBreakdownExcel(
     { metric: 'Tier 1 — Quick Wins (Dead Removal + Minor/Patch + OpenVEX)', value: t1Rows.length, detail: `Build: ${tiers.tier1?.buildStatus || 'N/A'} | Log: tier-1-build.log` },
     { metric: 'Tier 2 — Track D Major Upgrades (Includes Tier 1)', value: t2Rows.length, detail: `Build: ${tiers.tier2?.buildStatus || 'N/A'} | Log: tier-2-build.log` },
     { metric: 'Tier 3 — Track E No-Fix / EOL (Includes Tier 1 ONLY; Excludes Tier 2)', value: t3Rows.length, detail: `Build: ${tiers.tier3?.buildStatus || 'N/A'} | Log: tier-3-build.log` },
+    { metric: 'quick-wins-external (External Minor/Patch — Record-Only)', value: qwExtRows.length, detail: 'Folder: quick-wins-external/ (NOT Applied; internal Nexus mirror onboarding)' },
+    { metric: 'track-D-external (External Major Upgrades — Record-Only)', value: tdExtRows.length, detail: 'Folder: track-D-external/ (NOT Applied; internal Nexus mirror + Track D review)' },
     { metric: 'SSVC ACT / ATTEND Count', value: rows.filter((r) => r.ssvcDecision === 'ACT' || r.ssvcDecision === 'ATTEND').length, detail: `CISA KEV: ${rows.filter((r) => r.kev === 'YES').length}` }
   ];
 
@@ -539,7 +596,9 @@ export function exportRepoCveBreakdownExcel(
     { name: 'CVE ID Breakdown', columns: CVE_BREAKDOWN_COLUMNS, rows },
     { name: 'Tier 1 Quick Wins', columns: CVE_BREAKDOWN_COLUMNS, rows: t1Rows },
     { name: 'Tier 2 Track D Major', columns: CVE_BREAKDOWN_COLUMNS, rows: t2Rows },
-    { name: 'Tier 3 Track E No-Fix EOL', columns: CVE_BREAKDOWN_COLUMNS, rows: t3Rows }
+    { name: 'Tier 3 Track E No-Fix EOL', columns: CVE_BREAKDOWN_COLUMNS, rows: t3Rows },
+    { name: 'quick-wins-external', columns: CVE_BREAKDOWN_COLUMNS, rows: qwExtRows },
+    { name: 'track-D-external', columns: CVE_BREAKDOWN_COLUMNS, rows: tdExtRows }
   ]);
 }
 
@@ -565,6 +624,8 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
   const t1Rows = allRows.filter((r) => r.tierNumber === 1);
   const t2Rows = allRows.filter((r) => r.tierNumber === 2);
   const t3Rows = allRows.filter((r) => r.tierNumber === 3);
+  const qwExtRows = allRows.filter((r) => r.isExternalOnly && r.externalTierCategory === 'EXTERNAL_QUICK_WIN');
+  const tdExtRows = allRows.filter((r) => r.isExternalOnly && r.externalTierCategory === 'EXTERNAL_TRACK_D_MAJOR');
 
   const buildVerifiedApps = apps.filter(
     (a) =>
@@ -585,7 +646,9 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
     { kpi: 'Remaining Critical / High', value: `${metrics.remainingByCriticality?.CRITICAL ?? 0}C / ${metrics.remainingByCriticality?.HIGH ?? 0}H`, notes: `SSVC ACT/ATTEND Open: ${allRows.filter((r) => r.cleared !== 'YES' && (r.ssvcDecision === 'ACT' || r.ssvcDecision === 'ATTEND')).length}` },
     { kpi: 'Tier 1 — Quick Wins (Dead Removal + Minor + OpenVEX)', value: t1Rows.length, notes: `Cleared: ${t1Rows.filter((r) => r.cleared === 'YES').length} | Immediate low-risk PR merge` },
     { kpi: 'Tier 2 — Track D Major Upgrades (Includes Tier 1)', value: t2Rows.length, notes: `Requires breaking-API review, retired-method fixes & SOTA tests` },
-    { kpi: 'Tier 3 — Track E No-Fix / EOL (Includes Tier 1 ONLY)', value: t3Rows.length, notes: `Architect / AppSec decision (Option 1-5) + interim virtual patches` }
+    { kpi: 'Tier 3 — Track E No-Fix / EOL (Includes Tier 1 ONLY)', value: t3Rows.length, notes: `Architect / AppSec decision (Option 1-5) + interim virtual patches` },
+    { kpi: 'quick-wins-external (External Minor/Patch — Record-Only)', value: qwExtRows.length, notes: 'Same-major external quick wins awaiting internal Nexus mirror sync (NOT applied)' },
+    { kpi: 'track-D-external (External Major Upgrades — Record-Only)', value: tdExtRows.length, notes: 'Major-version external upgrades awaiting internal Nexus onboarding & Track D review (NOT applied)' }
   ];
 
   const appRollupRows = apps.map((a) => {
@@ -621,6 +684,8 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
     { name: 'Tier 1 Quick Wins', columns: CVE_BREAKDOWN_COLUMNS, rows: t1Rows },
     { name: 'Tier 2 Track D Major', columns: CVE_BREAKDOWN_COLUMNS, rows: t2Rows },
     { name: 'Tier 3 Track E No-Fix EOL', columns: CVE_BREAKDOWN_COLUMNS, rows: t3Rows },
+    { name: 'quick-wins-external', columns: CVE_BREAKDOWN_COLUMNS, rows: qwExtRows },
+    { name: 'track-D-external', columns: CVE_BREAKDOWN_COLUMNS, rows: tdExtRows },
     {
       name: 'App Portfolio Rollup',
       columns: [

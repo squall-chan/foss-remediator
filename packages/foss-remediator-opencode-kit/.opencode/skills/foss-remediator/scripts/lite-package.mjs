@@ -1,20 +1,23 @@
 #!/usr/bin/env node
 /**
- * Lightweight 3-Tier PR Packager, OpenVEX Emitter & Verified Archive Tool (Single-Repo, Zero-Dependency)
+ * Lightweight 3-Tier (+ Separate External Record-Only Tiers: `quick-wins-external` & `track-D-external`) PR Packager, OpenVEX Emitter & Verified Archive Tool
  *
  * Capabilities:
  *   1. `export-tier` — Exports `changes.patch`, `modified-files/`, organized `tests/<tier>/`,
  *                      copy-paste-ready table-format `PR_DESCRIPTION.md` (with cumulative Tier 1+2
  *                      visibility & real `--gate-json` PASS/BLOCK metrics), outside `tier-<N>-build.log`,
- *                      outside `TIER_<N>_*.md` report, top-level `REPO_TIERED_REMEDIATION_GUIDE.md`,
- *                      `manifest.sha256`, and `{repoSlug}-cve-breakdown.md` + `.csv` under `/workspace/{repoSlug}`.
- *                      Enforces strict Tier 3 exclusion of Tier 2 diffs when `--tier2-ref` is passed.
+ *                      outside `TIER_<N>_*.md` report, separate `--tier quick-wins-external`
+ *                      (`quick-wins-external/`) and `--tier track-D-external` (`track-D-external/`)
+ *                      strictly record-only bundles, top-level `REPO_TIERED_REMEDIATION_GUIDE.md`,
+ *                      `manifest.sha256`, and 8-column `{repoSlug}-cve-breakdown.md` + `.csv` under
+ *                      `/workspace/{repoSlug}`. Enforces strict Tier 3 exclusion of Tier 2 diffs when
+ *                      `--tier2-ref` is passed.
  *   2. `emit-vex`    — Generates a standards-compliant OpenVEX v0.2.0 JSON document at 0 extra LLM tokens.
  *   3. `archive`     — Compresses `/workspace/{repoSlug}` (`tar.xz` -> `tar.gz` -> pure-Node POSIX USTAR `.tar.gz`
  *                      fallback), verifies archive readability + SHA-256 digest BEFORE deleting the raw folder.
  *
  * Usage:
- *   node lite-package.mjs export-tier --repo <dir> --tier <1|2|3> --base <gitRef> --out-root </workspace/slug>
+ *   node lite-package.mjs export-tier --repo <dir> --tier <1|2|3|quick-wins-external|track-D-external> --base <gitRef> --out-root </workspace/slug>
  *                         [--triage-json triage.json] [--build-log tier-1-build.log] [--gate-json ci-gate-tier1.json] [--tier2-ref <ref>]
  *   node lite-package.mjs emit-vex --cve CVE-XXXX --package <pkg> --justification <str> --out <openvex.json> [--status not_affected]
  *   node lite-package.mjs archive --workspace-dir </workspace/slug> [--keep-original]
@@ -36,7 +39,9 @@ import {
 const TIER_META = {
   '1': { dir: 'tier-1-quick-wins', report: 'TIER_1_QUICK_WINS_REPORT.md', title: 'Tier 1 — Quick Wins (Dead Removals, Minor/Patch & OpenVEX)' },
   '2': { dir: 'tier-2-track-d-major', report: 'TIER_2_TRACK_D_MAJOR_REPORT.md', title: 'Tier 2 — Track D Major Upgrades (Cumulative: Includes All Tier 1 Fixes)' },
-  '3': { dir: 'tier-3-track-e-nofix-eol', report: 'TIER_3_TRACK_E_NOFIX_EOL_REPORT.md', title: 'Tier 3 — Track E No-Fix / EOL / External Record-Only (Includes Tier 1 ONLY — Strictly Excludes Tier 2)' }
+  '3': { dir: 'tier-3-track-e-nofix-eol', report: 'TIER_3_TRACK_E_NOFIX_EOL_REPORT.md', title: 'Tier 3 — Track E No-Fix / EOL (Includes Tier 1 ONLY — Strictly Excludes Tier 2)' },
+  'quick-wins-external': { dir: 'quick-wins-external', report: 'QUICK_WINS_EXTERNAL_REPORT.md', title: 'External-Sourced Tier — quick-wins-external (Record-Only — NOT Applied)', externalCategory: 'EXTERNAL_QUICK_WIN' },
+  'track-D-external': { dir: 'track-D-external', report: 'TRACK_D_EXTERNAL_REPORT.md', title: 'External-Sourced Tier — track-D-external (Record-Only — NOT Applied)', externalCategory: 'EXTERNAL_TRACK_D_MAJOR' }
 };
 
 function csvEscape(val) {
@@ -44,67 +49,118 @@ function csvEscape(val) {
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+function appendExternal8ColTable(lines, heading, list) {
+  lines.push(`## ${heading}`, '');
+  lines.push('| CVE ID | Package | Installed | IQ Target Fixed | Latest Minor (Internal) | Latest Major (Internal) | Latest Minor (External) | Latest Major (External) | External Minor URL | External Major URL |');
+  lines.push('| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |');
+  if (list.length === 0) {
+    lines.push('| - | _None_ | - | - | - | - | - | - | - | - |');
+  } else {
+    for (const f of list) {
+      lines.push(
+        `| \`${f.cveId}\` | \`${f.packageKey}\` | \`${f.installedVersion || '-'}\` | \`${f.iqMinFixVersion || '-'}\` | \`${f.internalLatestMinorVersion || 'None'}\` | \`${f.internalLatestMajorVersion || 'None'}\` | ${f.externalLatestMinorVersion ? `\`${f.externalLatestMinorVersion}\`` : '-'} | ${f.externalLatestMajorVersion ? `\`${f.externalLatestMajorVersion}\`` : '-'} | ${f.externalMinorPackageUrl || '-'} | ${f.externalMajorPackageUrl || '-'} |`
+      );
+    }
+  }
+  lines.push('');
+}
+
 function buildTierReportMarkdown(tierKey, meta, { repoSlug, findings = [], changedFiles = [], buildLogName }) {
   const lines = [
     `# ${meta.title}`,
     '',
-    `- **Repository:** \`${repoSlug}\``,
-    `- **Build Log (Outside PR Package):** \`${buildLogName || `tier-${tierKey}-build.log`}\``,
-    `- **Modified Files Count:** ${changedFiles.length}`,
+    '## 0. Report Metadata Summary',
+    '',
+    '| Attribute | Value |',
+    '| :--- | :--- |',
+    `| Repository | \`${repoSlug}\` |`,
+    `| Tier Scope | ${meta.title} |`,
+    `| Isolated Build Log | \`${buildLogName || `tier-${tierKey}-build.log`}\` |`,
+    `| Modified Files Count | ${changedFiles.length} |`,
     ''
   ];
 
   if (tierKey === '1') {
     const t1 = findings.filter((f) => f.tier === 'TIER_1');
-    lines.push('## Tier 1 Quick Wins Table', '');
-    lines.push('| Fully Qualified Package Name | Type | Upgrade | Change | CVE IDs |');
-    lines.push('| :--- | :--- | :--- | :--- | :--- |');
+    lines.push('## 1. Tier 1 Quick Wins & Structured Change Explanation Table', '');
+    lines.push('| Fully Qualified Package Name | Type | Upgrade | Change | CVE IDs | Structured Change Explanation & Rationale |');
+    lines.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
     if (t1.length === 0) {
-      lines.push('| _None_ | - | - | - | - |');
+      lines.push('| _None_ | - | - | - | - | No internal Tier 1 quick wins applicable. |');
     } else {
       for (const f of t1) {
         const upg = f.track === 'DEAD_DEPENDENCY_REMOVAL' ? 'dead-removal' : f.track === 'OPENVEX_NOT_AFFECTED' ? 'openvex' : 'minor';
         const chg = f.selectedVersion ? `${f.installedVersion} -> ${f.selectedVersion}` : f.track;
-        lines.push(`| \`${f.packageKey}\` | \`${f.ecosystem}\` | \`${upg}\` | \`${chg}\` | \`${f.cveId}\` |`);
+        const rationale =
+          f.rationale ||
+          (upg === 'dead-removal'
+            ? 'Unused dependency verified unreachable; safely pruned from manifest.'
+            : upg === 'openvex'
+              ? 'Vulnerable code path unreachable; documented via OpenVEX without code changes.'
+              : 'Same-major internal Nexus upgrade satisfying IQ advisory minimum with zero breaking API changes.');
+        lines.push(`| \`${f.packageKey}\` | \`${f.ecosystem}\` | \`${upg}\` | \`${chg}\` | \`${f.cveId}\` | ${rationale} |`);
       }
     }
   } else if (tierKey === '2') {
     const t1 = findings.filter((f) => f.tier === 'TIER_1');
     const t2 = findings.filter((f) => f.tier === 'TIER_2');
     lines.push('> **Isolation Guarantee:** This PR package includes **ALL Tier 1 Quick Wins** plus the Track D major upgrades listed below.', '');
-    lines.push('| Tier | CVE ID | Package | Change | SSVC | Rationale |');
+    lines.push('## 1. Cumulative Tier 1 + Track D Major Structured Change Explanation Table', '');
+    lines.push('| Tier | CVE ID | Package | Change | SSVC | Structured Change Explanation & Rationale |');
     lines.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
-    if (t1.length === 0 && t2.length === 0) lines.push('| - | _None_ | - | - | - | - |');
+    if (t1.length === 0 && t2.length === 0) lines.push('| - | _None_ | - | - | - | No Tier 1/2 changes applicable. |');
     for (const f of t1) {
       const chg = f.selectedVersion ? `${f.installedVersion} -> ${f.selectedVersion}` : f.track;
-      lines.push(`| \`TIER_1 (Included)\` | \`${f.cveId}\` | \`${f.packageKey}\` | \`${chg}\` | \`${f.ssvc}\` | ${f.rationale || ''} |`);
+      lines.push(`| \`TIER_1 (Included)\` | \`${f.cveId}\` | \`${f.packageKey}\` | \`${chg}\` | \`${f.ssvc || '-'}\` | ${f.rationale || 'Bundled Tier 1 Quick-Win baseline fix.'} |`);
     }
     for (const f of t2) {
-      lines.push(`| \`TIER_2 (Track D)\` | \`${f.cveId}\` | \`${f.packageKey}\` | \`${f.installedVersion} -> ${f.selectedVersion || 'N/A'}\` | \`${f.ssvc}\` | ${f.rationale || ''} |`);
+      lines.push(`| \`TIER_2 (Track D)\` | \`${f.cveId}\` | \`${f.packageKey}\` | \`${f.installedVersion} -> ${f.selectedVersion || 'N/A'}\` | \`${f.ssvc || '-'}\` | ${f.rationale || 'Major version upgrade with call-site adaptation and SOTA parity tests.'} |`);
     }
+  } else if (tierKey === 'quick-wins-external' || tierKey === 'track-D-external') {
+    const extItems = findings.filter(
+      (f) => f.externalFixRecordOnly && !f.selectedVersion && f.externalTierCategory === meta.externalCategory
+    );
+    lines.push(`> **Record-Only Policy (\`${tierKey}/\`):** External packages were queried ONLY after confirming no internal Nexus version satisfies the IQ advisory minimum requirement. ZERO edits applied to Tier 1/2/3.`, '');
+    appendExternal8ColTable(lines, `1. ${tierKey} — 8-Column Internal vs. External Version & URL Matrix`, extItems);
+    lines.push('## 2. Structured Triage Reasoning & Recommended Action Table', '');
+    lines.push('| CVE ID | Package | Decision | Structured Explanation |');
+    lines.push('| :--- | :--- | :---: | :--- |');
+    if (extItems.length === 0) {
+      lines.push('| - | _None_ | **PASS** | Internal registries satisfied this category. |');
+    } else {
+      for (const f of extItems) {
+        const reason = Array.isArray(f.triageReasoning) && f.triageReasoning.length > 0
+          ? f.triageReasoning.map((r) => `${r.stage}: ${r.detail}`).join(' ; ')
+          : f.rationale || `Internal Nexus lacked version >= IQ target ${f.iqMinFixVersion || '-'}; submit external package for Nexus onboarding.`;
+        lines.push(`| \`${f.cveId}\` | \`${f.packageKey}\` | **RECORD_ONLY** | ${reason} |`);
+      }
+    }
+    lines.push('');
+    return lines.join('\n') + '\n';
   } else {
     const t3 = findings.filter((f) => f.tier === 'TIER_3');
     lines.push('> **Isolation Guarantee:** This PR package includes **ALL Tier 1 Quick Wins ONLY** and **STRICTLY EXCLUDES Tier 2 Major changes**.', '');
     lines.push('> **Record-Only External Fix Policy:** External fix versions below are **RECORD-ONLY** (NEVER applied to manifests or source code). Request internal Nexus mirroring/unblock or approve a Track E Remove/Replace plan (`GR-008`).', '');
-    lines.push('| CVE ID | Package | Installed | Status | External Fix Version (Record-Only) | External Fix URL (Record-Only) | Rationale |');
+    lines.push('## 1. Track E No-Fix / EOL Structured Change & Strategy Explanation Table', '');
+    lines.push('| CVE ID | Package | Installed | Status | External Fix Version (Record-Only) | External Fix URL (Record-Only) | Structured Rationale & Next Step |');
     lines.push('| :--- | :--- | :--- | :--- | :--- | :--- | :--- |');
-    if (t3.length === 0) lines.push('| _None_ | - | - | - | - | - | - |');
+    if (t3.length === 0) lines.push('| _None_ | - | - | - | - | - | No Track E items applicable. |');
     for (const f of t3) {
       const extVer = f.externalFixRecordOnly && f.externalFixVersion ? `\`${f.externalFixVersion}\`` : 'N/A';
       const extUrl = f.externalFixRecordOnly && f.externalFixUrl ? f.externalFixUrl : 'N/A';
-      lines.push(`| \`${f.cveId}\` | \`${f.packageKey}\` | \`${f.installedVersion}\` | \`PROPOSAL_READY (GR-008)\` | ${extVer} | ${extUrl} | ${f.rationale || ''} |`);
+      lines.push(`| \`${f.cveId}\` | \`${f.packageKey}\` | \`${f.installedVersion}\` | \`PROPOSAL_READY (GR-008)\` | ${extVer} | ${extUrl} | ${f.rationale || 'Requires Architect/AppSec sign-off on remove/replace or internal Nexus onboarding.'} |`);
     }
   }
 
-  lines.push('', '## Files Exported Into `pr-package/`', '');
-  lines.push('| File Path | Category | Destination |');
-  lines.push('| :--- | :--- | :--- |');
+  lines.push('', '## 2. Modified Files & Change Impact Table', '');
+  lines.push('| File Path | Category | Destination | Change Explanation |');
+  lines.push('| :--- | :--- | :--- | :--- |');
   if (changedFiles.length === 0) {
-    lines.push('| _None_ | - | `pr-package/changes.patch` |');
+    lines.push('| _None_ | - | `pr-package/changes.patch` | No file modifications in this tier. |');
   } else {
     for (const cf of changedFiles) {
       const isTest = isTestPath(cf);
-      lines.push(`| \`${cf}\` | ${isTest ? 'Test' : 'Source / Manifest'} | \`pr-package/${isTest ? `tests/${meta.dir}` : 'modified-files'}/${cf}\` |`);
+      lines.push(`| \`${cf}\` | ${isTest ? 'Test' : 'Source / Manifest'} | \`pr-package/${isTest ? `tests/${meta.dir}` : 'modified-files'}/${cf}\` | ${isTest ? 'Context-backed behavioral parity verification test.' : 'Minimal-impact manifest or call-site remediation change.'} |`);
     }
   }
   return lines.join('\n') + '\n';
@@ -115,6 +171,39 @@ function buildTierPrDescriptionMarkdown(
   meta,
   { repoSlug, findings = [], changedFiles = [], buildLogName, gateReport = null }
 ) {
+  if (tierKey === 'quick-wins-external' || tierKey === 'track-D-external') {
+    const extItems = findings.filter(
+      (f) => f.externalFixRecordOnly && !f.selectedVersion && f.externalTierCategory === meta.externalCategory
+    );
+    const lines = [
+      `## Nexus Onboarding Request — ${meta.title} (\`${repoSlug}\`)`,
+      '',
+      '> **Record-Only Table Summary:** Structured per Architecture Principle #13. Zero changes applied to target repository manifests or source code.',
+      '',
+      '### 1. 8-Column Internal vs. External Version & URL Matrix',
+      '',
+      '| CVE ID | Category | Package | Installed | IQ Target Fixed | Latest Minor (Internal) | Latest Major (Internal) | Latest Minor (External) | Latest Major (External) | External Minor URL | External Major URL |',
+      '| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |'
+    ];
+    if (extItems.length === 0) {
+      lines.push('| - | `NONE` | All findings satisfied internally | - | - | - | - | - | - | - | - |');
+    } else {
+      for (const f of extItems) {
+        lines.push(
+          `| \`${f.cveId}\` | \`${f.externalTierCategory || 'EXTERNAL_TRACK_E_NOFIX_EOL'}\` | \`${f.packageKey}\` | \`${f.installedVersion || '-'}\` | \`${f.iqMinFixVersion || '-'}\` | \`${f.internalLatestMinorVersion || 'None'}\` | \`${f.internalLatestMajorVersion || 'None'}\` | ${f.externalLatestMinorVersion ? `\`${f.externalLatestMinorVersion}\`` : '-'} | ${f.externalLatestMajorVersion ? `\`${f.externalLatestMajorVersion}\`` : '-'} | ${f.externalMinorPackageUrl || '-'} | ${f.externalMajorPackageUrl || '-'} |`
+        );
+      }
+    }
+    lines.push(
+      '',
+      '### 2. Onboarding Checklist',
+      '- [ ] Verified upstream checksums & provenance before importing into internal Nexus',
+      '- [ ] Confirmed Sonatype IQ Firewall policy clearance for mirrored package(s)',
+      ''
+    );
+    return lines.join('\n');
+  }
+
   const tierFindings =
     tierKey === '2'
       ? [
@@ -204,23 +293,46 @@ function writeCveBreakdowns(outRoot, repoSlug, findings = []) {
   const mdLines = [
     `# CVE Breakdown — ${repoSlug}`,
     '',
-    '| CVE ID | Package | Installed | Tier | Track | SSVC | Applied Target (Internal Only) | External Fix Version (Record-Only) | External Fix URL (Record-Only) |',
-    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
+    '| CVE ID | Package | Installed | IQ Target Fixed | Latest Minor (Internal) | Latest Major (Internal) | Latest Minor (External) | Latest Major (External) | External Minor URL | External Major URL | Tier | Track | Applied Target (Internal Only) |',
+    '| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- | :---: | :--- | :---: |'
   ];
   const csvLines = [
-    'CVE ID,Package,Installed Version,Tier,Track,SSVC,Applied Target (Internal Only),External Fix Version (Record-Only),External Fix URL (Record-Only)'
+    'CVE ID,Package,Installed Version,Tier,Track,SSVC,Applied Target (Internal Only),External Fix Version (Record-Only),External Fix URL (Record-Only),IQ Advisory Target Fixed,Latest Minor (Internal),Latest Major (Internal),Latest Minor (External),Latest Major (External),External Minor URL (Record-Only),External Major URL (Record-Only),External Tier Category'
   ];
 
   for (const f of findings) {
     const isExtOnly = Boolean(f.externalFixRecordOnly && !f.selectedVersion);
     const extVer = isExtOnly ? (f.externalFixVersion || '') : '';
     const extUrl = isExtOnly ? (f.externalFixUrl || '') : '';
+    const extMin = isExtOnly ? (f.externalLatestMinorVersion || '') : '';
+    const extMaj = isExtOnly ? (f.externalLatestMajorVersion || '') : '';
+    const extMinUrl = isExtOnly ? (f.externalMinorPackageUrl || '') : '';
+    const extMajUrl = isExtOnly ? (f.externalMajorPackageUrl || '') : '';
+    const extCat = isExtOnly ? (f.externalTierCategory || 'EXTERNAL_TRACK_E_NOFIX_EOL') : 'NONE';
     const applied = f.selectedVersion || '';
     mdLines.push(
-      `| \`${f.cveId}\` | \`${f.packageKey}\` | \`${f.installedVersion}\` | \`${f.tier}\` | \`${f.track}\` | \`${f.ssvc}\` | ${applied ? `\`${applied}\`` : '-'} | ${extVer ? `\`${extVer}\`` : '-'} | ${extUrl || '-'} |`
+      `| \`${f.cveId}\` | \`${f.packageKey}\` | \`${f.installedVersion}\` | \`${f.iqMinFixVersion || '-'}\` | \`${f.internalLatestMinorVersion || '-'}\` | \`${f.internalLatestMajorVersion || '-'}\` | ${extMin ? `\`${extMin}\`` : '-'} | ${extMaj ? `\`${extMaj}\`` : '-'} | ${extMinUrl || '-'} | ${extMajUrl || '-'} | \`${f.tier}\` | \`${f.track}\` | ${applied ? `\`${applied}\`` : '-'} |`
     );
     csvLines.push(
-      [f.cveId, f.packageKey, f.installedVersion, f.tier, f.track, f.ssvc, applied, extVer, extUrl].map(csvEscape).join(',')
+      [
+        f.cveId,
+        f.packageKey,
+        f.installedVersion,
+        f.tier,
+        f.track,
+        f.ssvc,
+        applied,
+        extVer,
+        extUrl,
+        f.iqMinFixVersion || '',
+        f.internalLatestMinorVersion || '',
+        f.internalLatestMajorVersion || '',
+        extMin,
+        extMaj,
+        extMinUrl,
+        extMajUrl,
+        extCat
+      ].map(csvEscape).join(',')
     );
   }
 
@@ -233,22 +345,30 @@ function writeCveBreakdowns(outRoot, repoSlug, findings = []) {
 
 function writeRepoTieredGuide(outRoot, repoSlug, findings = []) {
   const rows = [];
-  for (const tierKey of ['1', '2', '3']) {
+  for (const tierKey of ['1', '2', '3', 'quick-wins-external', 'track-D-external']) {
     const meta = TIER_META[tierKey];
     const tDir = path.join(outRoot, meta.dir);
     const exists = fs.existsSync(tDir);
-    const count = findings.filter((f) => f.tier === `TIER_${tierKey}`).length;
+    const isExtTier = tierKey === 'quick-wins-external' || tierKey === 'track-D-external';
+    const count = isExtTier
+      ? findings.filter((f) => f.externalFixRecordOnly && !f.selectedVersion && f.externalTierCategory === meta.externalCategory).length
+      : findings.filter((f) => f.tier === `TIER_${tierKey}`).length;
+    const label = isExtTier ? `**\`${tierKey}\`**` : `**Tier ${tierKey}**`;
     const isolation =
       tierKey === '1'
         ? 'Quick Wins only (Dead Removals, Minor/Patch, OpenVEX)'
         : tierKey === '2'
           ? 'Cumulative: Includes ALL Tier 1 + Track D Major'
-          : 'Includes Tier 1 ONLY — Strictly EXCLUDES Tier 2';
+          : tierKey === '3'
+            ? 'Includes Tier 1 ONLY — Strictly EXCLUDES Tier 2'
+            : tierKey === 'quick-wins-external'
+              ? 'External Quick Wins Record-Only (Same-Major Minor/Patch — NOT Applied)'
+              : 'External Track D Major Record-Only (Higher-Major Upgrades — NOT Applied)';
     const prLink = exists ? `[\`PR_DESCRIPTION.md\`](./${meta.dir}/PR_DESCRIPTION.md)` : '_Not exported yet_';
     const repLink = exists ? `[\`${meta.report}\`](./${meta.dir}/${meta.report})` : '-';
     const logPath = path.join(tDir, `tier-${tierKey}-build.log`);
-    const logLink = fs.existsSync(logPath) ? `[\`tier-${tierKey}-build.log\`](./${meta.dir}/tier-${tierKey}-build.log)` : '-';
-    rows.push(`| **Tier ${tierKey}** | ${count} | ${isolation} | ${prLink} | ${repLink} | ${logLink} |`);
+    const logLink = isExtTier ? '-' : fs.existsSync(logPath) ? `[\`tier-${tierKey}-build.log\`](./${meta.dir}/tier-${tierKey}-build.log)` : '-';
+    rows.push(`| ${label} | ${count} | ${isolation} | ${prLink} | ${repLink} | ${logLink} |`);
   }
 
   const content = [
@@ -303,12 +423,48 @@ export function exportTierLite({
 } = {}) {
   const tierKey = String(tier);
   const meta = TIER_META[tierKey];
-  if (!meta) return { ok: false, error: `Invalid --tier '${tier}'. Use 1, 2, or 3.` };
+  if (!meta) return { ok: false, error: `Invalid --tier '${tier}'. Use 1, 2, 3, quick-wins-external, or track-D-external.` };
 
   const absRepo = path.resolve(repoDir);
   const repoSlug = slugifyRepo(absRepo);
   const resolvedOutRoot = path.resolve(outRoot || path.join('/workspace', repoSlug));
   const tierDir = path.join(resolvedOutRoot, meta.dir);
+
+  if (tierKey === 'quick-wins-external' || tierKey === 'track-D-external') {
+    fs.mkdirSync(tierDir, { recursive: true });
+    let findings = [];
+    if (triageJsonPath && fs.existsSync(path.resolve(triageJsonPath))) {
+      const parsed = JSON.parse(fs.readFileSync(path.resolve(triageJsonPath), 'utf8'));
+      findings = parsed.findings || [];
+    }
+    const extItems = findings.filter(
+      (f) => f.externalFixRecordOnly && !f.selectedVersion && f.externalTierCategory === meta.externalCategory
+    );
+    const reportPath = path.join(tierDir, meta.report);
+    const prDescriptionPath = path.join(tierDir, 'PR_DESCRIPTION.md');
+    const onboardingPath = path.join(tierDir, 'external-onboarding-manifest.json');
+    fs.writeFileSync(reportPath, buildTierReportMarkdown(tierKey, meta, { repoSlug, findings, changedFiles: [], buildLogName: '-' }), 'utf8');
+    fs.writeFileSync(prDescriptionPath, buildTierPrDescriptionMarkdown(tierKey, meta, { repoSlug, findings: extItems, changedFiles: [], buildLogName: '-' }), 'utf8');
+    fs.writeFileSync(onboardingPath, JSON.stringify({ tier: tierKey, recordOnly: true, appliedToRepo: false, repoSlug, count: extItems.length, items: extItems }, null, 2) + '\n', 'utf8');
+    const breakdowns = writeCveBreakdowns(resolvedOutRoot, repoSlug, findings);
+    const guidePath = writeRepoTieredGuide(resolvedOutRoot, repoSlug, findings);
+    const manifestPath = writeWorkspaceManifestSha256(resolvedOutRoot);
+    return {
+      ok: true,
+      tier: tierKey,
+      recordOnly: true,
+      repoSlug,
+      tierDir,
+      reportPath,
+      prDescriptionPath,
+      onboardingPath,
+      guidePath,
+      manifestPath,
+      externalCount: extItems.length,
+      ...breakdowns
+    };
+  }
+
   const prPkgDir = path.join(tierDir, 'pr-package');
   const modFilesDir = path.join(prPkgDir, 'modified-files');
   const testsOutDir = path.join(prPkgDir, 'tests', meta.dir);
@@ -535,8 +691,6 @@ export function archiveWorkspaceLite({ workspaceDir, keepOriginal = false, force
         continue;
       }
       const sha256 = sha256File(archivePath);
-      const shaPath = `${archivePath}.sha256`;
-      fs.writeFileSync(shaPath, `${sha256}  ${path.basename(archivePath)}\n`, 'utf8');
       if (!keepOriginal) {
         fs.rmSync(absDir, { recursive: true, force: true });
       }
@@ -544,7 +698,7 @@ export function archiveWorkspaceLite({ workspaceDir, keepOriginal = false, force
         ok: true,
         method: `native-tar-${c.ext.slice(1)}`,
         archivePath,
-        sha256Path: shaPath,
+        sha256Path: null,
         sha256,
         archiveBytes: fs.statSync(archivePath).size,
         originalRemoved: !keepOriginal
@@ -557,8 +711,6 @@ export function archiveWorkspaceLite({ workspaceDir, keepOriginal = false, force
   try {
     createPureNodeTarGz(absDir, fallbackPath);
     const sha256 = sha256File(fallbackPath);
-    const shaPath = `${fallbackPath}.sha256`;
-    fs.writeFileSync(shaPath, `${sha256}  ${path.basename(fallbackPath)}\n`, 'utf8');
     if (!keepOriginal) {
       fs.rmSync(absDir, { recursive: true, force: true });
     }
@@ -566,7 +718,7 @@ export function archiveWorkspaceLite({ workspaceDir, keepOriginal = false, force
       ok: true,
       method: 'pure-node-ustar-gzip-level9',
       archivePath: fallbackPath,
-      sha256Path: shaPath,
+      sha256Path: null,
       sha256,
       archiveBytes: fs.statSync(fallbackPath).size,
       originalRemoved: !keepOriginal

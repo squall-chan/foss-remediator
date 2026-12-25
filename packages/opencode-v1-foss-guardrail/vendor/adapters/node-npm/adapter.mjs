@@ -51,13 +51,14 @@ function resolveNodePkgManager(repoDir) {
   return { bin: isWin ? 'npm.cmd' : 'npm', isWinCmd: isWin };
 }
 
-async function runNpm(repoDir, args, { phase = 'npm', env = {}, activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
+async function runNpm(repoDir, args, { phase = 'npm', env = {}, runtimeEnv = null, activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
   const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'node-npm', phase: 'build', requestedTimeoutMs: timeoutMs });
   const { bin, isWinCmd } = resolveNodePkgManager(repoDir);
   const accel = buildNodeAcceleration({ activeWorkers });
   const mergedEnv = {
     ...accel.extraEnv,
     ...process.env,
+    ...(runtimeEnv || {}),
     ...env
   };
   const spawnOpts = {
@@ -85,6 +86,7 @@ async function runNpm(repoDir, args, { phase = 'npm', env = {}, activeWorkers = 
     exitCode: res.status ?? 1,
     stdout: res.stdout || '',
     stderr: res.stderr || '',
+    timedOut: Boolean(res.timedOut),
     earlyAborted: Boolean(res.earlyAborted),
     digest,
     compactText: formatDigestText(digest)
@@ -305,12 +307,12 @@ export async function reachability(repoDir, finding, { coConsumers = {} } = {}) 
   };
 }
 
-export async function characterize(repoDir, { activeWorkers = 1, signal = null, timeoutMs = null } = {}) {
+export async function characterize(repoDir, { activeWorkers = 1, runtimeEnv = null, signal = null, timeoutMs = null } = {}) {
   const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'));
   if (!pkg.scripts?.test) {
     if (pkg.scripts?.build) {
-      const bRun = await runNpm(repoDir, ['run', 'build'], { phase: 'characterize-build', activeWorkers, signal, timeoutMs });
-      return { passed: bRun.exitCode === 0, exitCode: bRun.exitCode, realBuildExecuted: true, blueprint: true, logPath: bRun.digest.logPath, digest: bRun.compactText };
+      const bRun = await runNpm(repoDir, ['run', 'build'], { phase: 'characterize-build', activeWorkers, runtimeEnv, signal, timeoutMs });
+      return { passed: bRun.exitCode === 0, exitCode: bRun.exitCode, timedOut: Boolean(bRun.timedOut), realBuildExecuted: true, blueprint: true, logPath: bRun.digest.logPath, digest: bRun.compactText };
     }
     return {
       passed: false,
@@ -321,8 +323,8 @@ export async function characterize(repoDir, { activeWorkers = 1, signal = null, 
     };
   }
   const { testArgs } = buildNodeAcceleration({ testScript: pkg.scripts.test, activeWorkers });
-  const run = await runNpm(repoDir, testArgs, { phase: 'characterize', activeWorkers, signal, timeoutMs });
-  return { passed: run.exitCode === 0, exitCode: run.exitCode, realBuildExecuted: true, logPath: run.digest.logPath, digest: run.compactText };
+  const run = await runNpm(repoDir, testArgs, { phase: 'characterize', activeWorkers, runtimeEnv, signal, timeoutMs });
+  return { passed: run.exitCode === 0, exitCode: run.exitCode, timedOut: Boolean(run.timedOut), realBuildExecuted: true, logPath: run.digest.logPath, digest: run.compactText };
 }
 
 export async function remediate(repoDir, plan) {
@@ -372,6 +374,7 @@ export async function verify(
     syncLockfile = false,
     allowInstallScripts = false,
     activeWorkers = 1,
+    runtimeEnv = null,
     signal = null,
     timeoutMs = null,
     runNpmImpl = null
@@ -388,12 +391,13 @@ export async function verify(
       installArgs.push('--ignore-scripts');
       scriptsSuppressed = true;
     }
-    const syncRun = await npmRunner(repoDir, installArgs, { phase: 'verify-sync', env, signal, timeoutMs });
+    const syncRun = await npmRunner(repoDir, installArgs, { phase: 'verify-sync', env, runtimeEnv, signal, timeoutMs });
     if (syncRun && syncRun.exitCode !== 0) {
       return {
         compiled: false,
         testsPassed: false,
         exploitBlocked: false,
+        timedOut: Boolean(syncRun.timedOut),
         scriptsSuppressed,
         syncFailed: true,
         exitCode: syncRun.exitCode ?? 1,
@@ -414,25 +418,28 @@ export async function verify(
   let testRun = null;
   if (pkg.scripts?.test) {
     const { testArgs } = buildNodeAcceleration({ testScript: pkg.scripts.test, activeWorkers });
-    testRun = await npmRunner(repoDir, testArgs, { phase: 'verify-test', env, activeWorkers, signal, timeoutMs });
+    testRun = await npmRunner(repoDir, testArgs, { phase: 'verify-test', env, runtimeEnv, activeWorkers, signal, timeoutMs });
   }
   let buildOk = true;
   let buildLog = null;
   let buildDigest = null;
   let buildExit = 0;
+  let buildTimedOut = false;
   // Fail-fast: skip `npm run build` if unit tests already failed (saves 15–60s on broken trials!)
   if (pkg.scripts?.build && (!testRun || testRun.exitCode === 0)) {
-    const buildRun = await npmRunner(repoDir, ['run', 'build'], { phase: 'verify-build', env, activeWorkers, signal, timeoutMs });
+    const buildRun = await npmRunner(repoDir, ['run', 'build'], { phase: 'verify-build', env, runtimeEnv, activeWorkers, signal, timeoutMs });
     buildOk = buildRun.exitCode === 0;
     buildLog = buildRun.digest.logPath;
     buildDigest = buildRun.compactText;
     buildExit = buildRun.exitCode;
+    buildTimedOut = Boolean(buildRun.timedOut);
   }
   const testsPassed = testRun ? testRun.exitCode === 0 : buildOk;
   const hasExploitTests = verifyExploits && repoHasExploitProofTests(repoDir);
   return {
     compiled: buildOk,
     testsPassed,
+    timedOut: Boolean(testRun?.timedOut || buildTimedOut),
     exploitBlocked: Boolean(testsPassed && buildOk && hasExploitTests),
     scriptsSuppressed,
     exitCode: testRun && testRun.exitCode !== 0 ? testRun.exitCode : buildExit,

@@ -30,6 +30,10 @@ import {
   slimAppResultForPortfolio
 } from './portfolio-scheduler.mjs';
 import {
+  classifyEntryLane,
+  normalizeDynamicWorkerSpec
+} from './work-stealing-scheduler.mjs';
+import {
   BoundedLruMap,
   computeAppCasKey,
   loadCasAppResult,
@@ -842,26 +846,12 @@ export async function triageAmbiguousSecretsRedacted({
   };
 }
 
-function parseShardSpec(shardSpec) {
-  if (!shardSpec) return null;
-  const m = String(shardSpec).trim().match(/^(\d+)\s*\/\s*(\d+)$/);
-  if (!m) return null;
-  const index = Number.parseInt(m[1], 10);
-  const total = Number.parseInt(m[2], 10);
-  if (index < 1 || total < 1 || index > total) return null;
-  return { index, total };
-}
-
-function stableShardBucket(key, total) {
-  const digest = crypto.createHash('sha1').update(String(key || '')).digest();
-  return (digest.readUInt32BE(0) % total) + 1;
-}
-
 /**
  * Organization-Wide Daily Cyber Orchestrator (v3 Core Harness):
  * - Consumes minimal `(git_repo_url, application_id)` catalog (ZERO CVE IDs in input!)
  * - Supports ANY equipped Cyber Task / pure-Markdown skill (`foss-remediation`, `secret-hygiene`, custom)
- * - Runs Event-Driven DAG + CPU/RAM Headroom + Bounded IQ Semaphore + Per-Mirror Mutex + Live Heartbeat
+ * - Runs Multi-Lane Work-Stealing Event-Driven DAG (and Distributed SQLite Pull-Based Work-Stealing — ZERO static sharding!)
+ *   + Always-On Periodic Optimization Watchdog + CPU/RAM Headroom + Bounded IQ Semaphore + Per-Mirror Mutex + Live Heartbeat
  * - Streams every app result into `foss-ledger.sqlite` (WAL) + immutable `snapshots/YYYY-MM-DD/` + `latest/`
  * - Computes Day T vs Day T-1 Diff (`NEW_DISCLOSURE`, `NEW_DEPENDENCY_COMMIT`, `RESOLVED`, `ESCALATED`, `BUILD_REGRESSED`)
  * - Optionally prunes temporary workspaces immediately (`pruneWorkspaces: true`) for 500+ repo scale.
@@ -948,6 +938,10 @@ export async function runDailyCyberOrgScan({
   snapshotDate = new Date().toISOString().slice(0, 10),
   runId = null,
   shard = null,
+  workerId = null,
+  distributedWorkStealing = false,
+  dynamicLeaseMs = 120_000,
+  dynamicPollIntervalMs = 40,
   offline = false,
   showProgress = false,
   heartbeatIntervalMs = 5000,
@@ -1009,12 +1003,15 @@ export async function runDailyCyberOrgScan({
     throw new Error('Either catalogPath or apps array is required');
   }
 
-  // Optional horizontal sharding (`--shard 1/4`)
-  const shardSpec = parseShardSpec(shard);
-  if (shardSpec) {
-    catalogApps = catalogApps.filter(
-      (a) => stableShardBucket(a.applicationId, shardSpec.total) === shardSpec.index
-    );
+  // Dynamic Work-Stealing Worker Enrollment (NEVER static upfront modulo sharding!)
+  // Legacy `--shard i/N` flags are automatically migrated to dynamic pull-based SQLite work-stealing.
+  const dynamicWorkerSpec = normalizeDynamicWorkerSpec({
+    shard,
+    workerId,
+    distributedWorkStealing
+  });
+  if (dynamicWorkerSpec.warning) {
+    warnings.push(dynamicWorkerSpec.warning);
   }
 
   // Build DAG plan keyed uniquely by applicationId (using synthetic repoUrl key `appId::repoUrl` when monorepo shares repoUrl)
@@ -1250,6 +1247,57 @@ export async function runDailyCyberOrgScan({
       return { ...acquired, commitSha };
     };
 
+    let distributedQueue = null;
+    if (dynamicWorkerSpec.enabled && activePlanEntries.length > 0) {
+      const queueSeedItems = [];
+      for (const w of executionPlan.waves || []) {
+        for (const node of w.repos || []) {
+          const priorityScore =
+            (Number(node.criticalPathDepth) || 0) * 10_000 +
+            (Number(node.downstreamCount) || 0) * 1_000 +
+            (Number(node.graphPriorityScore) || 0) * 10 +
+            Math.min(999, Math.round((Number(node.heftRankMs) || 0) / 1000));
+          queueSeedItems.push({
+            workKey: node.repoUrl,
+            priorityScore,
+            lane: classifyEntryLane({ planNode: node }),
+            dependsOn: (node.upstreamDeps || []).map((u) => u.upstreamRepoUrl).filter(Boolean),
+            payload: { appName: node.appName, ecosystem: node.ecosystem }
+          });
+        }
+      }
+      ledger.seedDynamicWorkQueue(resolvedWorkflowId, queueSeedItems);
+      const effectiveWorkerId = dynamicWorkerSpec.workerId;
+      distributedQueue = {
+        workflowId: resolvedWorkflowId,
+        workerId: effectiveWorkerId,
+        leaseMs: dynamicLeaseMs,
+        pollIntervalMs: dynamicPollIntervalMs,
+        claimNext: ({ preferredLane = null } = {}) =>
+          ledger.claimNextDynamicWorkItem(resolvedWorkflowId, {
+            workerId: effectiveWorkerId,
+            leaseMs: dynamicLeaseMs,
+            preferredLane
+          }),
+        renewLease: (workKey) =>
+          ledger.renewDynamicWorkLease(resolvedWorkflowId, workKey, {
+            workerId: effectiveWorkerId,
+            leaseMs: dynamicLeaseMs
+          }),
+        complete: (workKey, { status = 'COMPLETED' } = {}) =>
+          ledger.completeDynamicWorkItem(resolvedWorkflowId, workKey, {
+            workerId: effectiveWorkerId,
+            status
+          }),
+        release: (workKey) =>
+          ledger.releaseDynamicWorkItem(resolvedWorkflowId, workKey, {
+            workerId: effectiveWorkerId
+          }),
+        reclaimExpired: () => ledger.reclaimExpiredDynamicWorkLeases(resolvedWorkflowId),
+        getStats: () => ledger.getDynamicWorkQueueStats(resolvedWorkflowId)
+      };
+    }
+
     const dagExec = await executeDagWithAdaptiveConcurrency({
       executionPlan,
       itemsByRepoUrl: entryById,
@@ -1260,6 +1308,9 @@ export async function runDailyCyberOrgScan({
       maxAppRetries,
       retryBackoffMs,
       postScanConcurrency,
+      distributedQueue,
+      watchdogLedger: ledger,
+      watchdogWorkflowId: resolvedWorkflowId,
       enableWatchdog,
       watchdogOptions,
       watchdogSupervisor,
@@ -1822,6 +1873,13 @@ export async function runDailyCyberOrgScan({
       watchdogSummary: dagExec.watchdogSummary || null,
       pipelineTelemetry: {
         schedulingMode: dagExec.schedulingMode,
+        workStealingMode: dagExec.workStealingMode || 'MULTI_LANE_WORK_STEALING',
+        workStealingSummary: dagExec.workStealingSummary || null,
+        distributedWorkStealingSummary: dagExec.distributedWorkStealingSummary || null,
+        runtimeDagEdgesDiscovered: dagExec.runtimeDagEdgesDiscovered || 0,
+        splitPhasePreWarmedCount: dagExec.splitPhasePreWarmedCount || 0,
+        cohortGateSummary: dagExec.cohortGateSummary || null,
+        elasticLaneAdjustments: dagExec.elasticLaneAdjustments || 0,
         pipelineMode: dagExec.pipelineMode,
         casCacheHits,
         resumedSkippedCount: resumedSkippedAppIds.length,

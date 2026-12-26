@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveGraphBounds } from '../../lib/graph-bounds.mjs';
 import { atomicWriteFileSync } from '../../lib/perf-cache.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -926,64 +927,123 @@ export function validateOntologyConstraints(db, { snapshotDate = null, jurisdict
 }
 
 /**
- * Multi-hop Parent-BOM Leverage Query (`WITH RECURSIVE` over `graph_edges_current`).
- * Ranks every Parent BOM / shared dependency by total downstream apps & open CRITICAL/HIGH CVEs cleared.
+ * Hard-bounded Multi-hop Parent-BOM Leverage Query (iterative indexed BFS over `graph_edges_current`).
+ * Enforces strict maxDepth & maxVisitedNodes ceilings to eliminate exponential diamond-path blowup!
  */
-export function queryBomLeverage(db, { limit = 20 } = {}) {
-  const rows = db
+export function queryBomLeverage(db, { limit = 20, maxDepth = undefined, maxVisitedNodes = undefined } = {}) {
+  const bounds = resolveGraphBounds('dependency-graph', {
+    ...(maxDepth != null ? { maxDepth } : {}),
+    ...(maxVisitedNodes != null ? { maxVisitedNodes } : {})
+  });
+  const seedEdges = db
     .prepare(
-      `WITH RECURSIVE downstream(root_bom, app_node, depth, visited) AS (
-         SELECT dst_id, src_id, 1, '|' || dst_id || '|' || src_id || '|'
-         FROM graph_edges_current
-         WHERE rel_type IN ('INHERITS_PARENT', 'IMPORTS_BOM')
-         UNION ALL
-         SELECT d.root_bom, e.src_id, d.depth + 1, d.visited || e.src_id || '|'
-         FROM downstream d
-         JOIN graph_edges_current e
-           ON e.dst_id = d.app_node
-          AND e.rel_type IN ('INHERITS_PARENT', 'IMPORTS_BOM')
-         WHERE d.depth < 8 AND INSTR(d.visited, '|' || e.src_id || '|') = 0
-       )
-       SELECT
-         d.root_bom AS bom_node_id,
-         COALESCE(bn.label, d.root_bom) AS bom_label,
-         COALESCE(bn.node_type, 'ManagedParentBOM') AS bom_type,
-         COUNT(DISTINCT d.app_node) AS impacted_apps,
-         MAX(d.depth) AS max_hop_depth,
-         COUNT(DISTINCT CASE WHEN json_extract(f.props_json, '$.cleared') = 0 THEN f.dst_id END) AS open_findings,
-         COUNT(DISTINCT CASE WHEN json_extract(f.props_json, '$.cleared') = 0 AND json_extract(f.props_json, '$.severity') = 'CRITICAL' THEN f.dst_id END) AS open_critical,
-         COUNT(DISTINCT CASE WHEN json_extract(f.props_json, '$.cleared') = 0 AND json_extract(f.props_json, '$.severity') = 'HIGH' THEN f.dst_id END) AS open_high
-       FROM downstream d
-       LEFT JOIN graph_nodes bn ON bn.node_id = d.root_bom
-       LEFT JOIN graph_edges_current f
-         ON f.src_id = d.app_node AND f.rel_type = 'HAS_FINDING'
-       GROUP BY d.root_bom
-       ORDER BY open_critical DESC, open_findings DESC, impacted_apps DESC
-       LIMIT ?`
+      `SELECT src_id, dst_id FROM graph_edges_current
+       WHERE rel_type IN ('INHERITS_PARENT', 'IMPORTS_BOM')`
     )
-    .all(Number(limit));
+    .all();
+
+  if (seedEdges.length === 0) {
+    return { answerability: 'INSUFFICIENT_DATA', count: 0, leverageRanking: [], traversalBounds: { ...bounds, truncated: false } };
+  }
+
+  // Adjacency: parent/BOM node -> direct consumer nodes
+  const childrenByParent = new Map();
+  const rootBoms = new Set();
+  for (const e of seedEdges) {
+    rootBoms.add(e.dst_id);
+    if (!childrenByParent.has(e.dst_id)) childrenByParent.set(e.dst_id, []);
+    childrenByParent.get(e.dst_id).push(e.src_id);
+  }
+
+  let truncated = false;
+  const bomDownstream = new Map(); // root_bom -> { apps: Set, maxDepth }
+  for (const rootBom of rootBoms) {
+    const visited = new Set([rootBom]);
+    const apps = new Set();
+    let maxSeenDepth = 0;
+    const queue = [{ id: rootBom, depth: 0 }];
+    let head = 0;
+    while (head < queue.length) {
+      const cur = queue[head++];
+      const kids = childrenByParent.get(cur.id) || [];
+      if (cur.depth >= bounds.maxDepth) {
+        if (kids.length > 0) truncated = true;
+        continue;
+      }
+      for (const childId of kids) {
+        if (visited.has(childId)) continue;
+        if (visited.size >= bounds.maxVisitedNodes) {
+          truncated = true;
+          break;
+        }
+        visited.add(childId);
+        apps.add(childId);
+        const nd = cur.depth + 1;
+        if (nd > maxSeenDepth) maxSeenDepth = nd;
+        queue.push({ id: childId, depth: nd });
+      }
+      if (visited.size >= bounds.maxVisitedNodes) break;
+    }
+    if (apps.size > 0) bomDownstream.set(rootBom, { apps, maxSeenDepth });
+  }
+
+  const nodeMetaStmt = db.prepare(`SELECT label, node_type FROM graph_nodes WHERE node_id = ?`);
+  const findingStmt = db.prepare(
+    `SELECT dst_id, json_extract(props_json, '$.cleared') AS cleared, json_extract(props_json, '$.severity') AS severity
+     FROM graph_edges_current
+     WHERE src_id = ? AND rel_type = 'HAS_FINDING'`
+  );
+
+  const ranking = [];
+  for (const [rootBom, info] of bomDownstream.entries()) {
+    const bn = nodeMetaStmt.get(rootBom);
+    const openIds = new Set();
+    const critIds = new Set();
+    const highIds = new Set();
+    for (const appNode of info.apps) {
+      for (const f of findingStmt.all(appNode)) {
+        if (Number(f.cleared) === 0) {
+          openIds.add(f.dst_id);
+          if (f.severity === 'CRITICAL') critIds.add(f.dst_id);
+          if (f.severity === 'HIGH') highIds.add(f.dst_id);
+        }
+      }
+    }
+    ranking.push({
+      bomNodeId: rootBom,
+      bomLabel: bn?.label || rootBom,
+      bomType: bn?.node_type || 'ManagedParentBOM',
+      impactedApps: info.apps.size,
+      maxHopDepth: info.maxSeenDepth,
+      openFindings: openIds.size,
+      openCritical: critIds.size,
+      openHigh: highIds.size
+    });
+  }
+
+  ranking.sort(
+    (a, b) => b.openCritical - a.openCritical || b.openFindings - a.openFindings || b.impactedApps - a.impactedApps
+  );
+  const sliced = ranking.slice(0, Math.max(1, Number(limit) || 20));
 
   return {
-    answerability: rows.length > 0 ? 'ANSWERABLE' : 'INSUFFICIENT_DATA',
-    count: rows.length,
-    leverageRanking: rows.map((r) => ({
-      bomNodeId: r.bom_node_id,
-      bomLabel: r.bom_label,
-      bomType: r.bom_type,
-      impactedApps: r.impacted_apps,
-      maxHopDepth: r.max_hop_depth,
-      openFindings: r.open_findings,
-      openCritical: r.open_critical,
-      openHigh: r.open_high
-    }))
+    answerability: sliced.length > 0 ? 'ANSWERABLE' : 'INSUFFICIENT_DATA',
+    count: sliced.length,
+    traversalBounds: { maxDepth: bounds.maxDepth, maxVisitedNodes: bounds.maxVisitedNodes, truncated },
+    leverageRanking: sliced
   };
 }
 
 /**
- * Multi-hop Blast Radius Graph Query (`WITH RECURSIVE` reverse BFS from a CVE or package
+ * Hard-bounded Multi-hop Blast Radius Graph Query (iterative indexed reverse BFS from a CVE or package
  * up through transitive dependencies & Parent BOMs to every affected Application).
+ * Guarantees O(min(V, maxVisitedNodes)) runtime and prevents exponential path/memory bloat!
  */
-export function queryBlastGraph(db, { findingId = null, packageKey = null, maxDepth = 6 } = {}) {
+export function queryBlastGraph(db, { findingId = null, packageKey = null, maxDepth = undefined, maxVisitedNodes = undefined } = {}) {
+  const bounds = resolveGraphBounds('dependency-graph', {
+    ...(maxDepth != null ? { maxDepth } : {}),
+    ...(maxVisitedNodes != null ? { maxVisitedNodes } : {})
+  });
   const seeds = [];
   if (findingId) {
     const clean = String(findingId).trim().toUpperCase();
@@ -1014,61 +1074,102 @@ export function queryBlastGraph(db, { findingId = null, packageKey = null, maxDe
       findingId,
       packageKey,
       affectedApps: [],
-      paths: []
+      paths: [],
+      traversalBounds: { maxDepth: bounds.maxDepth, maxVisitedNodes: bounds.maxVisitedNodes, visitedCount: 0, truncated: false }
     };
   }
 
-  const placeholders = seeds.map(() => '?').join(',');
-  const paths = db
-    .prepare(
-      `WITH RECURSIVE blast(curr_node, start_node, depth, path_str, rel_chain) AS (
-         SELECT node_id, node_id, 0, '|' || node_id || '|', ''
-         FROM graph_nodes WHERE node_id IN (${placeholders})
-         UNION ALL
-         SELECT e.src_id, b.start_node, b.depth + 1, b.path_str || e.src_id || '|',
-                CASE WHEN b.rel_chain = '' THEN e.rel_type ELSE e.rel_type || ' -> ' || b.rel_chain END
-         FROM blast b
-         JOIN graph_edges_current e ON e.dst_id = b.curr_node
-         WHERE b.depth < ?
-           AND e.rel_type IN ('HAS_FINDING','AFFECTS','DEPENDS_DIRECT','DEPENDS_TRANSITIVE','INHERITS_PARENT','IMPORTS_BOM')
-           AND INSTR(b.path_str, '|' || e.src_id || '|') = 0
-       )
-       SELECT
-         b.curr_node AS app_node_id,
-         n.label AS app_label,
-         n.node_type AS app_class,
-         json_extract(n.props_json, '$.region') AS region,
-         json_extract(n.props_json, '$.tier') AS tier,
-         json_extract(n.props_json, '$.orgUnit') AS org_unit,
-         MIN(b.depth) AS min_hops,
-         b.rel_chain AS relation_chain,
-         b.path_str AS node_path
-       FROM blast b
-       JOIN graph_nodes n ON n.node_id = b.curr_node
-       JOIN ontology_class_closure cl ON cl.descendant = n.node_type AND cl.ancestor = 'Application'
-       GROUP BY b.curr_node
-       ORDER BY COALESCE(json_extract(n.props_json, '$.tier'), 9) ASC, min_hops ASC, app_label ASC`
-    )
-    .all(...seeds, Number(maxDepth));
+  const incomingStmt = db.prepare(
+    `SELECT src_id, rel_type FROM graph_edges_current
+     WHERE dst_id = ?
+       AND rel_type IN ('HAS_FINDING','AFFECTS','DEPENDS_DIRECT','DEPENDS_TRANSITIVE','INHERITS_PARENT','IMPORTS_BOM')
+     LIMIT ?`
+  );
+  const appMetaStmt = db.prepare(
+    `SELECT n.node_id, n.label, n.node_type,
+            json_extract(n.props_json, '$.region') AS region,
+            json_extract(n.props_json, '$.tier') AS tier,
+            json_extract(n.props_json, '$.orgUnit') AS org_unit
+     FROM graph_nodes n
+     JOIN ontology_class_closure cl ON cl.descendant = n.node_type AND cl.ancestor = 'Application'
+     WHERE n.node_id = ?`
+  );
+
+  const visited = new Set();
+  const queue = [];
+  let truncated = false;
+  for (const s of seeds) {
+    if (visited.has(s)) continue;
+    if (visited.size >= bounds.maxVisitedNodes) {
+      truncated = true;
+      break;
+    }
+    visited.add(s);
+    queue.push({ id: s, depth: 0, path: [s], relChain: '' });
+  }
+
+  const appsById = new Map();
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head++];
+    const appMeta = appMetaStmt.get(cur.id);
+    if (appMeta && !appsById.has(cur.id)) {
+      appsById.set(cur.id, {
+        appNodeId: appMeta.node_id,
+        applicationId: appMeta.node_id.replace(/^app:/, ''),
+        appLabel: appMeta.label,
+        appClass: appMeta.node_type,
+        region: appMeta.region || 'HK',
+        tier: appMeta.tier ?? 2,
+        orgUnit: appMeta.org_unit || null,
+        hopDepth: cur.depth,
+        relationChain: cur.relChain,
+        nodePath: cur.path
+      });
+    }
+    if (cur.depth >= bounds.maxDepth) {
+      if (!truncated && incomingStmt.all(cur.id, 1).length > 0) truncated = true;
+      continue;
+    }
+    // Depth 0 (direct 1-hop fleet apps for a CVE/BOM) may fan out up to maxVisitedNodes (strictly bounded!);
+    // deeper transitive hops (depth >= 1) clamp strictly to maxBranchesPerNode to prevent exponential B^D blowup.
+    const branchLimit = cur.depth === 0 ? bounds.maxVisitedNodes : bounds.maxBranchesPerNode;
+    const incoming = incomingStmt.all(cur.id, branchLimit);
+    if (incoming.length >= branchLimit) truncated = true;
+    for (const edge of incoming) {
+      if (visited.has(edge.src_id)) continue;
+      if (visited.size >= bounds.maxVisitedNodes) {
+        truncated = true;
+        break;
+      }
+      visited.add(edge.src_id);
+      queue.push({
+        id: edge.src_id,
+        depth: cur.depth + 1,
+        path: [...cur.path, edge.src_id],
+        relChain: cur.relChain ? `${edge.rel_type} -> ${cur.relChain}` : edge.rel_type
+      });
+    }
+    if (visited.size >= bounds.maxVisitedNodes) break;
+  }
+
+  const affectedApps = Array.from(appsById.values()).sort(
+    (a, b) => (a.tier ?? 9) - (b.tier ?? 9) || a.hopDepth - b.hopDepth || String(a.appLabel || '').localeCompare(String(b.appLabel || ''))
+  );
 
   return {
-    answerability: paths.length > 0 ? 'ANSWERABLE' : 'INSUFFICIENT_DATA',
+    answerability: affectedApps.length > 0 ? 'ANSWERABLE' : 'INSUFFICIENT_DATA',
     findingId,
     packageKey,
     seedCount: seeds.length,
-    affectedAppCount: paths.length,
-    affectedApps: paths.map((p) => ({
-      appNodeId: p.app_node_id,
-      applicationId: p.app_node_id.replace(/^app:/, ''),
-      appLabel: p.app_label,
-      appClass: p.app_class,
-      region: p.region || 'HK',
-      tier: p.tier ?? 2,
-      orgUnit: p.org_unit || null,
-      hopDepth: p.min_hops,
-      relationChain: p.relation_chain,
-      nodePath: p.node_path.split('|').filter(Boolean)
-    }))
+    affectedAppCount: affectedApps.length,
+    traversalBounds: {
+      maxDepth: bounds.maxDepth,
+      maxVisitedNodes: bounds.maxVisitedNodes,
+      visitedCount: visited.size,
+      truncated
+    },
+    affectedApps
   };
 }
 

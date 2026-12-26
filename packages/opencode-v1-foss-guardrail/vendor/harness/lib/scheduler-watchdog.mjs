@@ -13,6 +13,24 @@ export const WATCHDOG_DIRECTIVES = Object.freeze({
   ESCALATE_SINGLE_HUMAN_ALERT: 'ESCALATE_SINGLE_HUMAN_ALERT'
 });
 
+export const WATCHDOG_INTERVAL_BOUNDS = Object.freeze({
+  DEFAULT_MS: 15_000,
+  MIN_MS: 5_000,
+  MAX_MS: 60_000
+});
+
+/**
+ * Clamps user/CLI watchdog monitoring intervals into a reasonable production window
+ * (`[5_000ms .. 60_000ms]`, default `15_000ms`) so dynamic parallelism optimization monitoring
+ * is ALWAYS active at a sensible cadence without CPU churn or blind spots.
+ */
+export function clampWatchdogIntervalMs(rawMs, { defaultMs = WATCHDOG_INTERVAL_BOUNDS.DEFAULT_MS } = {}) {
+  if (rawMs === null || rawMs === undefined || rawMs === '') return defaultMs;
+  const n = Number(rawMs);
+  if (!Number.isFinite(n) || n <= 0) return defaultMs;
+  return Math.max(WATCHDOG_INTERVAL_BOUNDS.MIN_MS, Math.min(WATCHDOG_INTERVAL_BOUNDS.MAX_MS, Math.round(n)));
+}
+
 export const PRIORITY_MODES = Object.freeze({
   CRITICAL_PATH: 'CRITICAL_PATH',
   FAST_NON_JVM_FIRST: 'FAST_NON_JVM_FIRST',
@@ -372,12 +390,17 @@ export function createSchedulerWatchdog({
   onUnblockUpstream = null,
   onFlushCleanup = null,
   onHealthProbe = null,
+  onWorkStealRebalance = null,
+  onTailBoostChange = null,
+  onElasticLaneRebalance = null,
   onWatchdogEvent = null,
   onWakeAgent = null,
   supervisorCallback = null,
   ledger = null,
   runId = 'default',
-  tickIntervalMs = 15_000,
+  workflowId = null,
+  enableOptimizationMonitor = true,
+  tickIntervalMs = WATCHDOG_INTERVAL_BOUNDS.DEFAULT_MS,
   stallThresholdMs = 300_000,
   stormWindowMs = 120_000,
   stormMinApps = 3,
@@ -413,9 +436,19 @@ export function createSchedulerWatchdog({
   let lastPauseEndedAtMs = 0;
   let authAlertEmitted = false;
 
+  // Tier-1 Continuous Optimization Monitor state (0 LLM tokens!)
+  const optimizationActions = [];
+  let headroomScaleUps = 0;
+  let workStealRebalances = 0;
+  let tailBoostActivations = 0;
+  let tailBoostActive = false;
+  let leasesReclaimed = 0;
+  let elasticLaneRebalances = 0;
+
   // Tier 2 state
   let tier2Calls = 0;
   let lastTier2CallAtMs = 0;
+  let lastTier2CapOverrideAtMs = 0;
   let pendingEffectivenessCheck = null; // { appliedAtTick, completionsAtApply, failuresAtApply, preSnapshot, patch }
 
   const tier1Actions = [];
@@ -473,8 +506,13 @@ export function createSchedulerWatchdog({
       }
     }
 
-    if (source === 'TIER1') tier1Actions.push(res.record);
-    else tier2Interventions.push(res.record);
+    if (source === 'TIER1' || source === 'TIER1_OPT') tier1Actions.push(res.record);
+    else {
+      tier2Interventions.push(res.record);
+      if (check.sanitized.directive === WATCHDOG_DIRECTIVES.SET_CONCURRENCY_CAP) {
+        lastTier2CapOverrideAtMs = nowFn();
+      }
+    }
     emitEvent({ type: 'WATCHDOG_PATCH_APPLIED', source, record: res.record });
 
     if (typeof onKickLaunch === 'function' && check.sanitized.directive !== WATCHDOG_DIRECTIVES.PAUSE_AND_PROBE) {
@@ -852,6 +890,232 @@ export function createSchedulerWatchdog({
         tickEvents.push({ type: 'TIER1_STARVATION_KICK', readyCount: metrics.readyCount });
       }
 
+      // ── 5.5. Tier-1 Continuous Optimization Opportunity Monitor (0 LLM tokens!) ──
+      // Proactively exploits idle CPU/RAM headroom, rebalances skewed work-stealing lanes,
+      // boosts long-tail stragglers onto full CPU cores, and steals expired distributed leases.
+      if (enableOptimizationMonitor) {
+        const reclaimFn =
+          typeof ledger?.reclaimExpiredDynamicWorkLeases === 'function'
+            ? (wf, opts) => ledger.reclaimExpiredDynamicWorkLeases(wf, opts)
+            : typeof ledger?.durable?.reclaimExpiredDynamicWorkLeases === 'function'
+              ? (wf, opts) => ledger.durable.reclaimExpiredDynamicWorkLeases(wf, opts)
+              : null;
+
+        // 5.5A: Distributed SQLite stale-lease stealing so crashed/stalled peers never stall the fleet
+        if (reclaimFn && workflowId) {
+          try {
+            const reclaimed = Number(reclaimFn(workflowId, { nowIso: new Date(now).toISOString() }) || 0);
+            if (reclaimed > 0) {
+              leasesReclaimed += reclaimed;
+              const optEv = {
+                at: new Date(now).toISOString(),
+                type: 'WATCHDOG_OPT_STALE_LEASE_STEAL',
+                workflowId,
+                reclaimedCount: reclaimed
+              };
+              optimizationActions.push(optEv);
+              tickEvents.push(emitEvent(optEv));
+              if (typeof onKickLaunch === 'function' && !controlPlane.isLaunchPaused(now)) onKickLaunch();
+            }
+          } catch {
+            // non-fatal on readonly/mock ledgers
+          }
+        }
+
+        if (!controlPlane.isLaunchPaused(now) && !diskPressureActive && !controlPlane.humanEscalationActive) {
+          const hasRecentInfraFailures = windowFailures.some((f) => f.category === 'INFRA_PRESSURE');
+
+          // 5.5B: Idle CPU/RAM Headroom Scale-Up when backlog exists & system is healthy
+          // Never override an active Tier-2/Inbox SET_CONCURRENCY_CAP or pending effectiveness window!
+          const tier2CapProtected =
+            Boolean(pendingEffectivenessCheck) ||
+            (lastTier2CapOverrideAtMs > 0 && now - lastTier2CapOverrideAtMs < supervisorCooldownMs);
+          if (
+            (metrics.readyCount ?? 0) > 0 &&
+            !hasRecentInfraFailures &&
+            !tier2CapProtected &&
+            now >= sawtoothDampedUntilMs &&
+            controller
+          ) {
+            const freshHeadroom =
+              typeof controller.refreshFromHeadroom === 'function' ? controller.refreshFromHeadroom() : null;
+            const headroomCap = Math.min(
+              controller.maxConcurrency || 64,
+              freshHeadroom?.computedConcurrency ?? controller.maxConcurrency ?? 1
+            );
+            const curEffective = controlPlane.getEffectiveGlobalLimit(controller.currentLimit);
+            if (headroomCap > curEffective) {
+              const prevCeiling = controlPlane.globalCeiling;
+              const prevLimit = controller.currentLimit;
+              if (controlPlane.globalCeiling != null && controlPlane.globalCeiling < headroomCap) {
+                const nextCeiling = Math.min(
+                  headroomCap,
+                  controlPlane.globalCeiling + Math.max(1, Math.ceil((headroomCap - controlPlane.globalCeiling) / 2))
+                );
+                applyGuardedPatch(
+                  {
+                    directive: WATCHDOG_DIRECTIVES.SET_CONCURRENCY_CAP,
+                    globalCeiling: nextCeiling,
+                    rationale: `Watchdog headroom monitor: lifting stale ceiling ${prevCeiling} -> ${nextCeiling} (headroom=${headroomCap}, ready=${metrics.readyCount}, 0 recent infra errors).`
+                  },
+                  { source: 'TIER1_OPT' }
+                );
+              }
+              if (controller.currentLimit < headroomCap) {
+                controller.currentLimit = Math.min(headroomCap, controller.currentLimit + 1);
+              }
+              const nextEffective = controlPlane.getEffectiveGlobalLimit(controller.currentLimit);
+              if (nextEffective > curEffective) {
+                headroomScaleUps += 1;
+                const optEv = {
+                  at: new Date(now).toISOString(),
+                  type: 'WATCHDOG_OPT_HEADROOM_SCALE_UP',
+                  fromEffectiveLimit: curEffective,
+                  toEffectiveLimit: nextEffective,
+                  prevControllerLimit: prevLimit,
+                  newControllerLimit: controller.currentLimit,
+                  headroomCap,
+                  readyCount: metrics.readyCount
+                };
+                optimizationActions.push(optEv);
+                tickEvents.push(emitEvent(optEv));
+                if (typeof onKickLaunch === 'function') onKickLaunch();
+              }
+            }
+          }
+
+          // 5.5C: Work-Stealing Lane Imbalance Rebalance & Over-Restrictive Ecosystem Cap Relaxation
+          const ws = metrics.workStealing || null;
+          const wsSkewed =
+            ws &&
+            (ws.totalReady ?? 0) >= 2 &&
+            (ws.overloadedLanes?.length || 0) > 0 &&
+            (Number(ws.imbalanceRatio || 1) >= 2.0 || (ws.idleLanes?.length || 0) > 0);
+          if (wsSkewed) {
+            const tier2CapCooling = lastTier2CallAtMs > 0 && now - lastTier2CallAtMs < supervisorCooldownMs;
+            const relaxedCaps = {};
+            if (!hasRecentInfraFailures && !tier2CapCooling && controlPlane.ecosystemCaps.size > 0) {
+              const headroomMax = controller?.maxConcurrency || 64;
+              for (const [eco, cap] of controlPlane.ecosystemCaps.entries()) {
+                const queuedForEco = Number(metrics.readyByEcosystem?.[eco] || 0);
+                if (queuedForEco >= 2 && cap < headroomMax) {
+                  relaxedCaps[eco] = Math.min(headroomMax, cap + 1);
+                }
+              }
+              if (Object.keys(relaxedCaps).length > 0) {
+                applyGuardedPatch(
+                  {
+                    directive: WATCHDOG_DIRECTIVES.SET_CONCURRENCY_CAP,
+                    ecosystemCaps: relaxedCaps,
+                    rationale: `Watchdog work-stealing rebalance: relaxing ecosystem cap(s) ${JSON.stringify(relaxedCaps)} under healthy load.`
+                  },
+                  { source: 'TIER1_OPT' }
+                );
+              }
+            }
+            const rebalanceInfo =
+              typeof onWorkStealRebalance === 'function' ? onWorkStealRebalance(ws) : null;
+            workStealRebalances += 1;
+            const optEv = {
+              at: new Date(now).toISOString(),
+              type: 'WATCHDOG_OPT_WORK_STEAL_REBALANCE',
+              imbalanceRatio: ws.imbalanceRatio,
+              overloadedLanes: ws.overloadedLanes,
+              idleLanes: ws.idleLanes,
+              relaxedCaps,
+              rebalanceInfo
+            };
+            optimizationActions.push(optEv);
+            tickEvents.push(emitEvent(optEv));
+            if (typeof onKickLaunch === 'function') onKickLaunch();
+          }
+
+          // 5.5D: Long-Tail Straggler Core Boost (last 1-2 repos get full inner build CPU thread budget!)
+          const inTailPhase =
+            (metrics.activeCount ?? 0) > 0 &&
+            (metrics.activeCount ?? 0) <= 2 &&
+            (metrics.readyCount ?? 0) === 0 &&
+            (metrics.waitingDagCount ?? 0) === 0 &&
+            (metrics.distributedPendingCount ?? 0) === 0;
+          if (inTailPhase && !tailBoostActive) {
+            tailBoostActive = true;
+            tailBoostActivations += 1;
+            if (typeof onTailBoostChange === 'function') {
+              onTailBoostChange(true, { activeCount: metrics.activeCount });
+            }
+            const optEv = {
+              at: new Date(now).toISOString(),
+              type: 'WATCHDOG_OPT_TAIL_STRAGGLER_BOOST',
+              activeCount: metrics.activeCount,
+              rationale: `Portfolio entered long-tail (${metrics.activeCount} active, 0 queued/waiting) — granting full host CPU thread budget to stragglers.`
+            };
+            optimizationActions.push(optEv);
+            tickEvents.push(emitEvent(optEv));
+          } else if (!inTailPhase && tailBoostActive) {
+            tailBoostActive = false;
+            if (typeof onTailBoostChange === 'function') {
+              onTailBoostChange(false, { activeCount: metrics.activeCount });
+            }
+            tickEvents.push(
+              emitEvent({
+                type: 'WATCHDOG_OPT_TAIL_STRAGGLER_BOOST_CLEARED',
+                activeCount: metrics.activeCount,
+                readyCount: metrics.readyCount
+              })
+            );
+          }
+
+          // 5.5E: Unified Elastic 5-Lane Queue Budget Rebalancing (0 LLM tokens!)
+          // Shifts permits between Lane 1 (Git IO lookahead), Lane 4 (Post-Scan & Compression),
+          // Lane 5 (Background Cleanup), and Code-Graph worker threads based on live queue backpressure!
+          const lq = metrics.laneQueues || null;
+          if (lq && typeof onElasticLaneRebalance === 'function') {
+            const plan = {};
+            const curActive = metrics.activeCount ?? 0;
+            const curReady = metrics.readyCount ?? 0;
+            const freeDisk = disk?.freeDiskMb ?? null;
+            const preEmptiveDiskLow = freeDisk != null && freeDisk < diskMinFreeMb * 2;
+
+            if (preEmptiveDiskLow) {
+              if ((lq.maxBufferedClones ?? 0) > 2) plan.maxBufferedClones = 2;
+              if ((lq.specLimit ?? 0) > 4) plan.specLimit = 4;
+              if ((lq.cleanupLimit ?? 0) < 12) plan.cleanupConcurrency = 12;
+            }
+            if (
+              (lq.postScanQueued ?? 0) >= Math.max(2, lq.postScanLimit ?? 4) ||
+              (curActive <= 2 && curReady === 0 && ((lq.postScanQueued ?? 0) > 0 || (lq.compressionQueued ?? 0) > 0))
+            ) {
+              const curPs = Math.max(1, Number(lq.postScanLimit) || 8);
+              const targetPs = Math.min(32, Math.max(curPs + 4, Math.ceil(curPs * 1.5)));
+              if (targetPs > curPs) plan.postScanLimit = targetPs;
+              if (curActive <= 2 && (lq.compressionLimit ?? 2) < 6) {
+                plan.compressionLimit = 6;
+              }
+            } else if (curActive >= 4 && (lq.compressionLimit ?? 2) > 2) {
+              // Protect heavy Lane 3 builds from compression CPU contention
+              plan.compressionLimit = 2;
+            }
+            if ((lq.blockedDagCount ?? 0) > 0 && curActive <= 2 && (lq.codeGraphMaxWorkers ?? 2) < 4) {
+              plan.codeGraphWorkers = 4;
+            }
+
+            if (Object.keys(plan).length > 0) {
+              const applied = onElasticLaneRebalance(plan) || plan;
+              elasticLaneRebalances += 1;
+              const optEv = {
+                at: new Date(now).toISOString(),
+                type: 'WATCHDOG_OPT_ELASTIC_LANE_REBALANCE',
+                adjustments: applied,
+                laneQueues: lq
+              };
+              optimizationActions.push(optEv);
+              tickEvents.push(emitEvent(optEv));
+              if (typeof onKickLaunch === 'function') onKickLaunch();
+            }
+          }
+        }
+      }
+
       // ── 6. Tier-2 Event-Triggered Inferential Supervisor (0 tokens on healthy runs!) ──
       let anomalyType = null;
       let anomalyReason = null;
@@ -972,15 +1236,25 @@ export function createSchedulerWatchdog({
 
   const getSummary = () => ({
     ticksExecuted: tickCount,
+    tickIntervalMs,
+    optimizationMonitorEnabled: Boolean(enableOptimizationMonitor),
     totalCompletions,
     totalFailures,
     tier1ActionsCount: tier1Actions.length,
+    optimizationActionsCount: optimizationActions.length,
+    headroomScaleUps,
+    workStealRebalances,
+    tailBoostActivations,
+    tailBoostActive,
+    leasesReclaimed,
+    elasticLaneRebalances,
     tier2SupervisorCalls: tier2Calls,
     tier2InterventionsCount: tier2Interventions.length,
     autoRevertsCount: autoReverts.length,
     rejectedPatchesCount: rejectedPatches.length,
     humanAlertsCount: humanAlerts.length,
     tier1Actions,
+    optimizationActions,
     tier2Interventions,
     autoReverts,
     rejectedPatches,

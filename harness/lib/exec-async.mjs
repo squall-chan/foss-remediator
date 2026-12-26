@@ -378,16 +378,37 @@ export async function execFileAsync(command, args = [], options = {}) {
 }
 
 /**
- * Bounded async concurrency semaphore (used for Sonatype IQ server lane & external scanner limits).
+ * Runtime-Adaptive Bounded Async Concurrency Semaphore (AIMD + EWMA Latency-Guided):
+ * Supports dynamic `setLimit(next)` and `recordOutcome({ ok, latencyMs, rateLimited })` so
+ * high-volume enterprise IQ/Nexus/packaging queues automatically scale UP when fast & healthy
+ * and throttle DOWN immediately under 429/503 or tail-latency spikes without dropping callers.
  */
-export function createAsyncSemaphore(maxConcurrent = 12) {
-  const limit = Math.max(1, Number(maxConcurrent) || 12);
+export function createAsyncSemaphore(
+  maxConcurrent = 12,
+  { minLimit = 1, maxLimit = null, targetLatencyMs = 2500 } = {}
+) {
+  const initialLimit = Math.max(1, Number(maxConcurrent) || 12);
+  const floorLimit = Math.max(1, Math.min(initialLimit, Number(minLimit) || 1));
+  const ceilLimit = Math.max(initialLimit, Number(maxLimit) || initialLimit);
+  let currentLimit = initialLimit;
   let active = 0;
   let peakActive = 0;
+  let ewmaLatencyMs = null;
+  let consecutiveFastHealthy = 0;
+  let adjustments = 0;
   const waiters = [];
 
+  const pumpWaiters = () => {
+    while (active < currentLimit && waiters.length > 0) {
+      active += 1;
+      peakActive = Math.max(peakActive, active);
+      const next = waiters.shift();
+      if (next) next();
+    }
+  };
+
   const acquire = () => {
-    if (active < limit) {
+    if (active < currentLimit) {
       active += 1;
       peakActive = Math.max(peakActive, active);
       return Promise.resolve();
@@ -396,18 +417,70 @@ export function createAsyncSemaphore(maxConcurrent = 12) {
   };
 
   const release = () => {
-    if (waiters.length > 0) {
-      const next = waiters.shift();
-      next();
-    } else {
-      active = Math.max(0, active - 1);
+    active = Math.max(0, active - 1);
+    pumpWaiters();
+  };
+
+  const setLimit = (nextLimit) => {
+    const n = Number(nextLimit);
+    if (!Number.isFinite(n)) return currentLimit;
+    const clamped = Math.max(floorLimit, Math.min(ceilLimit, Math.floor(n)));
+    if (clamped !== currentLimit) {
+      currentLimit = clamped;
+      adjustments += 1;
+      pumpWaiters();
     }
+    return currentLimit;
+  };
+
+  const recordOutcome = ({ ok = true, latencyMs = null, rateLimited = false } = {}) => {
+    if (Number.isFinite(Number(latencyMs)) && Number(latencyMs) >= 0) {
+      const lat = Number(latencyMs);
+      ewmaLatencyMs = ewmaLatencyMs == null ? lat : ewmaLatencyMs * 0.7 + lat * 0.3;
+    }
+    if (rateLimited || !ok) {
+      consecutiveFastHealthy = 0;
+      const factor = rateLimited ? 0.6 : 0.75;
+      const next = Math.max(floorLimit, Math.min(currentLimit - 1, Math.floor(currentLimit * factor)));
+      setLimit(next);
+      return currentLimit;
+    }
+    if (ewmaLatencyMs != null && ewmaLatencyMs > targetLatencyMs * 3 && currentLimit > floorLimit) {
+      consecutiveFastHealthy = 0;
+      setLimit(Math.max(floorLimit, currentLimit - 1));
+      return currentLimit;
+    }
+    if (ewmaLatencyMs == null || ewmaLatencyMs <= targetLatencyMs) {
+      consecutiveFastHealthy += 1;
+      if (consecutiveFastHealthy >= 3 && currentLimit < ceilLimit) {
+        consecutiveFastHealthy = 0;
+        setLimit(currentLimit + 1);
+      }
+    }
+    return currentLimit;
   };
 
   return {
-    limit,
+    get limit() {
+      return currentLimit;
+    },
+    getLimit() {
+      return currentLimit;
+    },
+    setLimit,
+    recordOutcome,
     getStats() {
-      return { limit, active, peakActive, queued: waiters.length };
+      return {
+        limit: currentLimit,
+        initialLimit,
+        minLimit: floorLimit,
+        maxLimit: ceilLimit,
+        active,
+        peakActive,
+        queued: waiters.length,
+        ewmaLatencyMs: ewmaLatencyMs != null ? Math.round(ewmaLatencyMs) : null,
+        adjustments
+      };
     },
     async run(fn) {
       await acquire();

@@ -161,7 +161,7 @@ function renderRepoConsolidatedReportMd(pkgDoc, bundleDir) {
     `- **Snapshot Date / Run ID:** \`${pkgDoc.snapshotDate}\` / \`${pkgDoc.runId}\``,
     `- **Commit SHA / Branch:** \`${pkgDoc.commitSha || 'N/A'}\` (\`${pkgDoc.defaultBranch || 'main'}\`)`,
     `- **Applications / Modules in Repo:** **${apps.length}** (${apps.map((a) => `\`${a.applicationId}\``).join(', ')})`,
-    `- **At a Glance:** **${clearedFindings}/${totalFindings}** findings cleared · **${openFindings}** remaining open · **${quickWins}** Quick Win(s) · **${scrutiny}** Scrutiny Item(s)`,
+    `- **At a Glance:** ${totalFindings === 0 ? '**No findings** (0 vulnerabilities detected — clean repository)' : `**${clearedFindings}/${totalFindings}** findings cleared · **${openFindings}** remaining open · **${quickWins}** Quick Win(s) · **${scrutiny}** Scrutiny Item(s)`}`,
     `- **Structured Data Manifest:** [repo-evidence-package.json](./repo-evidence-package.json) · **Integrity Checksums:** [manifest.sha256](./manifest.sha256)`,
     '',
     '## 1. Applications & Reports Included in This Repository Bundle',
@@ -181,7 +181,7 @@ function renderRepoConsolidatedReportMd(pkgDoc, bundleDir) {
         `\`${a.ecosystem || 'unknown'}\``,
         `**${a.buildStatus || 'UNKNOWN'}**`,
         a.buildVerified ? 'YES' : 'NO',
-        `${a.clearedFindings}/${a.totalFindings}`,
+        a.totalFindings === 0 ? 'No findings' : `${a.clearedFindings}/${a.totalFindings}`,
         iqLink,
         relReport
       ]);
@@ -214,7 +214,7 @@ function renderRepoConsolidatedReportMd(pkgDoc, bundleDir) {
       );
     }
   } else {
-    lines.push('- Zero open vulnerabilities discovered in this repository.');
+    lines.push('- **No findings** — zero vulnerabilities detected in this repository (no PR package required).');
   }
 
   lines.push(

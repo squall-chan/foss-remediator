@@ -818,12 +818,13 @@ export async function mapWithConcurrency(items = [], concurrency = 16, mapperFn)
  * Call `await pool.drain()` before exiting to guarantee all background tasks complete cleanly.
  */
 export function createBackgroundPool(maxConcurrent = 8) {
-  const limit = Math.max(1, Number(maxConcurrent) || 8);
+  let limit = Math.max(1, Number(maxConcurrent) || 8);
   const queue = [];
   const inFlight = new Set();
   let submitted = 0;
   let completed = 0;
   let failed = 0;
+  let concurrencyAdjustments = 0;
 
   const pump = () => {
     while (inFlight.size < limit && queue.length > 0) {
@@ -848,6 +849,20 @@ export function createBackgroundPool(maxConcurrent = 8) {
   };
 
   return {
+    setConcurrency(nextLimit) {
+      const n = Number(nextLimit);
+      if (!Number.isFinite(n)) return limit;
+      const clamped = Math.max(1, Math.min(32, Math.floor(n)));
+      if (clamped !== limit) {
+        limit = clamped;
+        concurrencyAdjustments += 1;
+        pump();
+      }
+      return limit;
+    },
+    getConcurrency() {
+      return limit;
+    },
     submit(fn) {
       submitted += 1;
       return new Promise((resolve) => {
@@ -865,7 +880,15 @@ export function createBackgroundPool(maxConcurrent = 8) {
       }
     },
     getStats() {
-      return { limit, submitted, completed, failed, active: inFlight.size, queued: queue.length };
+      return {
+        limit,
+        submitted,
+        completed,
+        failed,
+        active: inFlight.size,
+        queued: queue.length,
+        concurrencyAdjustments
+      };
     }
   };
 }

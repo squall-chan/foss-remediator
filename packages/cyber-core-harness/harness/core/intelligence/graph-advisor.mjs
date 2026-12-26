@@ -11,6 +11,7 @@ import {
   upsertKnowledgeDoc
 } from './cyber-ontology.mjs';
 import { compareVersions } from '../../lib/sca-normalizer.mjs';
+import { resolveGraphBounds } from '../../lib/graph-bounds.mjs';
 import { MEMORY_SCOPES, validateMemoryAdmission } from './memory-sanitizer.mjs';
 
 function safeJsonParse(str, fallback = {}) {
@@ -1101,7 +1102,14 @@ export function queryEndpointExposure(ledger, { findingId = null, packageKey = n
  */
 export function simulateUpgradeImpact(
   ledger,
-  { packageKey, targetVersion = null, snapshotDate = null, jurisdiction = 'HK-HKMA' } = {}
+  {
+    packageKey,
+    targetVersion = null,
+    snapshotDate = null,
+    jurisdiction = 'HK-HKMA',
+    maxDepth = undefined,
+    maxVisitedNodes = undefined
+  } = {}
 ) {
   const db = ledger?.db || null;
   if (!db || !packageKey) {
@@ -1135,36 +1143,70 @@ export function simulateUpgradeImpact(
   const placeholders = matchedNodes.map(() => '?').join(',');
   const nodeIds = matchedNodes.map((n) => n.node_id);
 
-  // 2. Reverse-BFS all apps connected via INHERITS_PARENT / IMPORTS_BOM / DEPENDS_DIRECT / DEPENDS_TRANSITIVE
-  const impactedRows = db
-    .prepare(
-      `WITH RECURSIVE upstream(curr_node, depth, rel_chain, visited) AS (
-         SELECT node_id, 0, '', '|' || node_id || '|' FROM graph_nodes WHERE node_id IN (${placeholders})
-         UNION ALL
-         SELECT e.src_id, u.depth + 1,
-                CASE WHEN u.rel_chain = '' THEN e.rel_type ELSE e.rel_type || ' -> ' || u.rel_chain END,
-                u.visited || e.src_id || '|'
-         FROM upstream u
-         JOIN graph_edges_current e ON e.dst_id = u.curr_node
-         WHERE u.depth < 8
-           AND e.rel_type IN ('INHERITS_PARENT','IMPORTS_BOM','DEPENDS_DIRECT','DEPENDS_TRANSITIVE')
-           AND INSTR(u.visited, '|' || e.src_id || '|') = 0
-       )
-       SELECT
-         u.curr_node AS app_node_id,
-         n.label AS app_label,
-         n.node_type AS asset_class,
-         COALESCE(json_extract(n.props_json, '$.tier'), 2) AS tier,
-         COALESCE(json_extract(n.props_json, '$.region'), 'HK') AS region,
-         MIN(u.depth) AS min_hops,
-         u.rel_chain
-       FROM upstream u
-       JOIN graph_nodes n ON n.node_id = u.curr_node
-       JOIN ontology_class_closure cl ON cl.descendant = n.node_type AND cl.ancestor = 'Application'
-       GROUP BY u.curr_node
-       ORDER BY tier ASC, min_hops ASC`
-    )
-    .all(...nodeIds);
+  // 2. Hard-bounded iterative reverse-BFS over INHERITS_PARENT / IMPORTS_BOM / DEPENDS_DIRECT / DEPENDS_TRANSITIVE
+  const simBounds = resolveGraphBounds('dependency-graph', {
+    ...(maxDepth != null ? { maxDepth } : {}),
+    ...(maxVisitedNodes != null ? { maxVisitedNodes } : {})
+  });
+  let simTruncated = false;
+  const simIncomingStmt = db.prepare(
+    `SELECT src_id, rel_type FROM graph_edges_current
+     WHERE dst_id = ?
+       AND rel_type IN ('INHERITS_PARENT','IMPORTS_BOM','DEPENDS_DIRECT','DEPENDS_TRANSITIVE')
+     LIMIT ?`
+  );
+  const simAppStmt = db.prepare(
+    `SELECT n.node_id AS app_node_id, n.label AS app_label, n.node_type AS asset_class,
+            COALESCE(json_extract(n.props_json, '$.tier'), 2) AS tier,
+            COALESCE(json_extract(n.props_json, '$.region'), 'HK') AS region
+     FROM graph_nodes n
+     JOIN ontology_class_closure cl ON cl.descendant = n.node_type AND cl.ancestor = 'Application'
+     WHERE n.node_id = ?`
+  );
+  const simVisited = new Set();
+  const simQueue = [];
+  for (const nid of nodeIds) {
+    if (!simVisited.has(nid)) {
+      if (simVisited.size >= simBounds.maxVisitedNodes) {
+        simTruncated = true;
+        break;
+      }
+      simVisited.add(nid);
+      simQueue.push({ id: nid, depth: 0, rel_chain: '' });
+    }
+  }
+  const impactedByAppId = new Map();
+  let simHead = 0;
+  while (simHead < simQueue.length) {
+    const cur = simQueue[simHead++];
+    const appRow = simAppStmt.get(cur.id);
+    if (appRow && !impactedByAppId.has(cur.id)) {
+      impactedByAppId.set(cur.id, { ...appRow, min_hops: cur.depth, rel_chain: cur.rel_chain });
+    }
+    if (cur.depth >= simBounds.maxDepth) {
+      if (!simTruncated && simIncomingStmt.all(cur.id, 1).length > 0) simTruncated = true;
+      continue;
+    }
+    const edges = simIncomingStmt.all(cur.id, simBounds.maxBranchesPerNode);
+    if (edges.length >= simBounds.maxBranchesPerNode) simTruncated = true;
+    for (const edge of edges) {
+      if (simVisited.has(edge.src_id)) continue;
+      if (simVisited.size >= simBounds.maxVisitedNodes) {
+        simTruncated = true;
+        break;
+      }
+      simVisited.add(edge.src_id);
+      simQueue.push({
+        id: edge.src_id,
+        depth: cur.depth + 1,
+        rel_chain: cur.rel_chain ? `${edge.rel_type} -> ${cur.rel_chain}` : edge.rel_type
+      });
+    }
+    if (simVisited.size >= simBounds.maxVisitedNodes) break;
+  }
+  const impactedRows = Array.from(impactedByAppId.values()).sort(
+    (a, b) => Number(a.tier ?? 2) - Number(b.tier ?? 2) || a.min_hops - b.min_hops
+  );
 
   const isParentBom = matchedNodes.some((n) => ['CorpParentBOM', 'OSSParentBOM', 'ManagedParentBOM'].includes(n.node_type));
   const bomManagedPackages = new Set();
@@ -1266,6 +1308,12 @@ export function simulateUpgradeImpact(
       tierBreakdown.tier1 > 0 && impactedApps.length > 1
         ? 'CANARY_FIRST_ROLLOUT: Validate on Tier-2/3 Canary app before promoting to Tier-1 CriticalOperationAsset (HKMA OR-2).'
         : 'DIRECT_MINIMAL_IMPACT_UPGRADE',
+    traversalBounds: {
+      maxDepth: simBounds.maxDepth,
+      maxVisitedNodes: simBounds.maxVisitedNodes,
+      visitedCount: simVisited.size,
+      truncated: simTruncated
+    },
     impactedApps
   };
 }

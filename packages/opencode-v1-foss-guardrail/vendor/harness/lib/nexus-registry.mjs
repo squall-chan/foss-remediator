@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normalizer.mjs';
 import { readTtlDiskCache, withSingleFlight, writeTtlDiskCache } from './perf-cache.mjs';
@@ -32,13 +33,17 @@ export function getMultiNexusHealthSnapshot() {
   const now = Date.now();
   const out = {};
   for (const [origin, st] of _originHealthState.entries()) {
+    const sem = _originSemaphores.get(origin);
     out[origin] = {
       ewmaMs: Math.round(st.ewmaMs),
       consecutiveFailures: st.consecutiveFailures,
       successCount: st.successCount,
       failureCount: st.failureCount,
       circuitOpen: now < st.openUntilMs,
-      rateLimited: now < st.rateLimitedUntilMs
+      rateLimited: now < st.rateLimitedUntilMs,
+      adaptiveLimit: st.adaptiveLimit ?? sem?.max ?? DEFAULT_MAX_CONCURRENT_PER_ORIGIN,
+      activeSockets: sem?.active ?? 0,
+      queuedSockets: sem?.queue?.length ?? 0
     };
   }
   return out;
@@ -48,7 +53,19 @@ function getOrCreateOriginHealth(rawUrl) {
   const origin = extractOriginKey(rawUrl);
   let st = _originHealthState.get(origin);
   if (!st) {
-    st = { ewmaMs: 120, consecutiveFailures: 0, openUntilMs: 0, rateLimitedUntilMs: 0, successCount: 0, failureCount: 0 };
+    const baseCap = process.env.FOSS_NEXUS_MAX_PER_ORIGIN
+      ? DEFAULT_MAX_CONCURRENT_PER_ORIGIN
+      : loadRsiRuntimeTuningOverlay()?.maxPerOrigin ?? DEFAULT_MAX_CONCURRENT_PER_ORIGIN;
+    st = {
+      ewmaMs: 120,
+      consecutiveFailures: 0,
+      consecutiveFastHealthy: 0,
+      openUntilMs: 0,
+      rateLimitedUntilMs: 0,
+      successCount: 0,
+      failureCount: 0,
+      adaptiveLimit: baseCap
+    };
     _originHealthState.set(origin, st);
   }
   return st;
@@ -60,52 +77,93 @@ function isOriginCircuitOpen(rawUrl, now = Date.now()) {
   return now < st.openUntilMs || now < st.rateLimitedUntilMs;
 }
 
+function pumpOriginSemaphore(sem) {
+  if (!sem) return;
+  while (sem.active < sem.max && sem.queue.length > 0) {
+    const next = sem.queue.shift();
+    if (next) {
+      sem.active += 1;
+      next();
+    }
+  }
+}
+
 export function recordOriginOutcome(rawUrl, { ok = true, latencyMs = 100, rateLimited = false, retryAfterMs = null } = {}) {
+  const origin = extractOriginKey(rawUrl);
   const st = getOrCreateOriginHealth(rawUrl);
+  const sem = _originSemaphores.get(origin);
   const now = Date.now();
+  const maxAdaptiveCap = 16;
+  const minAdaptiveCap = 2;
+
   if (ok) {
     st.successCount += 1;
     st.consecutiveFailures = 0;
     st.openUntilMs = 0;
     st.ewmaMs = st.successCount === 1 ? Math.max(1, latencyMs) : st.ewmaMs * 0.7 + Math.max(1, latencyMs) * 0.3;
+    // Dynamically adapt per-origin semaphore independently: fast healthy mirrors scale UP,
+    // sluggish regional mirrors gently back off without affecting fast healthy origins!
+    if (st.ewmaMs <= 350) {
+      st.consecutiveFastHealthy = (st.consecutiveFastHealthy || 0) + 1;
+      if (st.consecutiveFastHealthy >= 4 && st.adaptiveLimit < maxAdaptiveCap) {
+        st.consecutiveFastHealthy = 0;
+        st.adaptiveLimit = Math.min(maxAdaptiveCap, st.adaptiveLimit + 1);
+      }
+    } else if (st.ewmaMs >= 2000 && st.adaptiveLimit > minAdaptiveCap) {
+      st.consecutiveFastHealthy = 0;
+      st.adaptiveLimit = Math.max(minAdaptiveCap, st.adaptiveLimit - 1);
+    }
   } else {
     st.failureCount += 1;
     st.consecutiveFailures += 1;
+    st.consecutiveFastHealthy = 0;
     if (rateLimited) {
       st.rateLimitedUntilMs = now + Math.min(60_000, Math.max(5_000, Number(retryAfterMs) || 15_000));
+      st.adaptiveLimit = Math.max(minAdaptiveCap, Math.floor((st.adaptiveLimit || 6) / 2));
     } else if (st.consecutiveFailures >= ORIGIN_CIRCUIT_THRESHOLD) {
       st.openUntilMs = now + ORIGIN_CIRCUIT_COOLDOWN_MS;
+      st.adaptiveLimit = minAdaptiveCap;
+    } else if (st.adaptiveLimit > minAdaptiveCap) {
+      st.adaptiveLimit = Math.max(minAdaptiveCap, st.adaptiveLimit - 1);
     }
+  }
+
+  if (sem && !sem.explicitOverride) {
+    sem.max = st.adaptiveLimit;
+    pumpOriginSemaphore(sem);
   }
 }
 
 /**
- * Per-origin bounded async semaphore: prevents `N parallel apps × K mirrors` from flooding
- * any single internal Nexus host while preserving full cross-origin parallelism!
+ * Per-origin runtime-adaptive bounded async semaphore: prevents `N parallel apps × K mirrors`
+ * from flooding any single internal Nexus host while letting fast healthy mirrors scale up
+ * dynamically (up to 16) and isolating slow/429 mirrors independently (down to 2)!
  */
 export async function withOriginSemaphore(rawUrl, fn, maxPerOrigin = undefined) {
   const origin = extractOriginKey(rawUrl);
-  const resolvedDefault = process.env.FOSS_NEXUS_MAX_PER_ORIGIN
-    ? DEFAULT_MAX_CONCURRENT_PER_ORIGIN
-    : loadRsiRuntimeTuningOverlay()?.maxPerOrigin ?? DEFAULT_MAX_CONCURRENT_PER_ORIGIN;
-  const cap = Math.max(1, Number(maxPerOrigin) || resolvedDefault);
+  const st = getOrCreateOriginHealth(rawUrl);
+  const explicitOverride = maxPerOrigin != null && Number.isFinite(Number(maxPerOrigin));
+  const cap = explicitOverride
+    ? Math.max(1, Math.floor(Number(maxPerOrigin)))
+    : Math.max(2, Number(st.adaptiveLimit) || DEFAULT_MAX_CONCURRENT_PER_ORIGIN);
   let sem = _originSemaphores.get(origin);
   if (!sem) {
-    sem = { active: 0, max: cap, queue: [] };
+    sem = { active: 0, max: cap, queue: [], explicitOverride };
     _originSemaphores.set(origin, sem);
   } else {
+    sem.explicitOverride = explicitOverride;
     sem.max = cap;
   }
-  if (sem.active >= sem.max) {
+  if (sem.active < sem.max) {
+    sem.active += 1;
+  } else {
     await new Promise((resolve) => sem.queue.push(resolve));
   }
-  sem.active += 1;
   try {
     return await fn();
   } finally {
-    sem.active -= 1;
-    const next = sem.queue.shift();
-    if (next) next();
+    sem.active = Math.max(0, sem.active - 1);
+    pumpOriginSemaphore(sem);
   }
 }
 
@@ -262,13 +320,56 @@ export function isPublicRegistryUrl(rawUrl) {
 }
 
 /**
+ * Extracts internal scoped npm registry mappings (`@scope:registry=https://...`) from repo `.npmrc`
+ * (and optional user `~/.npmrc`) — URLs ONLY (NEVER auth tokens or passwords, GR-004).
+ */
+export function extractScopedNpmRegistries({
+  repoDir = null,
+  includeHostUserConfigs = false,
+  homeDir = null
+} = {}) {
+  const scoped = {};
+  const readNpmrc = (filePath) => {
+    if (!filePath || !fs.existsSync(filePath)) return;
+    try {
+      for (const line of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+        const stripped = line.replace(/^\s*#.*$/, '').trim();
+        if (!stripped) continue;
+        const m = stripped.match(/^(@[a-z0-9._-]+):registry\s*=\s*(https?:\/\/\S+)/i);
+        if (!m) continue;
+        const scope = m[1].toLowerCase();
+        const url = m[2].trim().replace(/\/+$/, '');
+        if (!url || url.includes('${') || isPublicRegistryUrl(url)) continue;
+        if (!scoped[scope]) scoped[scope] = url;
+      }
+    } catch {
+      // ignore unreadable .npmrc
+    }
+  };
+  if (repoDir && fs.existsSync(repoDir)) {
+    readNpmrc(path.join(repoDir, '.npmrc'));
+  }
+  const resolvedHome = homeDir || (includeHostUserConfigs ? os.homedir() : null);
+  if (resolvedHome) {
+    readNpmrc(path.join(resolvedHome, '.npmrc'));
+  }
+  return scoped;
+}
+
+/**
  * Discovers ALL configured internal Nexus / Artifactory / corporate mirror registry URLs by merging:
  *   1. Explicit CLI/API `--nexus-urls` / `--nexus-url`
- *   2. Environment `NEXUS_URLS` / `NEXUS_URL`
- *   3. `Agent.md` / `sdlcContext.nexusUrls`
- *   4. Repo-local build configs (`pom.xml` `<repositories>`/`<pluginRepositories>`, `.npmrc`, `pip.conf`)
- *   5. Optional Maven `settings.xml` (`m2SettingsPath` or `FOSS_M2_SETTINGS_XML`) — URL tags ONLY (zero credentials, GR-004)
- * Filters out public upstream internet hosts so ONLY internal corporate registries are returned.
+ *   2. Environment `NEXUS_URLS` / `NEXUS_URL` / internal `GOPROXY` entries
+ *   3. `toolchainSetup.nexusUrls` + `Agent.md` / Confluence `sdlcContext.nexusUrls`
+ *   4. ALL repo-local polyglot build configs (root + nested `pom.xml`, `.mvn/settings.xml`,
+ *      Gradle `build.gradle*`/`settings.gradle*`, Node `.npmrc` including `@scope:registry=` / `.yarnrc.yml` /
+ *      `package.json`, Python `pip.conf`/`pip.ini`/`pyproject.toml`/`requirements.txt`,
+ *      .NET `NuGet.Config`, Rust `.cargo/config.toml`, Ruby `Gemfile`, PHP `composer.json`)
+ *   5. Optional Maven `settings.xml` (`m2SettingsPath` or `FOSS_M2_SETTINGS_XML`) and optional host
+ *      user configs (`~/.m2/settings.xml`, `~/.npmrc`, `~/.config/pip/pip.conf`, `~/.nuget/NuGet/NuGet.Config`,
+ *      `~/.gradle/init.gradle`) — URL tags ONLY (zero credentials, GR-004).
+ *
+ * Never treats a single internal Nexus source as the whole picture; filters out public internet hosts.
  */
 export function discoverInternalRegistryUrls({
   repoDir = null,
@@ -277,17 +378,26 @@ export function discoverInternalRegistryUrls({
   nexusUrl = null,
   nexusUrls = null,
   m2SettingsPath = process.env.FOSS_M2_SETTINGS_XML || null,
+  includeHostUserConfigs = false,
+  homeDir = null,
   env = process.env
 } = {}) {
-  const discovered = new Set(parseNexusUrls({ nexusUrl, nexusUrls, env }));
+  const discovered = new Set();
 
   const addIfInternal = (raw) => {
-    const cleaned = String(raw || '').trim().replace(/\/+$/, '');
+    const cleaned = String(raw || '').trim().replace(/^['"]|['"]$/g, '').replace(/\/+$/, '');
     if (!cleaned || !/^https?:\/\//i.test(cleaned)) return;
     if (cleaned.includes('${')) return;
     if (isPublicRegistryUrl(cleaned)) return;
     discovered.add(cleaned);
   };
+
+  for (const u of parseNexusUrls({ nexusUrl, nexusUrls, env })) addIfInternal(u);
+  if (env?.GOPROXY) {
+    for (const part of String(env.GOPROXY).split(/[,;\s]+/)) {
+      if (/^https?:\/\//i.test(part.trim())) addIfInternal(part.trim());
+    }
+  }
 
   for (const u of toolchainSetup?.nexusUrls || []) addIfInternal(u);
   for (const u of sdlcContext?.agentNexusUrls || []) addIfInternal(u);
@@ -310,63 +420,183 @@ export function discoverInternalRegistryUrls({
     }
   };
 
+  const extractGradleRepoUrls = (text) => {
+    const cleaned = String(text || '');
+    for (const m of cleaned.matchAll(/\b(?:url\s*(?:=|\()?\s*(?:uri\s*\(\s*)?['"]|(?:maven|ivy)\s*\{\s*url\s*['"])(https?:\/\/[^'"\s)]+)/gi)) {
+      addIfInternal(m[1]);
+    }
+  };
+
+  const extractNpmrcUrls = (text) => {
+    for (const line of String(text || '').split(/\r?\n/)) {
+      if (/^\s*#/.test(line)) continue;
+      const m = line.match(/^\s*(?:@[a-z0-9._-]+:)?registry\s*=\s*(https?:\/\/\S+)/i);
+      if (m) addIfInternal(m[1]);
+    }
+  };
+
+  const extractPipUrls = (text) => {
+    for (const line of String(text || '').split(/\r?\n/)) {
+      const m = line.match(/(?:^|\s)(?:--)?(?:extra-)?index-url\s*[=\s]\s*(https?:\/\/\S+)/i);
+      if (m) addIfInternal(m[1]);
+    }
+  };
+
+  const extractNugetConfigUrls = (xml) => {
+    const stripped = String(xml || '').replace(/<!--[\s\S]*?-->/g, '');
+    for (const m of stripped.matchAll(/<add\s+[^>]*value\s*=\s*["'](https?:\/\/[^"'\s]+)["']/gi)) {
+      addIfInternal(m[1]);
+    }
+  };
+
+  const safeRead = (p) => {
+    try {
+      return p && fs.existsSync(p) && fs.statSync(p).isFile() ? fs.readFileSync(p, 'utf8') : null;
+    } catch {
+      return null;
+    }
+  };
+
   if (repoDir && fs.existsSync(repoDir)) {
-    const pomPath = path.join(repoDir, 'pom.xml');
-    if (fs.existsSync(pomPath)) {
-      try {
-        extractXmlRepoUrls(fs.readFileSync(pomPath, 'utf8'));
-      } catch {
-        // ignore unreadable pom
+    // Root & shallow submodule pom.xml + repo-local Maven settings.xml
+    const rootPom = safeRead(path.join(repoDir, 'pom.xml'));
+    if (rootPom) {
+      extractXmlRepoUrls(rootPom);
+      for (const modMatch of rootPom.matchAll(/<module>\s*([^<\s]+)\s*<\/module>/gi)) {
+        const subPom = safeRead(path.join(repoDir, modMatch[1], 'pom.xml'));
+        if (subPom) extractXmlRepoUrls(subPom);
       }
     }
-    const npmrcPath = path.join(repoDir, '.npmrc');
-    if (fs.existsSync(npmrcPath)) {
-      try {
-        for (const line of fs.readFileSync(npmrcPath, 'utf8').split(/\r?\n/)) {
-          const m = line.match(/^\s*(?:@[a-z0-9._-]+:)?registry\s*=\s*(https?:\/\/\S+)/i);
-          if (m) addIfInternal(m[1]);
-        }
-      } catch {
-        // ignore
+    for (const localSettings of [path.join(repoDir, '.mvn', 'settings.xml'), path.join(repoDir, 'settings.xml')]) {
+      const raw = safeRead(localSettings);
+      if (raw) extractXmlRepoUrls(raw);
+    }
+
+    // Gradle build & settings scripts
+    for (const gf of ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts']) {
+      const raw = safeRead(path.join(repoDir, gf));
+      if (raw) extractGradleRepoUrls(raw);
+    }
+
+    // Node: .npmrc (default + @scope:registry), .yarnrc.yml, package.json publishConfig.registry
+    const npmrcRaw = safeRead(path.join(repoDir, '.npmrc'));
+    if (npmrcRaw) extractNpmrcUrls(npmrcRaw);
+    const yarnrcRaw = safeRead(path.join(repoDir, '.yarnrc.yml'));
+    if (yarnrcRaw) {
+      for (const m of yarnrcRaw.matchAll(/npmRegistryServer\s*:\s*["']?(https?:\/\/[^\s"']+)/gi)) {
+        addIfInternal(m[1]);
       }
     }
-    const pipConfPath = path.join(repoDir, 'pip.conf');
-    if (fs.existsSync(pipConfPath)) {
+    const pkgJsonRaw = safeRead(path.join(repoDir, 'package.json'));
+    if (pkgJsonRaw) {
       try {
-        for (const line of fs.readFileSync(pipConfPath, 'utf8').split(/\r?\n/)) {
-          const m = line.match(/^\s*(?:extra-)?index-url\s*=\s*(https?:\/\/\S+)/i);
-          if (m) addIfInternal(m[1]);
+        const pkg = JSON.parse(pkgJsonRaw);
+        if (pkg?.publishConfig?.registry) addIfInternal(pkg.publishConfig.registry);
+      } catch {
+        // ignore invalid package.json
+      }
+    }
+
+    // Python: pip.conf, pip.ini, requirements.txt, pyproject.toml
+    for (const pf of ['pip.conf', 'pip.ini', 'requirements.txt']) {
+      const raw = safeRead(path.join(repoDir, pf));
+      if (raw) extractPipUrls(raw);
+    }
+    const pyprojRaw = safeRead(path.join(repoDir, 'pyproject.toml'));
+    if (pyprojRaw) {
+      for (const m of pyprojRaw.matchAll(/\burl\s*=\s*["'](https?:\/\/[^"'\s]+)["']/gi)) {
+        addIfInternal(m[1]);
+      }
+    }
+
+    // .NET NuGet.Config / nuget.config
+    for (const nf of ['NuGet.Config', 'nuget.config']) {
+      const raw = safeRead(path.join(repoDir, nf));
+      if (raw) extractNugetConfigUrls(raw);
+    }
+
+    // Rust .cargo/config.toml
+    const cargoRaw = safeRead(path.join(repoDir, '.cargo', 'config.toml'));
+    if (cargoRaw) {
+      for (const m of cargoRaw.matchAll(/\bindex\s*=\s*["'](?:sparse\+)?(https?:\/\/[^"'\s]+)["']/gi)) {
+        addIfInternal(m[1]);
+      }
+    }
+
+    // Ruby Gemfile & PHP composer.json
+    const gemfileRaw = safeRead(path.join(repoDir, 'Gemfile'));
+    if (gemfileRaw) {
+      for (const m of gemfileRaw.matchAll(/^\s*source\s+["'](https?:\/\/[^"'\s]+)["']/gim)) {
+        addIfInternal(m[1]);
+      }
+    }
+    const composerRaw = safeRead(path.join(repoDir, 'composer.json'));
+    if (composerRaw) {
+      try {
+        const comp = JSON.parse(composerRaw);
+        const repos = Array.isArray(comp?.repositories)
+          ? comp.repositories
+          : comp?.repositories && typeof comp.repositories === 'object'
+            ? Object.values(comp.repositories)
+            : [];
+        for (const r of repos) {
+          if (r?.url) addIfInternal(r.url);
         }
       } catch {
-        // ignore
+        // ignore malformed composer.json
       }
     }
   }
 
-  if (m2SettingsPath && fs.existsSync(m2SettingsPath)) {
-    try {
-      extractXmlRepoUrls(fs.readFileSync(m2SettingsPath, 'utf8'));
-    } catch {
-      // ignore
+  if (m2SettingsPath) {
+    const raw = safeRead(m2SettingsPath);
+    if (raw) extractXmlRepoUrls(raw);
+  }
+
+  // Optional host user configs (URLs ONLY — zero credentials per GR-004)
+  const resolvedHome = homeDir || (includeHostUserConfigs ? os.homedir() : null);
+  if (resolvedHome) {
+    const userM2 = safeRead(path.join(resolvedHome, '.m2', 'settings.xml'));
+    if (userM2) extractXmlRepoUrls(userM2);
+    const userNpmrc = safeRead(path.join(resolvedHome, '.npmrc'));
+    if (userNpmrc) extractNpmrcUrls(userNpmrc);
+    for (const p of [
+      path.join(resolvedHome, '.config', 'pip', 'pip.conf'),
+      path.join(resolvedHome, '.pip', 'pip.conf'),
+      path.join(resolvedHome, 'pip', 'pip.ini')
+    ]) {
+      const raw = safeRead(p);
+      if (raw) extractPipUrls(raw);
     }
+    for (const p of [
+      path.join(resolvedHome, '.nuget', 'NuGet', 'NuGet.Config'),
+      path.join(resolvedHome, 'AppData', 'Roaming', 'NuGet', 'NuGet.Config')
+    ]) {
+      const raw = safeRead(p);
+      if (raw) extractNugetConfigUrls(raw);
+    }
+    const userGradle = safeRead(path.join(resolvedHome, '.gradle', 'init.gradle'));
+    if (userGradle) extractGradleRepoUrls(userGradle);
   }
 
   return Array.from(discovered);
 }
 
 /**
- * Parses one or more internal/external Nexus/Artifactory registry URLs from CLI flags or env vars
+ * Parses one or more internal/external Nexus/Artifactory registry URLs from CLI flags AND env vars
  * (`--nexus-urls`, comma/semicolon-separated `--nexus-url`, `NEXUS_URLS`, `NEXUS_URL`).
+ * Merges CLI + env sources (explicit-first order, deduplicated) so supplying a single `--nexus-url`
+ * NEVER discards additional internal Nexus sources configured in `NEXUS_URLS` / `NEXUS_URL`!
  */
-export function parseNexusUrls({ nexusUrl = null, nexusUrls = null, env = process.env } = {}) {
+export function parseNexusUrls({ nexusUrl = null, nexusUrls = null, env = process.env, strictExplicitOnly = false } = {}) {
   const rawList = [];
   if (Array.isArray(nexusUrls)) rawList.push(...nexusUrls);
   else if (typeof nexusUrls === 'string') rawList.push(nexusUrls);
   if (Array.isArray(nexusUrl)) rawList.push(...nexusUrl);
   else if (typeof nexusUrl === 'string') rawList.push(nexusUrl);
-  if (rawList.length === 0) {
-    if (env.NEXUS_URLS) rawList.push(env.NEXUS_URLS);
-    if (env.NEXUS_URL) rawList.push(env.NEXUS_URL);
+  if (!strictExplicitOnly || rawList.length === 0) {
+    if (env?.NEXUS_URLS) rawList.push(env.NEXUS_URLS);
+    if (env?.NEXUS_URL) rawList.push(env.NEXUS_URL);
   }
   const urls = [];
   for (const item of rawList) {

@@ -23,7 +23,7 @@ import { classifyDeterministicHardBlockDiff, diffGoldenMaster } from './golden-m
 import { createOpenVexDocument, writeOpenVexFile } from './openvex.mjs';
 import { openCyberLedger } from './ledger-store.mjs';
 import { exportRepoEvidencePackage } from './repo-evidence-packager.mjs';
-import { classifyRemediationTier, exportExecutivePortfolioExcel } from './excel-exporter.mjs';
+import { classifyRemediationTier, exportExecutivePortfolioExcel, sanitizeValidFindings } from './excel-exporter.mjs';
 import {
   buildExecutiveDashboardDataFromPortfolio,
   exportExecutiveDashboardHtml
@@ -315,6 +315,8 @@ export async function runAppBuildAndPatchPhase({
   const effectiveBuildTimeoutMs = buildTimeoutMs ?? adaptiveBaseTimeoutMs;
   let activeRuntimeEnv = {};
   let activeExtraMavenArgs = [];
+  let activeExtraGradleArgs = [];
+  let activeExtraDotnetArgs = [];
   let resolvedToolchainSetup = resolveInternalToolchainSetup({
     repoDir,
     ecosystem: det.ecosystem,
@@ -326,6 +328,57 @@ export async function runAppBuildAndPatchPhase({
   });
   activeRuntimeEnv = { ...(resolvedToolchainSetup.scopedEnv || {}) };
   activeExtraMavenArgs = [...(resolvedToolchainSetup.extraMavenArgs || [])];
+
+  const applyMultiNexusOverlayToActiveBuild = (overlay) => {
+    if (!overlay?.applied) return;
+    activeRuntimeEnv = { ...activeRuntimeEnv, ...(overlay.extraEnv || {}) };
+    if (overlay.mergedUserSettings && overlay.ephemeralConfigPath) {
+      // Replace prior `-s <old>` / `--settings <old>` with the merged multi-Nexus settings file
+      const cleaned = [];
+      for (let i = 0; i < activeExtraMavenArgs.length; i++) {
+        const a = String(activeExtraMavenArgs[i] || '');
+        if (a === '-s' || a === '--settings') {
+          i += 1;
+          continue;
+        }
+        if (a.startsWith('--settings=')) continue;
+        cleaned.push(activeExtraMavenArgs[i]);
+      }
+      activeExtraMavenArgs = cleaned;
+    }
+    for (const flag of overlay.extraMavenArgs || []) {
+      if (!activeExtraMavenArgs.includes(flag)) activeExtraMavenArgs.push(flag);
+    }
+    for (const flag of overlay.extraGradleArgs || []) {
+      if (!activeExtraGradleArgs.includes(flag)) activeExtraGradleArgs.push(flag);
+    }
+    for (const flag of overlay.extraDotnetArgs || []) {
+      if (!activeExtraDotnetArgs.includes(flag)) activeExtraDotnetArgs.push(flag);
+    }
+  };
+
+  // Pre-baseline Multi-Nexus Overlay (never treat a single Nexus source as the whole picture during setup/installs!)
+  const preBaselineInternalNexusUrls = offline
+    ? []
+    : discoverInternalRegistryUrls({
+        repoDir,
+        toolchainSetup: resolvedToolchainSetup,
+        nexusUrl,
+        nexusUrls,
+        m2SettingsPath: resolvedToolchainSetup?.mavenSettingsPath || process.env.FOSS_M2_SETTINGS_XML || null
+      });
+  if (!offline && preBaselineInternalNexusUrls.length > 0) {
+    applyMultiNexusOverlayToActiveBuild(
+      buildMultiNexusBuildOverlay({
+        ecosystem: det.ecosystem,
+        repoDir,
+        internalNexusUrls: preBaselineInternalNexusUrls,
+        userMavenSettingsPath: resolvedToolchainSetup?.mavenSettingsPath || null,
+        existingMavenArgs: activeExtraMavenArgs,
+        stateDir: getStateDir(repoDir)
+      })
+    );
+  }
 
   // Level-2 RSI Repo DNA Pass-1 Replay (strictly BELOW Tier-1 USER_INSTRUCTION precedence!):
   // Replay previously verified learnedRuntime, GR-003-safe build flags, and STOP-003-verified
@@ -416,7 +469,9 @@ export async function runAppBuildAndPatchPhase({
               activeWorkers,
               localRepoPrefix,
               runtimeEnv: probeArgs.runtimeEnv ?? activeRuntimeEnv,
-              extraMavenArgs: probeArgs.extraMavenArgs ?? activeExtraMavenArgs
+              extraMavenArgs: probeArgs.extraMavenArgs ?? activeExtraMavenArgs,
+              extraGradleArgs: probeArgs.extraGradleArgs ?? activeExtraGradleArgs,
+              extraDotnetArgs: probeArgs.extraDotnetArgs ?? activeExtraDotnetArgs
             });
             return {
               passed: Boolean(c?.passed),
@@ -461,6 +516,8 @@ export async function runAppBuildAndPatchPhase({
               localRepoPrefix,
               runtimeEnv: probeArgs.runtimeEnv ?? probeArgs?.recoveryMeta?.runtimeEnv ?? activeRuntimeEnv,
               extraMavenArgs: mergedMavenArgs.length > 0 ? Array.from(new Set(mergedMavenArgs)) : null,
+              extraGradleArgs: activeExtraGradleArgs.length > 0 ? [...activeExtraGradleArgs] : null,
+              extraDotnetArgs: activeExtraDotnetArgs.length > 0 ? [...activeExtraDotnetArgs] : null,
               extraTestArgs: effectiveExtraTestArgs,
               timeoutMs: probeArgs.timeoutMs ?? probeArgs?.recoveryMeta?.timeoutMs ?? effectiveBuildTimeoutMs,
               signal: probeArgs.signal || signal
@@ -590,7 +647,7 @@ export async function runAppBuildAndPatchPhase({
         ? resolveEffectivePomChainAsync(inv.bomGraph, {
             repoDir,
             nexusUrl: offline ? null : nexusUrl,
-            nexusUrls: offline ? null : nexusUrls,
+            nexusUrls: offline ? null : preBaselineInternalNexusUrls.length > 0 ? preBaselineInternalNexusUrls : nexusUrls,
             pomMap,
             m2RepoDir,
             diskCacheDir: nexusCacheDir,
@@ -1263,17 +1320,13 @@ export async function runAppBuildAndPatchPhase({
       existingMavenArgs: activeExtraMavenArgs,
       stateDir: getStateDir(repoDir)
     });
-    if (multiNexusOverlay.applied) {
-      activeRuntimeEnv = { ...activeRuntimeEnv, ...(multiNexusOverlay.extraEnv || {}) };
-      for (const flag of multiNexusOverlay.extraMavenArgs || []) {
-        if (!activeExtraMavenArgs.includes(flag)) activeExtraMavenArgs.push(flag);
-      }
-    }
+    applyMultiNexusOverlayToActiveBuild(multiNexusOverlay);
   }
 
-  // Early Parent BOM Static Unblock: if this repo is a Parent BOM with downstream dependents AND triage determined
-  // it cannot be Quick-Win patched (all Track D/E or 0 Quick Wins), immediately notify downstream consumers BEFORE
-  // waiting on its full build! (Restores maximum DAG parallelism when parent is blocked!)
+  // Early Parent BOM Triage Unblock (Dynamic DAG Edge Relaxation): if this repo is a Parent BOM with
+  // downstream dependents AND Stage-A triage determined it will NOT emit a new parent patch/version bump
+  // (0 CVEs / clean parent, OpenVEX/waived/open-PR only, or all Track D/E blocked), immediately release
+  // downstream consumers BEFORE waiting on this parent's full Maven build!
   if (hasDownstreamDependents && typeof onEarlyUpstreamOutcome === 'function') {
     const hasQuickWinPatch =
       applyQuickWins &&
@@ -1283,28 +1336,25 @@ export async function runAppBuildAndPatchPhase({
           !t.graphContext?.activeWaiver &&
           !t.graphContext?.openPr
       );
-    if (!hasQuickWinPatch && triagedItems.length > 0) {
-      const hasMajor = triagedItems.some((t) => t.route.track === TRACKS.MAJOR_UPGRADE_DEEP_DIVE);
-      const hasNoFix = triagedItems.some((t) => t.route.track === TRACKS.NO_FIX_REMEDIATION_PLAN);
-      if (hasMajor || hasNoFix) {
-        try {
-          onEarlyUpstreamOutcome({
-            repoUrl,
-            appName,
-            status: 'COMPLETED',
-            bomGraph: inv.bomGraph || null,
-            cves: triagedItems.map((t) => ({
-              cveId: t.finding.cveId,
-              packageKey: t.finding.packageKey,
-              installedVersion: t.finding.installedVersion,
-              targetVersion: t.route.targetVersion,
-              track: t.route.track,
-              cleared: false
-            }))
-          });
-        } catch {
-          // non-fatal; normal completion will synthesize upstream outcome
-        }
+    if (!hasQuickWinPatch) {
+      try {
+        onEarlyUpstreamOutcome({
+          repoUrl,
+          appName,
+          status: 'COMPLETED',
+          earlyUnblockedAtTriage: true,
+          bomGraph: inv.bomGraph || null,
+          cves: triagedItems.map((t) => ({
+            cveId: t.finding.cveId,
+            packageKey: t.finding.packageKey,
+            installedVersion: t.finding.installedVersion,
+            targetVersion: t.route.targetVersion,
+            track: t.route.track,
+            cleared: t.route.track === TRACKS.OPENVEX_NOT_AFFECTED
+          }))
+        });
+      } catch {
+        // non-fatal; normal completion will synthesize upstream outcome
       }
     }
   }
@@ -1581,6 +1631,30 @@ export async function runAppBuildAndPatchPhase({
       : null;
 
     let effectiveRoute = { ...route };
+    // Principle #2 / #8 (Baseline Quarantine Unblock — NEVER Treat as Pending!):
+    // If the installed artifact is blocked by baseline Nexus 403 quarantine and static reachability routed to
+    // Track A (OpenVEX, 0 manifest edits), promote to Tier-1 Minor/Patch upgrade whenever a non-quarantined
+    // same-major internal fix exists so applying the Tier-1 patch directly unblocks the quarantined build!
+    if (cveQuarantined && effectiveRoute.track === TRACKS.OPENVEX_NOT_AFFECTED && applyQuickWins) {
+      const instMaj = parseVersion(finding.installedVersion)?.major;
+      const candVer =
+        nexusReconciliation?.selectedVersion ||
+        (finding.fixedVersions || []).find((v) => {
+          const p = parseVersion(v);
+          return p && instMaj != null && p.major === instMaj && compareVersions(v, finding.installedVersion) > 0;
+        }) ||
+        null;
+      const candMaj = candVer ? parseVersion(candVer)?.major : null;
+      if (candVer && (instMaj == null || candMaj == null || candMaj === instMaj)) {
+        effectiveRoute = {
+          ...effectiveRoute,
+          track: TRACKS.MINOR_OR_PATCH_UPGRADE,
+          tier: 2,
+          targetVersion: candVer,
+          reason: `Promoted from OpenVEX to Tier-1 Quick Win (${finding.installedVersion} -> ${candVer}) to directly unblock baseline Nexus 403 quarantine.`
+        };
+      }
+    }
     let bomContext = bomRole?.isBomOrParent
       ? {
           isBomOrParent: true,
@@ -2620,7 +2694,7 @@ export async function runAppBuildAndPatchPhase({
                 ecosystem: eco || det.ecosystem,
                 packageKey: pkg,
                 nexusUrl: offline ? null : nexusUrl,
-                nexusUrls: offline ? null : nexusUrls,
+                nexusUrls: offline ? null : discoveredInternalNexusUrls.length > 0 ? discoveredInternalNexusUrls : nexusUrls,
                 nexusVersionMap,
                 baseDir: iqBaseDir,
                 circuitBreaker: networkCircuitBreaker,
@@ -2642,7 +2716,11 @@ export async function runAppBuildAndPatchPhase({
 
           if (buildRecovery?.recovered) {
             buildVerified = true;
-            buildStatus = buildRecovery.buildStatus || 'BUILD_PASSED_AFTER_AUTO_RECOVERY';
+            buildStatus =
+              buildRecovery.buildStatus ||
+              (detectedQuarantine?.quarantined
+                ? 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK'
+                : 'BUILD_PASSED_AFTER_AUTO_RECOVERY');
             buildDetail = buildRecovery.buildDetail || buildDetail;
             buildExitCode = 0;
             if (buildRecovery.updatedTargetVersions) {
@@ -3637,6 +3715,10 @@ export async function finalizeAppPostRemediationPhase(ctx) {
 
       const deepDivePath = path.join(getStateDir(repoDir), 'evidence', finding.cveId, 'DEEP_DIVE.md');
       const cleared = CLEARED_PHASES.has(status);
+      const baselineQuarantineUnblocked = Boolean(
+        cveQuarantined &&
+          (buildStatus === 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK' || (cleared && buildVerified))
+      );
       const prReady = buildVerified ? cleared : effectiveRoute.track === TRACKS.OPENVEX_NOT_AFFECTED ? cleared : false;
       const juniorGuide = buildJuniorDeveloperGuide({
         cveId: finding.cveId,
@@ -3650,7 +3732,10 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         reachability: reach,
         impact: architecturalImpact,
         bomContext,
-        quarantineInfo: cveQuarantined ? cachedStateSnapshot?.cves?.[finding.cveId]?.quarantineInfo || detectedQuarantine : null,
+        quarantineInfo:
+          cveQuarantined && !baselineQuarantineUnblocked
+            ? cachedStateSnapshot?.cves?.[finding.cveId]?.quarantineInfo || detectedQuarantine
+            : null,
         buildStatus,
         buildVerified,
         bankApprovedAlt: resolvedGoldenReplacement ? resolvedGoldenReplacement.selected : graphContext?.bankApprovedAlt || null
@@ -3726,6 +3811,8 @@ export async function finalizeAppPostRemediationPhase(ctx) {
         cleared,
         prReady,
         baselineQuarantined: cveQuarantined,
+        baselineQuarantineUnblocked,
+        quarantined: Boolean(cveQuarantined && !baselineQuarantineUnblocked),
         quarantineStrategy: quarantineRecovery?.strategy || null,
         blastRiskTier: architecturalImpact?.riskTier || 'LOW',
         blastScore: architecturalImpact?.structuralBlastScore ?? 0,
@@ -4597,7 +4684,7 @@ export function loadPortfolioHistory(outDir) {
 export function aggregatePortfolioResults(appResults, { runId = null, durationMs = 0, concurrency = 1, executionPlan = null } = {}) {
   const allCves = [];
   for (const app of appResults) {
-    for (const c of app.cves || []) {
+    for (const c of sanitizeValidFindings(app.cves || [])) {
       allCves.push({ ...c, severity: normalizeSeverity(c.severity) });
     }
   }
@@ -4687,7 +4774,7 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
     entry.apps.add(item.appName || item.repoUrl);
     if (item.cleared || CLEARED_PHASES.has(item.status)) entry.clearedApps += 1;
     else entry.remainingApps += 1;
-    if (item.baselineQuarantined) entry.quarantinedCount += 1;
+    if (item.baselineQuarantined && !item.baselineQuarantineUnblocked) entry.quarantinedCount += 1;
   }
 
   const sharedCves = Array.from(cveMap.values())
@@ -4856,8 +4943,8 @@ export function aggregatePortfolioResults(appResults, { runId = null, durationMs
     parentBomCohorts,
     uniqueOnlyCveCount: uniqueCveIds.length,
     quarantinedTotal: quarantinedItems.length,
-    quarantinedUnblocked: quarantinedItems.filter((c) => c.cleared || CLEARED_PHASES.has(c.status)).length,
-    quarantinedStillBlocked: quarantinedItems.filter((c) => !(c.cleared || CLEARED_PHASES.has(c.status))).length,
+    quarantinedUnblocked: quarantinedItems.filter((c) => c.baselineQuarantineUnblocked || c.cleared || CLEARED_PHASES.has(c.status)).length,
+    quarantinedStillBlocked: quarantinedItems.filter((c) => !(c.baselineQuarantineUnblocked || c.cleared || CLEARED_PHASES.has(c.status))).length,
     clearedTotal,
     remainingTotal,
     clearanceRatePct,
@@ -5055,17 +5142,29 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
   const chartCritHigh = trendEntries.map((t) => t.remCrit + t.remHigh).join(', ');
 
   const appRollupRows = metrics.apps.map((app) => {
-    const total = (app.cves || []).length;
-    const cleared = (app.cves || []).filter((c) => c.cleared || CLEARED_PHASES.has(c.status)).length;
+    const cleanCves = sanitizeValidFindings(app.cves || []);
+    const total = cleanCves.length;
+    const cleared = cleanCves.filter((c) => c.cleared || CLEARED_PHASES.has(c.status)).length;
     const remaining = total - cleared;
-    const remCrit = (app.cves || []).filter(
+    const remCrit = cleanCves.filter(
       (c) => !(c.cleared || CLEARED_PHASES.has(c.status)) && normalizeSeverity(c.severity) === 'CRITICAL'
     ).length;
-    const remHigh = (app.cves || []).filter(
+    const remHigh = cleanCves.filter(
       (c) => !(c.cleared || CLEARED_PHASES.has(c.status)) && normalizeSeverity(c.severity) === 'HIGH'
     ).length;
     const relReport = app.reviewReportPath ? toRelPosix(outDir, app.reviewReportPath) : '';
-    const link = relReport ? `[Human Review Report](${relReport})` : '-';
+    const prPkgNote =
+      total === 0
+        ? 'No findings — no PR package needed'
+        : app.tieredPrPackage?.emitted === false
+          ? 'No PR package (0 patches applied)'
+          : '';
+    const link =
+      total === 0
+        ? 'No findings (Clean)'
+        : relReport
+          ? `${prPkgNote ? `${prPkgNote} · ` : ''}[Human Review Report](${relReport})`
+          : prPkgNote || '-';
     const buildBadge = app.buildStatus
       ? `\`${app.buildStatus}\``
       : app.status === 'COMPLETED'
@@ -5074,10 +5173,10 @@ export function writeExecutivePortfolioSummary(outDir, metrics, { recordHistory 
     return mdTableRow([
       `**${app.appName}**`,
       `\`${app.ecosystem || 'unknown'}\``,
-      String(total),
-      String(cleared),
-      `**${remaining}**`,
-      `${remCrit}C / ${remHigh}H`,
+      total === 0 ? 'No findings' : String(total),
+      total === 0 ? '-' : String(cleared),
+      total === 0 ? '**0**' : `**${remaining}**`,
+      total === 0 ? '0C / 0H' : `${remCrit}C / ${remHigh}H`,
       buildBadge,
       app.status === 'COMPLETED' ? `${app.durationMs}ms` : `**${app.status}**`,
       link
@@ -5527,9 +5626,10 @@ function buildChangeTickets(metrics, outDir) {
         // Rolled up into the deduplicated PLATFORM_PARENT_BOM_ESCALATION ticket above
         continue;
       }
-      const urgent = Boolean(item.kev || item.baselineQuarantined || item.severity === 'CRITICAL');
+      const activeQuarantineBlock = Boolean(item.baselineQuarantined && !item.baselineQuarantineUnblocked);
+      const urgent = Boolean(item.kev || activeQuarantineBlock || item.severity === 'CRITICAL');
       tickets.push({
-        ticketType: item.baselineQuarantined
+        ticketType: activeQuarantineBlock
           ? 'URGENT_QUARANTINE_BLOCKER'
           : item.track === TRACKS.NO_FIX_REMEDIATION_PLAN
             ? 'ARCHITECT_DECISION_NO_FIX'
@@ -6145,6 +6245,8 @@ export async function runParallelPortfolio({
       maxAppRetries,
       retryBackoffMs,
       postScanConcurrency,
+      watchdogLedger: portfolioLedger,
+      watchdogWorkflowId: resolvedRunId,
       enableWatchdog,
       watchdogOptions,
       watchdogSupervisor,
@@ -6440,6 +6542,13 @@ export async function runParallelPortfolio({
   const enrichedExecutionPlan = {
     ...executionPlan,
     schedulingMode: dagExec.schedulingMode,
+    workStealingMode: dagExec.workStealingMode || 'MULTI_LANE_WORK_STEALING',
+    workStealingSummary: dagExec.workStealingSummary || null,
+    runtimeDagEdgesDiscovered: dagExec.runtimeDagEdgesDiscovered || 0,
+    splitPhasePreWarmedCount: dagExec.splitPhasePreWarmedCount || 0,
+    cohortGateSummary: dagExec.cohortGateSummary || null,
+    elasticLaneAdjustments: dagExec.elasticLaneAdjustments || 0,
+    watchdogSummary: dagExec.watchdogSummary || null,
     pipelineMode: dagExec.pipelineMode,
     barrierStallsAvoided: dagExec.barrierStallsAvoided,
     speculativePrefetchedCount: dagExec.speculativePrefetchedCount,

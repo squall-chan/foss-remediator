@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { sanitizeValidFindings } from './excel-exporter.mjs';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
 import { atomicWriteFileSync } from './perf-cache.mjs';
 import { computeDailyDiff, renderDailyDiffMarkdown } from './daily-diff.mjs';
@@ -352,9 +353,9 @@ export function renderAppVulnerabilityBreakdownMarkdown(result) {
         `**${a.applicationId}**`,
         `\`${a.ecosystem}\``,
         `${a.buildVerified ? 'PASS' : 'CHECK'} (${a.buildStatus || 'N/A'})`,
-        `${sevOpen.CRITICAL || 0} / ${sevOpen.HIGH || 0} / ${sevOpen.MEDIUM || 0} / ${sevOpen.LOW || 0}`,
-        `${a.totals.clearedFindings} / ${a.totals.totalFindings} (${a.totals.clearanceRatePct}%)`,
-        `${a.totals.quickWinsTotal} / ${a.totals.scrutinyTotal}`,
+        a.totals.totalFindings === 0 ? 'No findings' : `${sevOpen.CRITICAL || 0} / ${sevOpen.HIGH || 0} / ${sevOpen.MEDIUM || 0} / ${sevOpen.LOW || 0}`,
+        a.totals.totalFindings === 0 ? 'No findings (0 / 0)' : `${a.totals.clearedFindings} / ${a.totals.totalFindings} (${a.totals.clearanceRatePct}%)`,
+        a.totals.totalFindings === 0 ? '-' : `${a.totals.quickWinsTotal} / ${a.totals.scrutinyTotal}`,
         iqCell
       ])
     );
@@ -389,7 +390,7 @@ export function renderAppVulnerabilityBreakdownMarkdown(result) {
       }
       lines.push('');
     } else {
-      lines.push('- Zero vulnerabilities matching current filters.', '');
+      lines.push('- **No findings** — 0 vulnerabilities detected for this application (no PR package required).', '');
     }
   }
 
@@ -1722,7 +1723,7 @@ export function openCyberLedger(
     }) {
       const nowIso = new Date().toISOString();
       const appId = String(app.applicationId || app.appName || app.repoUrl);
-      const findings = app.findings || app.cves || [];
+      const findings = sanitizeValidFindings(app.findings || app.cves || []);
       const resolvedIqReportUrl =
         app.iqReportUrl ||
         app.sonatypeIqReportUrl ||
@@ -2957,12 +2958,12 @@ export function openCyberLedger(
       return validateOntologyConstraints(db, { snapshotDate, jurisdiction, ontologyDir: finalOntologyDir });
     },
 
-    queryBomLeverage({ limit = 20 } = {}) {
-      return queryBomLeverage(db, { limit });
+    queryBomLeverage({ limit = 20, maxDepth = undefined, maxVisitedNodes = undefined } = {}) {
+      return queryBomLeverage(db, { limit, maxDepth, maxVisitedNodes });
     },
 
-    queryBlastGraph({ findingId = null, packageKey = null, maxDepth = 6 } = {}) {
-      return queryBlastGraph(db, { findingId, packageKey, maxDepth });
+    queryBlastGraph({ findingId = null, packageKey = null, maxDepth = undefined, maxVisitedNodes = undefined } = {}) {
+      return queryBlastGraph(db, { findingId, packageKey, maxDepth, maxVisitedNodes });
     },
 
     queryToxicCombos({ snapshotDate = null } = {}) {
@@ -2985,8 +2986,18 @@ export function openCyberLedger(
       return queryEndpointExposure({ db, ontologyDir: finalOntologyDir }, { findingId, packageKey });
     },
 
-    simulateUpgrade({ packageKey, targetVersion = null, snapshotDate = null, jurisdiction = 'HK-HKMA' } = {}) {
-      return simulateUpgradeImpact({ db, ontologyDir: finalOntologyDir }, { packageKey, targetVersion, snapshotDate, jurisdiction });
+    simulateUpgrade({
+      packageKey,
+      targetVersion = null,
+      snapshotDate = null,
+      jurisdiction = 'HK-HKMA',
+      maxDepth = undefined,
+      maxVisitedNodes = undefined
+    } = {}) {
+      return simulateUpgradeImpact(
+        { db, ontologyDir: finalOntologyDir },
+        { packageKey, targetVersion, snapshotDate, jurisdiction, maxDepth, maxVisitedNodes }
+      );
     },
 
     certifyOntology(draftOrDoc, opts = {}) {
@@ -4140,6 +4151,29 @@ export function openCyberLedger(
           })()
         }))
       };
+    },
+
+    // Top-level aliases for Distributed SQLite Pull-Based Work-Stealing Queue (Principle #15)
+    seedDynamicWorkQueue(workflowId, items = []) {
+      return durable.seedDynamicWorkQueue(workflowId, items);
+    },
+    claimNextDynamicWorkItem(workflowId, opts = {}) {
+      return durable.claimNextDynamicWorkItem(workflowId, opts);
+    },
+    renewDynamicWorkLease(workflowId, workKey, opts = {}) {
+      return durable.renewDynamicWorkLease(workflowId, workKey, opts);
+    },
+    completeDynamicWorkItem(workflowId, workKey, opts = {}) {
+      return durable.completeDynamicWorkItem(workflowId, workKey, opts);
+    },
+    releaseDynamicWorkItem(workflowId, workKey, opts = {}) {
+      return durable.releaseDynamicWorkItem(workflowId, workKey, opts);
+    },
+    reclaimExpiredDynamicWorkLeases(workflowId, opts = {}) {
+      return durable.reclaimExpiredDynamicWorkLeases(workflowId, opts);
+    },
+    getDynamicWorkQueueStats(workflowId) {
+      return durable.getDynamicWorkQueueStats(workflowId);
     }
   };
 }

@@ -128,6 +128,8 @@ async function runDotnetTest(
     noBuild = false,
     ephemeralCi = false,
     env = null,
+    runtimeEnv = null,
+    extraDotnetArgs = null,
     phase = 'verify',
     spawnImpl = spawnAsync,
     signal = null
@@ -135,8 +137,8 @@ async function runDotnetTest(
 ) {
   const adaptive = resolveAdaptiveBuildTimeoutMs({ ecosystem: 'dotnet-nuget', phase: 'build', requestedTimeoutMs: timeoutMs });
   const accel = buildDotnetAcceleration({ repoDir, activeWorkers, noRestore, noBuild, ephemeralCi, filter });
-  const args = accel.args;
-  const extraEnv = { ...accel.extraEnv, ...(verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {}), ...(env || {}) };
+  const args = [...accel.args, ...(Array.isArray(extraDotnetArgs) ? extraDotnetArgs : [])];
+  const extraEnv = { ...accel.extraEnv, ...(verifyExploits ? { FOSS_VERIFY_EXPLOITS: 'true' } : {}), ...(runtimeEnv || {}), ...(env || {}) };
   const res = await spawnImpl('dotnet', args, {
     cwd: repoDir,
     env: { ...process.env, ...extraEnv },

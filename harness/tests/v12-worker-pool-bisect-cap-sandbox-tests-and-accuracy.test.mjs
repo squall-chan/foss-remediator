@@ -600,6 +600,11 @@ test('v12-7: validateRepoBundleAccuracy() verifies 100% fix-package and report a
     }
   ];
 
+  const origPom = fs.readFileSync(path.join(repoDir, 'pom.xml'), 'utf8');
+  const patchedPom = origPom.includes('1.9')
+    ? origPom.replace('1.9', '1.12.0')
+    : `${origPom}\n<!-- commons-text upgraded to 1.12.0 -->\n`;
+
   const packaged = await buildTieredPrPackagesForRepo({
     repoDir,
     repoUrl: 'https://git.bank.internal/payments/accuracy-demo.git',
@@ -607,10 +612,13 @@ test('v12-7: validateRepoBundleAccuracy() verifies 100% fix-package and report a
     ecosystem: 'java-maven',
     branch: 'main',
     findings,
+    baseFiles: { 'pom.xml': origPom },
+    tier1Files: { 'pom.xml': patchedPom },
     workspaceOutputRoot: workspaceOut,
     compress: false,
     removeOriginalAfterCompress: false,
-    buildVerifier: async () => ({ passed: true, status: 'BUILD_PASSED', exitCode: 0, output: 'Tests run: 5, Failures: 0' })
+    tier1BuildProbe: async () => ({ passed: true, status: 'BUILD_PASSED', exitCode: 0, output: 'Tests run: 5, Failures: 0' }),
+    tier3BuildProbe: async () => ({ passed: true, status: 'BUILD_PASSED', exitCode: 0, output: 'Tests run: 5, Failures: 0' })
   });
 
   assert.equal(packaged.accuracyAudit.passed, true, `Expected 100% accuracy audit to pass: ${JSON.stringify(packaged.accuracyAudit.violations)}`);

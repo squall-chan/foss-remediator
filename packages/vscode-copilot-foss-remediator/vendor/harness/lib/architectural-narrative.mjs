@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { resolveGraphBounds } from './graph-bounds.mjs';
 import { TRACKS } from './state-machine.mjs';
 import { mdTableRow, shiftHeadings } from './markdown-lint.mjs';
 
@@ -224,13 +225,21 @@ export function computeArchitecturalImpact({
   slice,
   reachability = null,
   finding = {},
-  track = null
+  track = null,
+  maxDepth = undefined,
+  maxVisitedNodes = undefined,
+  maxCallPaths = undefined
 }) {
+  const bounds = resolveGraphBounds('call-chain', {
+    ...(maxDepth != null ? { maxDepth } : {}),
+    ...(maxVisitedNodes != null ? { maxVisitedNodes } : {}),
+    ...(maxCallPaths != null ? { maxPaths: maxCallPaths } : {})
+  });
   const byPath = new Map((repoMap?.files || []).map((f) => [f.path, f]));
   const isProvenUnreachable =
     reachability?.status === 'UNREACHABLE' || track === TRACKS.OPENVEX_NOT_AFFECTED;
   const callSites = isProvenUnreachable ? [] : slice?.callSites || [];
-  const sinkFiles = isProvenUnreachable
+  const allSinkFiles = isProvenUnreachable
     ? []
     : Array.from(
         new Set([
@@ -238,14 +247,22 @@ export function computeArchitecturalImpact({
           ...(reachability?.evidence || []).map((e) => e.file).filter(Boolean)
         ])
       );
+  let traversalTruncated = allSinkFiles.length > bounds.maxCallSites;
+  const sinkFiles = allSinkFiles.slice(0, bounds.maxCallSites);
 
   const sinkSet = new Set(sinkFiles);
   const directCallerSet = new Set();
   const transitiveCallerSet = new Set();
   const callPaths = [];
+  let totalVisitedAcrossSinks = 0;
 
-  // Reverse BFS up to depth 4 from every sink file to enumerate concrete entry-point -> sink call paths
+  // Hard-bounded reverse BFS (maxDepth, maxVisitedNodes, maxBranchesPerNode, maxPaths)
+  // prevents multi-GB call-path explosion on giant monorepos & dense utility hubs!
   for (const sinkFile of sinkFiles) {
+    if (callPaths.length >= bounds.maxPaths) {
+      traversalTruncated = true;
+      break;
+    }
     const siteInfo = callSites.find((s) => s.file === sinkFile);
     const reachEv = (reachability?.evidence || []).filter((e) => e.file === sinkFile);
     const preferredMatch =
@@ -260,15 +277,20 @@ export function computeArchitecturalImpact({
     const sinkNode = byPath.get(sinkFile);
     const queue = [{ file: sinkFile, chain: [sinkFile], depth: 0 }];
     const visited = new Set([sinkFile]);
+    let head = 0;
     let foundUpstreamPath = false;
 
-    while (queue.length > 0) {
-      const cur = queue.shift();
+    while (head < queue.length) {
+      const cur = queue[head++];
       const node = byPath.get(cur.file);
-      const nonTestCallers = (node?.inboundRefs || []).filter((ref) => {
+      const rawNonTestCallers = (node?.inboundRefs || []).filter((ref) => {
         const caller = byPath.get(ref);
         return caller && caller.role !== 'test' && !sinkSet.has(ref);
       });
+      if (rawNonTestCallers.length > bounds.maxBranchesPerNode) {
+        traversalTruncated = true;
+      }
+      const nonTestCallers = rawNonTestCallers.slice(0, bounds.maxBranchesPerNode);
 
       if (cur.depth === 0) {
         for (const c of nonTestCallers) directCallerSet.add(c);
@@ -282,6 +304,10 @@ export function computeArchitecturalImpact({
       if (endpoints.length > 0) {
         foundUpstreamPath = true;
         for (const ep of endpoints) {
+          if (callPaths.length >= bounds.maxPaths) {
+            traversalTruncated = true;
+            break;
+          }
           const orderedChain = [...cur.chain].reverse();
           callPaths.push({
             entryPoint: `${ep} (${shortName(cur.file)})`,
@@ -300,7 +326,7 @@ export function computeArchitecturalImpact({
         }
       }
 
-      if (nonTestCallers.length === 0 && cur.depth > 0 && endpoints.length === 0) {
+      if (nonTestCallers.length === 0 && cur.depth > 0 && endpoints.length === 0 && callPaths.length < bounds.maxPaths) {
         foundUpstreamPath = true;
         const orderedChain = [...cur.chain].reverse();
         callPaths.push({
@@ -316,8 +342,12 @@ export function computeArchitecturalImpact({
         });
       }
 
-      if (cur.depth < 4) {
+      if (cur.depth < bounds.maxDepth) {
         for (const callerPath of nonTestCallers) {
+          if (visited.size >= bounds.maxVisitedNodes) {
+            traversalTruncated = true;
+            break;
+          }
           if (!visited.has(callerPath)) {
             visited.add(callerPath);
             queue.push({
@@ -328,9 +358,14 @@ export function computeArchitecturalImpact({
           }
         }
       }
+      if (visited.size >= bounds.maxVisitedNodes || callPaths.length >= bounds.maxPaths) {
+        if (head < queue.length) traversalTruncated = true;
+        break;
+      }
     }
+    totalVisitedAcrossSinks += visited.size;
 
-    if (!foundUpstreamPath) {
+    if (!foundUpstreamPath && callPaths.length < bounds.maxPaths) {
       callPaths.push({
         entryPoint: `${sinkNode?.primaryType || shortName(sinkFile)} [${sinkNode?.role || 'service'} / internal boundary]`,
         entryFile: sinkFile,
@@ -471,7 +506,15 @@ export function computeArchitecturalImpact({
     callPaths,
     mermaidDiagram,
     blastRadiusWhy,
-    fmea
+    fmea,
+    traversalBounds: {
+      maxDepth: bounds.maxDepth,
+      maxVisitedNodes: bounds.maxVisitedNodes,
+      maxBranchesPerNode: bounds.maxBranchesPerNode,
+      maxPaths: bounds.maxPaths,
+      totalVisitedAcrossSinks,
+      truncated: traversalTruncated
+    }
   };
 }
 

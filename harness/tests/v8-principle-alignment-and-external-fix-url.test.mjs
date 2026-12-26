@@ -555,9 +555,41 @@ public class Subst {
   assert.ok(deepDiveMd.includes('1.12.0'));
   assert.ok(deepDiveMd.includes('https://central.sonatype.com/artifact/org.apache.commons/commons-text/1.12.0'));
 
-  // Verify Tier 3 report and Excel workbook contain External Fix Version + External Fix URL
+  // Principle #13 Zero-Noise Gate: extfix-app had 0 applied patches (external-only record), so
+  // /workspace/{repoSlug} MUST NOT be created as noisy PR package (`emitted: false`)!
+  assert.equal(workerRes.tieredPrPackage.emitted, false, 'Pure external-only 0-patch repo must NOT create noisy /workspace PR package');
+  assert.equal(workerRes.tieredPrPackage.skippedReason, 'NO_TRUE_PATCHES_APPLIED');
+  assert.equal(workerRes.tieredPrPackage.workspaceOutputDir, null);
+
+  // When a repo HAS a true applied Tier-1 patch alongside an external-only record finding,
+  // Tier 3 report and Excel workbook DO materialize and record External Fix Version + URL as Record-Only!
+  const mixedPkg = await buildTieredPrPackagesForRepo({
+    repoUrl: 'https://github.internal/bank/extfix-mixed-app.git',
+    ecosystem: 'java-maven',
+    workspaceOutputRoot: wsOutRoot,
+    findings: [
+      {
+        cveId: 'CVE-2023-35116',
+        packageKey: 'com.fasterxml.jackson.core:jackson-databind',
+        installedVersion: '2.14.0',
+        targetVersion: '2.15.4',
+        severity: 'MEDIUM',
+        track: TRACKS.MINOR_OR_PATCH_UPGRADE,
+        status: 'EVIDENCE_READY',
+        cleared: true
+      },
+      cveRec
+    ],
+    baseFiles: { 'pom.xml': originalPom },
+    tier1Files: { 'pom.xml': `${originalPom}\n<!-- jackson-databind 2.15.4 -->` },
+    tier1BuildStatus: 'BUILD_PASSED',
+    tier3BuildStatus: 'BUILD_PASSED',
+    compress: false,
+    removeOriginalAfterCompress: false
+  });
+  assert.equal(mixedPkg.emitted, true);
   const tier3ReportPath = path.join(
-    workerRes.tieredPrPackage.workspaceOutputDir,
+    mixedPkg.workspaceOutputDir,
     'tier-3-track-e-nofix-eol',
     'TIER_3_TRACK_E_NOFIX_EOL_REPORT.md'
   );
@@ -566,7 +598,7 @@ public class Subst {
   assert.ok(tier3Report.includes('1.12.0'), 'Tier 3 report must record external fix version');
   assert.ok(tier3Report.includes('https://central.sonatype.com/artifact/org.apache.commons/commons-text/1.12.0'), 'Tier 3 report must record external fix URL');
 
-  const xlsxEntries = readZipEntryTexts(workerRes.tieredPrPackage.excelPath);
+  const xlsxEntries = readZipEntryTexts(mixedPkg.excelPath);
   const allSheetsXml = Object.entries(xlsxEntries)
     .filter(([k]) => k.startsWith('xl/worksheets/'))
     .map(([, v]) => v)

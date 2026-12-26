@@ -491,8 +491,19 @@ export function writeSessionSummary(repoDir, cveResults) {
   return summaryPath;
 }
 
-function plainWhySafe(cve, bundle, impact, remPlan) {
-  const qPrefix = cve.baselineQuarantined ? '[Nexus Quarantined Baseline] ' : '';
+function plainWhySafe(cve, bundle, impact, remPlan, { buildStatus = null, buildVerified = false } = {}) {
+  const baselineUnblocked = Boolean(
+    cve.baselineQuarantineUnblocked ||
+      bundle?.oracles?.baselineQuarantineUnblocked ||
+      (cve.baselineQuarantined &&
+        (String(buildStatus || '').toUpperCase() === 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK' ||
+          (buildVerified && (cve.cleared || cve.phase === 'EVIDENCE_READY' || cve.phase === 'VERIFIED'))))
+  );
+  const qPrefix = baselineUnblocked
+    ? '[Baseline Quarantine UNBLOCKED via Tier-1 Patch] '
+    : cve.baselineQuarantined
+      ? '[Nexus Quarantined Baseline] '
+      : '';
   const bomCtx = cve.bomContext || bundle?.bomContext || null;
   if (bomCtx?.subsumedByParent) {
     const p = bomCtx.subsumedByParent;
@@ -576,7 +587,10 @@ export function writeHumanReviewReport(
     : [];
   const blockedEvents = auditLines.filter((e) => e.decision === 'BLOCK' || e.blocked === true);
 
-  const cveEntries = Object.values(state.cves || {});
+  const cveEntries = Object.values(state.cves || {}).filter((c) => {
+    const cid = String(c?.cveId || '').trim();
+    return Boolean(cid && cid !== '-' && cid.toUpperCase() !== 'UNKNOWN');
+  });
   const buckets = {
     dead: [],
     minor: [],
@@ -696,6 +710,13 @@ export function writeHumanReviewReport(
         : [];
 
     const quarantineInfo = cve.quarantineInfo || bundle?.quarantineInfo || null;
+    const isQuarantineUnblocked = Boolean(
+      cve.baselineQuarantineUnblocked ||
+        bundle?.oracles?.baselineQuarantineUnblocked ||
+        (cve.baselineQuarantined &&
+          (String(buildStatus || '').toUpperCase() === 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK' ||
+            (buildEvidence?.verified && (cve.cleared || cve.phase === 'EVIDENCE_READY' || cve.phase === 'VERIFIED'))))
+    );
     const quarantineSection =
       cve.baselineQuarantined || quarantineInfo
         ? (() => {
@@ -707,6 +728,18 @@ export function writeHumanReviewReport(
               targetVersion: cve.targetVersion,
               quarantineInfo
             });
+            if (isQuarantineUnblocked) {
+              return [
+                '## Nexus Firewall Quarantine & Baseline Recovery',
+                `- **Quarantine Status:** **UNBLOCKED via Tier-1 Patch (NOT Pending)** — applying Tier-1 patch (\`${cve.installedVersion || '?'} -> ${cve.targetVersion || 'REMOVED'}\`) resolved the baseline \`403\` quarantine and passed native build & tests under \`GR-002\` sealed-test protection.`,
+                `- **Quarantine Vendor:** \`${plan.vendor}\``,
+                `- **Recovery Strategy:** \`${plan.strategy}\``,
+                ...(plan.quarantinedArtifacts.length > 0
+                  ? [`- **Baseline Quarantined Artifact(s) Resolved:** ${plan.quarantinedArtifacts.map((a) => `\`${a}\``).join(', ')}`]
+                  : []),
+                ''
+              ];
+            }
             return [
               '## Nexus Firewall Quarantine & Baseline Recovery',
               `- **Quarantine Vendor:** \`${plan.vendor}\``,
@@ -957,7 +990,7 @@ export function writeHumanReviewReport(
       cve,
       riskCell,
       confCell,
-      why: plainWhySafe(cve, bundle, impact, remPlan),
+      why: plainWhySafe(cve, bundle, impact, remPlan, { buildStatus, buildVerified: Boolean(buildEvidence?.verified) }),
       links: links.join(' · ')
     };
 
@@ -995,7 +1028,7 @@ export function writeHumanReviewReport(
     '',
     `- **Generated At:** ${new Date().toISOString()}`,
     `- **Repository:** \`${state.repoUrl || path.resolve(repoDir)}\` (\`${state.ecosystem || 'unknown'}\` | branch \`${state.branch || 'working-tree'}\`)`,
-    `- **At a Glance:** **${quickWinCount} Quick Win(s)** (safe to merge/attest first) · **${buckets.major.length} Major Upgrade(s)** (scrutiny + confidence tests) · **${buckets.noFix.length} No-Fix / EOL Item(s)** (paused for decision)`,
+    `- **At a Glance:** ${cveEntries.length === 0 ? '**No findings** (0 vulnerabilities detected — clean repository; no PR package created)' : `**${quickWinCount} Quick Win(s)** (safe to merge/attest first) · **${buckets.major.length} Major Upgrade(s)** (scrutiny + confidence tests) · **${buckets.noFix.length} No-Fix / EOL Item(s)** (paused for decision)`}`,
     `- **Guardrails & Audit:** **${auditLines.length}** recorded events, **${blockedEvents.length}** guardrail block(s) enforced, **${(state.sealedBaselineFiles || []).length}** sealed baseline test file(s)`,
     ...(buildStatus
       ? [
@@ -1021,7 +1054,9 @@ export function writeHumanReviewReport(
       : []),
     ...((state.quarantineEvents || []).length > 0
       ? [
-          `- **Nexus Firewall Quarantine Notice:** **${state.quarantineEvents.length}** baseline quarantine event(s) detected (${state.quarantineEvents.map((q) => `\`${q.cveId}\``).join(', ')}). Quick Wins were unblocked under \`GR-002\` sealed-test protection; Scrutiny items carry explicit quarantine recovery instructions in their \`DEEP_DIVE.md\`.`
+          String(buildStatus || '').toUpperCase() === 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK'
+            ? `- **Nexus Firewall Baseline Quarantine UNBLOCKED:** **${state.quarantineEvents.length}** baseline quarantine event(s) (${state.quarantineEvents.map((q) => `\`${q.cveId}\``).join(', ')}) were **unblocked via Tier-1 Quick-Win patches** and verified green (**NOT pending**; protected by \`GR-002\` sealed-test hashes).`
+            : `- **Nexus Firewall Quarantine Notice:** **${state.quarantineEvents.length}** baseline quarantine event(s) detected (${state.quarantineEvents.map((q) => `\`${q.cveId}\``).join(', ')}). Applying Tier-1 Quick Wins is the direct unblock path under \`GR-002\` sealed-test protection; Scrutiny items carry explicit quarantine recovery instructions in their \`DEEP_DIVE.md\`.`
         ]
       : []),
     ...(iqSummary?.fallbackActive

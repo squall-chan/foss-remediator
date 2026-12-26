@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { isMainThread, Worker } from 'node:worker_threads';
 import { getEcosystemProfile } from './adapter-loader.mjs';
 import { stripCommentsByStyle } from './generic-adapter.mjs';
+import { resolveGraphBounds } from './graph-bounds.mjs';
 import { expandToEnclosingBlock, estimateTokens } from './repo-map.mjs';
 import { applySotaSqlitePragmas, runSqliteMaintenance } from './sqlite-optimizer.mjs';
 import { getStateDir, normalizeRelPath } from './state-machine.mjs';
@@ -1500,7 +1501,9 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
       extraIgnore.add('adapters');
     }
 
-    const walked = walkRepoFiles(absRoot, absRoot, [], extraIgnore, extraExts);
+    const indexBounds = resolveGraphBounds('code-index');
+    const rawWalked = walkRepoFiles(absRoot, absRoot, [], extraIgnore, extraExts);
+    const walked = rawWalked.length > indexBounds.maxFiles ? rawWalked.slice(0, indexBounds.maxFiles) : rawWalked;
     const walkedRelSet = new Set(walked.map((w) => w.rel));
 
     const existingRows = db.prepare('SELECT file_id, rel_path, sha256, mtime_ms, file_size FROM code_files').all();
@@ -1699,11 +1702,17 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
         );
 
         const edgeSeen = new Set();
-        const addEdge = (srcId, dstId, type, meta = {}) => {
+        const edgesPerFile = new Map();
+        const addEdge = (srcId, dstId, type, meta = {}, srcFileId = null) => {
           if (srcId === dstId) return;
+          if (srcFileId != null) {
+            const curCnt = edgesPerFile.get(srcFileId) || 0;
+            if (curCnt >= indexBounds.maxEdgesPerFile) return;
+          }
           const k = `${srcId}:${dstId}:${type}`;
           if (edgeSeen.has(k)) return;
           edgeSeen.add(k);
+          if (srcFileId != null) edgesPerFile.set(srcFileId, (edgesPerFile.get(srcFileId) || 0) + 1);
           insertEdge.run(srcId, dstId, type, null, JSON.stringify(meta));
         };
 
@@ -1731,9 +1740,9 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
             for (const dst of targets) {
               if (dst.symbol_id === src.symbol_id) continue;
               if (src.role === 'test' || src.kind === 'test_case') {
-                if (dst.role !== 'test') addEdge(dst.symbol_id, src.symbol_id, 'TESTED_BY', { testFile: src.rel_path });
+                if (dst.role !== 'test') addEdge(dst.symbol_id, src.symbol_id, 'TESTED_BY', { testFile: src.rel_path }, src.file_id);
               } else if (dst.role !== 'test') {
-                addEdge(src.symbol_id, dst.symbol_id, 'CALLS', { via: name });
+                addEdge(src.symbol_id, dst.symbol_id, 'CALLS', { via: name }, src.file_id);
               }
             }
           }
@@ -1742,7 +1751,7 @@ export function buildCodeGraphSqlite(repoDir, { ecosystem = 'unknown', profile =
           for (const tok of `${sig} ${body.slice(0, 400)}`.match(/\b[A-Z][A-Za-z0-9_]{2,}\b/g) || []) {
             const dto = dtoSymsByName.get(tok);
             if (dto && dto.symbol_id !== src.symbol_id) {
-              addEdge(src.symbol_id, dto.symbol_id, 'USES_DTO', { dtoName: dto.name });
+              addEdge(src.symbol_id, dto.symbol_id, 'USES_DTO', { dtoName: dto.name }, src.file_id);
             }
           }
         }
@@ -1833,6 +1842,11 @@ export function queryMethodParamContext(
     ecosystem = 'unknown',
     maxCallSites = 12,
     maxTokens = 3000,
+    maxDepth = undefined,
+    maxVisitedNodes = undefined,
+    maxBranchesPerNode = undefined,
+    maxPaths = undefined,
+    maxContextBytes = undefined,
     ensureBuilt = true,
     db: sharedDb = null
   } = {}
@@ -1944,27 +1958,84 @@ export function queryMethodParamContext(
        WHERE e.dst_symbol_id = ? AND e.edge_type = 'CALLS' AND pf.role != 'test'
        LIMIT 2`
     );
-    // Recursive CTE to trace inbound caller chains up to depth 4 (Endpoint -> Controller -> Service -> Target Method)
-    const reverseChainStmt = db.prepare(`
-      WITH RECURSIVE chain(sym_id, depth, path_fqcn, endpoint, rel_path, sig) AS (
-        SELECT s.symbol_id, 0, s.fqcn, s.endpoint, f.rel_path, s.signature
-        FROM code_symbols s JOIN code_files f ON f.file_id = s.file_id
-        WHERE s.symbol_id = ?
-        UNION ALL
-        SELECT p.symbol_id, c.depth + 1, p.fqcn || ' -> ' || c.path_fqcn,
-               COALESCE(p.endpoint, c.endpoint), pf.rel_path, p.signature
-        FROM code_edges e
-        JOIN chain c ON e.dst_symbol_id = c.sym_id
-        JOIN code_symbols p ON p.symbol_id = e.src_symbol_id
-        JOIN code_files pf ON pf.file_id = p.file_id
-        WHERE e.edge_type = 'CALLS' AND c.depth < 4
-          AND instr(c.path_fqcn, p.fqcn) = 0
-      )
-      SELECT depth, path_fqcn, endpoint, rel_path, sig
-      FROM chain
-      ORDER BY (endpoint IS NOT NULL) DESC, depth DESC
-      LIMIT 6
-    `);
+    // Hard-bounded iterative BFS over indexed `idx_cg_edges_dst` (replaces unbounded WITH RECURSIVE
+    // that could materialize millions of diamond paths / GBs of temp RAM before LIMIT on dense monorepos!)
+    const callChainBounds = resolveGraphBounds('call-chain', {
+      maxCallSites,
+      maxDepth,
+      maxVisitedNodes,
+      maxBranchesPerNode,
+      maxPaths,
+      maxContextBytes
+    });
+    const seedSymStmt = db.prepare(
+      `SELECT s.symbol_id, s.fqcn, s.endpoint, f.rel_path, s.signature
+       FROM code_symbols s JOIN code_files f ON f.file_id = s.file_id
+       WHERE s.symbol_id = ?`
+    );
+    const parentCallersStmt = db.prepare(
+      `SELECT p.symbol_id, p.fqcn, p.endpoint, pf.rel_path, p.signature
+       FROM code_edges e
+       JOIN code_symbols p ON p.symbol_id = e.src_symbol_id
+       JOIN code_files pf ON pf.file_id = p.file_id
+       WHERE e.dst_symbol_id = ? AND e.edge_type = 'CALLS'
+       LIMIT ?`
+    );
+    let graphTraversalTruncated = false;
+    let totalReverseNodesVisited = 0;
+
+    const traceBoundedReverseChains = (startSymId) => {
+      const root = seedSymStmt.get(startSymId);
+      if (!root) return [];
+      const visited = new Set([root.symbol_id]);
+      const queue = [
+        {
+          sym_id: root.symbol_id,
+          depth: 0,
+          path_fqcn: root.fqcn,
+          endpoint: root.endpoint || null,
+          rel_path: root.rel_path,
+          sig: root.signature
+        }
+      ];
+      let head = 0;
+      const results = [queue[0]];
+      while (head < queue.length) {
+        const cur = queue[head++];
+        if (cur.depth >= callChainBounds.maxDepth) {
+          if (!graphTraversalTruncated && parentCallersStmt.all(cur.sym_id, 1).length > 0) {
+            graphTraversalTruncated = true;
+          }
+          continue;
+        }
+        const parents = parentCallersStmt.all(cur.sym_id, callChainBounds.maxBranchesPerNode);
+        if (parents.length >= callChainBounds.maxBranchesPerNode) {
+          graphTraversalTruncated = true;
+        }
+        for (const p of parents) {
+          if (visited.has(p.symbol_id)) continue;
+          if (visited.size >= callChainBounds.maxVisitedNodes) {
+            graphTraversalTruncated = true;
+            break;
+          }
+          visited.add(p.symbol_id);
+          const nextNode = {
+            sym_id: p.symbol_id,
+            depth: cur.depth + 1,
+            path_fqcn: `${p.fqcn} -> ${cur.path_fqcn}`,
+            endpoint: p.endpoint || cur.endpoint || null,
+            rel_path: p.rel_path,
+            sig: p.signature
+          };
+          queue.push(nextNode);
+          results.push(nextNode);
+        }
+        if (visited.size >= callChainBounds.maxVisitedNodes) break;
+      }
+      totalReverseNodesVisited += visited.size;
+      results.sort((a, b) => (b.endpoint ? 1 : 0) - (a.endpoint ? 1 : 0) || b.depth - a.depth);
+      return results.slice(0, 6);
+    };
 
     const callSiteGraph = [];
     const distinctLibraryMethods = new Set();
@@ -1974,8 +2045,14 @@ export function queryMethodParamContext(
     const allCoveringTests = new Set();
 
     let tokenBudgetUsed = 0;
+    let contextBytesUsed = 0;
+    const effectiveMaxCallSites = Math.min(callChainBounds.maxCallSites, Math.max(1, Number(maxCallSites) || callChainBounds.maxCallSites));
 
-    for (const row of matchedSites.slice(0, maxCallSites)) {
+    for (const row of matchedSites.slice(0, effectiveMaxCallSites)) {
+      if (contextBytesUsed >= callChainBounds.maxContextBytes) {
+        graphTraversalTruncated = true;
+        break;
+      }
       const encParams = row.enc_id
         ? paramsStmt.all(row.enc_id).map((p) => ({
             position: p.position,
@@ -1986,7 +2063,7 @@ export function queryMethodParamContext(
           }))
         : [];
 
-      const chains = row.enc_id ? reverseChainStmt.all(row.enc_id) : [];
+      const chains = row.enc_id ? traceBoundedReverseChains(row.enc_id) : [];
       const entryChains = chains.map((c) => (c.endpoint ? `${c.endpoint} :: ${c.path_fqcn}` : c.path_fqcn));
       for (const c of chains) {
         if (c.endpoint) allEntryEndpoints.add(`${c.endpoint} (${c.rel_path})`);
@@ -2062,7 +2139,7 @@ export function queryMethodParamContext(
       }
       tokenBudgetUsed += estimateTokens(bodyExcerpt) + 60;
 
-      callSiteGraph.push({
+      const siteObj = {
         siteKey: `${row.rel_path}:${row.line}:${row.library_method}`,
         file: row.rel_path,
         role: row.role,
@@ -2101,7 +2178,9 @@ export function queryMethodParamContext(
         dtoSchemas,
         diCollaboratorsToMock: diList,
         existingCoveringTests: coveringTests
-      });
+      };
+      contextBytesUsed += Buffer.byteLength(JSON.stringify(siteObj), 'utf8');
+      callSiteGraph.push(siteObj);
     }
 
     return {
@@ -2117,6 +2196,14 @@ export function queryMethodParamContext(
       dtoSchemas: Array.from(allDtoSchemas.values()),
       existingCoveringTests: Array.from(allCoveringTests),
       estimatedTokens: tokenBudgetUsed,
+      traversalBounds: {
+        maxDepth: callChainBounds.maxDepth,
+        maxVisitedNodes: callChainBounds.maxVisitedNodes,
+        maxContextBytes: callChainBounds.maxContextBytes,
+        contextBytesUsed,
+        totalReverseNodesVisited,
+        truncated: graphTraversalTruncated || matchedSites.length > effectiveMaxCallSites
+      },
       callSiteGraph
     };
   } finally {
@@ -2514,18 +2601,42 @@ let _codeGraphPoolStats = {
   workerRestarts: 0
 };
 
+let _codeGraphDynamicPoolLimit = null;
+
 function resolveCodeGraphPoolSize() {
+  if (_codeGraphDynamicPoolLimit != null) return _codeGraphDynamicPoolLimit;
   const envVal = Number(process.env.FOSS_CODE_GRAPH_WORKERS || 0);
   if (Number.isFinite(envVal) && envVal >= 1) return Math.min(8, Math.floor(envVal));
   const cpuCount = os.cpus()?.length || 2;
   return Math.max(1, Math.min(4, Math.floor(cpuCount / 2) || 1));
 }
 
+export function setCodeGraphWorkerPoolLimit(nextLimit) {
+  if (nextLimit == null) {
+    _codeGraphDynamicPoolLimit = null;
+    drainCodeGraphQueue();
+    return resolveCodeGraphPoolSize();
+  }
+  const n = Number(nextLimit);
+  if (!Number.isFinite(n)) return resolveCodeGraphPoolSize();
+  const cpuCap = Math.max(1, Math.min(8, (os.cpus()?.length || 2) - 1 || 1));
+  _codeGraphDynamicPoolLimit = Math.max(1, Math.min(cpuCap, Math.floor(n)));
+  drainCodeGraphQueue();
+  return _codeGraphDynamicPoolLimit;
+}
+
 function drainCodeGraphQueue() {
+  if (_codeGraphQueue.length > 1) {
+    // Priority-ordered code-graph queue: CRITICAL_BOM & active Canaries preempt background pre-warm jobs!
+    _codeGraphQueue.sort((a, b) => (b.priority || 0) - (a.priority || 0) || a.id - b.id);
+  }
+  const maxPool = resolveCodeGraphPoolSize();
   while (_codeGraphQueue.length > 0) {
+    const busyCount = _codeGraphWorkers.filter((w) => w.busy).length;
+    if (busyCount >= maxPool) return;
     let slot = _codeGraphWorkers.find((w) => !w.busy);
     if (!slot) {
-      if (_codeGraphWorkers.length < resolveCodeGraphPoolSize()) {
+      if (_codeGraphWorkers.length < maxPool) {
         slot = spawnCodeGraphWorker();
       } else {
         return;
@@ -2636,7 +2747,7 @@ function spawnCodeGraphWorker() {
  */
 export function buildCodeGraphSqliteAsync(
   repoDir,
-  { ecosystem = 'unknown', profile = null, parserHook = null, forceSync = false } = {}
+  { ecosystem = 'unknown', profile = null, parserHook = null, forceSync = false, priority = 0 } = {}
 ) {
   const absRoot = path.resolve(repoDir);
   const flightKey = `${absRoot}::${ecosystem || 'unknown'}`;
@@ -2677,6 +2788,7 @@ export function buildCodeGraphSqliteAsync(
   const promise = new Promise((resolve, reject) => {
     _codeGraphQueue.push({
       id: _codeGraphJobSeq++,
+      priority: Number(priority) || 0,
       repoDir: absRoot,
       ecosystem: ecosystem || 'unknown',
       profile: cloneableProfile,

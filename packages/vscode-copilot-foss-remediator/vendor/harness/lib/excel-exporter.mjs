@@ -477,6 +477,22 @@ export function inspectXlsxZipEntries(xlsxPath) {
 /**
  * Maps any CVE finding deterministically to the 3 PR-Ready Remediation Tiers.
  */
+export function sanitizeValidFindings(findings = []) {
+  if (!Array.isArray(findings)) return [];
+  const valid = [];
+  for (const raw of findings) {
+    if (!raw || typeof raw !== 'object') continue;
+    const rawId = String(raw.cveId || raw.findingId || '').trim();
+    const rawPkg = String(raw.packageKey || raw.resourceKey || '').trim();
+    const hasRealId = Boolean(rawId && rawId !== '-' && rawId.toUpperCase() !== 'UNKNOWN' && rawId.toUpperCase() !== 'NONE' && rawId.toUpperCase() !== 'N/A');
+    const hasRealPkg = Boolean(rawPkg && rawPkg !== '-' && rawPkg.toUpperCase() !== 'UNKNOWN' && rawPkg.toUpperCase() !== 'NONE' && rawPkg.toUpperCase() !== 'N/A');
+    if (!hasRealId && !hasRealPkg) continue;
+    if (!hasRealId) continue;
+    valid.push(raw);
+  }
+  return valid;
+}
+
 export function classifyRemediationTier(finding = {}) {
   const track = String(finding?.track || '').toUpperCase();
   const status = String(finding?.status || finding?.phase || '').toUpperCase();
@@ -690,7 +706,8 @@ export function exportRepoCveBreakdownExcel(
     findings = []
   } = {}
 ) {
-  const rows = (findings || []).map((f) =>
+  const cleanFindings = sanitizeValidFindings(findings);
+  const rows = cleanFindings.map((f) =>
     normalizeFindingForExcel(f, {
       repoSlug,
       appName,
@@ -714,9 +731,9 @@ export function exportRepoCveBreakdownExcel(
     { metric: 'Repository Slug', value: repoSlug, detail: gitRepoUrl || '-' },
     { metric: 'Ecosystem / Branch', value: `${ecosystem} (${branch})`, detail: `Snapshot Date: ${snapshotDate}` },
     ...(iqReportUrl
-      ? [{ metric: 'Corresponding Sonatype IQ Report', value: iqSourceFindingsCount != null ? `${iqSourceFindingsCount} IQ finding(s)` : `${rows.length} finding(s)`, detail: iqReportUrl }]
+      ? [{ metric: 'Corresponding Sonatype IQ Report', value: iqSourceFindingsCount != null ? `${iqSourceFindingsCount} IQ finding(s)` : rows.length === 0 ? 'No findings' : `${rows.length} finding(s)`, detail: iqReportUrl }]
       : []),
-    { metric: 'Total CVEs Analyzed (Preserved)', value: rows.length, detail: `Cleared: ${rows.filter((r) => r.cleared === 'YES').length} | Open: ${rows.filter((r) => r.cleared !== 'YES').length}` },
+    { metric: 'Total CVEs Analyzed (Preserved)', value: rows.length === 0 ? 'No findings' : rows.length, detail: rows.length === 0 ? 'Clean repository — 0 findings detected' : `Cleared: ${rows.filter((r) => r.cleared === 'YES').length} | Open: ${rows.filter((r) => r.cleared !== 'YES').length}` },
     { metric: 'Tier 1 — Quick Wins (Dead Removal + Minor/Patch + OpenVEX)', value: t1Rows.length, detail: `Build: ${tiers.tier1?.buildStatus || 'N/A'}${tiers.tier1?.buildExplanation ? ` — ${tiers.tier1.buildExplanation}` : ''} | Log: tier-1-build.log` },
     { metric: 'Tier 2 — Track D Major Upgrades (Includes Tier 1)', value: t2Rows.length, detail: `Build: ${tiers.tier2?.buildStatus || 'N/A'}${tiers.tier2?.buildExplanation ? ` — ${tiers.tier2.buildExplanation}` : ''} | Log: tier-2-build.log` },
     { metric: 'Tier 3 — Track E No-Fix / EOL (Includes Tier 1 ONLY; Excludes Tier 2)', value: t3Rows.length, detail: `Build: ${tiers.tier3?.buildStatus || 'N/A'}${tiers.tier3?.buildExplanation ? ` — ${tiers.tier3.buildExplanation}` : ''} | Log: tier-3-build.log` },
@@ -751,7 +768,7 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
   const apps = metrics.apps || [];
   const allRows = [];
   for (const app of apps) {
-    for (const c of app.cves || []) {
+    for (const c of sanitizeValidFindings(app.cves || [])) {
       allRows.push(
         normalizeFindingForExcel(c, {
           repoSlug: app.repoSlug || app.appName || '-',
@@ -794,12 +811,22 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
   ];
 
   const appRollupRows = apps.map((a) => {
-    const cves = a.cves || [];
+    const cves = sanitizeValidFindings(a.cves || []);
     const cleared = cves.filter((c) => c.cleared).length;
+    const prPkgEmitted = a.tieredPrPackage?.emitted === true || Boolean(a.tieredPrPackage?.workspaceOutputDir);
+    const prPackageStatus =
+      cves.length === 0
+        ? 'No findings — no PR package needed'
+        : prPkgEmitted
+          ? 'PR package emitted'
+          : a.tieredPrPackage?.skippedReason === 'NO_TRUE_PATCHES_APPLIED'
+            ? 'No PR package (0 true patches applied)'
+            : 'No PR package emitted';
     return {
       application: a.appName || a.applicationId || '-',
       repoSlug: a.repoSlug || a.appName || '-',
       ecosystem: a.ecosystem || 'unknown',
+      findingSummary: cves.length === 0 ? 'No findings' : `${cves.length} CVE(s) (${cleared} cleared / ${cves.length - cleared} open)`,
       totalCves: cves.length,
       clearedCves: cleared,
       openCves: cves.length - cleared,
@@ -808,7 +835,8 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
       tier3Count: cves.filter((c) => classifyRemediationTier(c).tierNumber === 3).length,
       buildStatus: a.buildStatus || '-',
       buildVerified: a.buildVerified ? 'YES' : 'NO',
-      tieredArchive: a.tieredPrPackage?.compression?.archivePath || a.tieredPrPackage?.archivePath || ''
+      prPackageStatus,
+      tieredArchive: prPkgEmitted ? a.tieredPrPackage?.compression?.archivePath || a.tieredPrPackage?.archivePath || '' : ''
     };
   });
 
@@ -834,6 +862,7 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
         { header: 'Application', key: 'application', width: 26 },
         { header: 'Repo Slug', key: 'repoSlug', width: 26 },
         { header: 'Ecosystem', key: 'ecosystem', width: 14 },
+        { header: 'Findings Summary', key: 'findingSummary', width: 32 },
         { header: 'Total CVEs', key: 'totalCves', width: 12 },
         { header: 'Cleared', key: 'clearedCves', width: 12 },
         { header: 'Open', key: 'openCves', width: 12 },
@@ -842,6 +871,7 @@ export function exportExecutivePortfolioExcel(outPath, metrics = {}) {
         { header: 'Tier 3', key: 'tier3Count', width: 10 },
         { header: 'Build Status', key: 'buildStatus', width: 28 },
         { header: 'Build Verified', key: 'buildVerified', width: 14 },
+        { header: 'PR Package Status', key: 'prPackageStatus', width: 34 },
         { header: 'Compressed PR Bundle', key: 'tieredArchive', width: 42 }
       ],
       rows: appRollupRows

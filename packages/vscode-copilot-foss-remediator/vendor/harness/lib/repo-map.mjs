@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getStateDir, normalizeRelPath } from './state-machine.mjs';
 import { getEcosystemProfile } from './adapter-loader.mjs';
+import { resolveGraphBounds } from './graph-bounds.mjs';
 import { stripCommentsByStyle } from './generic-adapter.mjs';
 
 const IGNORE_DIRS = new Set([
@@ -247,7 +248,9 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown', profile = null } 
     extraIgnore.add('harness');
     extraIgnore.add('adapters');
   }
-  const walked = walkFiles(absRoot, absRoot, [], extraIgnore, extraExts, manifestNames);
+  const indexBounds = resolveGraphBounds('code-index');
+  const rawWalked = walkFiles(absRoot, absRoot, [], extraIgnore, extraExts, manifestNames);
+  const walked = rawWalked.length > indexBounds.maxFiles ? rawWalked.slice(0, indexBounds.maxFiles) : rawWalked;
   const files = [];
   const rawContents = new Map();
   let anyChanged = !prevCache || (prevCache.files || []).length !== walked.length;
@@ -329,23 +332,30 @@ export function buildRepoMap(repoDir, { ecosystem = 'unknown', profile = null } 
 
     const matchedDstPaths = new Set();
     for (const tok of tokenSet) {
+      if (src.outboundRefs.length >= indexBounds.maxRefsPerFile) break;
       const targets = typeToFiles.get(tok);
       if (!targets) continue;
       for (const dst of targets) {
+        if (src.outboundRefs.length >= indexBounds.maxRefsPerFile) break;
         if (dst.path !== src.path && !matchedDstPaths.has(dst.path)) {
           matchedDstPaths.add(dst.path);
           src.outboundRefs.push(dst.path);
-          dst.inboundRefs.push(src.path);
+          if (dst.inboundRefs.length < indexBounds.maxRefsPerFile) {
+            dst.inboundRefs.push(src.path);
+          }
         }
       }
     }
 
     for (const dst of nonIdentTypes) {
+      if (src.outboundRefs.length >= indexBounds.maxRefsPerFile) break;
       if (dst.path === src.path || matchedDstPaths.has(dst.path)) continue;
       if ((src.imports || []).some((imp) => imp.endsWith(`.${dst.primaryType}`) || imp.includes(dst.primaryType))) {
         matchedDstPaths.add(dst.path);
         src.outboundRefs.push(dst.path);
-        dst.inboundRefs.push(src.path);
+        if (dst.inboundRefs.length < indexBounds.maxRefsPerFile) {
+          dst.inboundRefs.push(src.path);
+        }
       }
     }
   }
@@ -669,12 +679,18 @@ export function queryDependencySlice(
     }
   }
 
-  // Trace reaching HTTP endpoints (file itself or inbound callers up to depth 2)
+  // Trace reaching HTTP endpoints (hard-bounded depth, visited nodes, and endpoint caps!)
+  const bfsBounds = resolveGraphBounds('cross-file');
   const reachingEndpoints = [];
   const coveringTests = new Set();
   const seenEndpoint = new Set();
+  let endpointBfsTruncated = false;
 
-  for (const site of callSites) {
+  for (const site of callSites.slice(0, 50)) {
+    if (reachingEndpoints.length >= 32) {
+      endpointBfsTruncated = true;
+      break;
+    }
     const queue = [{ path: site.file, depth: 0 }];
     const visited = new Set([site.file]);
     let head = 0;
@@ -687,19 +703,28 @@ export function queryDependencySlice(
         if (!seenEndpoint.has(key)) {
           seenEndpoint.add(key);
           reachingEndpoints.push({ file: node.path, endpoint: ep });
+          if (reachingEndpoints.length >= 32) {
+            endpointBfsTruncated = true;
+            break;
+          }
         }
       }
-      if (depth >= 2) continue;
-      for (const callerPath of node.inboundRefs || []) {
+      if (depth >= bfsBounds.maxDepth || reachingEndpoints.length >= 32) continue;
+      for (const callerPath of (node.inboundRefs || []).slice(0, bfsBounds.maxBranchesPerNode)) {
         const caller = byPath.get(callerPath);
         if (!caller) continue;
         if (caller.role === 'test') {
           coveringTests.add(caller.path);
         } else if (!visited.has(callerPath)) {
+          if (visited.size >= bfsBounds.maxVisitedNodes) {
+            endpointBfsTruncated = true;
+            break;
+          }
           visited.add(callerPath);
           queue.push({ path: callerPath, depth: depth + 1 });
         }
       }
+      if (visited.size >= bfsBounds.maxVisitedNodes) break;
     }
   }
 
@@ -761,6 +786,12 @@ export function queryDependencySlice(
     estimatedTokens: usedTokens,
     maxTokens,
     truncated,
+    traversalBounds: {
+      maxDepth: bfsBounds.maxDepth,
+      maxVisitedNodes: bfsBounds.maxVisitedNodes,
+      maxBranchesPerNode: bfsBounds.maxBranchesPerNode,
+      truncated: endpointBfsTruncated
+    },
     callSites,
     reachingEndpoints,
     coveringTests: Array.from(coveringTests),

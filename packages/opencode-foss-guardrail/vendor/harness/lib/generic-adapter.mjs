@@ -469,9 +469,9 @@ export function createGenericAdapter(ecosystemId, profile) {
       };
     },
 
-    async characterize(repoDir, { activeWorkers = 1, offline = false, runtimeEnv = null, signal = null, timeoutMs = null } = {}) {
-      const cmd = profile.commands?.test;
-      if (!cmd) {
+    async characterize(repoDir, { activeWorkers = 1, offline = false, runtimeEnv = null, extraGradleArgs = null, extraBuildArgs = null, signal = null, timeoutMs = null } = {}) {
+      const baseCmd = profile.commands?.test;
+      if (!baseCmd) {
         return {
           passed: false,
           exitCode: 1,
@@ -480,6 +480,11 @@ export function createGenericAdapter(ecosystemId, profile) {
           message: 'No test command configured in ecosystem profile — static verification alone is not allowed.'
         };
       }
+      const appendedArgs = [
+        ...(ecosystemId === 'java-gradle' && Array.isArray(extraGradleArgs) ? extraGradleArgs : []),
+        ...(Array.isArray(extraBuildArgs) ? extraBuildArgs : [])
+      ];
+      const cmd = appendedArgs.length > 0 ? `${baseCmd} ${appendedArgs.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}` : baseCmd;
       const res = await runShellCommand(repoDir, cmd, { phase: 'characterize', ecosystem: ecosystemId, activeWorkers, offline, runtimeEnv, signal, timeoutMs });
       return { passed: res.exitCode === 0, exitCode: res.exitCode, timedOut: Boolean(res.timedOut), logPath: res.digest.logPath, digest: res.compactText };
     },
@@ -539,9 +544,23 @@ export function createGenericAdapter(ecosystemId, profile) {
       return { applied: false, tier: null, changedFiles: [], summary: 'Unsupported action' };
     },
 
-    async verify(repoDir, { verifyExploits = true, activeWorkers = 1, offline = false, runtimeEnv = null, extraTestArgs = null, signal = null, timeoutMs = null } = {}) {
-      const buildCmd = profile.commands?.build || null;
-      const testCmd = profile.commands?.test || null;
+    async verify(repoDir, { verifyExploits = true, activeWorkers = 1, offline = false, runtimeEnv = null, extraTestArgs = null, extraGradleArgs = null, extraBuildArgs = null, signal = null, timeoutMs = null } = {}) {
+      const extraSuffix = [
+        ...(ecosystemId === 'java-gradle' && Array.isArray(extraGradleArgs) ? extraGradleArgs : []),
+        ...(Array.isArray(extraBuildArgs) ? extraBuildArgs : [])
+      ]
+        .map((a) => (/\s/.test(a) ? `"${a}"` : a))
+        .join(' ');
+      const buildCmd = profile.commands?.build
+        ? extraSuffix
+          ? `${profile.commands.build} ${extraSuffix}`
+          : profile.commands.build
+        : null;
+      const testCmd = profile.commands?.test
+        ? extraSuffix
+          ? `${profile.commands.test} ${extraSuffix}`
+          : profile.commands.test
+        : null;
       if (!buildCmd && !testCmd) {
         return {
           compiled: false,

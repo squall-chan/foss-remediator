@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeRelPath } from './state-machine.mjs';
+import { resolveGraphBounds } from './graph-bounds.mjs';
 import { buildSanitizedSubprocessEnv, spawnAsync } from './exec-async.mjs';
 
 /**
@@ -282,26 +283,44 @@ export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseRea
     }
   }
 
-  // BFS up to 2 hops through repoMap callers of directImportFiles using precomputed O(1) stem index
+  // Hard-bounded BFS through repoMap callers of directImportFiles (prevents barrel/hub files
+  // imported by 10,000+ files from exploding memory or loading gigabytes into scanContext!)
+  const crossBounds = resolveGraphBounds('cross-file');
   const visited = new Set(directImportFiles);
-  let frontier = Array.from(directImportFiles);
+  let frontier = Array.from(directImportFiles).slice(0, crossBounds.maxVisitedNodes);
   const callerCandidates = new Set();
   const stemIndex =
     scanContext && typeof scanContext.getStemToImporters === 'function' ? scanContext.getStemToImporters() : null;
+  let truncatedByGraphBound = directImportFiles.size > crossBounds.maxVisitedNodes;
 
-  for (let hop = 0; hop < 2 && frontier.length > 0; hop++) {
+  for (let hop = 0; hop < crossBounds.maxDepth && frontier.length > 0; hop++) {
     const nextFrontier = [];
     for (const seed of frontier) {
+      if (visited.size >= crossBounds.maxVisitedNodes) {
+        truncatedByGraphBound = true;
+        break;
+      }
       const seedStem = path.basename(seed, path.extname(seed));
       if (stemIndex) {
+        let branchCnt = 0;
         for (const importerPath of stemIndex.get(seedStem) || []) {
+          if (branchCnt >= crossBounds.maxBranchesPerNode || visited.size >= crossBounds.maxVisitedNodes) {
+            truncatedByGraphBound = true;
+            break;
+          }
           if (visited.has(importerPath)) continue;
           visited.add(importerPath);
           callerCandidates.add(importerPath);
           nextFrontier.push(importerPath);
+          branchCnt += 1;
         }
       } else {
+        let branchCnt = 0;
         for (const f of repoMap.files) {
+          if (branchCnt >= crossBounds.maxBranchesPerNode || visited.size >= crossBounds.maxVisitedNodes) {
+            truncatedByGraphBound = true;
+            break;
+          }
           if (String(f.role || '').toLowerCase() === 'test' || visited.has(f.path)) continue;
           const importsSeed = (f.imports || []).some(
             (imp) =>
@@ -313,6 +332,7 @@ export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseRea
             visited.add(f.path);
             callerCandidates.add(f.path);
             nextFrontier.push(f.path);
+            branchCnt += 1;
           }
         }
       }
@@ -360,7 +380,16 @@ export function analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseRea
     }
   }
 
-  return { hits, reexportHits };
+  return {
+    hits,
+    reexportHits,
+    truncatedByGraphBound,
+    traversalBounds: {
+      maxHops: crossBounds.maxDepth,
+      maxVisitedNodes: crossBounds.maxVisitedNodes,
+      visitedCount: visited.size
+    }
+  };
 }
 
 /**
@@ -945,9 +974,13 @@ export function enhanceReachability({
     }
   }
 
-  // Layer 2: Multi-hop cross-file call-graph & re-export propagation
+  // Layer 2: Multi-hop cross-file call-graph & re-export propagation (hard-bounded BFS, fail-closed on truncation)
+  let crossFileTraversalBounds = null;
   if (repoMap) {
     const cross = analyzeCrossFilePropagation({ repoDir, repoMap, finding, baseReachability, scanContext });
+    crossFileTraversalBounds = cross.traversalBounds
+      ? { ...cross.traversalBounds, truncated: Boolean(cross.truncatedByGraphBound) }
+      : null;
     if (cross.hits.length > 0) {
       status = 'REACHABLE';
       symbolMatchCount += cross.hits.length;
@@ -964,6 +997,12 @@ export function enhanceReachability({
       const reason = `Library is re-exported/wrapped in ${cross.reexportHits[0].file}; cannot prove callers do not invoke vulnerable symbols`;
       failClosedReasons.push(reason);
       enhancers.push({ tool: 'layer2-crossfile-callgraph', detail: reason });
+    } else if (cross.truncatedByGraphBound && status === 'UNREACHABLE') {
+      status = 'POTENTIALLY_REACHABLE';
+      confidence = Math.min(confidence, 0.72);
+      const reason = `Cross-file call-graph traversal hit safety bound (maxHops=${cross.traversalBounds?.maxHops}, maxVisitedNodes=${cross.traversalBounds?.maxVisitedNodes}) — fail closed from UNREACHABLE to POTENTIALLY_REACHABLE`;
+      failClosedReasons.push(reason);
+      enhancers.push({ tool: 'layer2-crossfile-callgraph-bounded', detail: reason });
     }
   }
 
@@ -1125,6 +1164,7 @@ export function enhanceReachability({
     runtimeConfirmed,
     runtimeVerifiedZeroLoads,
     autoConfigGuard,
+    crossFileTraversalBounds,
     failClosedReasons,
     proofSummary,
     enhancers,

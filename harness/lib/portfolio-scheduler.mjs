@@ -14,6 +14,13 @@ import {
   SchedulerControlPlane,
   createSchedulerWatchdog
 } from './scheduler-watchdog.mjs';
+import {
+  DynamicParentCohortGate,
+  WORK_STEALING_LANES,
+  WorkStealingQueuePool
+} from './work-stealing-scheduler.mjs';
+import { getCodeGraphWorkerPoolStats, setCodeGraphWorkerPoolLimit } from './code-graph-sqlite.mjs';
+import { getCompressionConcurrencyStats, setCompressionConcurrency } from './tiered-pr-packager.mjs';
 import { probeRuntimeHeadroom } from './runtime-context.mjs';
 import { loadRsiRuntimeTuningOverlay } from '../core/intelligence/rsi-overlay-loader.mjs';
 
@@ -1059,14 +1066,18 @@ export function buildCveAffinityCounts(entries = []) {
 export function compareReadyEntriesWithCveAffinity(a, b, affinityCounts = null) {
   const cpDiff = (b.planNode.criticalPathDepth || 0) - (a.planNode.criticalPathDepth || 0);
   if (cpDiff !== 0) return cpDiff;
-  const gpDiff = (b.planNode.graphPriorityScore || 0) - (a.planNode.graphPriorityScore || 0);
-  if (gpDiff !== 0) return gpDiff;
+  // Combine SQLite Graph Risk Priority with bounded Anti-Starvation Priority Aging!
+  const gpA = (a.planNode.graphPriorityScore || 0) + (a.planNode.agePriorityBonus || 0);
+  const gpB = (b.planNode.graphPriorityScore || 0) + (b.planNode.agePriorityBonus || 0);
+  if (gpB !== gpA) return gpB - gpA;
   const dsDiff = (b.planNode.downstreamCount || 0) - (a.planNode.downstreamCount || 0);
   if (dsDiff !== 0) return dsDiff;
-  // Coarse 15s HEFT bucket preserves long-pole-first while batching sibling repos sharing
-  // the same primary CVE/library consecutively to maximize Zone-2 KV-cache hits.
-  const heftBucketA = Math.round((a.planNode.heftRankMs || 0) / 15000);
-  const heftBucketB = Math.round((b.planNode.heftRankMs || 0) / 15000);
+  // Coarse 15s HEFT bucket (incorporating online EWMA duration feedback!) preserves long-pole-first
+  // while batching sibling repos sharing the same primary CVE/library consecutively for KV-cache hits.
+  const effHeftA = Math.max(a.planNode.heftRankMs || 0, a.planNode.dynamicHeftRankMs || 0);
+  const effHeftB = Math.max(b.planNode.heftRankMs || 0, b.planNode.dynamicHeftRankMs || 0);
+  const heftBucketA = Math.round(effHeftA / 15000);
+  const heftBucketB = Math.round(effHeftB / 15000);
   if (heftBucketB !== heftBucketA) return heftBucketB - heftBucketA;
   const keyA = extractCveAffinityKey(a);
   const keyB = extractCveAffinityKey(b);
@@ -1078,7 +1089,7 @@ export function compareReadyEntriesWithCveAffinity(a, b, affinityCounts = null) 
     if (!keyA && keyB) return 1;
     return keyA.localeCompare(keyB);
   }
-  const heftDiff = (b.planNode.heftRankMs || 0) - (a.planNode.heftRankMs || 0);
+  const heftDiff = effHeftB - effHeftA;
   if (heftDiff !== 0) return heftDiff;
   return String(a.planNode.appName || '').localeCompare(String(b.planNode.appName || ''));
 }
@@ -1174,15 +1185,22 @@ export async function executeDagWithAdaptiveConcurrency({
   controller,
   verifyBuild = true,
   speculativeAcquireFn = null,
+  speculativePreWarmFn = null,
   maxSpeculativeIo = null,
   postScanConcurrency = null,
   cleanupConcurrency = 8,
+  enableDynamicCohortGate = true,
+  cohortCanaryThreshold = 5,
+  cohortMaxCanaries = 4,
   appTimeoutMs = 0,
   maxAppRetries = 0,
   retryBackoffMs = 2000,
   retryStrategist = null,
   onDeadLetter = null,
   onAgentWakeEvent = null,
+  distributedQueue = null,
+  watchdogLedger = null,
+  watchdogWorkflowId = null,
   enableWatchdog = true,
   watchdogOptions = null,
   watchdogSupervisor = null,
@@ -1211,6 +1229,9 @@ export async function executeDagWithAdaptiveConcurrency({
       upstreamOutcomes: {},
       waveTelemetry: [],
       schedulingMode: 'EVENT_DRIVEN_DAG',
+      workStealingMode: distributedQueue ? 'DISTRIBUTED_SQLITE_PULL_WORK_STEALING' : 'MULTI_LANE_WORK_STEALING',
+      workStealingSummary: new WorkStealingQueuePool().getMetrics(),
+      distributedWorkStealingSummary: null,
       pipelineMode: typeof postScanFn === 'function' ? 'FIVE_LANE_PIPELINED_DAG' : 'EVENT_DRIVEN_DAG',
       barrierStallsAvoided: 0,
       speculativePrefetchedCount: 0,
@@ -1237,49 +1258,202 @@ export async function executeDagWithAdaptiveConcurrency({
     inDegree.set(e.downstreamRepoUrl, (inDegree.get(e.downstreamRepoUrl) || 0) + 1);
   }
 
-  const readyQueue = [];
+  const clockNow = typeof watchdogNowFn === 'function' ? watchdogNowFn : () => Date.now();
+  const workPool = new WorkStealingQueuePool({ nowFn: clockNow });
+  const cohortGate =
+    enableDynamicCohortGate && !distributedQueue
+      ? new DynamicParentCohortGate({ canaryThreshold: cohortCanaryThreshold, maxCanaries: cohortMaxCanaries })
+      : null;
   const blockedDownstream = [];
+  const runtimeProducerIndex = new Map(); // artifactKeyLower -> repoUrl
+  const runtimeConsumedByUrl = new Map(); // repoUrl -> Map<artifactKeyLower, edgeType>
   for (const entry of allNodes) {
-    if ((inDegree.get(entry.planNode.repoUrl) || 0) === 0) {
-      readyQueue.push(entry);
+    for (const prod of entry.planNode.produces || []) {
+      const k = String(prod || '').trim().toLowerCase();
+      if (k && !runtimeProducerIndex.has(k)) runtimeProducerIndex.set(k, entry.planNode.repoUrl);
+    }
+    const cMap = new Map();
+    for (const u of entry.planNode.upstreamDeps || []) {
+      const k = String(u?.artifactKey || '').trim().toLowerCase();
+      if (k) cMap.set(k, u.edgeType || 'PARENT_POM');
+    }
+    runtimeConsumedByUrl.set(entry.planNode.repoUrl, cMap);
+  }
+
+  const initialReady = [];
+  if (!distributedQueue) {
+    for (const entry of allNodes) {
+      if ((inDegree.get(entry.planNode.repoUrl) || 0) === 0) {
+        initialReady.push(entry);
+      } else {
+        blockedDownstream.push(entry);
+      }
+    }
+    if (cohortGate && initialReady.length > 0) {
+      const { immediate } = cohortGate.partitionReadyBatch(initialReady);
+      for (const e of immediate) {
+        workPool.push(e, e._cohortRole === 'CANARY' ? { lane: WORK_STEALING_LANES.CRITICAL_BOM } : {});
+      }
     } else {
-      blockedDownstream.push(entry);
+      for (const e of initialReady) workPool.push(e);
     }
   }
 
-  const clockNow = typeof watchdogNowFn === 'function' ? watchdogNowFn : () => Date.now();
   const controlPlane = new SchedulerControlPlane({
     speculativePrefetchEnabled: typeof speculativeAcquireFn === 'function',
     nowFn: clockNow
   });
 
-  const sortReady = () => {
-    const affinityCounts = buildCveAffinityCounts(readyQueue);
+  const makeReadyComparator = () => {
+    const affinityCounts = buildCveAffinityCounts(workPool.getAllReady());
     const defaultReadyCmp = (a, b) => compareReadyEntriesWithCveAffinity(a, b, affinityCounts);
-    readyQueue.sort((a, b) => controlPlane.compareReadyEntries(a, b, defaultReadyCmp));
+    return (a, b) => controlPlane.compareReadyEntries(a, b, defaultReadyCmp);
+  };
+  const sortReady = () => {
+    workPool.applyDynamicRescoring({ nowMs: clockNow() });
+    workPool.sortAll(makeReadyComparator());
   };
   sortReady();
 
   const resultsByRepoUrl = new Map();
   const activeStartByUrl = new Map();
+  const unblockedUpstreams = new Set();
+  const runtimeDagMutations = [];
+  let runtimeDagEdgesDiscovered = 0;
+  let splitPhasePreWarmedCount = 0;
+  let elasticLaneAdjustments = 0;
 
-  // Lane 1 (IO_ACQUIRE): Eager speculative lookahead pre-acquisition bounded by ready buffer cap
-  // so 500-repo scans never exhaust Hyper-V / OverlayFS disk ahead of Lane 3 consumption!
+  // Bounded cycle check over live `downstreamAdj` before wiring a newly discovered mid-flight edge
+  const hasDirectedPath = (fromUrl, targetUrl) => {
+    if (fromUrl === targetUrl) return true;
+    const seen = new Set([fromUrl]);
+    const q = [fromUrl];
+    let head = 0;
+    while (head < q.length && seen.size <= 500) {
+      const cur = q[head++];
+      for (const nxt of downstreamAdj.get(cur) || []) {
+        if (nxt === targetUrl) return true;
+        if (!seen.has(nxt)) {
+          seen.add(nxt);
+          q.push(nxt);
+        }
+      }
+    }
+    return false;
+  };
+
+  const wireRuntimeEdgeIfSafe = (upUrl, dsUrl, artifactKey, edgeType) => {
+    if (!upUrl || !dsUrl || upUrl === dsUrl) return false;
+    if (unblockedUpstreams.has(upUrl)) return false;
+    if (activeStartByUrl.has(dsUrl) || resultsByRepoUrl.has(dsUrl)) return false;
+    const existingAdj = downstreamAdj.get(upUrl) || [];
+    if (existingAdj.includes(dsUrl)) return false;
+    if (hasDirectedPath(dsUrl, upUrl)) return false; // Prevent cycles!
+
+    const upEntry = nodeByRepoUrl.get(upUrl);
+    const dsEntry = nodeByRepoUrl.get(dsUrl);
+    if (!upEntry || !dsEntry) return false;
+
+    existingAdj.push(dsUrl);
+    downstreamAdj.set(upUrl, existingAdj);
+    inDegree.set(dsUrl, (inDegree.get(dsUrl) || 0) + 1);
+    upEntry.planNode.downstreamCount = (upEntry.planNode.downstreamCount || 0) + 1;
+    upEntry.planNode.isParentOrBomRepo = true;
+    if (!Array.isArray(dsEntry.planNode.upstreamDeps)) dsEntry.planNode.upstreamDeps = [];
+    if (!dsEntry.planNode.upstreamDeps.some((u) => u.upstreamRepoUrl === upUrl)) {
+      dsEntry.planNode.upstreamDeps.push({
+        upstreamAppName: upEntry.planNode.appName,
+        upstreamRepoUrl: upUrl,
+        artifactKey,
+        edgeType: edgeType || 'MAVEN_PARENT_POM'
+      });
+    }
+
+    // Move unstarted queued consumer out of workPool into blockedDownstream & promote producer to CRITICAL_BOM!
+    const removed = workPool.removeByRepoUrl(dsUrl);
+    if (removed && !blockedDownstream.includes(dsEntry)) {
+      blockedDownstream.push(dsEntry);
+    }
+    workPool.promoteToCriticalBom(upUrl);
+    runtimeDagEdgesDiscovered += 1;
+    runtimeDagMutations.push({
+      at: new Date(clockNow()).toISOString(),
+      type: 'RUNTIME_DAG_EDGE_DISCOVERED',
+      upstreamRepoUrl: upUrl,
+      downstreamRepoUrl: dsUrl,
+      artifactKey,
+      edgeType: edgeType || 'MAVEN_PARENT_POM'
+    });
+    return true;
+  };
+
+  const registerDiscoveredManifestGraph = (target, probed) => {
+    if (!probed || distributedQueue) return;
+    const url = target.planNode.repoUrl;
+    let mutated = false;
+
+    // 1. Register newly discovered produced artifacts & wire any waiting/queued unstarted consumers behind this producer!
+    for (const p of probed.produces || []) {
+      const k = String(p?.artifactKey || '').trim().toLowerCase();
+      if (!k) continue;
+      if (!Array.isArray(target.planNode.produces)) target.planNode.produces = [];
+      if (!target.planNode.produces.some((x) => String(x).toLowerCase() === k)) {
+        target.planNode.produces.push(p.artifactKey);
+      }
+      if (!runtimeProducerIndex.has(k)) {
+        runtimeProducerIndex.set(k, url);
+        for (const [otherUrl, consumedMap] of runtimeConsumedByUrl.entries()) {
+          if (otherUrl !== url && consumedMap.has(k)) {
+            if (wireRuntimeEdgeIfSafe(url, otherUrl, p.artifactKey, consumedMap.get(k))) {
+              mutated = true;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Register newly discovered consumed parent/BOM/internal dependencies & wire behind active/queued producers!
+    const myConsumed = runtimeConsumedByUrl.get(url) || new Map();
+    runtimeConsumedByUrl.set(url, myConsumed);
+    for (const c of probed.consumes || []) {
+      const k = String(c?.artifactKey || '').trim().toLowerCase();
+      if (!k) continue;
+      if (!myConsumed.has(k)) myConsumed.set(k, c.edgeType || 'MAVEN_PARENT_POM');
+      if (c.edgeType === 'MAVEN_PARENT_POM' && !target.planNode.parentKey) {
+        target.planNode.parentKey = c.artifactKey;
+        target.planNode.parentVersion = c.version || 'unknown';
+      }
+      const prodUrl = runtimeProducerIndex.get(k);
+      if (prodUrl && prodUrl !== url) {
+        if (wireRuntimeEdgeIfSafe(prodUrl, url, c.artifactKey, c.edgeType)) {
+          mutated = true;
+        }
+      }
+    }
+
+    if (mutated) {
+      workPool.rebalance(makeReadyComparator());
+    }
+  };
+
+  // Lane 1 (IO_ACQUIRE): Eager elastic speculative lookahead + Split-Phase Pre-Warm for blocked downstream repos!
   const speculativePromises = new Map();
   const speculativeAcquiredUrls = new Set();
   let speculativePrefetchedCount = 0;
   let bufferedUnconsumedClones = 0;
-  const specLimit = Math.max(
+  let specLimit = Math.max(
     1,
     Number(maxSpeculativeIo) || Math.max(12, Math.min(32, (controller.maxConcurrency || 8) * 2))
   );
-  const maxBufferedClones = Math.max(specLimit, (controller.maxConcurrency || 8) * 3);
+  let maxBufferedClones = Math.max(specLimit, (controller.maxConcurrency || 8) * 3);
   let activeSpecIo = 0;
 
   const pumpSpeculativeAcquire = () => {
+    if (distributedQueue) return; // Distributed workers pull dynamically; never pre-clone unclaimed items
     if (typeof speculativeAcquireFn !== 'function' || !controlPlane.speculativePrefetchEnabled) return;
-    // Prioritize readyQueue lookahead items first, then blockedDownstream consumers
-    const candidates = [...readyQueue, ...blockedDownstream];
+    // Prioritize work-stealing ready lanes first, then blockedDownstream & cohort-gated consumers (Split-Phase Pre-Warm!)
+    const gatedCohortList = cohortGate ? cohortGate.getAllGatedEntries() : [];
+    const candidates = [...workPool.getAllReady(), ...blockedDownstream, ...gatedCohortList];
     for (const target of candidates) {
       if (activeSpecIo >= specLimit) break;
       if (bufferedUnconsumedClones + activeSpecIo >= maxBufferedClones) break;
@@ -1288,26 +1462,46 @@ export async function executeDagWithAdaptiveConcurrency({
       if (activeStartByUrl.has(url) || resultsByRepoUrl.has(url)) continue;
       speculativeAcquiredUrls.add(url);
       activeSpecIo += 1;
+      const isBlockedOrGated =
+        blockedDownstream.includes(target) || target._cohortRole === 'FLOOD_MEMBER';
       const p = Promise.resolve()
         .then(() => speculativeAcquireFn(target))
-        .then((acq) => {
+        .then(async (acq) => {
           if (acq) {
             speculativePrefetchedCount += 1;
             bufferedUnconsumedClones += 1;
-            // Refine unknown remote repo ecosystem & RAM estimate dynamically as soon as clone finishes!
-            if (target.planNode.ecosystem === 'unknown' && acq.repoDir) {
+            // Probe manifest graph mid-flight: refines ecosystem/RAM AND wires newly discovered parent/BOM DAG edges!
+            if (acq.repoDir) {
               try {
                 const probed = inspectRepoManifestGraph(acq.repoDir, {
                   repoUrl: url,
                   appName: target.planNode.appName
                 });
-                if (probed.ecosystem && probed.ecosystem !== 'unknown') {
+                if (target.planNode.ecosystem === 'unknown' && probed.ecosystem && probed.ecosystem !== 'unknown') {
                   target.planNode.ecosystem = probed.ecosystem;
                   target.planNode.estimatedMemoryMb = estimateWorkerMemoryMb(probed.ecosystem, verifyBuild);
                   target.planNode.isParentOrBomRepo = target.planNode.isParentOrBomRepo || probed.isParentOrBomRepo;
+                  workPool.rebalance(makeReadyComparator());
                 }
+                registerDiscoveredManifestGraph(target, probed);
               } catch {
                 // non-fatal
+              }
+            }
+            // Split-Phase Pre-Warm: while blocked downstream/cohort consumers wait for their parent/Canaries,
+            // execute read-only Phase-A prep (IQ discovery, code-graph indexing, .m2 warmup) on idle lanes!
+            if (
+              typeof speculativePreWarmFn === 'function' &&
+              (isBlockedOrGated || blockedDownstream.includes(target))
+            ) {
+              try {
+                const preWarmed = await speculativePreWarmFn({ entry: target, acquired: acq });
+                if (preWarmed != null) {
+                  acq.preWarmed = preWarmed;
+                  splitPhasePreWarmedCount += 1;
+                }
+              } catch {
+                // non-fatal; Lane 3 falls back to normal prep
               }
             }
           }
@@ -1323,8 +1517,8 @@ export async function executeDagWithAdaptiveConcurrency({
   };
   pumpSpeculativeAcquire();
 
-  // Lane 4 (POST_REMEDIATION_SCAN): Eager decoupled concurrent lane that runs AFTER Lane 3 frees the heavy CPU/RAM slot
-  const effectivePostScanLimit = Math.max(
+  // Lane 4 (POST_REMEDIATION_SCAN): Eager elastic decoupled lane (dynamically resizable by Watchdog!)
+  let effectivePostScanLimit = Math.max(
     1,
     Number(postScanConcurrency) || Math.max(12, Math.min(32, (controller.maxConcurrency || 8) * 2))
   );
@@ -1368,8 +1562,9 @@ export async function executeDagWithAdaptiveConcurrency({
   let active = 0;
   let activeMemMb = 0;
   const activeByEcosystem = new Map();
-  const unblockedUpstreams = new Set();
-  const runtimeDagMutations = [];
+  const activeByLane = Object.fromEntries(Object.values(WORK_STEALING_LANES).map((l) => [l, 0]));
+  const freedWorkerLanes = [];
+  let tailBoostActive = false;
   let finalizedCount = 0;
   let activeWave0Count = 0;
   let barrierStallsAvoided = 0;
@@ -1379,20 +1574,62 @@ export async function executeDagWithAdaptiveConcurrency({
   let resolved = false;
   let watchdog = null;
 
+  // Distributed SQLite pull-based work-stealing runtime state (ZERO static upfront sharding!)
+  let distributedQueueDrained = false;
+  let distributedPollTimer = null;
+  let distributedClaimedByMe = 0;
+  let distributedStolenByMe = 0;
+  const distributedLeaseTimers = new Map();
+
+  const startDistributedLeaseHeartbeat = (workKey) => {
+    if (!distributedQueue || typeof distributedQueue.renewLease !== 'function') return;
+    if (distributedLeaseTimers.has(workKey)) return;
+    const leaseMs = Math.max(3000, Number(distributedQueue.leaseMs) || 120_000);
+    const renewEveryMs = Math.max(500, Math.floor(leaseMs / 3));
+    const t = setInterval(() => {
+      try {
+        distributedQueue.renewLease(workKey);
+      } catch {
+        // best-effort lease heartbeat
+      }
+    }, renewEveryMs);
+    if (typeof t.unref === 'function') t.unref();
+    distributedLeaseTimers.set(workKey, t);
+  };
+
+  const stopDistributedLeaseHeartbeat = (workKey) => {
+    const t = distributedLeaseTimers.get(workKey);
+    if (t) {
+      clearInterval(t);
+      distributedLeaseTimers.delete(workKey);
+    }
+  };
+
   return new Promise((resolve) => {
     const checkAllDone = () => {
+      const workFinished = distributedQueue
+        ? distributedQueueDrained && !distributedPollTimer && workPool.size === 0
+        : finalizedCount >= allNodes.length;
       if (
         !resolved &&
-        finalizedCount >= allNodes.length &&
+        workFinished &&
         active === 0 &&
         activePostScans === 0 &&
         postScanQueue.length === 0 &&
         pendingRetryTimers.size === 0
       ) {
         resolved = true;
+        if (distributedPollTimer) {
+          clearTimeout(distributedPollTimer);
+          distributedPollTimer = null;
+        }
+        for (const t of distributedLeaseTimers.values()) clearInterval(t);
+        distributedLeaseTimers.clear();
         const watchdogSummary = watchdog ? watchdog.stop() : null;
         cleanupPool.drain().then(() => {
-          const orderedResults = allNodes.map((n) => resultsByRepoUrl.get(n.planNode.repoUrl));
+          const orderedResults = distributedQueue
+            ? Array.from(resultsByRepoUrl.values())
+            : allNodes.map((n) => resultsByRepoUrl.get(n.planNode.repoUrl));
           const waveTelemetry = Array.from(waveStats.values())
             .filter((w) => w.repoCount > 0)
             .map((w) => ({
@@ -1411,6 +1648,17 @@ export async function executeDagWithAdaptiveConcurrency({
             upstreamOutcomes,
             waveTelemetry,
             schedulingMode: 'EVENT_DRIVEN_DAG',
+            workStealingMode: distributedQueue ? 'DISTRIBUTED_SQLITE_PULL_WORK_STEALING' : 'MULTI_LANE_WORK_STEALING',
+            workStealingSummary: workPool.getMetrics({ activeByLane }),
+            distributedWorkStealingSummary: distributedQueue
+              ? {
+                  workerId: distributedQueue.workerId || null,
+                  workflowId: distributedQueue.workflowId || null,
+                  claimedByWorker: distributedClaimedByMe,
+                  stolenByWorker: distributedStolenByMe,
+                  queueStats: typeof distributedQueue.getStats === 'function' ? distributedQueue.getStats() : null
+                }
+              : null,
             pipelineMode: typeof postScanFn === 'function' ? 'FIVE_LANE_PIPELINED_DAG' : 'EVENT_DRIVEN_DAG',
             barrierStallsAvoided,
             speculativePrefetchedCount,
@@ -1426,6 +1674,10 @@ export async function executeDagWithAdaptiveConcurrency({
             retryStrategySummary: effectiveStrategist.getSummary(),
             watchdogSummary,
             dagMutations: runtimeDagMutations,
+            runtimeDagEdgesDiscovered,
+            splitPhasePreWarmedCount,
+            cohortGateSummary: cohortGate ? cohortGate.getMetrics() : null,
+            elasticLaneAdjustments,
             cleanupPoolStats: cleanupPool.getStats()
           });
         });
@@ -1445,6 +1697,16 @@ export async function executeDagWithAdaptiveConcurrency({
           // Best-effort persist error should not deadlock DAG completion
         }
       }
+      if (distributedQueue) {
+        stopDistributedLeaseHeartbeat(entry.planNode.repoUrl);
+        try {
+          distributedQueue.complete(entry.planNode.repoUrl, {
+            status: finalRes?.status === 'FAILED' ? 'FAILED' : 'COMPLETED'
+          });
+        } catch {
+          // best-effort completion ack
+        }
+      }
       // Compact retained in-memory result AFTER durable persistence on large portfolios (>= 25 apps)
       // to keep V8 heap bounded across 400+ repos without losing a single byte on disk or SQLite!
       const retainedRes =
@@ -1456,6 +1718,9 @@ export async function executeDagWithAdaptiveConcurrency({
         cleanupPool.submit(() => cleanupFn(cleanupPayload));
       }
       finalizedCount += 1;
+      if (distributedQueue && !resolved) {
+        launch();
+      }
       checkAllDone();
     };
 
@@ -1534,33 +1799,56 @@ export async function executeDagWithAdaptiveConcurrency({
         }
       }
 
-      let unblockedAny = false;
-      const unblockedApps = [];
-      for (const dsUrl of downstreamAdj.get(upUrl) || []) {
-        const nextDeg = Math.max(0, (inDegree.get(dsUrl) || 1) - 1);
-        inDegree.set(dsUrl, nextDeg);
-        if (nextDeg === 0) {
-          const dsEntry = nodeByRepoUrl.get(dsUrl);
-          const bIdx = blockedDownstream.indexOf(dsEntry);
-          if (bIdx !== -1) blockedDownstream.splice(bIdx, 1);
-          readyQueue.push(dsEntry);
-          unblockedApps.push(dsEntry.job.appName);
-          unblockedAny = true;
+      if (!distributedQueue) {
+        const newlyReady = [];
+        const unblockedApps = [];
+        for (const dsUrl of downstreamAdj.get(upUrl) || []) {
+          const nextDeg = Math.max(0, (inDegree.get(dsUrl) || 1) - 1);
+          inDegree.set(dsUrl, nextDeg);
+          if (nextDeg === 0) {
+            const dsEntry = nodeByRepoUrl.get(dsUrl);
+            const bIdx = blockedDownstream.indexOf(dsEntry);
+            if (bIdx !== -1) blockedDownstream.splice(bIdx, 1);
+            newlyReady.push(dsEntry);
+            unblockedApps.push(dsEntry.job.appName);
+          }
         }
-      }
-      if (unblockedAny) {
-        sortReady();
-        pumpSpeculativeAcquire();
-        if (progress && unblockedApps.length > 0) {
-          const firstArtifact = (entry.planNode.produces || [])[0] || entry.job.appName;
-          const upOut = upstreamOutcomes[String(firstArtifact).toLowerCase()];
-          progress.dagUnblocked({
-            upstreamAppName: entry.job.appName,
-            artifactKey: firstArtifact,
-            status: upOut?.status || 'COMPLETED',
-            plannedReleaseVersion: upOut?.plannedReleaseVersion || null,
-            unblockedApps
-          });
+        if (newlyReady.length > 0) {
+          if (cohortGate) {
+            const { immediate, gated } = cohortGate.partitionReadyBatch(newlyReady);
+            for (const e of immediate) {
+              workPool.push(e, e._cohortRole === 'CANARY' ? { lane: WORK_STEALING_LANES.CRITICAL_BOM } : {});
+            }
+            for (const g of gated) {
+              if (g._cohortCircuitBroken) {
+                const gWs = waveStats.get(g.waveIndex);
+                void completeAppFinal(g, gWs, {
+                  repoUrl: g.planNode.repoUrl,
+                  appName: g.job.appName,
+                  status: 'COHORT_CIRCUIT_BROKEN',
+                  buildStatus: 'COHORT_CIRCUIT_BROKEN',
+                  buildVerified: false,
+                  error: g._cohortBreakReason || 'Parent cohort circuit-broken by Canary failures',
+                  cves: []
+                });
+              }
+            }
+          } else {
+            for (const e of newlyReady) workPool.push(e);
+          }
+          sortReady();
+          pumpSpeculativeAcquire();
+          if (progress && unblockedApps.length > 0) {
+            const firstArtifact = (entry.planNode.produces || [])[0] || entry.job.appName;
+            const upOut = upstreamOutcomes[String(firstArtifact).toLowerCase()];
+            progress.dagUnblocked({
+              upstreamAppName: entry.job.appName,
+              artifactKey: firstArtifact,
+              status: upOut?.status || 'COMPLETED',
+              plannedReleaseVersion: upOut?.plannedReleaseVersion || null,
+              unblockedApps
+            });
+          }
         }
       }
     };
@@ -1595,14 +1883,14 @@ export async function executeDagWithAdaptiveConcurrency({
       }
       const effectiveGlobalLimit = controlPlane.getEffectiveGlobalLimit(controller.currentLimit);
 
-      while (active < effectiveGlobalLimit && readyQueue.length > 0 && !controlPlane.isLaunchPaused()) {
-        // Pick the highest-priority ready item respecting per-ecosystem caps, OOM isolation, and remaining RAM headroom
-        // Without double-counting already-allocated JVM memory against live MemAvailable!
+      while (active < effectiveGlobalLimit && !controlPlane.isLaunchPaused()) {
+        // Multi-Lane Work-Stealing pick (or Distributed SQLite dynamic pull-and-steal!)
+        // Respects per-ecosystem caps, OOM isolation, and remaining RAM headroom without double-counting JVM memory!
         const halfLimit = Math.max(1, Math.ceil(effectiveGlobalLimit / 2));
         const effectiveRemainingMemMb = Number.isFinite(liveAvailMemMb)
           ? Math.min(liveAvailMemMb, Math.max(0, baselineAvailMemMb - activeMemMb))
           : Infinity;
-        const pickIdx = readyQueue.findIndex((cand) => {
+        const canRunEntry = (cand) => {
           const eco = String(cand.planNode.ecosystem || 'unknown').toLowerCase();
           const ecoCap = controlPlane.getEffectiveEcosystemCap(eco);
           const ecoActive = activeByEcosystem.get(eco) || 0;
@@ -1617,10 +1905,58 @@ export async function executeDagWithAdaptiveConcurrency({
             }
           }
           return true;
-        });
-        if (pickIdx === -1) break;
+        };
 
-        const entry = readyQueue.splice(pickIdx, 1)[0];
+        const preferredLane = freedWorkerLanes.length > 0 ? freedWorkerLanes.shift() : null;
+        let picked =
+          workPool.size > 0
+            ? workPool.popOrSteal({
+                preferredLane,
+                canRunFn: canRunEntry,
+                preferLowMemSteal: active > 0 && Number.isFinite(effectiveRemainingMemMb)
+              })
+            : null;
+
+        // Distributed SQLite pull-based work-stealing when local pool has no queued retry/item
+        if (!picked && distributedQueue) {
+          const claimed =
+            typeof distributedQueue.claimNext === 'function'
+              ? distributedQueue.claimNext({ preferredLane })
+              : null;
+          if (claimed && nodeByRepoUrl.has(claimed.workKey)) {
+            const claimedEntry = nodeByRepoUrl.get(claimed.workKey);
+            distributedClaimedByMe += 1;
+            if (claimed.stolen) distributedStolenByMe += 1;
+            startDistributedLeaseHeartbeat(claimed.workKey);
+            picked = {
+              entry: claimedEntry,
+              lane: claimed.lane || claimedEntry._workStealingLane || WORK_STEALING_LANES.JVM_HEAVY,
+              stolen: Boolean(claimed.stolen),
+              stolenFrom: claimed.stolenFrom || null
+            };
+          } else {
+            const qStats = typeof distributedQueue.getStats === 'function' ? distributedQueue.getStats() : null;
+            if (!qStats || ((qStats.pending || 0) === 0 && (qStats.claimed || 0) === 0)) {
+              distributedQueueDrained = true;
+            } else if (!distributedPollTimer && !resolved) {
+              const pollMs = Math.max(15, Number(distributedQueue.pollIntervalMs) || 40);
+              distributedPollTimer = setTimeout(() => {
+                distributedPollTimer = null;
+                launch();
+              }, pollMs);
+              if (typeof distributedPollTimer.unref === 'function') distributedPollTimer.unref();
+            }
+            break;
+          }
+        }
+
+        if (!picked) {
+          if (preferredLane) freedWorkerLanes.unshift(preferredLane);
+          break;
+        }
+
+        const entry = picked.entry;
+        const pickedLane = picked.lane || WORK_STEALING_LANES.JVM_HEAVY;
         const url = entry.planNode.repoUrl;
         const ecoKey = String(entry.planNode.ecosystem || 'unknown').toLowerCase();
         const attemptNum = (retryAttemptsByUrl.get(url) || 0) + 1;
@@ -1642,6 +1978,7 @@ export async function executeDagWithAdaptiveConcurrency({
         active += 1;
         activeMemMb += needMemMb;
         activeByEcosystem.set(ecoKey, (activeByEcosystem.get(ecoKey) || 0) + 1);
+        activeByLane[pickedLane] = (activeByLane[pickedLane] || 0) + 1;
         activeStartByUrl.set(url, clockNow());
         if (activePostScans > 0) {
           postScanOverlaps += 1;
@@ -1680,7 +2017,9 @@ export async function executeDagWithAdaptiveConcurrency({
               signal: appAbortController.signal,
               attempt: attemptNum,
               timeoutMs: effectiveAppTimeoutMs,
-              activeWorkers: active,
+              activeWorkers: tailBoostActive ? 1 : active,
+              workStealingLane: pickedLane,
+              stolenTask: Boolean(picked.stolen),
               onActivity: touchActivity,
               onEarlyUpstreamOutcome
             });
@@ -1744,6 +2083,8 @@ export async function executeDagWithAdaptiveConcurrency({
             active = Math.max(0, active - 1);
             activeMemMb = Math.max(0, activeMemMb - needMemMb);
             activeByEcosystem.set(ecoKey, Math.max(0, (activeByEcosystem.get(ecoKey) || 1) - 1));
+            activeByLane[pickedLane] = Math.max(0, (activeByLane[pickedLane] || 1) - 1);
+            freedWorkerLanes.push(pickedLane);
             activeStartByUrl.delete(url);
             if (entry.waveIndex === 0) activeWave0Count = Math.max(0, activeWave0Count - 1);
 
@@ -1789,6 +2130,11 @@ export async function executeDagWithAdaptiveConcurrency({
 
             if (retryPlan.pattern === FAILURE_PATTERNS.HEALTHY) {
               preferLowConcurrencyByUrl.delete(url);
+              workPool.recordCompletedDuration({
+                ecosystem: ecoKey,
+                parentKey: entry.planNode.parentKey || entry.planNode.upstreamDeps?.[0]?.artifactKey || null,
+                durationMs: normalizedRes.durationMs
+              });
               controller.recordSuccess({
                 appName: normalizedRes.appName || entry.job.appName,
                 durationMs: normalizedRes.durationMs
@@ -1860,7 +2206,7 @@ export async function executeDagWithAdaptiveConcurrency({
               });
               const t = setTimeout(() => {
                 pendingRetryTimers.delete(t);
-                readyQueue.push(entry);
+                workPool.push(entry, { isRetry: true });
                 sortReady();
                 launch();
               }, adjustedDelayMs);
@@ -1924,6 +2270,58 @@ export async function executeDagWithAdaptiveConcurrency({
               }
             }
 
+            // Dynamic Parent-Cohort Canary Gate verdict evaluation: Flood-Release, Auto-Split, or Circuit-Break!
+            if (cohortGate && entry._cohortRole === 'CANARY') {
+              const cohortVerdict = cohortGate.recordCanaryOutcome(entry, normalizedRes);
+              if (cohortVerdict && cohortVerdict.action !== 'WAIT') {
+                runtimeDagMutations.push({
+                  at: new Date(clockNow()).toISOString(),
+                  type: `COHORT_CANARY_${cohortVerdict.action}`,
+                  cohortId: cohortVerdict.cohortId,
+                  releasedCount: cohortVerdict.releasedEntries?.length || 0,
+                  isolatedCount: cohortVerdict.isolatedEntries?.length || 0,
+                  abortedCount: cohortVerdict.abortedEntries?.length || 0,
+                  rationale: cohortVerdict.rationale
+                });
+                for (const rel of cohortVerdict.releasedEntries || []) {
+                  workPool.push(rel);
+                }
+                for (const iso of cohortVerdict.isolatedEntries || []) {
+                  workPool.push(iso, { isRetry: true });
+                }
+                for (const ab of cohortVerdict.abortedEntries || []) {
+                  const abWs = waveStats.get(ab.waveIndex);
+                  void completeAppFinal(ab, abWs, {
+                    repoUrl: ab.planNode.repoUrl,
+                    appName: ab.job.appName,
+                    status: 'COHORT_CIRCUIT_BROKEN',
+                    buildStatus: 'COHORT_CIRCUIT_BROKEN',
+                    buildVerified: false,
+                    cohortId: cohortVerdict.cohortId,
+                    error: cohortVerdict.rationale,
+                    cves: []
+                  });
+                }
+                if (cohortVerdict.action === 'CIRCUIT_BREAK' && typeof onAgentWakeEvent === 'function') {
+                  try {
+                    onAgentWakeEvent({
+                      eventType: 'COHORT_CANARY_CIRCUIT_BROKEN',
+                      priority: 'HIGH',
+                      failurePattern: cohortVerdict.sharedErrorSignature || 'COHORT_CANARY_FAILED',
+                      summary: cohortVerdict.rationale,
+                      suggestedAction: `Inspect Canary failure(s) for cohort ${cohortVerdict.cohortId} before releasing ${cohortVerdict.abortedEntries?.length || 0} halted sibling repo(s).`
+                    });
+                  } catch {
+                    // best-effort
+                  }
+                }
+                if ((cohortVerdict.releasedEntries?.length || 0) + (cohortVerdict.isolatedEntries?.length || 0) > 0) {
+                  sortReady();
+                  pumpSpeculativeAcquire();
+                }
+              }
+            }
+
             // Unblock downstream DAG consumers IMMEDIATELY (before Lane 4 post-remediation scan / reports finish!)
             unblockDownstream(entry, normalizedRes, ws);
 
@@ -1957,13 +2355,17 @@ export async function executeDagWithAdaptiveConcurrency({
       watchdog = createSchedulerWatchdog({
         controlPlane,
         controller,
+        ledger: watchdogLedger,
+        workflowId: watchdogWorkflowId || distributedQueue?.workflowId || null,
         getSchedulerMetrics: () => {
-          const readyByEcosystem = {};
-          for (const item of readyQueue) {
-            const eco = String(item.planNode.ecosystem || 'unknown').toLowerCase();
-            readyByEcosystem[eco] = (readyByEcosystem[eco] || 0) + 1;
-          }
-          const waitingDagCount = Array.from(inDegree.values()).filter((d) => d > 0).length;
+          const readyByEcosystem = workPool.getReadyByEcosystem();
+          const waitingDagCount = distributedQueue
+            ? 0
+            : Array.from(inDegree.values()).filter((d) => d > 0).length;
+          const distStats =
+            distributedQueue && typeof distributedQueue.getStats === 'function'
+              ? distributedQueue.getStats()
+              : null;
           const nowMs = clockNow();
           const stalledUpstreams = [];
           let maxActiveExpectedDurationMs = 0;
@@ -1993,12 +2395,36 @@ export async function executeDagWithAdaptiveConcurrency({
               }
             }
           }
+          const cgStats = getCodeGraphWorkerPoolStats();
+          const compStats = getCompressionConcurrencyStats();
+          const cleanStats = cleanupPool.getStats();
           return {
             activeCount: active,
-            readyCount: readyQueue.length,
+            readyCount: workPool.size + (distStats?.pending || 0),
             waitingDagCount,
+            distributedPendingCount: distStats?.pending || 0,
             readyByEcosystem,
             activeByEcosystem: Object.fromEntries(activeByEcosystem.entries()),
+            workStealing: workPool.getMetrics({ activeByLane }),
+            cohortGate: cohortGate ? cohortGate.getMetrics() : null,
+            laneQueues: {
+              specIoActive: activeSpecIo,
+              specLimit,
+              bufferedClones: bufferedUnconsumedClones,
+              maxBufferedClones,
+              postScanActive: activePostScans,
+              postScanQueued: postScanQueue.length,
+              postScanLimit: effectivePostScanLimit,
+              cleanupQueued: cleanStats.queued,
+              cleanupLimit: cleanStats.limit,
+              compressionActive: compStats.active,
+              compressionQueued: compStats.queued,
+              compressionLimit: compStats.limit,
+              codeGraphQueued: cgStats.queuedJobs,
+              codeGraphMaxWorkers: cgStats.maxWorkers,
+              blockedDagCount: waitingDagCount,
+              cohortGatedCount: cohortGate ? cohortGate.getMetrics().totalGatedEntries : 0
+            },
             maxActiveExpectedDurationMs,
             stalledUpstreams
           };
@@ -2006,6 +2432,40 @@ export async function executeDagWithAdaptiveConcurrency({
         onKickLaunch: () => {
           sortReady();
           launch();
+        },
+        onWorkStealRebalance: () => workPool.rebalance(makeReadyComparator()),
+        onTailBoostChange: (enabled) => {
+          tailBoostActive = Boolean(enabled);
+        },
+        onElasticLaneRebalance: (plan = {}) => {
+          const applied = {};
+          if (plan.specLimit != null) {
+            specLimit = Math.max(1, Math.min(32, Math.floor(Number(plan.specLimit))));
+            applied.specLimit = specLimit;
+          }
+          if (plan.maxBufferedClones != null) {
+            maxBufferedClones = Math.max(1, Math.min(64, Math.floor(Number(plan.maxBufferedClones))));
+            applied.maxBufferedClones = maxBufferedClones;
+          }
+          if (plan.postScanLimit != null) {
+            effectivePostScanLimit = Math.max(1, Math.min(32, Math.floor(Number(plan.postScanLimit))));
+            applied.postScanLimit = effectivePostScanLimit;
+            pumpPostScans();
+          }
+          if (plan.cleanupConcurrency != null) {
+            applied.cleanupConcurrency = cleanupPool.setConcurrency(plan.cleanupConcurrency);
+          }
+          if (plan.compressionLimit != null) {
+            applied.compressionLimit = setCompressionConcurrency(plan.compressionLimit);
+          }
+          if (plan.codeGraphWorkers != null) {
+            applied.codeGraphWorkers = setCodeGraphWorkerPoolLimit(plan.codeGraphWorkers);
+          }
+          if (Object.keys(applied).length > 0) {
+            elasticLaneAdjustments += 1;
+            pumpSpeculativeAcquire();
+          }
+          return applied;
         },
         onUnblockUpstream: forceUnblockStalledUpstream,
         onFlushCleanup: () => {

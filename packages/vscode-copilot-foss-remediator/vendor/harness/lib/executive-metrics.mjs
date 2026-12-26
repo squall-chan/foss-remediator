@@ -61,18 +61,28 @@ export function classifyFindingEffortAndBlocker(finding = {}, app = {}) {
     finding.bomContext?.corporateParentEscalation ||
       (finding.bomContext?.isBomOrParent && String(finding.bomContext?.ownership || '').toUpperCase() === 'CORPORATE')
   );
-  const quarantined = Boolean(
-    finding.quarantined ||
-      finding.quarantineInfo ||
-      /QUARANTINE/i.test(String(finding.nexusStatus || '')) ||
-      /QUARANTINE/i.test(buildStatus)
+  const baselineQuarantineUnblocked = Boolean(
+    finding.baselineQuarantineUnblocked ||
+      buildStatus === 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK' ||
+      (Boolean(finding.cleared || status === 'EVIDENCE_READY' || status === 'VERIFIED') &&
+        buildVerified &&
+        !(/BUILD_BLOCKED_QUARANTINE/i.test(buildStatus)))
   );
+  const quarantined =
+    !baselineQuarantineUnblocked &&
+    Boolean(
+      finding.quarantined ||
+        finding.quarantineInfo ||
+        /QUARANTINE/i.test(String(finding.nexusStatus || '')) ||
+        /BUILD_BLOCKED_QUARANTINE/i.test(buildStatus)
+    );
 
   // 1. Track A: OpenVEX Not Affected (0 code edits -> ~15 min AppSec/dev verification)
   if (track === 'OPENVEX_NOT_AFFECTED') {
     return {
       subsumedByParent: false,
       quarantined,
+      baselineQuarantineUnblocked,
       effortTier: EFFORT_TIERS.EASY_OPENVEX_ATTESTATION,
       estimatedDevHours: 0.25,
       blockerCategory: BLOCKER_CATEGORIES.NONE
@@ -80,11 +90,19 @@ export function classifyFindingEffortAndBlocker(finding = {}, app = {}) {
   }
 
   // 2. Track B / Track C Quick Wins (Dead Removal, Minor/Patch Upgrade, Parent Subsumption)
+  // Applying a Tier-1 Quick-Win patch IS the sanctioned unblock path for baseline Nexus 403 quarantine!
+  // NEVER treat an unblocked baseline quarantine as pending or blocked!
   if (track === 'DEAD_DEPENDENCY_REMOVAL' || track === 'MINOR_OR_PATCH_UPGRADE' || subsumedByParent) {
-    if (buildVerified || finding.prReady || (finding.cleared && !quarantined && buildStatus !== 'BUILD_FAILED')) {
+    if (
+      baselineQuarantineUnblocked ||
+      buildVerified ||
+      finding.prReady ||
+      (finding.cleared && !quarantined && buildStatus !== 'BUILD_FAILED' && buildStatus !== 'BUILD_BLOCKED_QUARANTINE')
+    ) {
       return {
         subsumedByParent,
-        quarantined,
+        quarantined: false,
+        baselineQuarantineUnblocked,
         effortTier: EFFORT_TIERS.EASY_AUTO_PR_VERIFIED,
         // Harness already patched, built, and verified tests -> review + CI + merge (~20 min; ~9 min if subsumed)
         estimatedDevHours: subsumedByParent ? 0.15 : 0.35,
@@ -94,6 +112,7 @@ export function classifyFindingEffortAndBlocker(finding = {}, app = {}) {
     return {
       subsumedByParent,
       quarantined,
+      baselineQuarantineUnblocked: false,
       effortTier: EFFORT_TIERS.EASY_QUICK_WIN_NEEDS_UNBLOCK,
       // Fix version already identified by harness; developer resolves local build/quarantine friction (~1.5-2.0h)
       estimatedDevHours: quarantined ? 2.0 : 1.5,

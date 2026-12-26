@@ -103,6 +103,24 @@ export function initDurableWorkflowSchema(db) {
       acked_by TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS dynamic_work_queue (
+      workflow_id TEXT NOT NULL,
+      work_key TEXT NOT NULL,
+      priority_score REAL NOT NULL DEFAULT 0,
+      lane TEXT NOT NULL DEFAULT 'JVM_HEAVY',
+      depends_on_json TEXT,
+      payload_json TEXT,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      claimed_by TEXT,
+      lease_expires_at TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      stolen_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT,
+      PRIMARY KEY (workflow_id, work_key)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_durable_steps_wf_app ON durable_steps (workflow_id, application_id);
     DROP INDEX IF EXISTS idx_durable_steps_lease;
     CREATE INDEX IF NOT EXISTS idx_durable_steps_lease ON durable_steps (status, lease_expires_at) WHERE status = 'RUNNING';
@@ -116,6 +134,9 @@ export function initDurableWorkflowSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_wake_events_unacked
       ON wake_events (created_at ASC, priority)
       WHERE acked_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_dyn_wq_claim
+      ON dynamic_work_queue (workflow_id, status, priority_score DESC, work_key ASC)
+      WHERE status IN ('PENDING', 'CLAIMED');
   `);
 }
 
@@ -747,6 +768,286 @@ export function createDurableWorkflowStore(db, { workerId = `${os.hostname()}:${
         count += Number(res?.changes || 0);
       }
       return count;
+    },
+
+    // =========================================================================
+    // Distributed SQLite Pull-Based Work-Stealing Queue (ZERO Static Sharding!)
+    // =========================================================================
+
+    /**
+     * Atomically seeds work items into `dynamic_work_queue` (idempotent across concurrent workers).
+     */
+    seedDynamicWorkQueue(workflowId, items = []) {
+      if (!safeTableExists('dynamic_work_queue') || !Array.isArray(items) || items.length === 0) {
+        return { seeded: 0, total: 0 };
+      }
+      const wfId = String(workflowId);
+      const ts = nowIso();
+      const stmt = db.prepare(
+        `INSERT OR IGNORE INTO dynamic_work_queue (
+           workflow_id, work_key, priority_score, lane, depends_on_json, payload_json,
+           status, attempts, stolen_count, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, 0, ?, ?)`
+      );
+      let seeded = 0;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const item of items) {
+          const workKey = String(item?.workKey || item?.applicationId || item?.repoUrl || '').trim();
+          if (!workKey) continue;
+          const prio = Number(item?.priorityScore ?? 0);
+          const lane = String(item?.lane || 'JVM_HEAVY');
+          const deps = Array.isArray(item?.dependsOn) && item.dependsOn.length > 0
+            ? JSON.stringify(item.dependsOn.map(String))
+            : null;
+          const payload = item?.payload !== undefined ? JSON.stringify(item.payload) : null;
+          const info = stmt.run(wfId, workKey, Number.isFinite(prio) ? prio : 0, lane, deps, payload, ts, ts);
+          seeded += Number(info?.changes || 0);
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+      const totalRow = db
+        .prepare(`SELECT COUNT(*) AS cnt FROM dynamic_work_queue WHERE workflow_id = ?`)
+        .get(wfId);
+      return { seeded, total: Number(totalRow?.cnt || 0) };
+    },
+
+    /**
+     * Atomically claims the next DAG-ready `PENDING` work item (or STEALS an expired `CLAIMED` lease)
+     * inside `BEGIN IMMEDIATE` so concurrent workers dynamically pull & steal with zero duplicates.
+     */
+    claimNextDynamicWorkItem(
+      workflowId,
+      { workerId: claimWorkerId = workerId, leaseMs = 120_000, nowIso: explicitNowIso = null, preferredLane = null } = {}
+    ) {
+      if (!safeTableExists('dynamic_work_queue')) return null;
+      const wfId = String(workflowId);
+      const owner = String(claimWorkerId || workerId);
+      const nowStr = explicitNowIso || nowIso();
+      const nowMs = Date.parse(nowStr) || Date.now();
+      const leaseUntil = new Date(nowMs + Math.max(1000, Number(leaseMs) || 120_000)).toISOString();
+      const prefLane = preferredLane ? String(preferredLane) : '';
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        // Preload finished keys to enforce cross-worker DAG readiness cleanly
+        const doneRows = db
+          .prepare(
+            `SELECT work_key FROM dynamic_work_queue
+             WHERE workflow_id = ? AND status IN ('COMPLETED', 'FAILED')`
+          )
+          .all(wfId);
+        const doneSet = new Set(doneRows.map((r) => String(r.work_key)));
+
+        // 1. Pick highest-priority DAG-ready PENDING item (CRITICAL_BOM -> preferredLane -> highest priority)
+        const pendingCandidates = db
+          .prepare(
+            `SELECT * FROM dynamic_work_queue
+             WHERE workflow_id = ? AND status = 'PENDING'
+             ORDER BY
+               CASE WHEN lane = 'CRITICAL_BOM' THEN 0 WHEN lane = ? THEN 1 ELSE 2 END ASC,
+               priority_score DESC,
+               work_key ASC
+             LIMIT 64`
+          )
+          .all(wfId, prefLane);
+
+        let chosen = null;
+        let isStolen = false;
+        let stolenFrom = null;
+
+        for (const cand of pendingCandidates) {
+          const deps = safeJsonParse(cand.depends_on_json, []);
+          const ready = !Array.isArray(deps) || deps.length === 0 || deps.every((d) => doneSet.has(String(d)));
+          if (ready) {
+            chosen = cand;
+            break;
+          }
+        }
+
+        // 2. If no ready PENDING item, STEAL an expired CLAIMED lease from a stalled/crashed peer worker!
+        if (!chosen) {
+          const expired = db
+            .prepare(
+              `SELECT * FROM dynamic_work_queue
+               WHERE workflow_id = ? AND status = 'CLAIMED'
+                 AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+               ORDER BY priority_score DESC, lease_expires_at ASC
+               LIMIT 1`
+            )
+            .get(wfId, nowStr);
+          if (expired) {
+            chosen = expired;
+            isStolen = true;
+            stolenFrom = expired.claimed_by || 'expired-worker';
+          }
+        }
+
+        if (!chosen) {
+          db.exec('COMMIT');
+          return null;
+        }
+
+        const nextAttempts = Number(chosen.attempts || 0) + 1;
+        const nextStolen = Number(chosen.stolen_count || 0) + (isStolen ? 1 : 0);
+        db.prepare(
+          `UPDATE dynamic_work_queue
+           SET status = 'CLAIMED', claimed_by = ?, lease_expires_at = ?,
+               attempts = ?, stolen_count = ?, updated_at = ?
+           WHERE workflow_id = ? AND work_key = ?`
+        ).run(owner, leaseUntil, nextAttempts, nextStolen, nowStr, wfId, chosen.work_key);
+
+        db.exec('COMMIT');
+        return {
+          workflowId: wfId,
+          workKey: chosen.work_key,
+          priorityScore: chosen.priority_score,
+          lane: chosen.lane,
+          dependsOn: safeJsonParse(chosen.depends_on_json, []),
+          payload: safeJsonParse(chosen.payload_json, null),
+          claimedBy: owner,
+          leaseExpiresAt: leaseUntil,
+          attempts: nextAttempts,
+          stolenCount: nextStolen,
+          stolen: isStolen,
+          stolenFrom
+        };
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    },
+
+    renewDynamicWorkLease(
+      workflowId,
+      workKey,
+      { workerId: claimWorkerId = workerId, leaseMs = 120_000, nowIso: explicitNowIso = null } = {}
+    ) {
+      if (!safeTableExists('dynamic_work_queue')) return false;
+      const nowStr = explicitNowIso || nowIso();
+      const nowMs = Date.parse(nowStr) || Date.now();
+      const leaseUntil = new Date(nowMs + Math.max(1000, Number(leaseMs) || 120_000)).toISOString();
+      const info = db
+        .prepare(
+          `UPDATE dynamic_work_queue
+           SET lease_expires_at = ?, updated_at = ?
+           WHERE workflow_id = ? AND work_key = ? AND status = 'CLAIMED' AND claimed_by = ?`
+        )
+        .run(leaseUntil, nowStr, String(workflowId), String(workKey), String(claimWorkerId || workerId));
+      return Number(info?.changes || 0) > 0;
+    },
+
+    completeDynamicWorkItem(
+      workflowId,
+      workKey,
+      { workerId: claimWorkerId = workerId, status = 'COMPLETED', nowIso: explicitNowIso = null } = {}
+    ) {
+      if (!safeTableExists('dynamic_work_queue')) return false;
+      const nowStr = explicitNowIso || nowIso();
+      const finalStatus = status === 'FAILED' ? 'FAILED' : 'COMPLETED';
+      const info = db
+        .prepare(
+          `UPDATE dynamic_work_queue
+           SET status = ?, lease_expires_at = NULL, updated_at = ?, completed_at = ?
+           WHERE workflow_id = ? AND work_key = ? AND (claimed_by = ? OR claimed_by IS NULL)`
+        )
+        .run(finalStatus, nowStr, nowStr, String(workflowId), String(workKey), String(claimWorkerId || workerId));
+      return Number(info?.changes || 0) > 0;
+    },
+
+    releaseDynamicWorkItem(workflowId, workKey, { workerId: claimWorkerId = workerId, nowIso: explicitNowIso = null } = {}) {
+      if (!safeTableExists('dynamic_work_queue')) return false;
+      const nowStr = explicitNowIso || nowIso();
+      const info = db
+        .prepare(
+          `UPDATE dynamic_work_queue
+           SET status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL, updated_at = ?
+           WHERE workflow_id = ? AND work_key = ? AND status = 'CLAIMED' AND claimed_by = ?`
+        )
+        .run(nowStr, String(workflowId), String(workKey), String(claimWorkerId || workerId));
+      return Number(info?.changes || 0) > 0;
+    },
+
+    /**
+     * Reclaims expired `CLAIMED` leases back to `PENDING` (called periodically by the Watchdog!)
+     * so any active healthy worker can steal stalled work immediately.
+     */
+    reclaimExpiredDynamicWorkLeases(workflowId, { nowIso: explicitNowIso = null } = {}) {
+      if (!safeTableExists('dynamic_work_queue')) return 0;
+      const nowStr = explicitNowIso || nowIso();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const stmt = workflowId
+          ? db.prepare(
+              `UPDATE dynamic_work_queue
+               SET status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL,
+                   stolen_count = stolen_count + 1, updated_at = ?
+               WHERE workflow_id = ? AND status = 'CLAIMED'
+                 AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`
+            )
+          : db.prepare(
+              `UPDATE dynamic_work_queue
+               SET status = 'PENDING', claimed_by = NULL, lease_expires_at = NULL,
+                   stolen_count = stolen_count + 1, updated_at = ?
+               WHERE status = 'CLAIMED'
+                 AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`
+            );
+        const info = workflowId ? stmt.run(nowStr, String(workflowId), nowStr) : stmt.run(nowStr, nowStr);
+        db.exec('COMMIT');
+        return Number(info?.changes || 0);
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    },
+
+    getDynamicWorkQueueStats(workflowId) {
+      if (!safeTableExists('dynamic_work_queue')) {
+        return { total: 0, pending: 0, claimed: 0, completed: 0, failed: 0, totalStolen: 0, byWorker: {} };
+      }
+      const wfId = String(workflowId);
+      const rows = db
+        .prepare(
+          `SELECT status, claimed_by, COUNT(*) AS cnt, COALESCE(SUM(stolen_count), 0) AS stolen_sum
+           FROM dynamic_work_queue
+           WHERE workflow_id = ?
+           GROUP BY status, claimed_by`
+        )
+        .all(wfId);
+      const stats = { total: 0, pending: 0, claimed: 0, completed: 0, failed: 0, totalStolen: 0, byWorker: {} };
+      for (const r of rows) {
+        const cnt = Number(r.cnt || 0);
+        stats.total += cnt;
+        stats.totalStolen += Number(r.stolen_sum || 0);
+        const st = String(r.status || '').toUpperCase();
+        if (st === 'PENDING') stats.pending += cnt;
+        else if (st === 'CLAIMED') stats.claimed += cnt;
+        else if (st === 'COMPLETED') stats.completed += cnt;
+        else if (st === 'FAILED') stats.failed += cnt;
+        if (r.claimed_by) {
+          const wk = String(r.claimed_by);
+          if (!stats.byWorker[wk]) stats.byWorker[wk] = { claimed: 0, completed: 0, failed: 0 };
+          if (st === 'CLAIMED') stats.byWorker[wk].claimed += cnt;
+          else if (st === 'COMPLETED') stats.byWorker[wk].completed += cnt;
+          else if (st === 'FAILED') stats.byWorker[wk].failed += cnt;
+        }
+      }
+      return stats;
     }
   };
 }

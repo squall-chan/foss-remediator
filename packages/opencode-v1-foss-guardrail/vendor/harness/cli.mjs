@@ -68,6 +68,7 @@ import { applySotaSqlitePragmas } from './lib/sqlite-optimizer.mjs';
 import { draftGroundedGovernanceBrief } from './lib/governance-brief-drafter.mjs';
 import { classifyAndPlanPrReviewThreads } from './lib/pr-review-resolver.mjs';
 import { buildPortfolioExecutionPlan } from './lib/portfolio-scheduler.mjs';
+import { clampWatchdogIntervalMs } from './lib/scheduler-watchdog.mjs';
 import { loadIntelBundle, prefetchIntelBundle } from './lib/intel-prefetch.mjs';
 import {
   buildQuarantineRecoveryPlan,
@@ -178,8 +179,8 @@ Usage:
   node harness/cli.mjs track-e-blueprint --target <repoDir> --cve <CVE-ID>
   node harness/cli.mjs golden-diff-triage --target <repoDir> [--baseline <file>] [--candidate <file>] [--cve <CVE-ID>]
   node harness/cli.mjs ci-gate --target <repoDir> [--min-confidence 80] [--run-build] [--run-mutation] [--require-golden-master] [--require-structured-comments] [--coverage <file>] [--db-path <sqlite>]
-  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--db-path <sqlite-file>] [--data-dir <dir>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--prefer-minor-over-vex] [--runtime-trace <file>] [--work-root <dir>] [--out-dir <dir>] [--concurrency auto] [--min-eol-months 3] [--no-aggregate] [--dry-run]
-  node harness/cli.mjs daily-run --catalog <org-repos.csv> [--db-path <sqlite-file>] [--data-dir <dir>] [--concurrency auto] [--iq-concurrency 12] [--iq-rest-max-age-hours 72] [--iq-rest-require-commit-match] [--force-live-iq-discovery] [--post-scan-concurrency auto] [--notify-webhook <url>] [--wake-dir <dir>] [--opencode-url <url>] [--post-scan-iq] [--resume]
+  node harness/cli.mjs portfolio-run --csv <inventory.csv> [--repo-map <map.json>] [--iq-map <map.json>] [--confluence-map <map.json>] [--advisory-map <map.json>] [--nexus-map <map.json>] [--nexus-url <url>] [--db-path <sqlite-file>] [--data-dir <dir>] [--live-advisory] [--verify-build] [--use-worktree] [--enforce-cooldown] [--native-reachability] [--prefer-minor-over-vex] [--runtime-trace <file>] [--work-root <dir>] [--out-dir <dir>] [--concurrency auto] [--watchdog-interval-ms 15000] [--min-eol-months 3] [--no-aggregate] [--dry-run]
+  node harness/cli.mjs daily-run --catalog <org-repos.csv> [--db-path <sqlite-file>] [--data-dir <dir>] [--concurrency auto] [--worker-id <id>] [--dynamic-queue] [--watchdog-interval-ms 15000] [--iq-concurrency 12] [--iq-rest-max-age-hours 72] [--iq-rest-require-commit-match] [--force-live-iq-discovery] [--post-scan-concurrency auto] [--notify-webhook <url>] [--wake-dir <dir>] [--opencode-url <url>] [--post-scan-iq] [--resume]
   node harness/cli.mjs dlq <list|inspect|stats|redrive|resolve|dismiss> [--db-path <sqlite-file>] [--id <dlqId|appId>] [--pattern <PATTERN>] [--catalog <org-repos.csv>]
   node harness/cli.mjs workflow <list|status> [--db-path <sqlite-file>] [--id <workflowId>]
   node harness/cli.mjs wakeup <emit|pending|ack|push|watch> [--wake-dir <dir>] [--opencode-url <url>] [--session-id <id>]
@@ -516,6 +517,11 @@ Usage:
       opencodeSessionId: opts['opencode-session'] || opts['session-id'] || process.env.OPENCODE_SESSION_ID || null,
       showProgress: !opts.quiet,
       heartbeatIntervalMs: opts['no-heartbeat'] ? 0 : opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
+      enableWatchdog: !opts['no-watchdog'],
+      watchdogOptions: {
+        tickIntervalMs: clampWatchdogIntervalMs(opts['watchdog-interval-ms']),
+        ...(opts['watchdog-disk-min-mb'] != null ? { diskMinFreeMb: Number(opts['watchdog-disk-min-mb']) } : {})
+      },
       minEolMonths: Number(opts['min-eol-months'] || 3),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
@@ -559,6 +565,9 @@ Usage:
         concurrency: res.metrics.concurrency,
         schedulingStrategy: res.executionPlan?.strategy || 'PARALLEL_SINGLE_WAVE',
         schedulingMode: res.executionPlan?.schedulingMode || 'EVENT_DRIVEN_DAG',
+        workStealingMode: res.executionPlan?.workStealingMode || 'MULTI_LANE_WORK_STEALING',
+        workStealingSummary: res.executionPlan?.workStealingSummary || null,
+        watchdogSummary: res.executionPlan?.watchdogSummary || null,
         pipelineMode: res.executionPlan?.pipelineMode || 'FIVE_LANE_PIPELINED_DAG',
         totalWaves: res.executionPlan?.totalWaves || 1,
         barrierStallsAvoided: res.executionPlan?.barrierStallsAvoided || 0,
@@ -638,6 +647,11 @@ Usage:
       opencodeSessionId: opts['opencode-session'] || opts['session-id'] || process.env.OPENCODE_SESSION_ID || null,
       showProgress: !opts.quiet,
       heartbeatIntervalMs: opts['no-heartbeat'] ? 0 : opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
+      enableWatchdog: !opts['no-watchdog'],
+      watchdogOptions: {
+        tickIntervalMs: clampWatchdogIntervalMs(opts['watchdog-interval-ms']),
+        ...(opts['watchdog-disk-min-mb'] != null ? { diskMinFreeMb: Number(opts['watchdog-disk-min-mb']) } : {})
+      },
       minEolMonths: Number(opts['min-eol-months'] || 3),
       referenceDate: opts['ref-date'] || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
@@ -1231,12 +1245,14 @@ Usage:
       snapshotDate: opts.date || new Date().toISOString().slice(0, 10),
       runId: opts['run-id'] || null,
       shard: opts.shard || null,
+      workerId: opts['worker-id'] || null,
+      distributedWorkStealing: Boolean(opts['dynamic-queue'] || opts['work-stealing-queue'] || opts['worker-id']),
       offline: Boolean(opts.offline),
       showProgress: !opts.quiet,
       heartbeatIntervalMs: opts['no-heartbeat'] ? 0 : opts['heartbeat-ms'] != null ? Number(opts['heartbeat-ms']) : 5000,
       enableWatchdog: !opts['no-watchdog'],
       watchdogOptions: {
-        ...(opts['watchdog-interval-ms'] != null ? { tickIntervalMs: Number(opts['watchdog-interval-ms']) } : {}),
+        tickIntervalMs: clampWatchdogIntervalMs(opts['watchdog-interval-ms']),
         ...(opts['watchdog-disk-min-mb'] != null ? { diskMinFreeMb: Number(opts['watchdog-disk-min-mb']) } : {})
       }
     });

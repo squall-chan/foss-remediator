@@ -11,7 +11,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isPublicRegistryUrl, filterAndRankRegistriesForEcosystem } from './nexus-registry.mjs';
+import { extractScopedNpmRegistries, isPublicRegistryUrl, filterAndRankRegistriesForEcosystem } from './nexus-registry.mjs';
 import { computePerWorkerThreadBudget } from './runtime-context.mjs';
 
 const FORBIDDEN_GR003_RE =
@@ -534,6 +534,7 @@ export function buildMultiNexusBuildOverlay({
   repoDir = null,
   internalNexusUrls = [],
   winningRegistryUrls = [],
+  scopedNpmRegistries = null,
   userMavenSettingsPath = null,
   existingMavenArgs = [],
   stateDir = null
@@ -551,14 +552,23 @@ export function buildMultiNexusBuildOverlay({
   const ranked = filterAndRankRegistriesForEcosystem(cleanInternal(internalNexusUrls), eco);
   const winners = filterAndRankRegistriesForEcosystem(cleanInternal(winningRegistryUrls), eco);
   const orderedRegistries = Array.from(new Set([...winners, ...ranked]));
+  const effectiveScopedNpm =
+    eco === 'node-npm'
+      ? {
+          ...(repoDir ? extractScopedNpmRegistries({ repoDir }) : {}),
+          ...(scopedNpmRegistries && typeof scopedNpmRegistries === 'object' ? scopedNpmRegistries : {})
+        }
+      : {};
 
-  if (orderedRegistries.length === 0) {
+  if (orderedRegistries.length === 0 && Object.keys(effectiveScopedNpm).length === 0) {
     return {
       applied: false,
       ecosystem: eco,
       orderedRegistries: [],
+      scopedNpmRegistries: {},
       extraEnv: {},
       extraMavenArgs: [],
+      extraGradleArgs: [],
       extraDotnetArgs: [],
       ephemeralConfigPath: null,
       reason: 'No internal multi-Nexus URLs supplied.'
@@ -567,47 +577,66 @@ export function buildMultiNexusBuildOverlay({
 
   const extraEnv = {};
   const extraMavenArgs = [];
+  const extraGradleArgs = [];
   const extraDotnetArgs = [];
   let ephemeralConfigPath = null;
+  let mergedUserSettings = false;
   const resolvedStateDir = stateDir || (repoDir ? path.join(path.resolve(repoDir), '.foss-remediator') : null);
 
   if (eco === 'java-maven') {
-    const hasExplicitUserSettings =
-      Boolean(userMavenSettingsPath) ||
-      (existingMavenArgs || []).some((a) => a === '-s' || a === '--settings' || String(a).startsWith('--settings='));
+    let resolvedUserSettingsPath = userMavenSettingsPath || null;
+    if (!resolvedUserSettingsPath && Array.isArray(existingMavenArgs)) {
+      for (let i = 0; i < existingMavenArgs.length; i++) {
+        const a = String(existingMavenArgs[i] || '');
+        if ((a === '-s' || a === '--settings') && existingMavenArgs[i + 1]) {
+          resolvedUserSettingsPath = String(existingMavenArgs[i + 1]);
+          break;
+        }
+        if (a.startsWith('--settings=')) {
+          resolvedUserSettingsPath = a.slice('--settings='.length);
+          break;
+        }
+      }
+    }
+    const hasExplicitUserSettings = Boolean(resolvedUserSettingsPath);
     if (orderedRegistries.length >= 2) {
       // Split remote artifacts by remote repo ID so multi-Nexus concurrent builds have 0 `_remote.repositories` clashes!
       extraMavenArgs.push('-Daether.enhancedLocalRepository.splitRemoteRepository=true');
     }
-    if (!hasExplicitUserSettings && resolvedStateDir) {
-      fs.mkdirSync(resolvedStateDir, { recursive: true });
-      ephemeralConfigPath = path.join(resolvedStateDir, 'multi-nexus-settings.xml');
-      const repoXml = orderedRegistries
+    const buildMavenRepoBlock = (urls, idPrefix) =>
+      urls
         .map((url, idx) => {
-          const id = `foss-internal-nexus-${idx + 1}`;
+          const id = `${idPrefix}-${idx + 1}`;
+          const allowSnapshots = /snapshot|internal|corp|private|group|public/i.test(url);
           return [
             '        <repository>',
             `          <id>${id}</id>`,
             `          <url>${xmlEscape(url)}</url>`,
             '          <releases><enabled>true</enabled><updatePolicy>never</updatePolicy></releases>',
-            '          <snapshots><enabled>false</enabled></snapshots>',
+            `          <snapshots><enabled>${allowSnapshots ? 'true' : 'false'}</enabled><updatePolicy>daily</updatePolicy></snapshots>`,
             '        </repository>'
           ].join('\n');
         })
         .join('\n');
-      const pluginRepoXml = orderedRegistries
+    const buildMavenPluginRepoBlock = (urls, idPrefix) =>
+      urls
         .map((url, idx) => {
-          const id = `foss-internal-nexus-plugin-${idx + 1}`;
+          const id = `${idPrefix}-plugin-${idx + 1}`;
+          const allowSnapshots = /snapshot|internal|corp|private|group|public/i.test(url);
           return [
             '        <pluginRepository>',
             `          <id>${id}</id>`,
             `          <url>${xmlEscape(url)}</url>`,
             '          <releases><enabled>true</enabled><updatePolicy>never</updatePolicy></releases>',
-            '          <snapshots><enabled>false</enabled></snapshots>',
+            `          <snapshots><enabled>${allowSnapshots ? 'true' : 'false'}</enabled><updatePolicy>daily</updatePolicy></snapshots>`,
             '        </pluginRepository>'
           ].join('\n');
         })
         .join('\n');
+
+    if (!hasExplicitUserSettings && resolvedStateDir) {
+      fs.mkdirSync(resolvedStateDir, { recursive: true });
+      ephemeralConfigPath = path.join(resolvedStateDir, 'multi-nexus-settings.xml');
       const settingsXml = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">',
@@ -615,10 +644,10 @@ export function buildMultiNexusBuildOverlay({
         '    <profile>',
         '      <id>foss-multi-nexus-ordered</id>',
         '      <repositories>',
-        repoXml,
+        buildMavenRepoBlock(orderedRegistries, 'foss-internal-nexus'),
         '      </repositories>',
         '      <pluginRepositories>',
-        pluginRepoXml,
+        buildMavenPluginRepoBlock(orderedRegistries, 'foss-internal-nexus'),
         '      </pluginRepositories>',
         '    </profile>',
         '  </profiles>',
@@ -630,20 +659,131 @@ export function buildMultiNexusBuildOverlay({
       ].join('\n');
       fs.writeFileSync(ephemeralConfigPath, settingsXml, 'utf8');
       extraMavenArgs.push('-s', ephemeralConfigPath);
+    } else if (hasExplicitUserSettings && resolvedStateDir && fs.existsSync(resolvedUserSettingsPath)) {
+      // Honor Tier-1 user settings.xml (preserving <servers>, <mirrors>, <proxies>, <profiles>),
+      // AND if additional internal Nexus URLs are missing from that single settings.xml, synthesize
+      // an ephemeral merged settings file so multi-Nexus module installation NEVER fails on missing sources!
+      try {
+        const userXml = fs.readFileSync(resolvedUserSettingsPath, 'utf8');
+        const userXmlLower = userXml.toLowerCase();
+        const missingInternalUrls = orderedRegistries.filter((u) => !userXmlLower.includes(u.toLowerCase()));
+        if (missingInternalUrls.length > 0 && /<\/settings>/i.test(userXml)) {
+          fs.mkdirSync(resolvedStateDir, { recursive: true });
+          ephemeralConfigPath = path.join(resolvedStateDir, 'multi-nexus-merged-settings.xml');
+          const extraProfileXml = [
+            '    <profile>',
+            '      <id>foss-multi-nexus-supplemental</id>',
+            '      <repositories>',
+            buildMavenRepoBlock(missingInternalUrls, 'foss-supplemental-nexus'),
+            '      </repositories>',
+            '      <pluginRepositories>',
+            buildMavenPluginRepoBlock(missingInternalUrls, 'foss-supplemental-nexus'),
+            '      </pluginRepositories>',
+            '    </profile>'
+          ].join('\n');
+          let mergedXml = userXml;
+          if (/<\/profiles>/i.test(mergedXml)) {
+            mergedXml = mergedXml.replace(/<\/profiles>/i, `${extraProfileXml}\n  </profiles>`);
+          } else {
+            mergedXml = mergedXml.replace(/<\/settings>/i, `  <profiles>\n${extraProfileXml}\n  </profiles>\n</settings>`);
+          }
+          if (/<\/activeProfiles>/i.test(mergedXml)) {
+            mergedXml = mergedXml.replace(
+              /<\/activeProfiles>/i,
+              '    <activeProfile>foss-multi-nexus-supplemental</activeProfile>\n  </activeProfiles>'
+            );
+          } else {
+            mergedXml = mergedXml.replace(
+              /<\/settings>/i,
+              '  <activeProfiles>\n    <activeProfile>foss-multi-nexus-supplemental</activeProfile>\n  </activeProfiles>\n</settings>'
+            );
+          }
+          fs.writeFileSync(ephemeralConfigPath, mergedXml, 'utf8');
+          extraMavenArgs.push('-s', ephemeralConfigPath);
+          mergedUserSettings = true;
+        }
+      } catch {
+        // fail safe: keep user's original -s path untouched
+      }
+    }
+  } else if (eco === 'java-gradle') {
+    if (resolvedStateDir) {
+      fs.mkdirSync(resolvedStateDir, { recursive: true });
+      ephemeralConfigPath = path.join(resolvedStateDir, 'multi-nexus-init.gradle');
+      const repoEntries = orderedRegistries
+        .map((url) => `      maven { url = "${url.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}" }`)
+        .join('\n');
+      const initGradle = [
+        '// Auto-generated contention-free multi-Nexus init script (zero repo/home mutation)',
+        'allprojects {',
+        '  repositories {',
+        repoEntries,
+        '  }',
+        '}',
+        'settingsEvaluated { settings ->',
+        '  settings.pluginManagement {',
+        '    repositories {',
+        repoEntries,
+        '    }',
+        '  }',
+        '}',
+        ''
+      ].join('\n');
+      fs.writeFileSync(ephemeralConfigPath, initGradle, 'utf8');
+      extraGradleArgs.push('--init-script', ephemeralConfigPath);
     }
   } else if (eco === 'python-pip') {
     const primary = orderedRegistries[0];
     const extras = orderedRegistries.slice(1);
     extraEnv.PIP_INDEX_URL = primary;
     extraEnv.UV_INDEX_URL = primary;
+    const trustedHosts = Array.from(
+      new Set(
+        orderedRegistries
+          .map((u) => {
+            try {
+              return new URL(u).hostname;
+            } catch {
+              return null;
+            }
+          })
+          .filter(Boolean)
+      )
+    );
+    if (trustedHosts.length > 0) {
+      extraEnv.PIP_TRUSTED_HOST = trustedHosts.join(' ');
+    }
     if (extras.length > 0) {
       extraEnv.PIP_EXTRA_INDEX_URL = extras.join(' ');
       extraEnv.UV_EXTRA_INDEX_URL = extras.join(' ');
+      // Critical for multi-Nexus Python module installation with uv: search ALL configured internal indexes!
+      extraEnv.UV_INDEX_STRATEGY = 'unsafe-best-match';
     }
   } else if (eco === 'node-npm') {
-    extraEnv.npm_config_registry = orderedRegistries[0];
+    if (orderedRegistries[0]) {
+      extraEnv.npm_config_registry = orderedRegistries[0];
+      extraEnv.YARN_NPM_REGISTRY_SERVER = orderedRegistries[0];
+    }
     extraEnv.npm_config_prefer_offline = 'true';
     extraEnv.npm_config_fetch_retries = '1';
+    const scopedEntries = Object.entries(effectiveScopedNpm);
+    // Emit ephemeral .npmrc preserving ALL scoped `@scope:registry=` internal module registries
+    // so multi-Nexus npm/pnpm/yarn installs NEVER lose secondary internal scoped registries!
+    if (resolvedStateDir && (scopedEntries.length > 0 || orderedRegistries.length >= 2)) {
+      fs.mkdirSync(resolvedStateDir, { recursive: true });
+      ephemeralConfigPath = path.join(resolvedStateDir, 'multi-nexus.npmrc');
+      const npmrcLines = [
+        '# Auto-generated multi-Nexus ephemeral npmrc (URLs only, zero repo/home mutation)',
+        ...(orderedRegistries[0] ? [`registry=${orderedRegistries[0]}`] : []),
+        ...scopedEntries.map(([scope, url]) => `${scope}:registry=${url}`),
+        'prefer-offline=true',
+        'fetch-retries=1',
+        ''
+      ];
+      fs.writeFileSync(ephemeralConfigPath, npmrcLines.join('\n'), 'utf8');
+      extraEnv.NPM_CONFIG_USERCONFIG = ephemeralConfigPath;
+      extraEnv.npm_config_userconfig = ephemeralConfigPath;
+    }
   } else if (eco === 'go-mod') {
     // Comma-separated internal mirror fallback chain terminated with `,off` (zero silent public escape!)
     extraEnv.GOPROXY = `${orderedRegistries.join(',')},off`;
@@ -667,17 +807,24 @@ export function buildMultiNexusBuildOverlay({
       fs.writeFileSync(ephemeralConfigPath, nugetXml, 'utf8');
       extraDotnetArgs.push('--configfile', ephemeralConfigPath);
     }
+  } else if (eco === 'ruby-bundler') {
+    if (orderedRegistries[0]) {
+      extraEnv['BUNDLE_MIRROR__HTTPS://RUBYGEMS.ORG'] = orderedRegistries[0];
+    }
   }
 
   return {
     applied: true,
     ecosystem: eco,
     orderedRegistries,
-    primaryRegistryUrl: orderedRegistries[0],
+    scopedNpmRegistries: effectiveScopedNpm,
+    primaryRegistryUrl: orderedRegistries[0] || Object.values(effectiveScopedNpm)[0] || null,
+    mergedUserSettings,
     extraEnv,
     extraMavenArgs,
+    extraGradleArgs,
     extraDotnetArgs,
     ephemeralConfigPath,
-    reason: `Scoped multi-Nexus overlay ordered winning-first -> fastest-healthy-first across ${orderedRegistries.length} internal registry(ies).`
+    reason: `Scoped multi-Nexus overlay ordered winning-first -> fastest-healthy-first across ${orderedRegistries.length} internal registry(ies)${Object.keys(effectiveScopedNpm).length > 0 ? ` + ${Object.keys(effectiveScopedNpm).length} scoped npm registry(ies)` : ''}${mergedUserSettings ? ' (merged with Tier-1 user settings.xml)' : ''}.`
   };
 }

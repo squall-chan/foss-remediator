@@ -23,7 +23,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isPublicRegistryUrl } from './nexus-registry.mjs';
+import { discoverInternalRegistryUrls, isPublicRegistryUrl, parseNexusUrls } from './nexus-registry.mjs';
 
 export const SETUP_PRECEDENCE_ORDER = Object.freeze([
   'USER_INSTRUCTION',
@@ -1371,7 +1371,20 @@ export function resolveInternalToolchainSetup({
     extraMavenArgs.push('-s', mavenSettingsPath);
   }
 
-  const mergedNexusUrls = Array.from(new Set([...tier1NexusUrls, ...tier3Confluence.nexusUrls]));
+  // Never treat a single Nexus source as the whole picture during setup:
+  // Merge ALL internal Nexus/Artifactory URLs across Tier 1 (User/CLI/Agent.md) + Tier 2 (Repo Configs)
+  // + Tier 3 (Confluence Setup Guides) + Tier 4 (Host Env / Maven settings.xml)!
+  const tier2RepoNexusUrls = repoDir
+    ? discoverInternalRegistryUrls({
+        repoDir,
+        m2SettingsPath: mavenSettingsPath && fs.existsSync(mavenSettingsPath) ? mavenSettingsPath : null,
+        env: {}
+      })
+    : [];
+  const tier4EnvNexusUrls = parseNexusUrls({ env }).filter((u) => u && !isPublicRegistryUrl(u));
+  const mergedNexusUrls = Array.from(
+    new Set([...tier1NexusUrls, ...tier2RepoNexusUrls, ...tier3Confluence.nexusUrls, ...tier4EnvNexusUrls])
+  );
 
   // Discover & select scoped runtime environment for the active ecosystem (JDK, Node, Python, .NET, Go, Rust, Ruby, PHP)
   const suppliedList =
@@ -1454,7 +1467,11 @@ export function resolveInternalToolchainSetup({
           : mergedNexusUrls.length > 0
             ? tier1NexusUrls.length > 0
               ? 'USER_INSTRUCTION'
-              : 'CONFLUENCE_SETUP_GUIDE'
+              : tier2RepoNexusUrls.length > 0
+                ? 'REPO_CONFIG'
+                : tier3Confluence.nexusUrls.length > 0
+                  ? 'CONFLUENCE_SETUP_GUIDE'
+                  : 'HOST_DEFAULT'
             : 'HOST_DEFAULT',
     runtime: {
       kind: activeKind,
@@ -1486,7 +1503,9 @@ export function resolveInternalToolchainSetup({
     nexusUrls: mergedNexusUrls,
     nexusSourcesByTier: {
       userInstruction: tier1NexusUrls,
-      confluenceSetupGuide: tier3Confluence.nexusUrls
+      repoConfig: tier2RepoNexusUrls,
+      confluenceSetupGuide: tier3Confluence.nexusUrls,
+      hostEnv: tier4EnvNexusUrls
     },
     confluenceSetupGuidesUsed: Boolean(
       Object.values(tier3Versions).some((v) => v != null) ||

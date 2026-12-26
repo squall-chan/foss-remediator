@@ -678,6 +678,8 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
  */
 export function createIqDiscoveryCoordinator({
   maxIqConcurrency = 12,
+  minIqConcurrency = 2,
+  maxIqCeiling = null,
   circuitBreaker = null,
   circuitBreakerOptions = {},
   quarantineRegistry = null,
@@ -685,7 +687,12 @@ export function createIqDiscoveryCoordinator({
   restMaxAgeHours = Number(process.env.SONATYPE_IQ_REST_MAX_AGE_HOURS ?? 72),
   restRequireCommitMatch = process.env.SONATYPE_IQ_REST_REQUIRE_COMMIT_MATCH === 'true'
 } = {}) {
-  const semaphore = createAsyncSemaphore(maxIqConcurrency);
+  const resolvedMaxIq = Math.max(1, Number(maxIqConcurrency) || 12);
+  const semaphore = createAsyncSemaphore(resolvedMaxIq, {
+    minLimit: Math.min(resolvedMaxIq, Math.max(1, Number(minIqConcurrency) || 2)),
+    maxLimit: Math.max(resolvedMaxIq, Number(maxIqCeiling) || Math.min(24, resolvedMaxIq * 2)),
+    targetLatencyMs: 2500
+  });
   const appMutex = createKeyedMutex();
   const unreachableOrigins = circuitBreaker || new OriginCircuitBreaker({
     transientFailureThreshold: 3,
@@ -1089,6 +1096,15 @@ export function createIqDiscoveryCoordinator({
 
       return appMutex.withLock(applicationId, () =>
         semaphore.run(async () => {
+          const iqRunStart = Date.now();
+          const recordIqOutcome = (res) => {
+            const elapsed = Date.now() - iqRunStart;
+            const warnText = (res?.warnings || []).join(' ');
+            const isRateLimited = /\b(?:429|503|rate[\s-]?limit|throttl)/i.test(warnText);
+            const ok = !isRateLimited && res?.discoverySource !== 'FALLBACK_OSV_DEGRADED';
+            semaphore.recordOutcome({ ok, latencyMs: elapsed, rateLimited: isRateLimited });
+            return res;
+          };
           // 1. REST-API-First Discovery (ONLY for `mode === 'discovery'`, NEVER for `mode === 'post-remediation'`!)
           let restFallbackReason = null;
           const canTryRest =
@@ -1126,7 +1142,7 @@ export function createIqDiscoveryCoordinator({
             });
             if (restRes.hit) {
               stats.restDiscoveryHits += 1;
-              return restRes;
+              return recordIqOutcome(restRes);
             }
             restFallbackReason = restRes.fallbackReason || 'REST_DISCOVERY_UNAVAILABLE';
           }

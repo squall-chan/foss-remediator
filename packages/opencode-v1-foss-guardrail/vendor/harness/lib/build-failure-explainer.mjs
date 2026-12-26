@@ -232,7 +232,7 @@ export function explainBuildOutcomeConcise({
         : status === 'BUILD_PASSED_AFTER_ADAPTIVE_TIMEOUT'
           ? cleanLine(buildDetail, 180) || 'Build & tests passed after adaptively extending build timeout.'
           : status === 'BUILD_PASSED_AFTER_QUARANTINE_UNBLOCK'
-            ? 'Build & tests passed after unblocking Nexus-quarantined dependency.'
+            ? 'Baseline Nexus 403 quarantine UNBLOCKED via Tier-1 Quick-Win patch — native build & regression tests PASSED (NOT pending).'
             : status === 'BUILD_PASSED_AFTER_AUTO_RECOVERY' || status === 'BUILD_PASSED_AFTER_DYNAMIC_PIVOT'
               ? cleanLine(buildDetail, 180) || 'Build & tests passed after automated recovery.'
               : 'Native build and regression tests passed cleanly (STOP-003 verified).';

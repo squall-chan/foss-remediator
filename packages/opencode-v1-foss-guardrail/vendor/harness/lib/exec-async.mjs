@@ -1,5 +1,92 @@
 import { execFile, spawn } from 'node:child_process';
 
+/**
+ * Live Active Subprocess Registry: tracks every in-flight child process spawned via `spawnAsync`
+ * so the Watchdog can detect individual hung/livelocked processes (even while sibling workers keep
+ * completing!), cleanly terminate their process trees, and emit runtime incident telemetry into RSI memory.
+ */
+const _activeSubprocesses = new Map(); // pid -> entry
+
+export function listActiveSubprocesses({ nowMs = Date.now() } = {}) {
+  const out = [];
+  for (const entry of _activeSubprocesses.values()) {
+    out.push({
+      pid: entry.pid,
+      command: entry.command,
+      argsSummary: entry.argsSummary,
+      cwd: entry.cwd,
+      appName: entry.appName,
+      repoUrl: entry.repoUrl,
+      ecosystem: entry.ecosystem,
+      phase: entry.phase,
+      startedAtMs: entry.startedAtMs,
+      lastOutputAtMs: entry.lastOutputAtMs,
+      elapsedMs: Math.max(0, nowMs - entry.startedAtMs),
+      silentForMs: Math.max(0, nowMs - entry.lastOutputAtMs),
+      outputBytes: entry.outputBytes,
+      hungIdleThresholdMs: entry.hungIdleThresholdMs,
+      maxDurationMs: entry.maxDurationMs,
+      repeatLineCount: entry.repeatLineCount,
+      livelockDetected: entry.livelockDetected
+    });
+  }
+  return out;
+}
+
+export function inspectHungSubprocesses({
+  nowMs = Date.now(),
+  defaultHungIdleMs = 300_000,
+  livelockRepeatThreshold = 40
+} = {}) {
+  const hung = [];
+  const fallbackIdle = Math.max(10_000, Number(defaultHungIdleMs) || 300_000);
+  for (const entry of _activeSubprocesses.values()) {
+    const silentForMs = Math.max(0, nowMs - entry.lastOutputAtMs);
+    const elapsedMs = Math.max(0, nowMs - entry.startedAtMs);
+    const effectiveIdle = entry.hungIdleThresholdMs > 0 ? Math.min(entry.hungIdleThresholdMs, fallbackIdle) : fallbackIdle;
+    let hangKind = null;
+    if (entry.livelockDetected || (livelockRepeatThreshold > 0 && entry.repeatLineCount >= livelockRepeatThreshold)) {
+      hangKind = 'OUTPUT_LIVELOCK';
+    } else if (silentForMs >= effectiveIdle) {
+      hangKind = 'SILENT_HANG';
+    } else if (entry.maxDurationMs > 0 && elapsedMs >= entry.maxDurationMs) {
+      hangKind = 'DEADLINE_OVERRUN';
+    }
+    if (hangKind) {
+      hung.push({
+        pid: entry.pid,
+        command: entry.command,
+        argsSummary: entry.argsSummary,
+        appName: entry.appName,
+        repoUrl: entry.repoUrl,
+        ecosystem: entry.ecosystem,
+        phase: entry.phase,
+        hangKind,
+        silentForMs,
+        elapsedMs,
+        outputBytes: entry.outputBytes,
+        repeatLineCount: entry.repeatLineCount,
+        thresholdMs: hangKind === 'DEADLINE_OVERRUN' ? entry.maxDurationMs : effectiveIdle
+      });
+    }
+  }
+  return hung;
+}
+
+export function terminateActiveSubprocess(pid, { reason = 'Watchdog hung process termination', hangKind = 'WATCHDOG_KILLED' } = {}) {
+  const entry = _activeSubprocesses.get(Number(pid));
+  if (!entry || typeof entry.terminate !== 'function') return { killed: false, pid };
+  entry.terminate(reason, hangKind);
+  return {
+    killed: true,
+    pid: entry.pid,
+    command: entry.command,
+    appName: entry.appName,
+    ecosystem: entry.ecosystem,
+    hangKind
+  };
+}
+
 // Wave v6.0-A P0 Supply-Chain Security (Shai-Hulud / Axios postinstall defense):
 // Strip all control-plane, VCS, cloud, and LLM secrets from untrusted child repo builds
 // (mvn, npm, pip, pytest, dotnet, go, cargo) unless explicitly allowlisted for an internal tool!
@@ -166,11 +253,13 @@ export function spawnAsync(
     timeoutMs = 0,
     idleTimeoutMs = 0,
     maxTimeoutMs = 0,
+    livelockRepeatThreshold = 40,
     maxBuffer = 15 * 1024 * 1024,
     windowsHide = true,
     signal = null,
     abortOnOutputPattern = null,
-    onChunk = null
+    onChunk = null,
+    processMeta = null
   } = {}
 ) {
   const effectiveEnv = sanitizeEnv ? buildSanitizedSubprocessEnv(env, { allowEnvKeys }) : env;
@@ -186,16 +275,37 @@ export function spawnAsync(
     let earlyAborted = false;
     let earlyAbortMatch = null;
     let extendedByActivity = false;
+    let hungProcessDetected = false;
+    let hangKind = null;
+    let lastOutputAtMs = startedAt;
+    let totalOutputBytes = 0;
+    let lastNormalizedLine = '';
+    let repeatLineCount = 0;
     let tailWindow = '';
 
     if (signal?.aborted) {
       const err = new Error(`Process aborted before start: ${command}`);
       err.name = 'AbortError';
-      resolve({ status: 130, stdout: '', stderr: '', timedOut: false, aborted: true, earlyAborted: false, earlyAbortMatch: null, extendedByActivity: false, elapsedMs: 0, error: err });
+      resolve({
+        status: 130,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        aborted: true,
+        earlyAborted: false,
+        earlyAbortMatch: null,
+        extendedByActivity: false,
+        hungProcessDetected: false,
+        hangKind: null,
+        silentForMs: 0,
+        elapsedMs: 0,
+        error: err
+      });
       return;
     }
 
     let child = null;
+    let registeredPid = null;
     let timer = null;
     let hardTimer = null;
 
@@ -210,9 +320,14 @@ export function spawnAsync(
     const finish = (status, error = null) => {
       if (settled) return;
       settled = true;
+      if (registeredPid != null) {
+        _activeSubprocesses.delete(registeredPid);
+        registeredPid = null;
+      }
       if (timer) clearTimeout(timer);
       if (hardTimer) clearTimeout(hardTimer);
       if (signal) signal.removeEventListener?.('abort', onAbort);
+      const now = Date.now();
       resolve({
         status: status ?? (error ? 1 : 0),
         stdout: stdoutChunks.join(''),
@@ -222,7 +337,10 @@ export function spawnAsync(
         earlyAborted,
         earlyAbortMatch,
         extendedByActivity,
-        elapsedMs: Date.now() - startedAt,
+        hungProcessDetected,
+        hangKind,
+        silentForMs: Math.max(0, now - lastOutputAtMs),
+        elapsedMs: Math.max(0, now - startedAt),
         error
       });
     };
@@ -233,19 +351,70 @@ export function spawnAsync(
         ? Math.max(Number(maxTimeoutMs || 0), Number(timeoutMs || 0), effectiveIdleMs * 2)
         : Number(timeoutMs || 0);
 
+    const terminateAsHung = (reason, kind = 'SILENT_HANG') => {
+      if (settled) return;
+      timedOut = true;
+      hungProcessDetected = true;
+      hangKind = kind;
+      if (child) killProcessTree(child);
+      const err = new Error(reason);
+      err.code = kind;
+      finish(124, err);
+    };
+
     const armInactivityTimer = () => {
       if (settled || effectiveIdleMs <= 0) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
-        timedOut = true;
-        killProcessTree(child);
-        finish(124, new Error(`Process stalled with no output for ${effectiveIdleMs}ms (elapsed ${Date.now() - startedAt}ms): ${command}`));
+        terminateAsHung(
+          `Process stalled with no output for ${effectiveIdleMs}ms (elapsed ${Date.now() - startedAt}ms): ${command}`,
+          'SILENT_HANG'
+        );
       }, effectiveIdleMs);
     };
 
     const checkEarlyAbort = (chunk, streamName) => {
+      const now = Date.now();
+      lastOutputAtMs = now;
+      totalOutputBytes += chunk.length;
+      if (registeredPid != null) {
+        const reg = _activeSubprocesses.get(registeredPid);
+        if (reg) {
+          reg.lastOutputAtMs = now;
+          reg.outputBytes = totalOutputBytes;
+        }
+      }
+      // Output livelock detection: catch processes spinning in an infinite identical-line loop
+      // that would otherwise defeat pure silence-based idle timers!
+      if (livelockRepeatThreshold > 0 && !settled) {
+        const lines = String(chunk).split(/\r?\n/);
+        for (const rawLine of lines) {
+          const norm = rawLine.trim().replace(/\d{2}:\d{2}:\d{2}(?:\.\d+)?/g, '<ts>').slice(0, 140);
+          if (norm.length < 8) continue;
+          if (norm === lastNormalizedLine) {
+            repeatLineCount += 1;
+          } else {
+            lastNormalizedLine = norm;
+            repeatLineCount = 1;
+          }
+          if (registeredPid != null) {
+            const reg = _activeSubprocesses.get(registeredPid);
+            if (reg) {
+              reg.repeatLineCount = repeatLineCount;
+              if (repeatLineCount >= livelockRepeatThreshold) reg.livelockDetected = true;
+            }
+          }
+          if (repeatLineCount >= livelockRepeatThreshold) {
+            terminateAsHung(
+              `Process output livelock detected (${repeatLineCount} identical repeated lines "${norm.slice(0, 80)}"): ${command}`,
+              'OUTPUT_LIVELOCK'
+            );
+            return;
+          }
+        }
+      }
       if (effectiveIdleMs > 0 && !settled) {
-        if (timeoutMs > 0 && Date.now() - startedAt > timeoutMs * 0.5) {
+        if (timeoutMs > 0 && now - startedAt > timeoutMs * 0.5) {
           extendedByActivity = true;
         }
         armInactivityTimer();
@@ -289,6 +458,28 @@ export function spawnAsync(
       return;
     }
 
+    if (child.pid) {
+      registeredPid = child.pid;
+      _activeSubprocesses.set(child.pid, {
+        pid: child.pid,
+        command: String(command),
+        argsSummary: (args || []).slice(0, 8).join(' ').slice(0, 160),
+        cwd,
+        appName: processMeta?.appName || null,
+        repoUrl: processMeta?.repoUrl || null,
+        ecosystem: processMeta?.ecosystem || null,
+        phase: processMeta?.phase || null,
+        startedAtMs: startedAt,
+        lastOutputAtMs: startedAt,
+        outputBytes: 0,
+        hungIdleThresholdMs: effectiveIdleMs,
+        maxDurationMs: effectiveHardMs,
+        repeatLineCount: 0,
+        livelockDetected: false,
+        terminate: (reason, kind) => terminateAsHung(reason, kind)
+      });
+    }
+
     if (signal) {
       signal.addEventListener?.('abort', onAbort, { once: true });
     }
@@ -297,16 +488,12 @@ export function spawnAsync(
       armInactivityTimer();
       if (effectiveHardMs > 0) {
         hardTimer = setTimeout(() => {
-          timedOut = true;
-          killProcessTree(child);
-          finish(124, new Error(`Process exceeded hard ceiling of ${effectiveHardMs}ms: ${command}`));
+          terminateAsHung(`Process exceeded hard ceiling of ${effectiveHardMs}ms: ${command}`, 'DEADLINE_OVERRUN');
         }, effectiveHardMs);
       }
     } else if (timeoutMs > 0) {
       timer = setTimeout(() => {
-        timedOut = true;
-        killProcessTree(child);
-        finish(124, new Error(`Process timed out after ${timeoutMs}ms: ${command}`));
+        terminateAsHung(`Process timed out after ${timeoutMs}ms: ${command}`, 'DEADLINE_OVERRUN');
       }, timeoutMs);
     }
 

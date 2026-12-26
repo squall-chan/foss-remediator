@@ -52,6 +52,7 @@ import { evaluateSessionCompletion } from './policy-engine.mjs';
 import { enhanceReachability, enhanceReachabilityAsync } from './native-reachability.mjs';
 import {
   enrichCsvRowsWithSonatypeIq,
+  enrichIqReportWithRemediationApi,
   extractCveDetailsFromIqReport,
   fetchSonatypeIqReport,
   summarizeSonatypeIqReport
@@ -1082,6 +1083,12 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         }
       }
       if (!fetched.loaded) return { loaded: false, reportUrl: input.iqReport || null, warning: fetched.warning };
+      if (fetched.source === 'http-api' && !input.offline) {
+        await enrichIqReportWithRemediationApi(fetched, {
+          targetCves: input.cveId ? [input.cveId] : null,
+          offline: Boolean(input.offline)
+        });
+      }
       const effectiveUrl = fetched.reportUrl || input.iqReport || null;
       if (input.cveId) {
         return {
@@ -1127,6 +1134,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         lookupReliableCveFix(input.cveId, {
           packageKey: input.packageKey,
           ecosystem: input.ecosystem || null,
+          installedVersion: input.installedVersion || null,
           advisoryMap,
           allowNetwork: Boolean(input.allowLiveAdvisory)
         }),
@@ -1162,7 +1170,7 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
           nexusInfo,
           nexusUrls: resolvedInternalNexusUrls,
           allowExternalNetwork: Boolean(input.allowLiveAdvisory),
-          offline: !input.allowLiveAdvisory,
+          offline: Boolean(input.offline),
           minEolMonths: Number(input.minEolMonths ?? 3)
         });
       }
@@ -1173,6 +1181,11 @@ export async function executeFossTool(name, input = {}, workspaceDir = process.c
         internalNexusExhaustion: reconciliation.internalNexusExhaustion || null,
         externalFixVersion: !reconciliation.selectedVersion ? reconciliation.externalFixVersion || null : null,
         externalFixUrl: !reconciliation.selectedVersion ? reconciliation.externalFixUrl || null : null,
+        externalLatestMinorVersion: !reconciliation.selectedVersion ? reconciliation.externalLatestMinorVersion || null : null,
+        externalLatestMajorVersion: !reconciliation.selectedVersion ? reconciliation.externalLatestMajorVersion || null : null,
+        externalMinorPackageUrl: !reconciliation.selectedVersion ? reconciliation.externalMinorPackageUrl || null : null,
+        externalMajorPackageUrl: !reconciliation.selectedVersion ? reconciliation.externalMajorPackageUrl || null : null,
+        externalTierCategory: !reconciliation.selectedVersion ? reconciliation.externalTierCategory || 'NONE' : 'NONE',
         externalFixRecordOnly: Boolean(!reconciliation.selectedVersion && reconciliation.externalFixRecordOnly),
         applyExternalFix: false
       };

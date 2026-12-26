@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import { FAILURE_PATTERNS } from './resilience.mjs';
+import { terminateActiveSubprocess } from './exec-async.mjs';
+import { loadRsiRuntimeTuningOverlay } from '../core/intelligence/rsi-overlay-loader.mjs';
 
 export const WATCHDOG_DIRECTIVES = Object.freeze({
   SET_CONCURRENCY_CAP: 'SET_CONCURRENCY_CAP',
@@ -62,6 +64,7 @@ const FORBIDDEN_SECURITY_OVERRIDE_KEYS = [
 ];
 
 const AUTH_EXPIRED_RE = /\b(?:401\s+unauthorized|http\s*401|sso\s+expired|token\s+expired|invalid\s+credentials|authentication\s+failed|jwt\s+expired)\b/i;
+const HANDLER_RUNTIME_CRASH_RE = /\b(?:TypeError|ReferenceError|RangeError|SyntaxError|SQLITE_BUSY|SQLITE_CORRUPT|UnhandledPromiseRejection|Cannot read properties of (?:undefined|null)|is not a function|ERR_INTERNAL_ASSERTION|EPERM|EMFILE)\b/i;
 
 function isJvmEcosystem(eco) {
   const e = String(eco || '').toLowerCase();
@@ -393,15 +396,22 @@ export function createSchedulerWatchdog({
   onWorkStealRebalance = null,
   onTailBoostChange = null,
   onElasticLaneRebalance = null,
+  onKillHungProcess = null,
   onWatchdogEvent = null,
   onWakeAgent = null,
   supervisorCallback = null,
   ledger = null,
+  orgUnit = 'default-org',
   runId = 'default',
   workflowId = null,
   enableOptimizationMonitor = true,
-  tickIntervalMs = WATCHDOG_INTERVAL_BOUNDS.DEFAULT_MS,
+  tickIntervalMs = undefined,
   stallThresholdMs = 300_000,
+  hungProcessIdleMs = undefined,
+  livelockRepeatThreshold = 40,
+  queueImbalanceThreshold = undefined,
+  queueStarvationMs = undefined,
+  maxJvmConcurrencyShare = undefined,
   stormWindowMs = 120_000,
   stormMinApps = 3,
   stormBackoffStepsMs = [30_000, 60_000, 120_000],
@@ -413,8 +423,29 @@ export function createSchedulerWatchdog({
   supervisorCooldownMs = 180_000,
   maxSupervisorCalls = 5,
   effectivenessCheckTicks = 2,
+  rsiOverlayDir = null,
   nowFn = () => Date.now()
 } = {}) {
+  // Consume human-approved Level-3 RSI runtime tuning overlay below explicit caller overrides!
+  const rsiTuning = loadRsiRuntimeTuningOverlay({ overlayDir: rsiOverlayDir }) || {};
+  const effectiveTickIntervalMs =
+    tickIntervalMs !== undefined ? tickIntervalMs : rsiTuning.watchdogIntervalMs ?? WATCHDOG_INTERVAL_BOUNDS.DEFAULT_MS;
+  const effectiveHungProcessIdleMs = Math.max(
+    10_000,
+    Number(hungProcessIdleMs ?? rsiTuning.hungProcessIdleMs ?? 300_000) || 300_000
+  );
+  const effectiveQueueImbalanceThreshold = Math.max(
+    1.2,
+    Number(queueImbalanceThreshold ?? rsiTuning.queueImbalanceThreshold ?? 2.0) || 2.0
+  );
+  const effectiveQueueStarvationMs = Math.max(
+    10_000,
+    Number(queueStarvationMs ?? rsiTuning.queueStarvationMs ?? 120_000) || 120_000
+  );
+  const effectiveMaxJvmShare = Math.max(
+    0.4,
+    Math.min(0.95, Number(maxJvmConcurrencyShare ?? rsiTuning.maxJvmConcurrencyShare ?? 0.8) || 0.8)
+  );
   const startedAtMs = nowFn();
   let lastCompletionAtMs = startedAtMs;
   let lastActivityAtMs = 0;
@@ -436,8 +467,19 @@ export function createSchedulerWatchdog({
   let lastPauseEndedAtMs = 0;
   let authAlertEmitted = false;
 
-  // Tier-1 Continuous Optimization Monitor state (0 LLM tokens!)
+  // Tier-1 Continuous Optimization & Runtime Anomaly Detection state (0 LLM tokens!)
   const optimizationActions = [];
+  const hungProcessIncidents = [];
+  const queueImbalanceIncidents = [];
+  const faultyHandlingIncidents = [];
+  const runtimeFaults = []; // { at, faultType, component, appName, repoUrl, ecosystem, signature, detail, recoverable }
+  const killedPids = new Set();
+  const seenThrashSignatures = new Map(); // key -> count
+  let consecutiveWedgedDispatcherTicks = 0;
+  let lastImbalanceIncident = null; // { tick, incidentType, ecosystem, mitigationAction, prevImbalanceRatio, prevStarvedCount }
+  let runtimeTrajectoriesRecorded = 0;
+  let runtimeMemoryRecalls = 0;
+
   let headroomScaleUps = 0;
   let workStealRebalances = 0;
   let tailBoostActivations = 0;
@@ -449,13 +491,68 @@ export function createSchedulerWatchdog({
   let tier2Calls = 0;
   let lastTier2CallAtMs = 0;
   let lastTier2CapOverrideAtMs = 0;
-  let pendingEffectivenessCheck = null; // { appliedAtTick, completionsAtApply, failuresAtApply, preSnapshot, patch }
+  let pendingEffectivenessCheck = null; // { appliedAtTick, completionsAtApply, failuresAtApply, preSnapshot, patch, anomalyType }
 
   const tier1Actions = [];
   const tier2Interventions = [];
   const autoReverts = [];
   const humanAlerts = [];
   const rejectedPatches = [];
+
+  const memStore = ledger?.memory || null;
+
+  const recallRuntimePrior = ({ incidentType, ecosystem = 'portfolio', candidateArms = [] } = {}) => {
+    if (!memStore || typeof memStore.recallRuntimeMitigationPrior !== 'function') {
+      return { recommendedArm: candidateArms[0] || null, avoidActions: [], recommendedCards: [], rankedArms: [] };
+    }
+    try {
+      runtimeMemoryRecalls += 1;
+      return memStore.recallRuntimeMitigationPrior({
+        incidentType,
+        ecosystem: ecosystem || 'portfolio',
+        orgUnit,
+        candidateArms
+      });
+    } catch {
+      return { recommendedArm: candidateArms[0] || null, avoidActions: [], recommendedCards: [], rankedArms: [] };
+    }
+  };
+
+  const recordRuntimeLearning = ({
+    incidentType,
+    applicationId = 'portfolio-runtime',
+    ecosystem = 'portfolio',
+    signature = null,
+    observedMetrics = {},
+    mitigationAction = null,
+    failedMitigations = [],
+    recovered = false,
+    durationMs = 0,
+    detail = ''
+  } = {}) => {
+    if (!memStore || typeof memStore.recordRuntimeIncidentTrajectory !== 'function') return null;
+    try {
+      const res = memStore.recordRuntimeIncidentTrajectory({
+        runId,
+        snapshotDate: new Date(nowFn()).toISOString().slice(0, 10),
+        applicationId,
+        orgUnit,
+        ecosystem: ecosystem || 'portfolio',
+        incidentType,
+        signature,
+        observedMetrics,
+        mitigationAction,
+        failedMitigations,
+        recovered,
+        durationMs,
+        detail
+      });
+      if (res?.saved || res?.recorded) runtimeTrajectoriesRecorded += 1;
+      return res;
+    } catch {
+      return null;
+    }
+  };
 
   const emitEvent = (ev) => {
     const full = { at: new Date(nowFn()).toISOString(), ...ev };
@@ -534,21 +631,81 @@ export function createSchedulerWatchdog({
     if (recentOutcomes.length > 200) recentOutcomes.shift();
   };
 
+  const recordRuntimeFault = ({
+    faultType = 'HANDLER_EXCEPTION',
+    component = 'runtime',
+    appName = 'portfolio-runtime',
+    repoUrl = null,
+    ecosystem = 'portfolio',
+    signature = null,
+    detail = '',
+    recoverable = true,
+    handlerAction = null
+  } = {}) => {
+    const now = nowFn();
+    const cleanType = String(faultType || 'HANDLER_EXCEPTION').trim().toUpperCase().replace(/[^A-Z0-9_]+/g, '_');
+    const cleanSig = String(signature || detail || cleanType).trim().slice(0, 120);
+    const rec = {
+      at: now,
+      faultType: cleanType,
+      component: String(component || 'runtime').slice(0, 64),
+      appName: appName || 'portfolio-runtime',
+      repoUrl,
+      ecosystem: String(ecosystem || 'portfolio').toLowerCase(),
+      signature: cleanSig,
+      detail: String(detail || '').slice(0, 260),
+      recoverable: Boolean(recoverable),
+      handlerAction: handlerAction || null
+    };
+    runtimeFaults.push(rec);
+    if (runtimeFaults.length > 200) runtimeFaults.shift();
+    return rec;
+  };
+
   const recordFailure = ({ repoUrl, appName, ecosystem = 'unknown', pattern = 'UNKNOWN', category = 'APP_DETERMINISTIC', error = '' } = {}) => {
     const now = nowFn();
     totalFailures += 1;
-    const isAuth = AUTH_EXPIRED_RE.test(String(error || ''));
+    const errStr = String(error || '');
+    const isAuth = AUTH_EXPIRED_RE.test(errStr);
+    const effectivePattern = isAuth ? 'AUTH_EXPIRED_401' : pattern;
     recentOutcomes.push({
       at: now,
       repoUrl,
       appName,
       ecosystem,
       ok: false,
-      pattern: isAuth ? 'AUTH_EXPIRED_401' : pattern,
+      pattern: effectivePattern,
       category: isAuth ? 'INFRA_PRESSURE' : category,
-      error: String(error || '').slice(0, 220)
+      error: errStr.slice(0, 220)
     });
     if (recentOutcomes.length > 200) recentOutcomes.shift();
+
+    // Auto-detect runtime handler crashes & identical-signature retry thrashing!
+    if (HANDLER_RUNTIME_CRASH_RE.test(errStr)) {
+      recordRuntimeFault({
+        faultType: 'HANDLER_EXCEPTION',
+        component: 'worker-pipeline',
+        appName,
+        repoUrl,
+        ecosystem,
+        signature: errStr.match(HANDLER_RUNTIME_CRASH_RE)?.[0] || 'HANDLER_EXCEPTION',
+        detail: errStr
+      });
+    }
+    const thrashKey = `${repoUrl || appName || 'app'}::${effectivePattern}::${errStr.slice(0, 80)}`;
+    const prevHits = seenThrashSignatures.get(thrashKey) || 0;
+    seenThrashSignatures.set(thrashKey, prevHits + 1);
+    if (prevHits + 1 >= 2 && !isAuth) {
+      recordRuntimeFault({
+        faultType: 'RETRY_THRASH_LOOP',
+        component: 'retry-loop',
+        appName,
+        repoUrl,
+        ecosystem,
+        signature: `${effectivePattern}:${errStr.slice(0, 60)}`,
+        detail: `Repeated identical failure (${prevHits + 1}x) on ${appName || repoUrl}: ${errStr.slice(0, 160)}`
+      });
+    }
   };
 
   const recordActivity = ({ repoUrl = null, appName = null, bytes = 0 } = {}) => {
@@ -572,6 +729,11 @@ export function createSchedulerWatchdog({
       .filter((o) => !o.ok)
       .slice(-5)
       .map((o) => ({ appName: o.appName, ecosystem: o.ecosystem, pattern: o.pattern, error: o.error }));
+    const memoryPrior = recallRuntimePrior({
+      incidentType: anomalyType,
+      ecosystem: 'portfolio',
+      candidateArms: Object.values(WATCHDOG_DIRECTIVES)
+    });
 
     // 3-Zone Static-Prefix-First KV-Cache Layout (Wave 3 B-OPT — volatile tick/metrics moved to Zone 3!)
     const compactPromptDigest = [
@@ -581,6 +743,13 @@ export function createSchedulerWatchdog({
       `Hard Fence: NEVER disable GR-001..GR-010v2 or STOP-003 (verifyBuild). Return strict JSON directives only.`,
       `--- SHARED ANOMALY CLASS ---`,
       `Anomaly: ${anomalyType} | Reason: ${anomalyReason}`,
+      ...(memoryPrior.recommendedCards.length > 0
+        ? [
+            'Learned Runtime Memory (DO / AVOID):',
+            ...memoryPrior.recommendedCards.slice(0, 2).map((c) => `  - DO: ${c.winningPattern}${c.antiPatternWarning ? ` | AVOID: ${c.antiPatternWarning}` : ''}`)
+          ]
+        : []),
+      ...(memoryPrior.avoidActions.length > 0 ? [`Avoid Previously Failed/Reverted Directives: [${memoryPrior.avoidActions.join(', ')}]`] : []),
       `--- VOLATILE LIVE TELEMETRY ---`,
       `Tick: ${tickCount} | Progress: completed=${totalCompletions}, failures=${totalFailures}, active=${metrics.activeCount ?? 0}, ready=${metrics.readyCount ?? 0}, waitingDAG=${metrics.waitingDagCount ?? 0}`,
       `Control Plane: globalCeiling=${controlPlane.globalCeiling ?? 'auto'}, ecoCaps=${JSON.stringify(Object.fromEntries(controlPlane.ecosystemCaps))}, retryProfile=${controlPlane.retryProfile}, priority=${controlPlane.priorityMode}, paused=${controlPlane.launchPaused}`,
@@ -653,9 +822,54 @@ export function createSchedulerWatchdog({
           };
           autoReverts.push(rev);
           tickEvents.push(emitEvent({ type: 'TIER2_PATCH_AUTO_REVERTED', ...rev }));
+          recordRuntimeLearning({
+            incidentType: pendingEffectivenessCheck.anomalyType || 'FAULTY_HANDLING',
+            signature: `AUTO_REVERT:${pendingEffectivenessCheck.patch?.directive || 'UNKNOWN'}`,
+            observedMetrics: { deltaCompletions, deltaFailures },
+            mitigationAction: pendingEffectivenessCheck.patch?.directive || 'TIER2_PATCH',
+            failedMitigations: [pendingEffectivenessCheck.patch?.directive || 'TIER2_PATCH'],
+            recovered: false,
+            detail: `Auto-reverted ineffective directive ${pendingEffectivenessCheck.patch?.directive} (0 completions, ${deltaFailures} failures).`
+          });
           if (typeof onKickLaunch === 'function') onKickLaunch();
+        } else {
+          recordRuntimeLearning({
+            incidentType: pendingEffectivenessCheck.anomalyType || 'TIER2_INTERVENTION',
+            signature: `VERIFIED:${pendingEffectivenessCheck.patch?.directive || 'UNKNOWN'}`,
+            observedMetrics: { deltaCompletions, deltaFailures },
+            mitigationAction: pendingEffectivenessCheck.patch?.directive || 'TIER2_PATCH',
+            recovered: true,
+            detail: `Verified effective directive ${pendingEffectivenessCheck.patch?.directive} (+${deltaCompletions} completions).`
+          });
         }
         pendingEffectivenessCheck = null;
+      }
+
+      // ── 0.2. Closed-Loop Verification of Prior Queue-Imbalance Rebalance -> Trajectory Memory ──
+      if (lastImbalanceIncident && tickCount > lastImbalanceIncident.tick) {
+        const wsNow = metrics.workStealing || null;
+        const curRatio = Number(wsNow?.imbalanceRatio || 1);
+        const curStarved = Number(wsNow?.starvedCount || 0);
+        const improved =
+          curRatio < lastImbalanceIncident.prevImbalanceRatio ||
+          curStarved < lastImbalanceIncident.prevStarvedCount ||
+          (wsNow?.totalReady ?? 0) === 0;
+        recordRuntimeLearning({
+          incidentType: lastImbalanceIncident.incidentType,
+          ecosystem: lastImbalanceIncident.ecosystem,
+          signature: `${lastImbalanceIncident.incidentType}:${lastImbalanceIncident.mitigationAction}`,
+          observedMetrics: {
+            prevImbalanceRatio: lastImbalanceIncident.prevImbalanceRatio,
+            curImbalanceRatio: curRatio,
+            prevStarvedCount: lastImbalanceIncident.prevStarvedCount,
+            curStarvedCount: curStarved
+          },
+          mitigationAction: lastImbalanceIncident.mitigationAction,
+          failedMitigations: improved ? [] : [lastImbalanceIncident.mitigationAction],
+          recovered: improved,
+          detail: `Queue imbalance mitigation ${lastImbalanceIncident.mitigationAction} ratio ${lastImbalanceIncident.prevImbalanceRatio}->${curRatio}, starved ${lastImbalanceIncident.prevStarvedCount}->${curStarved}.`
+        });
+        lastImbalanceIncident = null;
       }
 
       // ── 0.5. Bidirectional Live Tier-2 Watchdog Control Inbox (Wave 4 C->I #7) ──
@@ -774,6 +988,7 @@ export function createSchedulerWatchdog({
         }
       } else if (diskPressureActive && disk?.freeDiskMb != null && disk.freeDiskMb >= diskMinFreeMb * 1.25) {
         diskPressureActive = false;
+        consecutiveWedgedDispatcherTicks = 0;
         controlPlane.speculativePrefetchEnabled = preDiskPrefetchEnabled;
         controlPlane.globalCeiling = preDiskGlobalCeiling;
         tickEvents.push(emitEvent({ type: 'TIER1_DISK_RECOVERED', freeDiskMb: disk.freeDiskMb }));
@@ -883,11 +1098,231 @@ export function createSchedulerWatchdog({
         }
       }
 
-      // ── 5. Tier-1 Memory-Starvation / Queue Unstick Kick (0 tokens) ──
+      // ── 5. Tier-1 Memory-Starvation / Queue Unstick Kick & Wedged Dispatcher Invariant Check (0 tokens) ──
       if ((metrics.readyCount ?? 0) > 0 && (metrics.activeCount ?? 0) === 0 && !controlPlane.isLaunchPaused(now)) {
+        if (!diskPressureActive) consecutiveWedgedDispatcherTicks += 1;
         if (typeof controller?.refreshFromHeadroom === 'function') controller.refreshFromHeadroom();
         if (typeof onKickLaunch === 'function') onKickLaunch();
         tickEvents.push({ type: 'TIER1_STARVATION_KICK', readyCount: metrics.readyCount });
+        if (consecutiveWedgedDispatcherTicks >= 2) {
+          recordRuntimeFault({
+            faultType: 'SCHEDULER_INVARIANT_FAULT',
+            component: 'dispatcher',
+            signature: 'WEDGED_DISPATCHER_ZERO_ACTIVE_WITH_READY',
+            detail: `Dispatcher remained at active=0 with ready=${metrics.readyCount} for ${consecutiveWedgedDispatcherTicks} consecutive ticks despite not paused.`
+          });
+        }
+      } else {
+        if (consecutiveWedgedDispatcherTicks >= 2 && (metrics.activeCount ?? 0) > 0) {
+          recordRuntimeLearning({
+            incidentType: 'SCHEDULER_INVARIANT_FAULT',
+            signature: 'WEDGED_DISPATCHER_ZERO_ACTIVE_WITH_READY',
+            observedMetrics: { wedgedTicks: consecutiveWedgedDispatcherTicks, activeCount: metrics.activeCount },
+            mitigationAction: 'KICK_DISPATCHER_AND_REFRESH_HEADROOM',
+            recovered: true,
+            detail: `Recovered wedged dispatcher back to active=${metrics.activeCount}.`
+          });
+        }
+        consecutiveWedgedDispatcherTicks = 0;
+      }
+
+      // ── 5.2. Tier-1 Hung-Process & Output-Livelock Detection + Tree-Kill Recovery (0 LLM tokens!) ──
+      // Detects individual hung/livelocked build/test subprocesses EVEN while sibling workers keep completing!
+      if (Array.isArray(metrics.activeProcesses) && metrics.activeProcesses.length > 0) {
+        const hungFound = [];
+        for (const proc of metrics.activeProcesses) {
+          if (!proc || proc.pid == null || killedPids.has(proc.pid)) continue;
+          const silentForMs = proc.silentForMs != null ? Number(proc.silentForMs) : Math.max(0, now - Number(proc.lastOutputAtMs || proc.startedAtMs || now));
+          const elapsedMs = proc.elapsedMs != null ? Number(proc.elapsedMs) : Math.max(0, now - Number(proc.startedAtMs || now));
+          const procIdleCap =
+            proc.hungIdleThresholdMs > 0 ? Math.min(Number(proc.hungIdleThresholdMs), effectiveHungProcessIdleMs) : effectiveHungProcessIdleMs;
+          let hangKind = null;
+          if (proc.livelockDetected || (livelockRepeatThreshold > 0 && Number(proc.repeatLineCount || 0) >= livelockRepeatThreshold)) {
+            hangKind = 'OUTPUT_LIVELOCK';
+          } else if (silentForMs >= procIdleCap) {
+            hangKind = 'SILENT_HANG';
+          } else if (proc.maxDurationMs > 0 && elapsedMs >= Number(proc.maxDurationMs)) {
+            hangKind = 'DEADLINE_OVERRUN';
+          }
+          if (hangKind) {
+            hungFound.push({ ...proc, hangKind, silentForMs, elapsedMs, thresholdMs: procIdleCap });
+          }
+        }
+
+        for (const hp of hungFound) {
+          killedPids.add(hp.pid);
+          const incidentType = hp.hangKind === 'OUTPUT_LIVELOCK' ? 'OUTPUT_LIVELOCK' : 'HUNG_PROCESS';
+          const prior = recallRuntimePrior({
+            incidentType,
+            ecosystem: hp.ecosystem || 'portfolio',
+            candidateArms: ['KILL_HUNG_PROCESS_TREE_AND_REQUEUE', 'KILL_AND_EXTEND_TIMEOUT_RETRY']
+          });
+          const chosenArm = prior.recommendedArm || 'KILL_HUNG_PROCESS_TREE_AND_REQUEUE';
+          const reason = `Watchdog detected ${hp.hangKind} on pid=${hp.pid} (${hp.appName || hp.command}, silent=${Math.round(hp.silentForMs / 1000)}s, elapsed=${Math.round(hp.elapsedMs / 1000)}s)`;
+          const detEv = emitEvent({
+            type: 'WATCHDOG_HUNG_PROCESS_DETECTED',
+            pid: hp.pid,
+            appName: hp.appName || null,
+            ecosystem: hp.ecosystem || 'unknown',
+            hangKind: hp.hangKind,
+            silentForMs: hp.silentForMs,
+            elapsedMs: hp.elapsedMs,
+            mitigationAction: chosenArm
+          });
+          tickEvents.push(detEv);
+
+          let killRes = { killed: false };
+          try {
+            killRes =
+              typeof onKillHungProcess === 'function'
+                ? (await onKillHungProcess({ ...hp, reason })) || { killed: true }
+                : terminateActiveSubprocess(hp.pid, { reason, hangKind: hp.hangKind });
+          } catch {
+            killRes = { killed: false };
+          }
+          const killed = Boolean(killRes?.killed !== false);
+          hungProcessIncidents.push({
+            at: new Date(now).toISOString(),
+            pid: hp.pid,
+            appName: hp.appName || null,
+            ecosystem: hp.ecosystem || 'unknown',
+            hangKind: hp.hangKind,
+            silentForMs: hp.silentForMs,
+            elapsedMs: hp.elapsedMs,
+            killed,
+            mitigationAction: chosenArm
+          });
+          if (killed) {
+            tickEvents.push(emitEvent({ type: 'WATCHDOG_HUNG_PROCESS_KILLED', pid: hp.pid, appName: hp.appName || null, hangKind: hp.hangKind }));
+            if (chosenArm === 'KILL_AND_EXTEND_TIMEOUT_RETRY' && controlPlane.timeoutMultiplier < 1.5) {
+              applyGuardedPatch(
+                {
+                  directive: WATCHDOG_DIRECTIVES.UPDATE_RETRY_POLICY,
+                  timeoutMultiplier: 1.5,
+                  rationale: `Learned RSI prior (${chosenArm}): extending build timeout 1.5x after ${hp.hangKind} on ${hp.ecosystem || 'portfolio'}.`
+                },
+                { source: 'TIER1' }
+              );
+            }
+            if (typeof onKickLaunch === 'function' && !controlPlane.isLaunchPaused(now)) onKickLaunch();
+          }
+          recordRuntimeLearning({
+            incidentType,
+            applicationId: hp.appName || 'portfolio-runtime',
+            ecosystem: hp.ecosystem || 'portfolio',
+            signature: `${hp.hangKind}:${hp.command || 'proc'}`,
+            observedMetrics: { pid: hp.pid, silentForMs: hp.silentForMs, elapsedMs: hp.elapsedMs, repeatLineCount: hp.repeatLineCount || 0 },
+            mitigationAction: chosenArm,
+            failedMitigations: killed ? [] : [chosenArm],
+            recovered: killed,
+            durationMs: hp.elapsedMs,
+            detail: reason
+          });
+        }
+      }
+
+      // ── 5.3. Tier-1 Runtime Faulty-Handling Detection & Self-Healing Containment (0 LLM tokens!) ──
+      // Detects handler exceptions, identical-signature retry thrashing, payload fault spikes,
+      // scheduler invariant violations, and timeout churn — then applies learned mitigation & records trajectory!
+      const recentFaults = runtimeFaults.filter((f) => now - f.at <= stormWindowMs);
+      if (recentFaults.length > 0) {
+        const faultsByType = new Map();
+        for (const f of recentFaults) {
+          if (!faultsByType.has(f.faultType)) faultsByType.set(f.faultType, []);
+          faultsByType.get(f.faultType).push(f);
+        }
+        for (const [faultType, group] of faultsByType.entries()) {
+          const alreadyHandledRecent = faultyHandlingIncidents.some(
+            (inc) => inc.faultType === faultType && now - Date.parse(inc.at) <= Math.max(effectiveTickIntervalMs * 2, 10_000)
+          );
+          if (alreadyHandledRecent) continue;
+          const threshold = faultType === 'RETRY_THRASH_LOOP' || faultType === 'SCHEDULER_INVARIANT_FAULT' ? 1 : 2;
+          if (group.length < threshold) continue;
+
+          const sample = group[group.length - 1];
+          const candidateArms =
+            faultType === 'RETRY_THRASH_LOOP'
+              ? ['SWITCH_RETRY_FAST_FAIL', 'SWITCH_RETRY_CONSERVATIVE', 'CLAMP_CONCURRENCY_AND_KICK_DISPATCHER']
+              : faultType === 'SCHEDULER_INVARIANT_FAULT'
+                ? ['KICK_DISPATCHER_AND_REFRESH_HEADROOM', 'SWITCH_RETRY_CONSERVATIVE']
+                : ['SWITCH_RETRY_CONSERVATIVE', 'CLAMP_CONCURRENCY_AND_KICK_DISPATCHER', 'SWITCH_RETRY_FAST_FAIL'];
+          const prior = recallRuntimePrior({
+            incidentType: faultType,
+            ecosystem: sample.ecosystem || 'portfolio',
+            candidateArms
+          });
+          const chosenArm = prior.recommendedArm || candidateArms[0];
+          let mitigationApplied = false;
+
+          if (chosenArm === 'KICK_DISPATCHER_AND_REFRESH_HEADROOM') {
+            if (typeof controller?.refreshFromHeadroom === 'function') controller.refreshFromHeadroom();
+            if (typeof onKickLaunch === 'function') onKickLaunch();
+            mitigationApplied = true;
+          } else if (chosenArm === 'SWITCH_RETRY_FAST_FAIL') {
+            mitigationApplied = applyGuardedPatch(
+              {
+                directive: WATCHDOG_DIRECTIVES.UPDATE_RETRY_POLICY,
+                profile: RETRY_PROFILES.FAST_FAIL,
+                rationale: `Faulty runtime handling (${faultType} x${group.length} on ${sample.component}): switching retry profile to FAST_FAIL to stop thrashing.`
+              },
+              { source: 'TIER1' }
+            ).applied;
+          } else if (chosenArm === 'SWITCH_RETRY_CONSERVATIVE') {
+            mitigationApplied = applyGuardedPatch(
+              {
+                directive: WATCHDOG_DIRECTIVES.UPDATE_RETRY_POLICY,
+                profile: RETRY_PROFILES.CONSERVATIVE,
+                delayMultiplier: 1.5,
+                rationale: `Faulty runtime handling (${faultType} x${group.length} on ${sample.component}): switching to CONSERVATIVE backoff.`
+              },
+              { source: 'TIER1' }
+            ).applied;
+          } else if (chosenArm === 'CLAMP_CONCURRENCY_AND_KICK_DISPATCHER') {
+            const safeCap = Math.max(1, Math.min(lastStableGreenConcurrency, (controller?.currentLimit || 2) - 1));
+            mitigationApplied = applyGuardedPatch(
+              {
+                directive: WATCHDOG_DIRECTIVES.SET_CONCURRENCY_CAP,
+                globalCeiling: safeCap,
+                rationale: `Faulty runtime handling (${faultType} x${group.length}): clamping concurrency to ${safeCap} and kicking dispatcher.`
+              },
+              { source: 'TIER1' }
+            ).applied;
+            if (typeof onKickLaunch === 'function') onKickLaunch();
+          }
+
+          const faultEv = emitEvent({
+            type: 'WATCHDOG_FAULTY_HANDLING_DETECTED',
+            faultType,
+            count: group.length,
+            component: sample.component,
+            ecosystem: sample.ecosystem,
+            signature: sample.signature,
+            mitigationAction: chosenArm,
+            mitigationApplied
+          });
+          faultyHandlingIncidents.push({
+            at: faultEv.at,
+            faultType,
+            count: group.length,
+            component: sample.component,
+            ecosystem: sample.ecosystem,
+            signature: sample.signature,
+            mitigationAction: chosenArm,
+            mitigationApplied
+          });
+          tickEvents.push(faultEv);
+          recordRuntimeLearning({
+            incidentType: faultType,
+            applicationId: sample.appName || 'portfolio-runtime',
+            ecosystem: sample.ecosystem || 'portfolio',
+            signature: sample.signature,
+            observedMetrics: { count: group.length, component: sample.component },
+            mitigationAction: chosenArm,
+            failedMitigations: mitigationApplied ? [] : [chosenArm],
+            recovered: mitigationApplied,
+            detail: `${faultType} (${group.length}x): ${sample.detail}`
+          });
+        }
       }
 
       // ── 5.5. Tier-1 Continuous Optimization Opportunity Monitor (0 LLM tokens!) ──
@@ -984,20 +1419,49 @@ export function createSchedulerWatchdog({
             }
           }
 
-          // 5.5C: Work-Stealing Lane Imbalance Rebalance & Over-Restrictive Ecosystem Cap Relaxation
+          // 5.5C: Comprehensive Imbalanced & Starved Queue Detection + Memory-Guided Rebalancing (0 LLM tokens!)
+          // Detects: (1) lane depth skew >= threshold, (2) head-of-line queue starvation,
+          // (3) single-ecosystem slot monopoly starving lightweight ecosystems!
           const ws = metrics.workStealing || null;
-          const wsSkewed =
+          const curActive = Number(metrics.activeCount ?? 0);
+          const readyByEco = metrics.readyByEcosystem || {};
+          const activeByEco = metrics.activeByEcosystem || {};
+          const jvmActive = Object.entries(activeByEco)
+            .filter(([eco]) => isJvmEcosystem(eco))
+            .reduce((acc, [, n]) => acc + (Number(n) || 0), 0);
+          const nonJvmReady = Object.entries(readyByEco)
+            .filter(([eco]) => !isJvmEcosystem(eco))
+            .reduce((acc, [, n]) => acc + (Number(n) || 0), 0);
+          const jvmMonopolyDetected =
+            curActive >= 3 && nonJvmReady >= 2 && jvmActive / Math.max(1, curActive) >= effectiveMaxJvmShare;
+          const starvationDetected = Boolean(
             ws &&
-            (ws.totalReady ?? 0) >= 2 &&
-            (ws.overloadedLanes?.length || 0) > 0 &&
-            (Number(ws.imbalanceRatio || 1) >= 2.0 || (ws.idleLanes?.length || 0) > 0);
-          if (wsSkewed) {
+              (Number(ws.starvedCount || 0) > 0 || Number(ws.maxQueueWaitMs || 0) >= effectiveQueueStarvationMs)
+          );
+          const wsSkewed = Boolean(
+            ws &&
+              (ws.totalReady ?? 0) >= 2 &&
+              (ws.overloadedLanes?.length || 0) > 0 &&
+              (Number(ws.imbalanceRatio || 1) >= effectiveQueueImbalanceThreshold || (ws.idleLanes?.length || 0) > 0)
+          );
+
+          if (wsSkewed || starvationDetected || jvmMonopolyDetected) {
+            const incidentType = starvationDetected ? 'QUEUE_STARVATION' : 'QUEUE_IMBALANCE';
+            const candidateArms = jvmMonopolyDetected
+              ? ['REORDER_FAST_NON_JVM_FIRST', 'CAP_MONOPOLIZING_ECOSYSTEM', 'REBALANCE_WORK_STEALING_LANES']
+              : ['REBALANCE_WORK_STEALING_LANES', 'RELAX_ECOSYSTEM_CAPS', 'REORDER_FAST_NON_JVM_FIRST'];
+            const prior = recallRuntimePrior({
+              incidentType,
+              ecosystem: ws?.oldestQueuedEntry?.ecosystem || 'portfolio',
+              candidateArms
+            });
+            const chosenArm = prior.recommendedArm || candidateArms[0];
             const tier2CapCooling = lastTier2CallAtMs > 0 && now - lastTier2CallAtMs < supervisorCooldownMs;
             const relaxedCaps = {};
             if (!hasRecentInfraFailures && !tier2CapCooling && controlPlane.ecosystemCaps.size > 0) {
               const headroomMax = controller?.maxConcurrency || 64;
               for (const [eco, cap] of controlPlane.ecosystemCaps.entries()) {
-                const queuedForEco = Number(metrics.readyByEcosystem?.[eco] || 0);
+                const queuedForEco = Number(readyByEco[eco] || 0);
                 if (queuedForEco >= 2 && cap < headroomMax) {
                   relaxedCaps[eco] = Math.min(headroomMax, cap + 1);
                 }
@@ -1013,20 +1477,69 @@ export function createSchedulerWatchdog({
                 );
               }
             }
+            if ((jvmMonopolyDetected || chosenArm === 'REORDER_FAST_NON_JVM_FIRST') && controlPlane.priorityMode !== PRIORITY_MODES.FAST_NON_JVM_FIRST) {
+              applyGuardedPatch(
+                {
+                  directive: WATCHDOG_DIRECTIVES.REORDER_EXECUTION_PLAN,
+                  priorityMode: PRIORITY_MODES.FAST_NON_JVM_FIRST,
+                  rationale: `Queue imbalance/monopoly detected (jvmActive=${jvmActive}/${curActive}, nonJvmReady=${nonJvmReady}, maxWaitMs=${ws?.maxQueueWaitMs ?? 0}) — prioritizing fast non-JVM queues.`
+                },
+                { source: 'TIER1_OPT' }
+              );
+            }
+            if (jvmMonopolyDetected && chosenArm === 'CAP_MONOPOLIZING_ECOSYSTEM' && !tier2CapCooling) {
+              const jvmCap = Math.max(1, Math.floor(curActive * effectiveMaxJvmShare));
+              applyGuardedPatch(
+                {
+                  directive: WATCHDOG_DIRECTIVES.SET_CONCURRENCY_CAP,
+                  ecosystemCaps: { 'java-maven': jvmCap, 'java-gradle': jvmCap },
+                  rationale: `JVM monopoly detected (${jvmActive}/${curActive} slots) while ${nonJvmReady} lightweight repo(s) wait — capping JVM share at ${jvmCap}.`
+                },
+                { source: 'TIER1_OPT' }
+              );
+            }
             const rebalanceInfo =
               typeof onWorkStealRebalance === 'function' ? onWorkStealRebalance(ws) : null;
             workStealRebalances += 1;
+            const imbalanceEv = emitEvent({
+              type: 'WATCHDOG_QUEUE_IMBALANCE_DETECTED',
+              incidentType,
+              imbalanceRatio: ws?.imbalanceRatio ?? 1,
+              maxQueueWaitMs: ws?.maxQueueWaitMs ?? 0,
+              starvedCount: ws?.starvedCount ?? 0,
+              jvmMonopolyDetected,
+              mitigationAction: chosenArm
+            });
+            queueImbalanceIncidents.push({
+              at: imbalanceEv.at,
+              incidentType,
+              imbalanceRatio: ws?.imbalanceRatio ?? 1,
+              maxQueueWaitMs: ws?.maxQueueWaitMs ?? 0,
+              starvedCount: ws?.starvedCount ?? 0,
+              jvmMonopolyDetected,
+              mitigationAction: chosenArm
+            });
+            tickEvents.push(imbalanceEv);
             const optEv = {
               at: new Date(now).toISOString(),
               type: 'WATCHDOG_OPT_WORK_STEAL_REBALANCE',
-              imbalanceRatio: ws.imbalanceRatio,
-              overloadedLanes: ws.overloadedLanes,
-              idleLanes: ws.idleLanes,
+              imbalanceRatio: ws?.imbalanceRatio ?? 1,
+              overloadedLanes: ws?.overloadedLanes || [],
+              idleLanes: ws?.idleLanes || [],
               relaxedCaps,
+              mitigationAction: chosenArm,
               rebalanceInfo
             };
             optimizationActions.push(optEv);
             tickEvents.push(emitEvent(optEv));
+            lastImbalanceIncident = {
+              tick: tickCount,
+              incidentType,
+              ecosystem: ws?.oldestQueuedEntry?.ecosystem || 'portfolio',
+              mitigationAction: chosenArm,
+              prevImbalanceRatio: Number(ws?.imbalanceRatio || 1),
+              prevStarvedCount: Number(ws?.starvedCount || 0)
+            };
             if (typeof onKickLaunch === 'function') onKickLaunch();
           }
 
@@ -1193,7 +1706,8 @@ export function createSchedulerWatchdog({
               completionsAtApply: totalCompletions,
               failuresAtApply: totalFailures,
               preSnapshot,
-              patch: appliedFirst
+              patch: appliedFirst,
+              anomalyType
             };
           }
           tickEvents.push({ type: 'TIER2_SUPERVISOR_INVOKED', anomalyType, patchesCount: patches.length });
@@ -1218,10 +1732,10 @@ export function createSchedulerWatchdog({
   };
 
   const start = () => {
-    if (timerHandle || disposed || !(tickIntervalMs > 0)) return;
+    if (timerHandle || disposed || !(effectiveTickIntervalMs > 0)) return;
     timerHandle = setInterval(() => {
       evaluateTick().catch(() => {});
-    }, tickIntervalMs);
+    }, effectiveTickIntervalMs);
     if (typeof timerHandle.unref === 'function') timerHandle.unref();
   };
 
@@ -1236,12 +1750,20 @@ export function createSchedulerWatchdog({
 
   const getSummary = () => ({
     ticksExecuted: tickCount,
-    tickIntervalMs,
+    tickIntervalMs: effectiveTickIntervalMs,
+    hungProcessIdleMs: effectiveHungProcessIdleMs,
+    queueImbalanceThreshold: effectiveQueueImbalanceThreshold,
+    queueStarvationMs: effectiveQueueStarvationMs,
     optimizationMonitorEnabled: Boolean(enableOptimizationMonitor),
     totalCompletions,
     totalFailures,
     tier1ActionsCount: tier1Actions.length,
     optimizationActionsCount: optimizationActions.length,
+    hungProcessIncidentsCount: hungProcessIncidents.length,
+    queueImbalanceIncidentsCount: queueImbalanceIncidents.length,
+    faultyHandlingIncidentsCount: faultyHandlingIncidents.length,
+    runtimeTrajectoriesRecorded,
+    runtimeMemoryRecalls,
     headroomScaleUps,
     workStealRebalances,
     tailBoostActivations,
@@ -1255,6 +1777,9 @@ export function createSchedulerWatchdog({
     humanAlertsCount: humanAlerts.length,
     tier1Actions,
     optimizationActions,
+    hungProcessIncidents,
+    queueImbalanceIncidents,
+    faultyHandlingIncidents,
     tier2Interventions,
     autoReverts,
     rejectedPatches,
@@ -1269,6 +1794,7 @@ export function createSchedulerWatchdog({
     evaluateTick,
     recordCompletion,
     recordFailure,
+    recordRuntimeFault,
     recordActivity,
     recordConcurrencyFlip,
     getSummary

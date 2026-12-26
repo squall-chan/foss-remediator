@@ -21,6 +21,7 @@ import {
 } from './work-stealing-scheduler.mjs';
 import { getCodeGraphWorkerPoolStats, setCodeGraphWorkerPoolLimit } from './code-graph-sqlite.mjs';
 import { getCompressionConcurrencyStats, setCompressionConcurrency } from './tiered-pr-packager.mjs';
+import { listActiveSubprocesses, terminateActiveSubprocess } from './exec-async.mjs';
 import { probeRuntimeHeadroom } from './runtime-context.mjs';
 import { loadRsiRuntimeTuningOverlay } from '../core/intelligence/rsi-overlay-loader.mjs';
 
@@ -2116,6 +2117,17 @@ export async function executeDagWithAdaptiveConcurrency({
                 error: error?.message || 'worker error',
                 cves: []
               };
+              if (!isTimeout && error instanceof Error) {
+                watchdog?.recordRuntimeFault?.({
+                  faultType: 'HANDLER_EXCEPTION',
+                  component: 'portfolio-worker',
+                  appName: entry.job.appName,
+                  repoUrl: url,
+                  ecosystem: ecoKey,
+                  signature: error.name || 'Error',
+                  detail: error.message || 'Unhandled worker exception'
+                });
+              }
             }
 
             const priorRetries = retryAttemptsByUrl.get(url) || 0;
@@ -2405,7 +2417,10 @@ export async function executeDagWithAdaptiveConcurrency({
             distributedPendingCount: distStats?.pending || 0,
             readyByEcosystem,
             activeByEcosystem: Object.fromEntries(activeByEcosystem.entries()),
-            workStealing: workPool.getMetrics({ activeByLane }),
+            activeProcesses: listActiveSubprocesses({ nowMs }).filter(
+              (p) => !p.repoUrl || activeStartByUrl.has(p.repoUrl)
+            ),
+            workStealing: workPool.getMetrics({ activeByLane, nowMs }),
             cohortGate: cohortGate ? cohortGate.getMetrics() : null,
             laneQueues: {
               specIoActive: activeSpecIo,
@@ -2434,6 +2449,11 @@ export async function executeDagWithAdaptiveConcurrency({
           launch();
         },
         onWorkStealRebalance: () => workPool.rebalance(makeReadyComparator()),
+        onKillHungProcess: (proc) =>
+          terminateActiveSubprocess(proc.pid, {
+            reason: proc.reason || 'Watchdog hung process termination',
+            hangKind: proc.hangKind || 'WATCHDOG_KILLED'
+          }),
         onTailBoostChange: (enabled) => {
           tailBoostActive = Boolean(enabled);
         },

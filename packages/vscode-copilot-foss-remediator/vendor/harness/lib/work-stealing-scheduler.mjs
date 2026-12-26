@@ -408,22 +408,42 @@ export class WorkStealingQueuePool {
     return null;
   }
 
-  getMetrics({ activeByLane = {} } = {}) {
+  getMetrics({ activeByLane = {}, nowMs = this.nowFn(), starvationThresholdMs = 120_000 } = {}) {
     const laneDepths = {};
     const laneActiveCounts = {};
     let maxDepth = 0;
     let totalReady = 0;
+    let maxQueueWaitMs = 0;
+    let starvedCount = 0;
+    let oldestQueuedEntry = null;
     const overloadedLanes = [];
     const idleLanes = [];
 
     for (const laneName of WORK_STEALING_LANE_ORDER) {
-      const depth = this.lanes.get(laneName)?.length || 0;
+      const arr = this.lanes.get(laneName) || [];
+      const depth = arr.length;
       const act = Number(activeByLane[laneName] || 0);
       laneDepths[laneName] = depth;
       laneActiveCounts[laneName] = act;
       totalReady += depth;
       if (depth > maxDepth) maxDepth = depth;
       if (depth === 0 && act === 0) idleLanes.push(laneName);
+      for (const entry of arr) {
+        const qAt = Number(entry?._queuedAtMs || 0);
+        if (qAt > 0 && nowMs > qAt) {
+          const waitMs = nowMs - qAt;
+          if (waitMs >= starvationThresholdMs) starvedCount += 1;
+          if (waitMs > maxQueueWaitMs) {
+            maxQueueWaitMs = waitMs;
+            oldestQueuedEntry = {
+              appName: entry?.job?.appName || entry?.planNode?.appName || null,
+              ecosystem: String(entry?.planNode?.ecosystem || 'unknown').toLowerCase(),
+              lane: laneName,
+              waitMs
+            };
+          }
+        }
+      }
     }
 
     const avgDepth = totalReady / WORK_STEALING_LANE_ORDER.length;
@@ -451,7 +471,10 @@ export class WorkStealingQueuePool {
       parentCohortDurationEwma: Object.fromEntries(this.parentCohortDurationEwma.entries()),
       overloadedLanes,
       idleLanes,
-      imbalanceRatio
+      imbalanceRatio,
+      maxQueueWaitMs,
+      starvedCount,
+      oldestQueuedEntry
     };
   }
 }

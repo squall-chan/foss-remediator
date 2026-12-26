@@ -32,7 +32,12 @@ export const RUNTIME_TUNING_BOUNDS = Object.freeze({
   maxBisectRounds: Object.freeze({ min: 2, max: 12, integer: true }),
   maxBisectDurationMs: Object.freeze({ min: 30_000, max: 600_000, integer: true }),
   maxPerOrigin: Object.freeze({ min: 2, max: 16, integer: true }),
-  postScanConcurrency: Object.freeze({ min: 2, max: 32, integer: true })
+  postScanConcurrency: Object.freeze({ min: 2, max: 32, integer: true }),
+  hungProcessIdleMs: Object.freeze({ min: 60_000, max: 900_000, integer: true }),
+  queueImbalanceThreshold: Object.freeze({ min: 1.5, max: 4.0, integer: false }),
+  queueStarvationMs: Object.freeze({ min: 30_000, max: 600_000, integer: true }),
+  watchdogIntervalMs: Object.freeze({ min: 5_000, max: 60_000, integer: true }),
+  maxJvmConcurrencyShare: Object.freeze({ min: 0.4, max: 0.9, integer: false })
 });
 
 const ALLOWED_RUNTIME_TUNING_METADATA_KEYS = new Set([

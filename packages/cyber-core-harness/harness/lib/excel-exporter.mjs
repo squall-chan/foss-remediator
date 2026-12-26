@@ -579,7 +579,14 @@ function normalizeFindingForExcel(f, ctx = {}) {
         (f.track === TRACKS.NO_FIX_REMEDIATION_PLAN && (f.externalFixVersion || nr.externalFixVersion)))
   );
   const iqMinFixVersion =
-    f.iqMinFixVersion || nr.iqMinFixVersion || nr.advisoryMinRequirement || f.iqDetail?.recommendedVersions?.minFixVersion || '';
+    f.iqMinFixVersion ||
+    nr.iqMinFixVersion ||
+    nr.advisoryMinRequirement ||
+    f.iqDetail?.recommendedVersions?.minFixVersion ||
+    f.iqSuggestedVersionChange ||
+    f.iqDetail?.suggestedVersionChange ||
+    f.iqDetail?.recommendedVersions?.suggestedVersionChange ||
+    '';
   const internalLatestMinorVersion =
     f.internalLatestMinorVersion || nr.internalLatestMinorVersion || nr.latestInternalSameMajorVersion || '';
   const internalLatestMajorVersion =

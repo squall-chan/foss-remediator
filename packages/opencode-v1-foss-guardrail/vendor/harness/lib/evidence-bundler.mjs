@@ -683,8 +683,22 @@ export function writeHumanReviewReport(
               : []),
             ...(iqDetail?.cwe ? [`- **CWE:** \`${iqDetail.cwe}\``] : []),
             ...(iqDetail?.cvss != null ? [`- **IQ CVSS Score:** **${iqDetail.cvss}**${iqDetail.cvssVector ? ` (\`${iqDetail.cvssVector}\`)` : ''}`] : []),
-            ...(iqDetail?.recommendedVersions?.nextNoViolations
+            ...(iqDetail?.recommendedVersions?.suggestedVersionChange || iqDetail?.suggestedVersionChange
+              ? [
+                  `- **Sonatype IQ Suggested Version Change:** \`${iqDetail?.recommendedVersions?.suggestedVersionChange || iqDetail?.suggestedVersionChange}\`${
+                    iqDetail?.recommendedVersions?.suggestedVersionChangeType
+                      ? ` (\`${iqDetail.recommendedVersions.suggestedVersionChangeType}\`${iqDetail.recommendedVersions.suggestedVersionChangeIsGolden ? ', Golden Version' : ''})`
+                      : ''
+                  } *(still gated by SemVer minor-first & >= 3-month EOL policy \`GR-009\`)*`
+                ]
+              : []),
+            ...(iqDetail?.recommendedVersions?.nextNoViolations &&
+            iqDetail.recommendedVersions.nextNoViolations !== (iqDetail?.recommendedVersions?.suggestedVersionChange || iqDetail?.suggestedVersionChange)
               ? [`- **Sonatype IQ Recommended Safe Version (next-no-violations):** \`${iqDetail.recommendedVersions.nextNoViolations}\` *(still gated by SemVer minor-first & >= 3-month EOL policy \`GR-009\`)*`]
+              : []),
+            ...(iqDetail?.recommendedVersions?.recommendedNonBreaking &&
+            iqDetail.recommendedVersions.recommendedNonBreaking !== (iqDetail?.recommendedVersions?.suggestedVersionChange || iqDetail?.suggestedVersionChange)
+              ? [`- **Sonatype IQ Recommended Non-Breaking Version:** \`${iqDetail.recommendedVersions.recommendedNonBreaking}\``]
               : []),
             ...(iqDetail?.pathnames?.length
               ? [`- **Artifact Path(s):** ${iqDetail.pathnames.slice(0, 3).map((p) => `\`${p}\``).join(', ')}`]

@@ -583,6 +583,9 @@ function extractIqFindingProvenance(f = {}, fallbackIqReportUrl = null) {
     iqAdv.minFixVersion ||
     iqDet.iqMinFixVersion ||
     iqDet.recommendedVersions?.minFixVersion ||
+    f.iqSuggestedVersionChange ||
+    iqDet.suggestedVersionChange ||
+    iqDet.recommendedVersions?.suggestedVersionChange ||
     '-';
   const advisoryUrl = iqAdv.advisoryUrl || iqDet.advisoryUrl || null;
   const advisoryExcerpt = iqAdv.summary || iqAdv.recommendation || iqAdv.explanation || null;

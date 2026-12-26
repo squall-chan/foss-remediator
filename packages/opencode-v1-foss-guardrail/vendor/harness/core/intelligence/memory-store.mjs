@@ -1495,6 +1495,229 @@ export function createMemoryStore(db) {
       };
     },
 
+    /**
+     * Records a sanitized runtime operational incident trajectory (hung process, output livelock,
+     * imbalanced/starved queue, faulty handler / retry thrash / scheduler invariant fault, or Watchdog
+     * intervention/auto-revert) into `memory_trajectories` AND updates `memory_bandit_stats` so both
+     * Level-2 online memory recall and Level-3 GEPA RSI continuously learn operational self-healing!
+     */
+    recordRuntimeIncidentTrajectory({
+      runId = null,
+      snapshotDate = nowIso().slice(0, 10),
+      applicationId = 'portfolio-runtime',
+      orgUnit = 'default-org',
+      ecosystem = 'portfolio',
+      incidentType = 'RUNTIME_FAULT',
+      signature = null,
+      observedMetrics = {},
+      mitigationAction = null,
+      failedMitigations = [],
+      recovered = false,
+      durationMs = 0,
+      detail = ''
+    } = {}) {
+      const cleanType = String(incidentType || 'RUNTIME_FAULT')
+        .trim()
+        .toUpperCase()
+        .replace(/^RUNTIME_/, '')
+        .replace(/[^A-Z0-9_]+/g, '_');
+      const errorArchetype = `RUNTIME_${cleanType}`;
+      const cleanEco = String(ecosystem || 'portfolio').trim().toLowerCase() || 'portfolio';
+      const cleanSig = String(signature || cleanType).trim().slice(0, 96);
+      const stepEntry = {
+        pass: 1,
+        action: mitigationAction || 'OBSERVE_ONLY',
+        pivot: mitigationAction || null,
+        succeeded: Boolean(recovered),
+        deltaSummary: String(detail || `${errorArchetype}: ${mitigationAction || 'observed'}`).slice(0, 220),
+        observedMetrics
+      };
+      const trajRes = this.recordTrajectory({
+        runId,
+        snapshotDate,
+        applicationId: applicationId || 'portfolio-runtime',
+        orgUnit: orgUnit || 'default-org',
+        ecosystem: cleanEco,
+        packageKey: null, // Operational runtime memory stays strictly ORG_UNIT scoped (never leaks infra topology to GLOBAL_LIB)
+        errorArchetype,
+        errorSignatureId: cleanSig,
+        steps: [stepEntry],
+        finalOutcome: recovered ? 'CLEARED' : 'FAILED',
+        oracleProof: {
+          oracleVerified: Boolean(recovered),
+          buildVerified: Boolean(recovered),
+          sealIntact: true,
+          blastWithinBudget: true
+        },
+        winningAction: recovered && mitigationAction ? String(mitigationAction) : null,
+        failedActions: Array.from(
+          new Set([
+            ...(Array.isArray(failedMitigations) ? failedMitigations.filter(Boolean).map(String) : []),
+            ...(!recovered && mitigationAction ? [String(mitigationAction)] : [])
+          ])
+        ),
+        totalTokens: 0,
+        totalCostUsd: 0,
+        durationMs: Math.max(0, Number(durationMs) || 0)
+      });
+
+      const banditBucket = `runtime::${cleanType}::${cleanEco}`;
+      if (mitigationAction) {
+        this.recordBanditOutcome({
+          contextBucket: banditBucket,
+          armType: 'RUNTIME_MITIGATION',
+          armId: String(mitigationAction),
+          succeeded: Boolean(recovered),
+          tokens: 0,
+          costUsd: 0,
+          durationMs: Math.max(0, Number(durationMs) || 0)
+        });
+      }
+      return {
+        ...trajRes,
+        errorArchetype,
+        banditBucket
+      };
+    },
+
+    /**
+     * Recalls empirically learned runtime mitigation priors (0-token Bandit posteriors + Contrastive
+     * Runtime Strategy Cards `DO`/`AVOID`) for a given runtime anomaly class (`HUNG_PROCESS`,
+     * `QUEUE_IMBALANCE`, `FAULTY_HANDLING`, etc.) so the Watchdog prefers proven fixes and avoids
+     * previously auto-reverted or quarantined mitigations!
+     */
+    recallRuntimeMitigationPrior({
+      incidentType = 'RUNTIME_FAULT',
+      ecosystem = 'portfolio',
+      orgUnit = 'default-org',
+      candidateArms = []
+    } = {}) {
+      const cleanType = String(incidentType || 'RUNTIME_FAULT')
+        .trim()
+        .toUpperCase()
+        .replace(/^RUNTIME_/, '')
+        .replace(/[^A-Z0-9_]+/g, '_');
+      const errorArchetype = `RUNTIME_${cleanType}`;
+      const cleanEco = String(ecosystem || 'portfolio').trim().toLowerCase() || 'portfolio';
+      const banditBucket = `runtime::${cleanType}::${cleanEco}`;
+      const rankedArms =
+        Array.isArray(candidateArms) && candidateArms.length > 0
+          ? this.rankBanditArms({
+              contextBucket: banditBucket,
+              armType: 'RUNTIME_MITIGATION',
+              candidateArms,
+              minSamples: 2
+            })
+          : [];
+
+      const strategies = db
+        .prepare(
+          `SELECT * FROM memory_strategies
+           WHERE error_archetype = ?
+             AND scope = 'ORG_UNIT'
+             AND scope_key = ?
+             AND (ecosystem = ? OR ecosystem = 'portfolio')
+           ORDER BY
+             CASE status WHEN 'ACTIVE' THEN 0 WHEN 'PROBATION' THEN 1 ELSE 2 END,
+             success_count DESC
+           LIMIT 6`
+        )
+        .all(errorArchetype, orgUnit || 'default-org', cleanEco);
+
+      const recommendedCards = [];
+      const avoidActions = new Set();
+      for (const s of strategies) {
+        const recipe = safeJsonParse(s.executable_recipe_json, null);
+        if (s.status === STRATEGY_STATUS.QUARANTINED) {
+          if (recipe?.action) avoidActions.add(String(recipe.action));
+          continue;
+        }
+        const conf = computeDecayedConfidence({
+          alpha: s.alpha,
+          beta: s.beta,
+          lastVerifiedAt: s.last_verified_at,
+          halfLifeDays: s.half_life_days
+        });
+        recommendedCards.push({
+          strategyId: s.strategy_id,
+          title: s.title,
+          winningPattern: s.winning_pattern_text,
+          antiPatternWarning: s.anti_pattern_warning_text,
+          action: recipe?.action || null,
+          confidence: conf,
+          status: s.status
+        });
+        // Extract explicit failed decoy arms from anti-pattern text
+        const m = String(s.anti_pattern_warning_text || '').match(/\[([^\]]+)\]/);
+        if (m) {
+          for (const part of m[1].split(',').map((x) => x.trim()).filter(Boolean)) {
+            avoidActions.add(part);
+          }
+        }
+      }
+
+      // Also avoid bandit arms with empirical failure rate >= 75% over >= 3 observations
+      for (const arm of rankedArms) {
+        if (arm.empirical && arm.pulls >= 3 && arm.winRate <= 0.25) {
+          avoidActions.add(arm.armId);
+        }
+      }
+
+      const bestArm = rankedArms.find((a) => !avoidActions.has(a.armId)) || rankedArms[0] || null;
+      return {
+        incidentType: cleanType,
+        errorArchetype,
+        banditBucket,
+        recommendedArm: bestArm?.armId || recommendedCards[0]?.action || null,
+        rankedArms,
+        recommendedCards,
+        avoidActions: Array.from(avoidActions)
+      };
+    },
+
+    /**
+     * Summarizes recorded runtime operational incident trajectories (hung processes, queue imbalances,
+     * faulty handling) for Level-3 RSI calibration, Watchdog telemetry, and Executive Dashboards.
+     */
+    getRuntimeIncidentSummary({ limit = 500 } = {}) {
+      const rows = db
+        .prepare(
+          `SELECT error_archetype, ecosystem, final_outcome, oracle_verified, winning_action, failed_actions_json, duration_ms, created_at
+           FROM memory_trajectories
+           WHERE error_archetype LIKE 'RUNTIME_%'
+           ORDER BY created_at DESC
+           LIMIT ?`
+        )
+        .all(Math.max(1, Math.min(2000, Number(limit) || 500)));
+
+      const byType = {};
+      let total = 0;
+      let recovered = 0;
+      for (const r of rows) {
+        total += 1;
+        const ok = r.final_outcome === 'CLEARED' && Number(r.oracle_verified) === 1;
+        if (ok) recovered += 1;
+        const t = r.error_archetype || 'RUNTIME_UNKNOWN';
+        if (!byType[t]) byType[t] = { total: 0, recovered: 0, failed: 0, winningActions: {}, failedActions: {} };
+        byType[t].total += 1;
+        if (ok) byType[t].recovered += 1;
+        else byType[t].failed += 1;
+        if (r.winning_action) {
+          byType[t].winningActions[r.winning_action] = (byType[t].winningActions[r.winning_action] || 0) + 1;
+        }
+        for (const fa of safeJsonParse(r.failed_actions_json, []) || []) {
+          byType[t].failedActions[fa] = (byType[t].failedActions[fa] || 0) + 1;
+        }
+      }
+      return {
+        totalIncidents: total,
+        recoveredIncidents: recovered,
+        failedIncidents: total - recovered,
+        recoveryRate: total > 0 ? Number((recovered / total).toFixed(4)) : 1,
+        byType
+      };
+    },
+
     getStrategyLeaderboard({ limit = 20, scope = null, status = null } = {}) {
       const clauses = [];
       const params = [];

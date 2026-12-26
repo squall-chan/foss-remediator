@@ -13,10 +13,16 @@ import { getStateDir } from './state-machine.mjs';
 import {
   computeMinFixVersions,
   extractIqAdvisoryFromIssue,
+  extractIqRemediationVersions,
+  extractSecurityIssuesFromComponent,
   extractVersionsFromAdvisoryText,
   fetchSonatypeIqReport,
-  parseSonatypeIqRef
+  normalizeIqReportComponents,
+  parseSonatypeIqRef,
+  queryIqComponentRemediation
 } from './sonatype-iq.mjs';
+
+export { queryIqComponentRemediation };
 
 function buildIqAuthHeaders(env = process.env) {
   const headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
@@ -138,302 +144,6 @@ export function buildLanguageIqScanPlan({
   return { ecosystem, primary: buildCliCmd(chosen), fallback: null, resultFile: outResult, scanTargets: chosen };
 }
 
-function parseFixedVersionsFromRange(expr) {
-  const out = [];
-  const raw = String(expr || '').trim();
-  if (!raw) return out;
-  for (const m of raw.matchAll(/,\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)\s*\)/g)) {
-    out.push(m[1].trim());
-  }
-  for (const m of raw.matchAll(/(?:^|[\s,&|])<\s*([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[.-][A-Za-z0-9._-]+)?)/g)) {
-    out.push(m[1].trim());
-  }
-  return out;
-}
-
-function extractVersionFromChangeItem(vc) {
-  const coordsVer = vc?.data?.component?.componentIdentifier?.coordinates?.version || vc?.component?.componentIdentifier?.coordinates?.version || null;
-  if (coordsVer) return String(coordsVer).trim();
-  const purl = vc?.data?.component?.packageUrl || vc?.component?.packageUrl || vc?.data?.packageUrl || vc?.packageUrl || null;
-  if (typeof purl === 'string' && purl.includes('@')) {
-    return purl.split('@')[1].split(/[?#]/)[0].trim();
-  }
-  const direct = vc?.version || vc?.targetVersion || vc?.data?.version || null;
-  return direct ? String(direct).trim() : null;
-}
-
-function extractIqRemediationVersions(remediationObj, issue = null, { installedVersion = null, violations = [] } = {}) {
-  const root = remediationObj?.remediation || remediationObj || {};
-  const changes = [
-    ...(Array.isArray(root?.versionChanges) ? root.versionChanges : []),
-    ...(Array.isArray(root?.suggestedVersionChanges) ? root.suggestedVersionChanges : [])
-  ];
-  const versions = [];
-  const recommended = {};
-  for (const vc of changes) {
-    const type = String(vc.type || '').toLowerCase();
-    const ver = extractVersionFromChangeItem(vc);
-    if (!ver) continue;
-    versions.push(ver);
-    if (type === 'next-no-violations' && !recommended.nextNoViolations) recommended.nextNoViolations = ver;
-    else if (type === 'next-non-failing' && !recommended.nextNonFailing) recommended.nextNonFailing = ver;
-    else if (type.includes('no-security-violations') && !recommended.nextNoSecurityViolations) {
-      recommended.nextNoSecurityViolations = ver;
-    } else if (type === 'next-no-violations-with-dependencies' && !recommended.nextNoViolationsWithDependencies) {
-      recommended.nextNoViolationsWithDependencies = ver;
-    } else if (type === 'next-non-failing-with-dependencies' && !recommended.nextNonFailingWithDependencies) {
-      recommended.nextNonFailingWithDependencies = ver;
-    } else if (type.includes('no-violations') && !recommended.nextNoViolations) {
-      recommended.nextNoViolations = ver;
-    } else if (type.includes('non-failing') && !recommended.nextNonFailing) {
-      recommended.nextNonFailing = ver;
-    }
-  }
-  if (issue && typeof issue === 'object') {
-    const pushIssueVal = (v) => {
-      if (!v) return;
-      if (Array.isArray(v)) {
-        for (const x of v) pushIssueVal(x);
-        return;
-      }
-      const s = String(v).trim();
-      if (!s) return;
-      if (/[<\[,()]/.test(s)) versions.push(...parseFixedVersionsFromRange(s));
-      else if (/^[0-9]+\.[0-9]/.test(s)) versions.push(s);
-    };
-    pushIssueVal(issue.minFixVersion);
-    pushIssueVal(issue.minimumFixVersion);
-    pushIssueVal(issue.recommendedVersion);
-    pushIssueVal(issue.remediationVersion);
-    pushIssueVal(issue.fixedVersion);
-    pushIssueVal(issue.fixedVersions);
-    pushIssueVal(issue.patchedVersion);
-    pushIssueVal(issue.patchedVersions);
-    pushIssueVal(issue.vulnerableVersionRange);
-    pushIssueVal(issue.versionRange);
-    pushIssueVal(issue.versionRanges);
-    pushIssueVal(issue.condition);
-    for (const prose of [
-      issue.recommendation,
-      issue.recommendationMarkdown,
-      issue.remediationNote,
-      issue.remediationSummary,
-      issue.explanation,
-      issue.explanationMarkdown,
-      issue.description,
-      issue.summary,
-      issue.advisory,
-      issue.advisoryText
-    ]) {
-      if (prose) versions.push(...extractVersionsFromAdvisoryText(prose));
-    }
-    if (issue.remediation) {
-      for (const vc of issue.remediation.versionChanges || issue.remediation.suggestedVersionChanges || []) {
-        const iv = extractVersionFromChangeItem(vc);
-        if (iv) versions.push(iv);
-      }
-    }
-  }
-  for (const v of violations || []) {
-    versions.push(...extractVersionsFromAdvisoryText([v?.reason, v?.explanation, v?.remediation, v?.summary].filter(Boolean).join(' ')));
-    for (const con of v?.constraints || []) {
-      for (const cond of con?.conditions || []) {
-        versions.push(...extractVersionsFromAdvisoryText([cond?.conditionSummary, cond?.conditionReason].filter(Boolean).join(' ')));
-      }
-    }
-  }
-  const { minFixVersion, minSameMajorFixVersion, sortedCandidates } = computeMinFixVersions(versions, installedVersion);
-  const uniqueVersions = sortedCandidates.length > 0 ? sortedCandidates : Array.from(new Set(versions));
-  if (uniqueVersions.length > 0) {
-    recommended.minFixVersion = minFixVersion;
-    recommended.minSameMajorFixVersion = minSameMajorFixVersion;
-    recommended.allCandidates = uniqueVersions;
-  }
-  return {
-    minFixVersion,
-    minSameMajorFixVersion,
-    fixedVersions: uniqueVersions,
-    recommendedVersions: Object.keys(recommended).length > 0 ? recommended : null
-  };
-}
-
-/**
- * Queries the internal Sonatype IQ Server Component Remediation API v2
- * (`GET /api/v2/applications?publicId=<id>` -> `POST /api/v2/components/remediation/application/<internalId>`)
- * so CVE fix triage runs 100% INSIDE the internal corporate Sonatype IQ Server without
- * needing outbound internet access. Honors 10s timeout & origin circuit breaker.
- */
-const _iqBulkUnsupportedOrigins = new Set();
-
-function getOriginKeySafe(url) {
-  try {
-    return new URL(url).origin.toLowerCase();
-  } catch {
-    return String(url || '').toLowerCase();
-  }
-}
-
-export async function queryIqComponentRemediation({
-  iqServerUrl,
-  applicationId,
-  internalId: preResolvedInternalId = null,
-  components = [],
-  stage = 'build',
-  fetchImpl = globalThis.fetch,
-  timeoutMs = Number(process.env.SONATYPE_IQ_TIMEOUT_MS || 10000),
-  maxAttempts = 3,
-  baseDelayMs = 250,
-  maxDelayMs = 2500,
-  signal = null,
-  unreachableOrigins = null,
-  purlCache = null,
-  env = process.env
-}) {
-  const resultsByPurl = new Map();
-  if (!iqServerUrl || !applicationId || !components.length || typeof fetchImpl !== 'function') {
-    return resultsByPurl;
-  }
-  const cleanBase = String(iqServerUrl).trim().replace(/\/+$/, '');
-  let origin = cleanBase;
-  try {
-    origin = new URL(cleanBase).origin;
-  } catch {
-    // keep raw
-  }
-  const breaker = adaptCircuitBreaker(unreachableOrigins);
-  if (breaker && !breaker.canAttempt(origin, { reserveProbe: false }).allowed) return resultsByPurl;
-
-  const headers = buildIqAuthHeaders(env);
-
-  const resilientFetch = (url, init) =>
-    fetchWithResilience(url, init, {
-      fetchImpl,
-      timeoutMs,
-      totalBudgetMs: timeoutMs,
-      maxAttempts,
-      baseDelayMs,
-      maxDelayMs,
-      circuitBreaker: breaker,
-      signal
-    });
-
-  const uniqueComps = [];
-  const seenPurl = new Set();
-  for (const c of components) {
-    const purl = c.packageUrl || c.purl;
-    if (!purl || seenPurl.has(purl)) continue;
-    seenPurl.add(purl);
-    const cacheKey = `${cleanBase}::${stage}::${purl}`;
-    if (purlCache?.has(cacheKey)) {
-      const cached = await purlCache.get(cacheKey);
-      if (cached) resultsByPurl.set(purl, cached);
-      continue;
-    }
-    uniqueComps.push({ packageUrl: purl, packageKey: c.packageKey, cacheKey });
-  }
-  if (uniqueComps.length === 0) return resultsByPurl;
-
-  try {
-    let internalId = preResolvedInternalId || null;
-    if (!internalId) {
-      const appResp = await resilientFetch(
-        `${cleanBase}/api/v2/applications?publicId=${encodeURIComponent(applicationId)}`,
-        { method: 'GET', headers }
-      );
-      if (!appResp.ok) return resultsByPurl;
-      const appJson = JSON.parse(await appResp.text());
-      internalId = appJson?.applications?.[0]?.id || appJson?.id || null;
-    }
-    if (!internalId) return resultsByPurl;
-
-    // 1. Try 1-call Sonatype IQ Bulk Component Remediation API v2 first (skip if origin returned 404/405)!
-    let bulkSucceeded = false;
-    const iqOriginKey = getOriginKeySafe(cleanBase);
-    if (uniqueComps.length >= 1 && !_iqBulkUnsupportedOrigins.has(iqOriginKey)) {
-      try {
-        const bulkResp = await resilientFetch(
-          `${cleanBase}/api/v2/components/remediation/application/${encodeURIComponent(internalId)}/bulk?stageId=${encodeURIComponent(stage)}`,
-          {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({ components: uniqueComps.map((c) => ({ packageUrl: c.packageUrl })) })
-          }
-        );
-        if (bulkResp.status === 404 || bulkResp.status === 405) {
-          _iqBulkUnsupportedOrigins.add(iqOriginKey);
-        } else if (bulkResp.ok) {
-          const bulkJson = JSON.parse(await bulkResp.text());
-          const items = Array.isArray(bulkJson?.remediations)
-            ? bulkJson.remediations
-            : Array.isArray(bulkJson?.results)
-              ? bulkJson.results
-              : Array.isArray(bulkJson?.components)
-                ? bulkJson.components
-                : Array.isArray(bulkJson)
-                  ? bulkJson
-                  : [];
-          if (items.length > 0) {
-            bulkSucceeded = true;
-            const returnedPurls = new Set();
-            for (let i = 0; i < items.length; i++) {
-              const item = items[i];
-              const purl = item?.packageUrl || item?.component?.packageUrl || uniqueComps[i]?.packageUrl;
-              if (!purl) continue;
-              returnedPurls.add(purl);
-              const extracted = extractIqRemediationVersions(item?.remediation || item);
-              if (extracted.fixedVersions.length > 0) {
-                resultsByPurl.set(purl, extracted);
-                if (purlCache) purlCache.set(`${cleanBase}::${stage}::${purl}`, extracted);
-              } else if (purlCache) {
-                // Negative-cache confirmed 0-fix PURLs so subsequent apps skip redundant IQ queries
-                purlCache.set(`${cleanBase}::${stage}::${purl}`, null);
-              }
-            }
-            if (purlCache) {
-              for (const c of uniqueComps) {
-                if (!returnedPurls.has(c.packageUrl)) {
-                  purlCache.set(c.cacheKey, null);
-                }
-              }
-            }
-          }
-        }
-      } catch {
-        // Older IQ Server without /bulk endpoint -> fall back cleanly to 12-way per-component POST
-      }
-    }
-
-    // 2. Fallback to 12-way single-component remediation API (with single-flight purlCache across apps)
-    if (!bulkSucceeded) {
-      await mapWithConcurrency(uniqueComps, 12, async (c) => {
-        const fetchOne = async () => {
-          try {
-            const remResp = await resilientFetch(
-              `${cleanBase}/api/v2/components/remediation/application/${encodeURIComponent(internalId)}?stageId=${encodeURIComponent(stage)}`,
-              {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ packageUrl: c.packageUrl })
-              }
-            );
-            if (!remResp.ok) return null;
-            const remJson = JSON.parse(await remResp.text());
-            const extracted = extractIqRemediationVersions(remJson?.remediation || remJson);
-            return extracted.fixedVersions.length > 0 ? extracted : null;
-          } catch {
-            return null;
-          }
-        };
-        const hit = purlCache ? await withSingleFlight(purlCache, c.cacheKey, fetchOne) : await fetchOne();
-        if (hit) resultsByPurl.set(c.packageUrl, hit);
-      });
-    }
-  } catch {
-    // Circuit breaker state already updated by fetchWithResilience
-  }
-  return resultsByPurl;
-}
-
 /**
  * Fetches all quarantined components across Nexus Firewall in ONE REST call
  * (`GET /api/v2/reports/components/quarantined`) to hydrate `SharedQuarantineRegistry` at t=0.
@@ -515,11 +225,7 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
   const findings = [];
   const seen = new Set();
 
-  const components = Array.isArray(root.components)
-    ? root.components
-    : Array.isArray(root.matchSummary?.components)
-      ? root.matchSummary.components
-      : [];
+  const components = normalizeIqReportComponents(root);
   const policyActionByPkg = new Map();
 
   for (const alert of root.policyData?.policyAlerts || reportData.policyData?.policyAlerts || []) {
@@ -556,12 +262,17 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
       installedVersion = rawPurl.split('@')[1].split(/[?#]/)[0].trim() || null;
     }
     const purl = rawPurl || (packageKey && installedVersion ? `pkg:${format || 'generic'}/${packageKey}@${installedVersion}` : null);
-    const secIssues = comp.securityData?.securityIssues || [];
+    const secIssues = extractSecurityIssuesFromComponent(comp);
+    const allCompViolations = [
+      ...(Array.isArray(comp.policyViolations) ? comp.policyViolations : []),
+      ...(Array.isArray(comp.violations) ? comp.violations : []),
+      ...(Array.isArray(comp.policyData?.policyViolations) ? comp.policyData.policyViolations : [])
+    ];
 
     for (const issue of secIssues) {
-      const iqRem = extractIqRemediationVersions(comp.remediation, issue, {
+      const iqRem = extractIqRemediationVersions(comp, issue, {
         installedVersion,
-        violations: [...(comp.policyViolations || []), ...(comp.violations || [])]
+        violations: allCompViolations
       });
       const idCandidates = [issue.cve, issue.cveId, issue.reference, issue.id]
         .filter(Boolean)
@@ -587,7 +298,7 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
       const policyHit = packageKey ? policyActionByPkg.get(packageKey.toLowerCase()) || null : null;
       const mergedPolicyViolations = [];
       const seenPol = new Set();
-      for (const pv of [...(comp.policyViolations || []), ...(comp.violations || []), ...(policyHit ? [policyHit] : [])]) {
+      for (const pv of [...allCompViolations, ...(policyHit ? [policyHit] : [])]) {
         if (!pv || typeof pv !== 'object') continue;
         const pName = pv.policyName || pv.name || 'Security Policy';
         const pAction = pv.policyAction || pv.action || null;
@@ -596,9 +307,14 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
         seenPol.add(pKey);
         const reasons = Array.isArray(pv.reasons)
           ? pv.reasons
-          : (pv.constraints || []).flatMap((c) =>
-              (c.conditions || []).map((cond) => [cond.conditionSummary, cond.conditionReason].filter(Boolean).join(': ')).filter(Boolean)
-            );
+          : [
+              ...(pv.constraints || []).flatMap((c) =>
+                (c.conditions || []).map((cond) => [cond.conditionSummary, cond.conditionReason].filter(Boolean).join(': ')).filter(Boolean)
+              ),
+              ...(pv.constraintViolations || []).flatMap((cv) =>
+                (cv.reasons || []).map((r) => [r?.reason, r?.reference?.value ? `(${r.reference.value})` : ''].filter(Boolean).join(' ').trim()).filter(Boolean)
+              )
+            ];
         mergedPolicyViolations.push({
           policyName: pName,
           threatLevel: pv.policyThreatLevel ?? pv.threatLevel ?? null,
@@ -615,11 +331,7 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
       const iqAdvisory = extractIqAdvisoryFromIssue(issue, {
         comp,
         violations: mergedPolicyViolations,
-        remediation: {
-          minFixVersion: iqRem.minFixVersion || null,
-          minSameMajorFixVersion: iqRem.minSameMajorFixVersion || null,
-          allCandidates: iqRem.fixedVersions
-        },
+        remediation: iqRem,
         reportUrl: effectiveReportUrl,
         cveId
       });
@@ -633,9 +345,12 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
         packageKey,
         installedVersion,
         packageUrl: purl,
-        fixedVersions: iqRem.fixedVersions,
+        iqComponentIdentifier: comp.componentIdentifier || null,
+        iqComponentHash: comp.hash || null,
+        fixedVersions: iqRem.allCandidates,
         iqMinFixVersion: iqRem.minFixVersion || null,
         iqMinSameMajorFixVersion: iqRem.minSameMajorFixVersion || null,
+        iqSuggestedVersionChange: iqRem.suggestedVersionChange || null,
         iqAdvisory,
         triageSource: 'INTERNAL_SONATYPE_IQ',
         severity: sevLabel,
@@ -653,13 +368,14 @@ export function extractAllCvesFromIqReport(reportData, { repoUrl, applicationId,
           advisoryUrl: iqAdvisory.advisoryUrl,
           advisory: iqAdvisory,
           directDependency: comp.dependencyData?.directDependency ?? null,
-          pathnames: comp.pathnames || [],
+          pathnames: comp.pathnames || comp.pathNames || [],
           parentComponentPurls: Array.isArray(comp.dependencyData?.parentComponentPurls)
             ? comp.dependencyData.parentComponentPurls
             : [],
           iqMinFixVersion: iqRem.minFixVersion || null,
           iqMinSameMajorFixVersion: iqRem.minSameMajorFixVersion || null,
-          recommendedVersions: iqRem.recommendedVersions,
+          suggestedVersionChange: iqRem.suggestedVersionChange || null,
+          recommendedVersions: iqRem.allCandidates.length > 0 ? iqRem : null,
           policyViolations: mergedPolicyViolations,
           reportUrl: effectiveReportUrl
         }
@@ -889,12 +605,14 @@ export function createIqDiscoveryCoordinator({
       reportUrl: finalReportUrl
     });
 
-    // 5. Enrich any missing remediation versions (or missing next-non-failing/next-no-violations) via 1-call Bulk Remediation API
+    // 5. Enrich any missing remediation versions (or missing suggestedVersionChange / next-non-failing / next-no-violations) via Remediation API
     const missingRem = discoveredRows.filter(
       (r) =>
-        r.packageUrl &&
+        (r.packageUrl || r.iqComponentIdentifier || r.iqComponentHash) &&
         (!(r.fixedVersions?.length > 0) ||
-          (!r.iqDetail?.recommendedVersions?.nextNonFailing && !r.iqDetail?.recommendedVersions?.nextNoViolations))
+          (!r.iqDetail?.recommendedVersions?.suggestedVersionChange &&
+            !r.iqDetail?.recommendedVersions?.nextNonFailing &&
+            !r.iqDetail?.recommendedVersions?.nextNoViolations))
     );
     if (missingRem.length > 0) {
       const remMap = await queryIqComponentRemediation({
@@ -903,6 +621,7 @@ export function createIqDiscoveryCoordinator({
         internalId: appMeta.id,
         components: missingRem,
         stage: chosen.stage || stage,
+        scanId: reportId || fetched.reportId || null,
         fetchImpl,
         timeoutMs,
         unreachableOrigins: restCircuitBreaker,
@@ -911,7 +630,9 @@ export function createIqDiscoveryCoordinator({
         env
       });
       for (const row of missingRem) {
-        const hit = remMap.get(row.packageUrl);
+        const lookupKey =
+          row.packageUrl || (row.iqComponentIdentifier ? JSON.stringify(row.iqComponentIdentifier) : row.iqComponentHash);
+        const hit = (row.packageUrl && remMap.get(row.packageUrl)) || (lookupKey && remMap.get(lookupKey)) || null;
         if (hit) {
           const mergedFixed = Array.from(new Set([...(row.fixedVersions || []), ...(hit.fixedVersions || [])]));
           row.fixedVersions = mergedFixed;
@@ -927,13 +648,17 @@ export function createIqDiscoveryCoordinator({
           const minInfo = computeMinFixVersions(allCands, row.installedVersion);
           row.iqMinFixVersion = minInfo.minFixVersion || row.iqMinFixVersion || null;
           row.iqMinSameMajorFixVersion = minInfo.minSameMajorFixVersion || row.iqMinSameMajorFixVersion || null;
+          row.iqSuggestedVersionChange =
+            nextRec.suggestedVersionChange || hit.suggestedVersionChange || prevRec.suggestedVersionChange || row.iqSuggestedVersionChange || row.iqMinSameMajorFixVersion || row.iqMinFixVersion || null;
           row.iqDetail = {
             ...(row.iqDetail || {}),
             iqMinFixVersion: row.iqMinFixVersion,
             iqMinSameMajorFixVersion: row.iqMinSameMajorFixVersion,
+            suggestedVersionChange: row.iqSuggestedVersionChange,
             recommendedVersions: {
               ...prevRec,
               ...nextRec,
+              suggestedVersionChange: row.iqSuggestedVersionChange,
               minFixVersion: row.iqMinFixVersion,
               minSameMajorFixVersion: row.iqMinSameMajorFixVersion,
               allCandidates: minInfo.sortedCandidates.length > 0 ? minInfo.sortedCandidates : allCands
@@ -1030,13 +755,17 @@ export function createIqDiscoveryCoordinator({
           reportUrl: resolvedReportUrl
         });
         if (!offline && iqServerUrl && typeof iqFetchImpl === 'function') {
-          const missingRem = discoveredRows.filter((r) => !(r.fixedVersions?.length > 0) && r.packageUrl);
+          const missingRem = discoveredRows.filter(
+            (r) => !(r.fixedVersions?.length > 0) && (r.packageUrl || r.iqComponentIdentifier || r.iqComponentHash)
+          );
           if (missingRem.length > 0) {
             const remMap = await queryIqComponentRemediation({
               iqServerUrl,
               applicationId,
+              internalId: reportData?.application?.id || null,
               components: missingRem,
               stage,
+              scanId: reportData.reportId || null,
               fetchImpl: iqFetchImpl,
               timeoutMs: iqHttpTimeoutMs,
               unreachableOrigins: restCircuitBreaker,
@@ -1044,17 +773,23 @@ export function createIqDiscoveryCoordinator({
               env
             });
             for (const row of missingRem) {
-              const hit = remMap.get(row.packageUrl);
+              const compLookupKey =
+                row.packageUrl ||
+                (row.iqComponentIdentifier ? JSON.stringify(row.iqComponentIdentifier) : row.iqComponentHash);
+              const hit = (row.packageUrl && remMap.get(row.packageUrl)) || (compLookupKey && remMap.get(compLookupKey)) || null;
               if (hit) {
                 row.fixedVersions = hit.fixedVersions;
                 const minInfo = computeMinFixVersions(hit.fixedVersions || [], row.installedVersion);
                 row.iqMinFixVersion = minInfo.minFixVersion || hit.minFixVersion || row.iqMinFixVersion || null;
                 row.iqMinSameMajorFixVersion =
                   minInfo.minSameMajorFixVersion || hit.minSameMajorFixVersion || row.iqMinSameMajorFixVersion || null;
+                row.iqSuggestedVersionChange =
+                  hit.suggestedVersionChange || hit.recommendedVersions?.suggestedVersionChange || row.iqSuggestedVersionChange || null;
                 row.iqDetail = {
                   ...(row.iqDetail || {}),
                   iqMinFixVersion: row.iqMinFixVersion,
                   iqMinSameMajorFixVersion: row.iqMinSameMajorFixVersion,
+                  suggestedVersionChange: row.iqSuggestedVersionChange,
                   recommendedVersions: hit.recommendedVersions
                     ? {
                         ...hit.recommendedVersions,
@@ -1063,6 +798,15 @@ export function createIqDiscoveryCoordinator({
                       }
                     : null
                 };
+                if (row.iqAdvisory) {
+                  row.iqAdvisory = {
+                    ...row.iqAdvisory,
+                    minFixVersion: row.iqMinFixVersion || row.iqAdvisory.minFixVersion || null,
+                    minSameMajorFixVersion: row.iqMinSameMajorFixVersion || row.iqAdvisory.minSameMajorFixVersion || null,
+                    suggestedVersionChange: row.iqSuggestedVersionChange || row.iqAdvisory.suggestedVersionChange || null,
+                    fixedVersions: Array.from(new Set([...(row.iqAdvisory.fixedVersions || []), ...(hit.fixedVersions || [])]))
+                  };
+                }
               }
             }
           }
@@ -1343,16 +1087,20 @@ export function createIqDiscoveryCoordinator({
               });
               const missingRem = discoveredRows.filter(
                 (r) =>
-                  r.packageUrl &&
+                  (r.packageUrl || r.iqComponentIdentifier || r.iqComponentHash) &&
                   (!(r.fixedVersions?.length > 0) ||
-                    (!r.iqDetail?.recommendedVersions?.nextNonFailing && !r.iqDetail?.recommendedVersions?.nextNoViolations))
+                    (!r.iqDetail?.recommendedVersions?.suggestedVersionChange &&
+                      !r.iqDetail?.recommendedVersions?.nextNonFailing &&
+                      !r.iqDetail?.recommendedVersions?.nextNoViolations))
               );
               if (missingRem.length > 0 && mode !== 'post-remediation') {
                 const remMap = await queryIqComponentRemediation({
                   iqServerUrl,
                   applicationId,
+                  internalId: reportData?.application?.id || null,
                   components: missingRem,
                   stage,
+                  scanId: finalReportId || null,
                   ...(iqFetchImpl ? { fetchImpl: iqFetchImpl } : {}),
                   timeoutMs: iqHttpTimeoutMs,
                   unreachableOrigins: restCircuitBreaker,
@@ -1361,7 +1109,9 @@ export function createIqDiscoveryCoordinator({
                   env
                 });
                 for (const row of missingRem) {
-                  const hit = remMap.get(row.packageUrl);
+                  const lookupKey =
+                    row.packageUrl || (row.iqComponentIdentifier ? JSON.stringify(row.iqComponentIdentifier) : row.iqComponentHash);
+                  const hit = (row.packageUrl && remMap.get(row.packageUrl)) || (lookupKey && remMap.get(lookupKey)) || null;
                   if (hit) {
                     const mergedFixed = Array.from(new Set([...(row.fixedVersions || []), ...(hit.fixedVersions || [])]));
                     row.fixedVersions = mergedFixed;
@@ -1377,13 +1127,17 @@ export function createIqDiscoveryCoordinator({
                     const minInfo = computeMinFixVersions(allCands, row.installedVersion);
                     row.iqMinFixVersion = minInfo.minFixVersion || row.iqMinFixVersion || null;
                     row.iqMinSameMajorFixVersion = minInfo.minSameMajorFixVersion || row.iqMinSameMajorFixVersion || null;
+                    row.iqSuggestedVersionChange =
+                      nextRec.suggestedVersionChange || hit.suggestedVersionChange || prevRec.suggestedVersionChange || row.iqSuggestedVersionChange || row.iqMinSameMajorFixVersion || row.iqMinFixVersion || null;
                     row.iqDetail = {
                       ...(row.iqDetail || {}),
                       iqMinFixVersion: row.iqMinFixVersion,
                       iqMinSameMajorFixVersion: row.iqMinSameMajorFixVersion,
+                      suggestedVersionChange: row.iqSuggestedVersionChange,
                       recommendedVersions: {
                         ...prevRec,
                         ...nextRec,
+                        suggestedVersionChange: row.iqSuggestedVersionChange,
                         minFixVersion: row.iqMinFixVersion,
                         minSameMajorFixVersion: row.iqMinSameMajorFixVersion,
                         allCandidates: minInfo.sortedCandidates.length > 0 ? minInfo.sortedCandidates : allCands

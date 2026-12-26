@@ -149,9 +149,37 @@ export function buildExternalPackageUrl(ecosystem, packageKey, version) {
   return null;
 }
 
+function normalizeHeaderLite(h) {
+  return String(h || '')
+    .replace(/^\uFEFF/, '')
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function detectCsvDelimLite(headerLine) {
+  const count = (d) => {
+    let n = 0; let inQ = false;
+    for (let i = 0; i < headerLine.length; i++) {
+      if (headerLine[i] === '"') inQ = !inQ;
+      else if (!inQ && headerLine[i] === d) n++;
+    }
+    return n;
+  };
+  const c = count(','); const s = count(';'); const t = count('\t');
+  if (c > 0 && c >= s && c >= t) return ',';
+  if (t > c && t >= s) return '\t';
+  if (s > c) return ';';
+  return ',';
+}
+
 export function parseSimpleCsv(raw) {
   const lines = String(raw || '').replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim());
   if (lines.length < 2) return [];
+  const delim = detectCsvDelimLite(lines[0]);
   const splitRow = (line) => {
     const cells = [];
     let cur = '';
@@ -161,7 +189,7 @@ export function parseSimpleCsv(raw) {
       if (ch === '"') {
         if (inQ && line[i + 1] === '"') { cur += '"'; i++; }
         else inQ = !inQ;
-      } else if (ch === ',' && !inQ) {
+      } else if (ch === delim && !inQ) {
         cells.push(cur.trim()); cur = '';
       } else {
         cur += ch;
@@ -170,18 +198,31 @@ export function parseSimpleCsv(raw) {
     cells.push(cur.trim());
     return cells;
   };
-  const headers = splitRow(lines[0]).map((h) => h.toLowerCase().replace(/[^a-z0-9]+/g, '_'));
+  const headers = splitRow(lines[0]).map(normalizeHeaderLite);
   return lines.slice(1).map((line) => {
     const vals = splitRow(line);
     const obj = {};
     headers.forEach((h, idx) => { obj[h] = vals[idx] ?? ''; });
     return {
-      cveId: String(obj.cve_id || obj.cve || obj.vulnerability_id || '').toUpperCase(),
-      packageKey: obj.package_key || obj.package || obj.component || obj.artifact || '',
+      cveId: String(obj.cve_id || obj.cve || obj.vulnerability_id || obj.advisory_id || '').toUpperCase(),
+      packageKey: obj.package_key || obj.package_name || obj.package || obj.component || obj.artifact || '',
       installedVersion: obj.installed_version || obj.version || obj.current_version || '',
-      internalFixedVersions: (obj.internal_fixed_versions || obj.fixed_versions || obj.iq_recommended_version || '')
+      internalFixedVersions: (
+        obj.internal_fixed_versions ||
+        obj.fixed_versions ||
+        obj.fixed_version ||
+        obj.suggested_version_change ||
+        obj.suggested_version ||
+        obj.recommended_version ||
+        obj.iq_suggested_version ||
+        obj.iq_recommended_version ||
+        obj.next_no_violations ||
+        obj.next_non_failing ||
+        obj.golden_version ||
+        ''
+      )
         .split(/[;|,]\s*/).filter(isConcreteVersion),
-      severity: String(obj.severity || 'HIGH').toUpperCase(),
+      severity: String(obj.severity || obj.risk_level || 'HIGH').toUpperCase(),
       kev: /^(?:true|1|yes)$/i.test(String(obj.kev || obj.cisa_kev || '')),
       source: 'LOCAL_CSV'
     };
@@ -219,8 +260,10 @@ function extractVersionsFromAdvisoryTextLite(text) {
   const raw = String(text || '');
   if (!raw) return out;
   for (const re of [
-    /(?:fixed\s+in|patched\s+in|upgrade\s+to|update\s+to|minimum\s+(?:fix|safe|fixed|remediation)(?:\s+version)?|remediat(?:e|ed)\s+(?:in|to|by))\s*(?:version\s*)?[v:]?\s*([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)/gi,
+    /(?:fixed\s+in|patched\s+in|upgrade\s+to|update\s+to|suggested\s+version(?:\s+change)?|recommended(?:\s+non[- ]?breaking)?\s+version|golden\s+version|minimum\s+(?:fix|safe|fixed|remediation)(?:\s+version)?|remediat(?:e|ed)\s+(?:in|to|by))\s*(?:version\s*)?[v:=]?\s*([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)/gi,
+    /(?:upgrade|update)\s+from\s+v?[0-9]+\.[0-9A-Za-z._-]+\s+to\s+v?([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)/gi,
     /\bversions?\s*(?:>=|at\s+least)\s*v?([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)/gi,
+    /\bv?([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)\s+(?:or\s+(?:later|higher|newer|greater|above))\b/gi,
     /\bversion\s*<\s*v?([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)/gi
   ]) {
     for (const m of raw.matchAll(re)) {
@@ -231,36 +274,227 @@ function extractVersionsFromAdvisoryTextLite(text) {
   return [...new Set(out)];
 }
 
+function versionFromPurlLite(purl) {
+  const s = String(purl || '').trim();
+  const at = s.lastIndexOf('@');
+  if (at < 0) return null;
+  const v = decodeURIComponent(s.slice(at + 1).split(/[?#]/)[0] || '').trim();
+  return isConcreteVersion(v) ? v : null;
+}
+
+function extractVersionFromIqChangeLite(vc) {
+  if (!vc) return null;
+  if (typeof vc === 'string') return isConcreteVersion(vc) ? vc.trim() : null;
+  if (typeof vc !== 'object') return null;
+  const candidates = [
+    vc.data?.component?.componentIdentifier?.coordinates?.version,
+    vc.data?.component?.coordinates?.version,
+    vc.data?.componentIdentifier?.coordinates?.version,
+    vc.data?.coordinates?.version,
+    vc.component?.componentIdentifier?.coordinates?.version,
+    vc.component?.coordinates?.version,
+    vc.componentIdentifier?.coordinates?.version,
+    vc.coordinates?.version,
+    versionFromPurlLite(vc.data?.component?.packageUrl),
+    versionFromPurlLite(vc.data?.packageUrl),
+    versionFromPurlLite(vc.component?.packageUrl),
+    versionFromPurlLite(vc.packageUrl),
+    vc.version,
+    vc.targetVersion,
+    vc.suggestedVersion,
+    vc.recommendedVersion,
+    vc.toVersion,
+    vc.newVersion
+  ];
+  for (const c of candidates) {
+    if (isConcreteVersion(c)) return String(c).trim();
+  }
+  if (vc.suggestedVersionChange && typeof vc.suggestedVersionChange === 'object') {
+    return extractVersionFromIqChangeLite(vc.suggestedVersionChange);
+  }
+  if (vc.versionChange && typeof vc.versionChange === 'object') {
+    return extractVersionFromIqChangeLite(vc.versionChange);
+  }
+  return null;
+}
+
+const LITE_POS_REM_RE =
+  /(?:suggest|recommend|remediat|fix|patch|safe|target|upgrade|golden|non_?breaking|no_?violation|non_?failing|version_?change)/i;
+const LITE_NEG_PATH_RE =
+  /(?:^|_)(?:installed|current|vulnerable|affected|introduced|from_?version|old_?version|cvss|cwe|score|severity|schema|api_?version|spec_?version|java_?version|jdk_?version|node_?version|timestamp|created|updated|date|hash|sha|md5)(?:$|_)/i;
+
+function isPlausibleVerLite(v) {
+  if (v == null || typeof v === 'object') return false;
+  const s = String(v).trim();
+  if (!isConcreteVersion(s)) return false;
+  if (/^(?:CVE-|GHSA-|CWE-|SONATYPE-|https?:\/\/|pkg:)/i.test(s)) return false;
+  if (/^\d{4}[-/]\d{2}[-/]\d{2}/.test(s) || /^[a-f0-9]{16,}$/i.test(s) || /[\s,;()[\]{}<>]/.test(s)) return false;
+  return /^v?\d{1,5}(?:\.\d{1,6}){1,5}(?:[._+-][0-9A-Za-z._+-]{1,40})?$/.test(s);
+}
+
+function extractAdaptiveRemediationLite(rootObj, installedVersion = null) {
+  if (!rootObj || typeof rootObj !== 'object') return [];
+  const hasInst = isPlausibleVerLite(installedVersion);
+  const found = new Set();
+  const seen = new WeakSet();
+  const q = [{ node: rootObj, depth: 0, pos: false }];
+  let visited = 0;
+  while (q.length > 0 && visited < 600) {
+    const { node, depth, pos } = q.shift();
+    if (!node || typeof node !== 'object' || seen.has(node)) continue;
+    seen.add(node);
+    visited += 1;
+    if (Array.isArray(node)) {
+      if (depth < 6) {
+        for (const el of node.slice(0, 48)) {
+          if (typeof el === 'string' && pos && isPlausibleVerLite(el) && (!hasInst || compareVersions(el, installedVersion) > 0)) {
+            found.add(el.trim());
+          } else if (el && typeof el === 'object') {
+            q.push({ node: el, depth: depth + 1, pos });
+          }
+        }
+      }
+      continue;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (v == null) continue;
+      const nk = normalizeHeaderLite(k);
+      if (LITE_NEG_PATH_RE.test(nk)) continue;
+      const nextPos = pos || LITE_POS_REM_RE.test(nk);
+      if ((typeof v === 'string' || typeof v === 'number') && nextPos) {
+        const cand = (nk === 'package_url' || nk === 'purl') ? versionFromPurlLite(String(v)) : String(v).trim();
+        if (cand && isPlausibleVerLite(cand) && (!hasInst || compareVersions(cand, installedVersion) > 0)) {
+          found.add(cand);
+        }
+      } else if (typeof v === 'object' && depth < 6) {
+        q.push({ node: v, depth: depth + 1, pos: nextPos });
+      }
+    }
+  }
+  return [...found].sort(compareVersions);
+}
+
 export function extractIqExportRows(json) {
   const rows = [];
-  const components = json?.components || json?.reportData?.components || [];
-  for (const comp of components) {
-    const id = comp.componentIdentifier?.coordinates || {};
-    const pkgKey = id.groupId && id.artifactId ? `${id.groupId}:${id.artifactId}` : id.packageId || id.name || comp.displayName || '';
-    const installed = id.version || comp.version || 'managed';
-    const iqFixes = new Set();
-    for (const key of [
-      'next-non-failing',
-      'next-no-violations',
-      'next-no-security-violations',
-      'next-non-failing-with-dependencies',
-      'next-no-violations-with-dependencies',
-      'next-no-security-violations-with-dependencies'
-    ]) {
-      const v = comp.remediation?.[key]?.componentIdentifier?.coordinates?.version || comp.recommendedVersions?.[key];
-      if (isConcreteVersion(v)) iqFixes.add(String(v).trim());
+  let root = json;
+  for (const envKey of ['data', 'payload', 'report', 'reportData', 'evaluation']) {
+    if (root && typeof root === 'object' && !Array.isArray(root) && root[envKey] && typeof root[envKey] === 'object' && !root.components && !root.priorities) {
+      root = root[envKey];
     }
-    for (const chg of comp.remediation?.versionChanges || comp.suggestedVersionChanges || []) {
-      const v = chg?.data?.component?.componentIdentifier?.coordinates?.version || chg?.version;
-      if (isConcreteVersion(v)) iqFixes.add(String(v).trim());
+  }
+  const components =
+    root?.components ||
+    root?.matchSummary?.components ||
+    root?.priorities?.results ||
+    (Array.isArray(root?.results) && !root.results[0]?.packages ? root.results : null) ||
+    root?.items ||
+    root?.entries ||
+    [];
+  for (const comp of components) {
+    if (!comp || typeof comp !== 'object') continue;
+    const compId = comp.componentIdentifier || comp.component_identifier || comp.component?.componentIdentifier || {};
+    const id = compId.coordinates || comp.coordinates || comp.component?.coordinates || {};
+    const pkgKey =
+      (id.groupId || id.group_id) && (id.artifactId || id.artifact_id)
+        ? `${id.groupId || id.group_id}:${id.artifactId || id.artifact_id}`
+        : id.packageId || id.package_id || id.name || comp.displayName || '';
+    const installed = id.version || versionFromPurlLite(comp.packageUrl || comp.package_url || comp.purl) || comp.version || comp.installedVersion || 'managed';
+    const iqFixes = new Set();
+    let suggestedVersionChange = null;
+    const remSources = [
+      comp.remediation?.remediation,
+      comp.remediation?.remediationData,
+      comp.remediationData,
+      comp.remediation_data,
+      comp.remediation,
+      comp.recommendedVersions,
+      comp.recommended_versions,
+      comp
+    ].filter((s) => s && typeof s === 'object');
+    for (const src of remSources) {
+      for (const direct of [
+        src.suggestedVersionChange,
+        src.suggested_version_change,
+        src.recommendedVersionChange,
+        src.upgradeRecommendation,
+        src.suggestedVersion,
+        src.suggested_version,
+        src.goldenVersion,
+        src.golden_version
+      ]) {
+        const v = extractVersionFromIqChangeLite(direct);
+        if (v && isPlausibleVerLite(v)) {
+          iqFixes.add(v);
+          if (!suggestedVersionChange) suggestedVersionChange = v;
+        }
+      }
+      for (const [rawK, rawV] of Object.entries(src)) {
+        const nk = normalizeHeaderLite(rawK);
+        if (Array.isArray(rawV) && ['version_changes', 'suggested_version_changes', 'remediation_options', 'version_change_options', 'recommended_version_changes', 'upgrade_options'].includes(nk)) {
+          for (const chg of rawV) {
+            const v = extractVersionFromIqChangeLite(chg);
+            if (!v || !isPlausibleVerLite(v)) continue;
+            iqFixes.add(v);
+            if (!suggestedVersionChange && (chg?.isGolden || chg?.is_golden || /recommended-non-breaking|next-no-violations/i.test(String(chg?.type || '')))) {
+              suggestedVersionChange = v;
+            }
+          }
+        } else if (rawV != null && /recommended_non_breaking|next_no_violations|next_non_failing|next_no_security_violations/.test(nk)) {
+          const v = extractVersionFromIqChangeLite(rawV);
+          if (v && isPlausibleVerLite(v)) {
+            iqFixes.add(v);
+            if (!suggestedVersionChange && /recommended|next_no_violations/.test(nk)) suggestedVersionChange = v;
+          }
+        }
+      }
+    }
+    if (iqFixes.size === 0) {
+      for (const av of extractAdaptiveRemediationLite(comp, installed)) {
+        iqFixes.add(av);
+        if (!suggestedVersionChange) suggestedVersionChange = av;
+      }
     }
     const policyNotes = [];
-    for (const pv of comp.policyViolations || comp.violations || []) {
-      const text = [pv?.reason, pv?.explanation, pv?.remediation, pv?.summary].filter(Boolean).join(' ');
+    const allPolViolations = [
+      ...(Array.isArray(comp.policyData?.policyViolations) ? comp.policyData.policyViolations : []),
+      ...(Array.isArray(comp.policy_data?.policy_violations) ? comp.policy_data.policy_violations : []),
+      ...(Array.isArray(comp.policyViolations) ? comp.policyViolations : []),
+      ...(Array.isArray(comp.policy_violations) ? comp.policy_violations : []),
+      ...(Array.isArray(comp.violations) ? comp.violations : [])
+    ];
+    for (const pv of allPolViolations) {
+      const cvReasons = (pv?.constraintViolations || pv?.constraint_violations || []).flatMap((cv) => (cv?.reasons || []).map((r) => r?.reason)).filter(Boolean);
+      const text = [pv?.reason, pv?.explanation, pv?.remediation, pv?.summary, ...cvReasons].filter(Boolean).join(' ');
       if (text) policyNotes.push(text);
       for (const ver of extractVersionsFromAdvisoryTextLite(text)) iqFixes.add(ver);
     }
-    const issues = comp.securityData?.securityIssues || comp.vulnerabilities || [];
+    let issues =
+      comp.securityData?.securityIssues ||
+      comp.security_data?.security_issues ||
+      comp.securityIssues ||
+      comp.security_issues ||
+      comp.vulnerabilities ||
+      comp.findings ||
+      [];
+    if ((!Array.isArray(issues) || issues.length === 0) && allPolViolations.length > 0) {
+      const derived = [];
+      const seenCve = new Set();
+      for (const pv of allPolViolations) {
+        for (const cv of pv.constraintViolations || []) {
+          for (const r of cv.reasons || []) {
+            const ids = [r?.reference?.value, ...(String(r?.reason || '').match(/\b(?:CVE-\d{4}-\d{4,}|SONATYPE-\d{4}-\d{3,})\b/gi) || [])]
+              .filter(Boolean)
+              .map((x) => String(x).trim().toUpperCase());
+            for (const idStr of ids) {
+              if (!/^(?:CVE-\d{4}-\d+|SONATYPE-\d{4}-\d+)$/.test(idStr) || seenCve.has(idStr)) continue;
+              seenCve.add(idStr);
+              derived.push({ reference: idStr, cve: idStr.startsWith('CVE-') ? idStr : undefined, summary: r?.reason || pv.policyName });
+            }
+          }
+        }
+      }
+      issues = derived;
+    }
     for (const iss of issues) {
       const cveId = String(iss.cve || iss.cveId || iss.reference || iss.id || '').toUpperCase();
       if (!cveId) continue;
@@ -271,12 +505,24 @@ export function extractIqExportRows(json) {
         iss.minimumFixVersion,
         iss.recommendedVersion,
         iss.remediationVersion,
+        iss.suggestedVersionChange,
         ...extractVersionsFromRangeLite(iss.vulnerableVersionRange || iss.versionRange || iss.condition),
         ...extractVersionsFromAdvisoryTextLite(
-          [iss.recommendation, iss.recommendationMarkdown, iss.explanation, iss.description, iss.summary, iss.advisory].filter(Boolean).join(' ')
+          [
+            iss.recommendation,
+            iss.recommendationMarkdown,
+            iss.customData?.remediation,
+            iss.explanation,
+            iss.description,
+            iss.summary,
+            iss.advisory
+          ]
+            .filter(Boolean)
+            .join(' ')
         )
       ]) {
-        if (isConcreteVersion(fv)) issueFixes.add(String(fv).trim());
+        const v = extractVersionFromIqChangeLite(fv);
+        if (v) issueFixes.add(v);
       }
       const minInfo = computeMinFixVersionsLite([...issueFixes], installed);
       const reportUrl = json.reportHtmlUrl || json.reportUrl || null;
@@ -288,13 +534,16 @@ export function extractIqExportRows(json) {
         advisoryUrl: iss.url || iss.advisoryUrl || iss.referenceUrl || iss.externalUrl || null,
         summary: (iss.summary || iss.title || iss.description || null) ? String(iss.summary || iss.title || iss.description).replace(/\s+/g, ' ').trim().slice(0, 600) : null,
         explanation: (iss.explanation || iss.explanationMarkdown || iss.advisory || null) ? String(iss.explanation || iss.explanationMarkdown || iss.advisory).replace(/\s+/g, ' ').trim().slice(0, 800) : null,
-        recommendation: (iss.recommendation || iss.recommendationMarkdown || policyNotes.join('; ') || null) ? String(iss.recommendation || iss.recommendationMarkdown || policyNotes.join('; ')).replace(/\s+/g, ' ').trim().slice(0, 600) : null,
+        recommendation: (iss.recommendation || iss.recommendationMarkdown || iss.customData?.remediation || policyNotes.join('; ') || null)
+          ? String(iss.recommendation || iss.recommendationMarkdown || iss.customData?.remediation || policyNotes.join('; ')).replace(/\s+/g, ' ').trim().slice(0, 600)
+          : null,
         vulnerableVersionRange: iss.vulnerableVersionRange || iss.versionRange || iss.condition || null,
         cwe: iss.cwe || iss.cweId || null,
         cvss: cvssScore != null && !Number.isNaN(Number(cvssScore)) ? Number(cvssScore) : null,
         cvssVector: iss.cvssVector || iss.vector || null,
         minFixVersion: minInfo.minFixVersion,
         minSameMajorFixVersion: minInfo.minSameMajorFixVersion,
+        suggestedVersionChange: suggestedVersionChange || minInfo.minSameMajorFixVersion || minInfo.minFixVersion || null,
         reportUrl
       };
       rows.push({
@@ -304,6 +553,7 @@ export function extractIqExportRows(json) {
         internalFixedVersions: minInfo.sortedCandidates,
         iqMinFixVersion: minInfo.minFixVersion,
         iqMinSameMajorFixVersion: minInfo.minSameMajorFixVersion,
+        iqSuggestedVersionChange: suggestedVersionChange || minInfo.minSameMajorFixVersion || minInfo.minFixVersion || null,
         iqAdvisory,
         severity: String(iss.severityLabel || iss.severity || 'HIGH').toUpperCase(),
         kev: Boolean(iss.kev),
@@ -321,7 +571,7 @@ export function extractIqExportRows(json) {
 export function extractScaRowsFromJson(parsed) {
   if (!parsed || typeof parsed !== 'object') return [];
   if (Array.isArray(parsed)) return parsed;
-  if (parsed.components || parsed.reportData) {
+  if (parsed.components || parsed.reportData || parsed.priorities?.results || parsed.matchSummary?.components) {
     if (Array.isArray(parsed.vulnerabilities) && parsed.bomFormat === 'CycloneDX') {
       const compByRef = new Map();
       for (const c of parsed.components || []) {
@@ -365,8 +615,14 @@ export function extractScaRowsFromJson(parsed) {
     }
     return out;
   }
-  // OSV-Scanner JSON (`results[].packages[]`)
+  // Sonatype IQ Developer Priorities flat `results[]` vs OSV-Scanner JSON (`results[].packages[]`)
   if (Array.isArray(parsed.results)) {
+    const looksLikeIqPriorities = parsed.results.some(
+      (r) => r?.componentIdentifier || r?.packageUrl || r?.remediation || r?.suggestedVersionChange || r?.securityData
+    );
+    if (looksLikeIqPriorities) {
+      return extractIqExportRows(parsed);
+    }
     const out = [];
     for (const r of parsed.results) {
       for (const p of r.packages || []) {
@@ -431,7 +687,11 @@ async function fetchJsonSafe(url, { method = 'GET', body = null, timeoutMs = 800
     try {
       const res = await fetchImpl(url, {
         method,
-        headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'foss-remediator/1.0',
+          ...(body ? { 'Content-Type': 'application/json' } : {})
+        },
         ...(body ? { body: JSON.stringify(body) } : {}),
         signal: ctrl.signal
       });
@@ -481,19 +741,56 @@ async function queryOneInternalRegistry(nexusUrl, ecosystem, packageKey, { fetch
         const versionTimestamps = latestVer && lastUpdated ? { [latestVer]: lastUpdated } : {};
         return { url: base, reachable: true, versions: sorted, versionTimestamps, notFound: sorted.length === 0, quarantined: false };
       }
-      const json = typeof res.json === 'function' ? await res.json() : JSON.parse(await res.text());
+      let rawText = '';
+      let json = null;
+      if (typeof res.text === 'function') {
+        rawText = await res.text();
+        try {
+          json = JSON.parse(rawText);
+        } catch {
+          json = null;
+        }
+      } else if (typeof res.json === 'function') {
+        try {
+          json = await res.json();
+        } catch {
+          json = null;
+        }
+      }
       const versionTimestamps = {};
       let versions = [];
-      if (eco === 'node-npm') {
-        versions = Object.keys(json?.versions || {}).filter(isConcreteVersion);
-        for (const [ver, ts] of Object.entries(json?.time || {})) {
-          if (isConcreteVersion(ver) && ts) versionTimestamps[ver] = String(ts);
+      if (eco === 'node-npm' && json) {
+        if (Array.isArray(json.versions)) {
+          versions = json.versions.map((v) => (typeof v === 'object' ? v?.version : v)).filter(isPlausibleVerLite);
+        } else {
+          versions = Object.keys(json?.versions || {}).filter(isPlausibleVerLite);
+        }
+        for (const [ver, ts] of Object.entries(json?.time || json?.timestamps || {})) {
+          if (isPlausibleVerLite(ver) && ts) versionTimestamps[ver] = String(ts);
+        }
+      } else if (json) {
+        versions = Object.keys(json?.releases || {}).filter(isPlausibleVerLite);
+        for (const [ver, files] of Object.entries(json?.releases || {})) {
+          const ts = Array.isArray(files) && (files[0]?.upload_time_iso_8601 || files[0]?.upload_time) ? (files[0].upload_time_iso_8601 || files[0].upload_time) : null;
+          if (isPlausibleVerLite(ver) && ts) versionTimestamps[ver] = String(ts);
+        }
+        // PEP 691 JSON Simple API (`files[]`)
+        for (const f of Array.isArray(json?.files) ? json.files : []) {
+          const m = String(f?.filename || f?.name || '').match(/-([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[a-z0-9._-]*)?)\.(?:whl|tar\.gz|zip|tgz)/i);
+          if (m) {
+            const cleaned = m[1].replace(/-(?:py[23]|none|any|cp\d+).*$/i, '').trim();
+            if (isPlausibleVerLite(cleaned)) {
+              versions.push(cleaned);
+              const ts = f['upload-time'] || f.upload_time_iso_8601 || f.upload_time || null;
+              if (ts && !versionTimestamps[cleaned]) versionTimestamps[cleaned] = String(ts);
+            }
+          }
         }
       } else {
-        versions = Object.keys(json?.releases || {}).filter(isConcreteVersion);
-        for (const [ver, files] of Object.entries(json?.releases || {})) {
-          const ts = Array.isArray(files) && files[0]?.upload_time_iso_8601 ? files[0].upload_time_iso_8601 : null;
-          if (isConcreteVersion(ver) && ts) versionTimestamps[ver] = String(ts);
+        // PEP 503 HTML fallback
+        for (const m of rawText.matchAll(/-([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[a-z0-9._-]*)?)\.(?:whl|tar\.gz|zip|tgz)/gi)) {
+          const cleaned = m[1].replace(/-(?:py[23]|none|any|cp\d+).*$/i, '').trim();
+          if (isPlausibleVerLite(cleaned)) versions.push(cleaned);
         }
       }
       return { url: base, reachable: true, versions: [...new Set(versions)].sort(compareVersions), versionTimestamps, notFound: versions.length === 0, quarantined: false };
@@ -568,27 +865,143 @@ async function probeExactVersionInAllInternalRegistries(
   };
 }
 
-async function queryOsvFixedVersions(cveId, ecosystem, packageKey, { fetchImpl = globalThis.fetch, requestCache = null } = {}) {
-  const json = await fetchJsonSafe(`https://api.osv.dev/v1/vulns/${encodeURIComponent(cveId)}`, { fetchImpl, requestCache });
-  if (!json) return { fixedVersions: [], advisoryUrl: null };
+function extractOsvFixesFromVulnLite(vuln, eco, pkgLower) {
+  const fixed = new Set();
+  const collect = (aff) => {
+    for (const r of aff?.ranges || []) {
+      for (const ev of r?.events || []) {
+        if (isPlausibleVerLite(ev?.fixed)) fixed.add(String(ev.fixed).trim());
+      }
+    }
+    const dbFixes = aff?.database_specific?.fixed_versions || aff?.databaseSpecific?.fixedVersions || [];
+    for (const fv of Array.isArray(dbFixes) ? dbFixes : []) {
+      if (isPlausibleVerLite(fv)) fixed.add(String(fv).trim());
+    }
+  };
+  for (const aff of vuln?.affected || []) {
+    const affEco = aff?.package?.ecosystem || '';
+    const affName = String(aff?.package?.name || '').toLowerCase();
+    if (eco && affEco && affEco.toLowerCase() !== eco.toLowerCase()) continue;
+    if (pkgLower && affName && affName !== pkgLower && (!pkgLower.includes(':') || affName !== pkgLower.split(':')[1])) continue;
+    collect(aff);
+  }
+  if (fixed.size === 0) {
+    for (const aff of vuln?.affected || []) collect(aff);
+  }
+  return [...fixed];
+}
+
+async function queryOsvFixedVersions(cveId, ecosystem, packageKey, { installedVersion = null, fetchImpl = globalThis.fetch, requestCache = null } = {}) {
+  const upper = String(cveId || '').trim().toUpperCase();
   const eco = mapOsvEco(ecosystem);
   const pkgLower = String(packageKey || '').toLowerCase();
   const fixed = new Set();
-  for (const aff of json.affected || []) {
-    const affEco = aff.package?.ecosystem || '';
-    const affName = String(aff.package?.name || '').toLowerCase();
-    if (eco && affEco && affEco.toLowerCase() !== eco.toLowerCase()) continue;
-    if (pkgLower && affName && affName !== pkgLower && (!pkgLower.includes(':') || affName !== pkgLower.split(':')[1])) continue;
-    for (const r of aff.ranges || []) {
-      for (const ev of r.events || []) {
-        if (isConcreteVersion(ev.fixed)) fixed.add(String(ev.fixed).trim());
+  let advisoryUrl = `https://osv.dev/vulnerability/${encodeURIComponent(upper)}`;
+  const hasUpgrade = () => {
+    if (fixed.size === 0) return false;
+    if (!isPlausibleVerLite(installedVersion)) return true;
+    return [...fixed].some((v) => compareVersions(v, installedVersion) > 0);
+  };
+
+  // 1a. OSV.dev direct `/v1/vulns/{id}`
+  const json = await fetchJsonSafe(`https://api.osv.dev/v1/vulns/${encodeURIComponent(upper)}`, { fetchImpl, requestCache });
+  if (json) {
+    for (const v of extractOsvFixesFromVulnLite(json, eco, pkgLower)) fixed.add(v);
+  }
+
+  // 1b. OSV.dev `POST /v1/query` fallback (catches GHSA-*/PYSEC-*/GO-* primary IDs aliased to CVE-*)
+  if (!hasUpgrade() && packageKey && eco) {
+    const qJson = await fetchJsonSafe('https://api.osv.dev/v1/query', {
+      method: 'POST',
+      body: {
+        package: { name: packageKey, ecosystem: eco },
+        ...(isPlausibleVerLite(installedVersion) ? { version: String(installedVersion).trim() } : {})
+      },
+      fetchImpl,
+      requestCache
+    });
+    const vulns = Array.isArray(qJson?.vulns) ? qJson.vulns : [];
+    const matched = vulns.filter((v) =>
+      [v?.id, ...(Array.isArray(v?.aliases) ? v.aliases : [])]
+        .filter(Boolean)
+        .some((id) => String(id).toUpperCase() === upper)
+    );
+    const targets = matched.length > 0 ? matched : upper.startsWith('SONATYPE-') && isPlausibleVerLite(installedVersion) ? vulns : [];
+    for (const mv of targets) {
+      for (const v of extractOsvFixesFromVulnLite(mv, eco, pkgLower)) fixed.add(v);
+    }
+  }
+
+  // 2. NVD CVE API v2 fallback when OSV has 0 qualifying fixes
+  if (!hasUpgrade() && /^CVE-\d{4}-\d+$/.test(upper)) {
+    const nvdJson = await fetchJsonSafe(`https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(upper)}`, {
+      fetchImpl,
+      requestCache
+    });
+    const nvdVuln =
+      (nvdJson?.vulnerabilities || []).find((v) => String(v?.cve?.id || '').toUpperCase() === upper)?.cve ||
+      nvdJson?.vulnerabilities?.[0]?.cve ||
+      null;
+    if (nvdVuln) {
+      advisoryUrl = `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(upper)}`;
+      for (const cfg of nvdVuln.configurations || []) {
+        for (const node of cfg?.nodes || []) {
+          for (const m of node?.cpeMatch || node?.cpe_match || []) {
+            const endEx = m?.versionEndExcluding || m?.version_end_excluding;
+            if (m?.vulnerable !== false && isPlausibleVerLite(endEx)) fixed.add(String(endEx).trim());
+          }
+        }
       }
     }
   }
+
+  // 3. GitHub Security Advisories (GHSA) fallback when OSV + NVD have 0 qualifying fixes
+  if (!hasUpgrade() && (/^CVE-\d{4}-\d+$/.test(upper) || /^GHSA-[A-Z0-9-]+$/.test(upper))) {
+    const ghUrl = upper.startsWith('GHSA-')
+      ? `https://api.github.com/advisories/${encodeURIComponent(upper)}`
+      : `https://api.github.com/advisories?cve_id=${encodeURIComponent(upper)}`;
+    const ghJson = await fetchJsonSafe(ghUrl, { fetchImpl, requestCache });
+    const list = Array.isArray(ghJson) ? ghJson : ghJson?.advisories || (ghJson && typeof ghJson === 'object' ? [ghJson] : []);
+    for (const adv of list) {
+      if (adv?.html_url) advisoryUrl = adv.html_url;
+      const vulns = Array.isArray(adv?.vulnerabilities) ? adv.vulnerabilities : adv?.vulnerabilities?.nodes || [];
+      for (const v of vulns) {
+        const fpv = v?.first_patched_version ?? v?.firstPatchedVersion;
+        const fpvStr = typeof fpv === 'object' ? fpv?.identifier || fpv?.version : fpv;
+        if (isPlausibleVerLite(fpvStr)) fixed.add(String(fpvStr).trim());
+        for (const m of String(v?.patched_versions || v?.patchedVersions || '').matchAll(/(?:>=?|==)\s*v?([0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?)/g)) {
+          if (isPlausibleVerLite(m[1])) fixed.add(m[1].trim());
+        }
+      }
+    }
+  }
+
   return {
     fixedVersions: [...fixed].sort(compareVersions),
-    advisoryUrl: `https://osv.dev/vulnerability/${encodeURIComponent(cveId)}`
+    advisoryUrl
   };
+}
+
+async function queryPublicRegistryVersionsLite(ecosystem, packageKey, { fetchImpl = globalThis.fetch, requestCache = null } = {}) {
+  const eco = String(ecosystem || '').toLowerCase();
+  let publicBase = null;
+  if (eco === 'java-maven' || eco === 'java-gradle') publicBase = 'https://repo1.maven.org/maven2';
+  else if (eco === 'node-npm') publicBase = 'https://registry.npmjs.org';
+  else if (eco === 'python-pip') publicBase = 'https://pypi.org';
+  if (!publicBase || !packageKey || typeof fetchImpl !== 'function') return [];
+  const res = await queryOneInternalRegistry(publicBase, eco, packageKey, { fetchImpl, timeoutMs: 6000, requestCache });
+  if (res.versions?.length > 0) return res.versions;
+  // Maven Central Solr Search API fallback when maven-metadata.xml is unavailable
+  if ((eco === 'java-maven' || eco === 'java-gradle') && packageKey.includes(':')) {
+    const [g, a] = packageKey.split(':');
+    const solr = await fetchJsonSafe(
+      `https://search.maven.org/solrsearch/select?q=${encodeURIComponent(`g:"${g}" AND a:"${a}"`)}&core=gav&rows=100&wt=json`,
+      { fetchImpl, timeoutMs: 6000, requestCache }
+    );
+    const docs = Array.isArray(solr?.response?.docs) ? solr.response.docs : [];
+    return [...new Set(docs.map((d) => d?.v || d?.latestVersion).filter(isPlausibleVerLite))].sort(compareVersions);
+  }
+  return [];
 }
 
 function classifySsvcLite({ kev, severity, reachable }) {
@@ -722,13 +1135,18 @@ export async function runLiteTriage({
       }
       if (!directHit?.foundInInternal && (!iqMinFixVersion || directHit?.confirmedAbsentInAllInternal || directHit?.quarantinedInInternal)) {
         externalLookupTriggered = true;
-        osvInfo = await queryOsvFixedVersions(item.cveId, ecosystem, item.packageKey, { fetchImpl, requestCache });
+        osvInfo = await queryOsvFixedVersions(item.cveId, ecosystem, item.packageKey, {
+          installedVersion: installed,
+          fetchImpl,
+          requestCache
+        });
       }
     }
 
     let eligibleInternal = [];
     if (reachableRegs.length > 0 && mergedNexusVersions.length > 0) {
-      const floor = iqMinFixVersion || [...internalCandidates, ...osvInfo.fixedVersions].sort(compareVersions)[0] || null;
+      const advFloor = computeMinFixVersionsLite([...internalCandidates, ...osvInfo.fixedVersions], installed).minFixVersion;
+      const floor = iqMinFixVersion || advFloor || null;
       if (floor) {
         eligibleInternal = mergedNexusVersions.filter((v) => compareVersions(v, floor) >= 0);
       }
@@ -811,7 +1229,17 @@ export async function runLiteTriage({
       }
 
       if (!selectedVersion) {
-        const confirmedUpstreamFloor = osvInfo.fixedVersions.filter(isConcreteVersion)[0] || iqMinFixVersion || null;
+        const osvUpgrades = computeMinFixVersionsLite(osvInfo.fixedVersions || [], installed).sortedCandidates.filter(
+          (v) => !isPlausibleVerLite(installed) || compareVersions(v, installed) > 0
+        );
+        const osvFloor = osvUpgrades[0] || null;
+        // Never allow an older OSV floor to downgrade a stricter Sonatype IQ advisory minimum requirement!
+        const confirmedUpstreamFloor =
+          iqMinFixVersion && osvFloor
+            ? compareVersions(iqMinFixVersion, osvFloor) >= 0
+              ? iqMinFixVersion
+              : osvFloor
+            : iqMinFixVersion || osvFloor || null;
         if (confirmedUpstreamFloor) {
           if (!offline && allInternalNexusUrls.length > 0 && (!internalNexusExhaustion || confirmedUpstreamFloor !== iqMinFixVersion)) {
             internalNexusExhaustion = await probeExactVersionInAllInternalRegistries(
@@ -830,9 +1258,14 @@ export async function runLiteTriage({
             }
           }
           if (!selectedVersion) {
-            const extAll = [...new Set([...(osvInfo.fixedVersions || []), confirmedUpstreamFloor].filter(isConcreteVersion))].sort(compareVersions);
-            const extSameMaj = extAll.filter((v) => isSameMajor(installed, v) && compareVersions(v, installed) > 0);
-            const extHighMaj = extAll.filter((v) => compareVersions(v, installed) > 0 && !isSameMajor(installed, v));
+            const pubVersions = !offline
+              ? await queryPublicRegistryVersionsLite(ecosystem, item.packageKey, { fetchImpl, requestCache })
+              : [];
+            const extAll = [...new Set([...osvUpgrades, ...pubVersions, confirmedUpstreamFloor].filter(isPlausibleVerLite))]
+              .filter((v) => compareVersions(v, confirmedUpstreamFloor) >= 0 && (!isPlausibleVerLite(installed) || compareVersions(v, installed) > 0))
+              .sort(compareVersions);
+            const extSameMaj = extAll.filter((v) => isSameMajor(installed, v));
+            const extHighMaj = extAll.filter((v) => !isSameMajor(installed, v));
             externalLatestMinorVersion = extSameMaj.length > 0 ? extSameMaj[extSameMaj.length - 1] : null;
             externalLatestMajorVersion = extHighMaj.length > 0 ? extHighMaj[extHighMaj.length - 1] : null;
             externalMinorPackageUrl = externalLatestMinorVersion ? buildExternalPackageUrl(ecosystem, item.packageKey, externalLatestMinorVersion) : null;

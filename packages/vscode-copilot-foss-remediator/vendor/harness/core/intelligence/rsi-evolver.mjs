@@ -153,7 +153,42 @@ export function synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples = 
     profileRows = [];
   }
 
+  let runtimeRows = [];
+  try {
+    runtimeRows = db
+      .prepare(
+        `SELECT error_archetype, ecosystem, final_outcome, oracle_verified, duration_ms
+         FROM memory_trajectories
+         WHERE error_archetype LIKE 'RUNTIME_%'
+         ORDER BY created_at DESC
+         LIMIT 500`
+      )
+      .all();
+  } catch {
+    runtimeRows = [];
+  }
+
+  let hungProcessCount = 0;
+  let livelockCount = 0;
+  let queueImbalanceCount = 0;
+  let queueStarvationCount = 0;
+  let faultyHandlingCount = 0;
+  let timeoutChurnCount = 0;
+  for (const rt of runtimeRows) {
+    const a = String(rt.error_archetype || '').toUpperCase();
+    if (a.includes('LIVELOCK')) livelockCount += 1;
+    if (a.includes('HUNG_PROCESS') || a.includes('LIVELOCK')) hungProcessCount += 1;
+    if (a.includes('QUEUE_IMBALANCE')) queueImbalanceCount += 1;
+    if (a.includes('QUEUE_STARVATION')) queueStarvationCount += 1;
+    if (a.includes('FAULTY_HANDLING') || a.includes('HANDLER_EXCEPTION') || a.includes('RETRY_THRASH') || a.includes('SCHEDULER_INVARIANT')) {
+      faultyHandlingCount += 1;
+    }
+    if (a.includes('TIMEOUT_CHURN')) timeoutChurnCount += 1;
+  }
+
+  const runtimeIncidentCount = runtimeRows.length;
   const totalSamples = profileRows.reduce((acc, r) => acc + Math.max(0, Number(r.total_runs) || 0), 0);
+  const effectiveSamples = totalSamples + runtimeIncidentCount;
   const p95List = profileRows
     .map((r) => Number(r.build_duration_p95_ms) || 0)
     .filter((d) => d > 0)
@@ -169,13 +204,23 @@ export function synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples = 
     totalSamples > 0 ? Number((weightedPassesNum / totalSamples).toFixed(3)) : null;
 
   const telemetry = {
-    sampleCount: totalSamples,
+    sampleCount: effectiveSamples,
+    repoRunSamples: totalSamples,
+    runtimeIncidentCount,
+    runtimeIncidents: {
+      hungProcessCount,
+      livelockCount,
+      queueImbalanceCount,
+      queueStarvationCount,
+      faultyHandlingCount,
+      timeoutChurnCount
+    },
     repoProfilesCount: profileRows.length,
     avgBuildPassesToGreen,
     p95DurationMs: fleetP95DurationMs
   };
 
-  if (totalSamples < Math.max(1, Number(minSamples) || 5)) {
+  if (effectiveSamples < Math.max(1, Number(minSamples) || 5)) {
     return { telemetry, overlayPayload: null };
   }
 
@@ -189,29 +234,53 @@ export function synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples = 
       ? jvmProfiles.reduce((a, r) => a + (Number(r.build_duration_p95_ms) || 0), 0) / jvmProfiles.length
       : 0;
   const passRate =
-    profileRows.reduce((a, r) => a + (Number(r.green_runs) || 0), 0) / Math.max(1, totalSamples);
+    totalSamples > 0
+      ? profileRows.reduce((a, r) => a + (Number(r.green_runs) || 0), 0) / Math.max(1, totalSamples)
+      : faultyHandlingCount > 0
+        ? 0.75
+        : 0.9;
 
-  // Fast-building / high-pass JVM fleets pack slightly tighter safely (1280 MB); heavy slow JVM fleets stay conservative (1792 MB)
+  // Fast-building / high-pass JVM fleets pack slightly tighter safely (1280 MB); heavy/faulty JVM fleets stay conservative (1792 MB)
   const jvmMemMb = clampBound(
     'jvmMemMb',
-    jvmAvgP95 > 180_000 ? 1792 : jvmAvgP95 > 0 && jvmAvgP95 < 45_000 && passRate >= 0.85 ? 1280 : 1536
+    jvmAvgP95 > 180_000 || timeoutChurnCount >= 2 ? 1792 : jvmAvgP95 > 0 && jvmAvgP95 < 45_000 && passRate >= 0.85 ? 1280 : 1536
   );
   const nodeMemMb = clampBound('nodeMemMb', nodeProfiles.length > 0 && passRate >= 0.85 ? 640 : 768);
   const pythonMemMb = clampBound('pythonMemMb', pythonProfiles.length > 0 && passRate >= 0.85 ? 640 : 768);
 
-  // Slow fleets tighten bisect rounds & duration so pathological repos never stall fleet tail latency
-  const maxBisectRounds = clampBound('maxBisectRounds', fleetP95DurationMs && fleetP95DurationMs > 180_000 ? 6 : 8);
+  // Slow or hung fleets tighten bisect & hang-detection budgets so pathological repos never stall fleet tail latency
+  const maxBisectRounds = clampBound('maxBisectRounds', (fleetP95DurationMs && fleetP95DurationMs > 180_000) || hungProcessCount >= 2 ? 6 : 8);
   const maxBisectDurationMs = clampBound(
     'maxBisectDurationMs',
-    fleetP95DurationMs && fleetP95DurationMs > 240_000 ? 240_000 : 300_000
+    (fleetP95DurationMs && fleetP95DurationMs > 240_000) || hungProcessCount >= 2 ? 240_000 : 300_000
   );
-  const maxPerOrigin = clampBound('maxPerOrigin', passRate >= 0.9 ? 8 : 6);
-  const postScanConcurrency = clampBound('postScanConcurrency', passRate >= 0.9 ? 8 : 6);
+  const maxPerOrigin = clampBound('maxPerOrigin', faultyHandlingCount >= 3 ? 4 : passRate >= 0.9 ? 8 : 6);
+  const postScanConcurrency = clampBound('postScanConcurrency', passRate >= 0.9 && queueImbalanceCount === 0 ? 8 : 6);
+
+  // Operational stability & queue-balance knobs learned directly from runtime incident trajectories!
+  const hungProcessIdleMs = clampBound(
+    'hungProcessIdleMs',
+    hungProcessCount >= 3 ? 180_000 : hungProcessCount >= 1 ? 240_000 : 300_000
+  );
+  const queueImbalanceThreshold = Number(
+    clampBound('queueImbalanceThreshold', queueImbalanceCount >= 2 ? 1.6 : 2.0).toFixed(2)
+  );
+  const queueStarvationMs = clampBound(
+    'queueStarvationMs',
+    queueStarvationCount >= 2 ? 60_000 : 120_000
+  );
+  const watchdogIntervalMs = clampBound(
+    'watchdogIntervalMs',
+    hungProcessCount >= 2 || queueImbalanceCount >= 2 || faultyHandlingCount >= 2 ? 10_000 : 15_000
+  );
+  const maxJvmConcurrencyShare = Number(
+    clampBound('maxJvmConcurrencyShare', queueStarvationCount >= 1 || queueImbalanceCount >= 2 ? 0.65 : 0.8).toFixed(2)
+  );
 
   const overlayPayload = {
     schemaVersion: '1.0',
     generatedAt,
-    sampleCount: totalSamples,
+    sampleCount: effectiveSamples,
     tuning: {
       jvmMemMb,
       nodeMemMb,
@@ -219,9 +288,14 @@ export function synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples = 
       maxBisectRounds,
       maxBisectDurationMs,
       maxPerOrigin,
-      postScanConcurrency
+      postScanConcurrency,
+      hungProcessIdleMs,
+      queueImbalanceThreshold,
+      queueStarvationMs,
+      watchdogIntervalMs,
+      maxJvmConcurrencyShare
     },
-    rationale: `Calibrated from ${totalSamples} empirical repo runs across ${profileRows.length} repo profile(s) (passRate=${Math.round(passRate * 100)}%, avgPassesToGreen=${avgBuildPassesToGreen ?? 'n/a'}, fleetP95=${fleetP95DurationMs ?? 'n/a'}ms).`
+    rationale: `Calibrated from ${totalSamples} repo runs + ${runtimeIncidentCount} runtime operational trajectories (hung=${hungProcessCount}, imbalance=${queueImbalanceCount}, starvation=${queueStarvationCount}, faultyHandling=${faultyHandlingCount}, passRate=${Math.round(passRate * 100)}%, avgPassesToGreen=${avgBuildPassesToGreen ?? 'n/a'}, fleetP95=${fleetP95DurationMs ?? 'n/a'}ms).`
   };
 
   return { telemetry, overlayPayload };

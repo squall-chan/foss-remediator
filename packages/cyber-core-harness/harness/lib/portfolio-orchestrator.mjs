@@ -696,6 +696,8 @@ export async function runAppBuildAndPatchPhase({
             return {
               ...row,
               sonatypeIqReport: hit.sonatypeIqReport || row.sonatypeIqReport,
+              fixedVersions: Array.from(new Set([...(row.fixedVersions || []), ...(hit.fixedVersions || [])])),
+              iqSuggestedVersionChange: hit.iqSuggestedVersionChange || row.iqSuggestedVersionChange,
               iqMinFixVersion: hit.iqMinFixVersion || row.iqMinFixVersion,
               iqMinSameMajorFixVersion: hit.iqMinSameMajorFixVersion || row.iqMinSameMajorFixVersion,
               iqAdvisory: hit.iqAdvisory || row.iqAdvisory,
@@ -775,7 +777,8 @@ export async function runAppBuildAndPatchPhase({
           srcRow.iqDetail?.found ||
           capturedIqAdvisory ||
           iqRecObj ||
-          srcRow.iqMinFixVersion
+          srcRow.iqMinFixVersion ||
+          srcRow.iqSuggestedVersionChange
       );
       const iqCandidates = Array.from(
         new Set(
@@ -783,17 +786,25 @@ export async function runAppBuildAndPatchPhase({
             ...(Array.isArray(srcRow.fixedVersions) ? srcRow.fixedVersions : []),
             ...(Array.isArray(iqRecObj?.allCandidates) ? iqRecObj.allCandidates : []),
             ...(Array.isArray(capturedIqAdvisory?.fixedVersions) ? capturedIqAdvisory.fixedVersions : []),
+            srcRow.iqSuggestedVersionChange,
             srcRow.iqMinFixVersion,
             srcRow.iqMinSameMajorFixVersion,
+            capturedIqAdvisory?.suggestedVersionChange,
             capturedIqAdvisory?.minFixVersion,
             capturedIqAdvisory?.minSameMajorFixVersion,
+            iqRecObj?.suggestedVersionChange,
+            iqRecObj?.recommendedNonBreaking,
+            iqRecObj?.recommendedNonBreakingWithDependencies,
             iqRecObj?.minFixVersion,
             iqRecObj?.minSameMajorFixVersion,
             iqRecObj?.nextNonFailing,
             iqRecObj?.nextNonFailingWithDependencies,
             iqRecObj?.nextNoViolations,
             iqRecObj?.nextNoSecurityViolations,
-            iqRecObj?.nextNoViolationsWithDependencies
+            iqRecObj?.nextNoSecurityViolationsWithDependencies,
+            iqRecObj?.nextNoViolationsWithDependencies,
+            iqRecObj?.innerSourceLatest,
+            iqRecObj?.innerSourceLatestNonBreaking
           ].filter((v) => isConcreteVersion(v))
         )
       );
@@ -803,17 +814,36 @@ export async function runAppBuildAndPatchPhase({
         const resolvedMin = minInfo.minFixVersion || srcRow.iqMinFixVersion || capturedIqAdvisory?.minFixVersion || iqRecObj?.minFixVersion || null;
         const resolvedSameMajorMin =
           minInfo.minSameMajorFixVersion || srcRow.iqMinSameMajorFixVersion || capturedIqAdvisory?.minSameMajorFixVersion || iqRecObj?.minSameMajorFixVersion || null;
+        const resolvedSuggested =
+          srcRow.iqSuggestedVersionChange ||
+          iqRecObj?.suggestedVersionChange ||
+          capturedIqAdvisory?.suggestedVersionChange ||
+          resolvedSameMajorMin ||
+          resolvedMin ||
+          null;
         internalIqFixVersionsByCvePkg.set(cvePkgKey, minInfo.sortedCandidates.length > 0 ? minInfo.sortedCandidates : iqCandidates);
         iqMinFixByCvePkg.set(cvePkgKey, {
           iqMinFixVersion: resolvedMin,
           iqMinSameMajorFixVersion: resolvedSameMajorMin,
+          iqSuggestedVersionChange: resolvedSuggested,
           iqRecommendedVersions: iqRecObj
-            ? { ...iqRecObj, minFixVersion: resolvedMin, minSameMajorFixVersion: resolvedSameMajorMin }
-            : { minFixVersion: resolvedMin, minSameMajorFixVersion: resolvedSameMajorMin, allCandidates: minInfo.sortedCandidates }
+            ? {
+                ...iqRecObj,
+                suggestedVersionChange: iqRecObj.suggestedVersionChange || resolvedSuggested,
+                minFixVersion: resolvedMin,
+                minSameMajorFixVersion: resolvedSameMajorMin
+              }
+            : {
+                suggestedVersionChange: resolvedSuggested,
+                minFixVersion: resolvedMin,
+                minSameMajorFixVersion: resolvedSameMajorMin,
+                allCandidates: minInfo.sortedCandidates
+              }
         });
         if (capturedIqAdvisory) {
           iqAdvisoryByCvePkg.set(cvePkgKey, {
             ...capturedIqAdvisory,
+            suggestedVersionChange: capturedIqAdvisory.suggestedVersionChange || resolvedSuggested,
             minFixVersion: capturedIqAdvisory.minFixVersion || resolvedMin,
             minSameMajorFixVersion: capturedIqAdvisory.minSameMajorFixVersion || resolvedSameMajorMin
           });
@@ -1058,6 +1088,7 @@ export async function runAppBuildAndPatchPhase({
       (await lookupReliableCveFix(finding.cveId, {
         packageKey: finding.packageKey,
         ecosystem: det.ecosystem,
+        installedVersion: finding.installedVersion || null,
         overlayDir: getStateDir(repoDir),
         advisoryMap,
         kevFile: kevFile || process.env.FOSS_KEV_FILE || null,

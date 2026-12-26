@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { mdTableRow, normalizeMarkdown } from './markdown-lint.mjs';
+import { compactFieldKey, normalizeFieldKey } from './payload-adapter.mjs';
 
 const HEADER_ALIASES = {
   repoUrl: ['github_url', 'repo_url', 'repository_url', 'repository', 'repo', 'url', 'git_url', 'git_repo_url'],
@@ -18,7 +19,22 @@ const HEADER_ALIASES = {
   appName: ['app_name', 'application', 'service', 'service_name', 'app'],
   packageKey: ['package_key', 'package_name', 'package', 'dependency', 'component', 'purl'],
   installedVersion: ['installed_version', 'current_version', 'version'],
-  fixedVersion: ['fixed_version', 'fix_version', 'patched_version'],
+  fixedVersion: [
+    'fixed_version',
+    'fix_version',
+    'patched_version',
+    'suggested_version_change',
+    'suggested_version',
+    'recommended_version',
+    'iq_suggested_version',
+    'iq_recommended_version',
+    'next_no_violations',
+    'next_non_failing',
+    'next_no_violations_version',
+    'next_non_failing_version',
+    'golden_version',
+    'target_version'
+  ],
   severity: ['severity', 'risk', 'risk_level'],
   cvss: ['cvss', 'cvss_score'],
   scanner: ['scanner', 'tool', 'source'],
@@ -40,27 +56,47 @@ const HEADER_ALIASES = {
 };
 
 function normalizeHeader(h) {
-  return String(h || '')
-    .replace(/^\uFEFF/, '')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '');
+  return normalizeFieldKey(h);
 }
 
 function mapCanonicalField(rawHeader) {
   const norm = normalizeHeader(rawHeader);
+  const compact = compactFieldKey(rawHeader);
   for (const [canonical, aliases] of Object.entries(HEADER_ALIASES)) {
-    if (aliases.includes(norm)) return canonical;
+    if (aliases.includes(norm) || aliases.some((a) => compactFieldKey(a) === compact)) return canonical;
   }
   return norm;
 }
 
 /**
- * RFC-4180 compliant CSV line tokenizer supporting quoted fields, embedded commas, and escaped quotes.
+ * Auto-detects delimiter (`,` standard CSV, `;` European Excel CSV, `\t` TSV) from header line.
+ */
+function detectCsvDelimiter(cleanText) {
+  const firstLine = cleanText.split(/\r?\n/, 1)[0] || '';
+  const countOutsideQuotes = (delim) => {
+    let n = 0;
+    let inQ = false;
+    for (let i = 0; i < firstLine.length; i++) {
+      if (firstLine[i] === '"') inQ = !inQ;
+      else if (!inQ && firstLine[i] === delim) n += 1;
+    }
+    return n;
+  };
+  const commas = countOutsideQuotes(',');
+  const semis = countOutsideQuotes(';');
+  const tabs = countOutsideQuotes('\t');
+  if (commas > 0 && commas >= semis && commas >= tabs) return ',';
+  if (tabs > commas && tabs >= semis) return '\t';
+  if (semis > commas) return ';';
+  return ',';
+}
+
+/**
+ * RFC-4180 compliant delimiter-adaptive CSV/TSV tokenizer supporting quoted fields, embedded delimiters, and escaped quotes.
  */
 function parseCsvRecords(text) {
   const clean = String(text || '').replace(/^\uFEFF/, '');
+  const delimiter = detectCsvDelimiter(clean);
   const records = [];
   let row = [];
   let field = '';
@@ -84,7 +120,7 @@ function parseCsvRecords(text) {
 
     if (ch === '"') {
       inQuotes = true;
-    } else if (ch === ',') {
+    } else if (ch === delimiter) {
       row.push(field.trim());
       field = '';
     } else if (ch === '\r' && next === '\n') {

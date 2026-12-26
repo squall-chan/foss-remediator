@@ -95,24 +95,41 @@ export function loadCatalogData(overlayDir = null) {
 }
 
 export function isConcreteVersion(v) {
-  if (v == null) return false;
+  if (v == null || typeof v === 'object') return false;
   const s = String(v).trim();
   if (!s) return false;
-  if (/^(?:managed|unknown|unspecified|n\/a|\*|\$\{.+\})$/i.test(s)) return false;
+  if (/^(?:managed|unknown|unspecified|n\/a|na|none|null|undefined|\*|\$\{.+\}|\[object\s+object\])$/i.test(s)) return false;
+  if (/^(?:CVE-\d{4}-\d+|GHSA-[a-z0-9-]+|CWE-\d+|SONATYPE-\d{4}-\d+|https?:\/\/)/i.test(s)) return false;
+  if (/^\d{4}-\d{2}-\d{2}(?:[T\s].*)?$/.test(s)) return false;
   return /\d/.test(s);
 }
 
 function collectIqRecommendedVersions(iq) {
   const rec = iq?.recommendedVersions;
-  if (!rec || typeof rec !== 'object') return [];
+  if (!rec || typeof rec !== 'object') {
+    const fallback = [iq?.suggestedVersionChange, iq?.iqMinFixVersion, iq?.iqMinSameMajorFixVersion]
+      .filter((v) => isConcreteVersion(v))
+      .map((v) => String(v).trim());
+    return Array.from(new Set(fallback));
+  }
   return Array.from(
     new Set(
       [
         ...(Array.isArray(rec.allCandidates) ? rec.allCandidates : []),
+        iq?.suggestedVersionChange,
+        rec.suggestedVersionChange,
+        rec.recommendedNonBreaking,
+        rec.recommendedNonBreakingWithDependencies,
         rec.nextNonFailing,
         rec.nextNonFailingWithDependencies,
         rec.nextNoViolations,
-        rec.nextNoViolationsWithDependencies
+        rec.nextNoViolationsWithDependencies,
+        rec.nextNoSecurityViolations,
+        rec.nextNoSecurityViolationsWithDependencies,
+        rec.innerSourceLatest,
+        rec.innerSourceLatestNonBreaking,
+        rec.minSameMajorFixVersion,
+        rec.minFixVersion
       ]
         .filter((v) => isConcreteVersion(v))
         .map((v) => String(v).trim())
@@ -490,53 +507,148 @@ function matchInventoryComponent(packageKey, purlPrefix, repoInventory) {
 }
 
 /**
- * Normalizes CSV rows, CycloneDX, OSV, Trivy, SARIF, or custom JSON into canonical EnrichedFindings.
+ * Fault-tolerant normalizer across CSV rows, CycloneDX 1.4–1.6, OSV, Trivy, SARIF,
+ * and drifted camelCase/snake_case/envelope-wrapped SCA JSON into canonical EnrichedFindings.
  */
 export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = null, overlayDir = null } = {}) {
   const { cveCatalog, vulnerableSymbols } = loadCatalogData(overlayDir);
   let items = [];
 
-  if (format === 'csv' || (Array.isArray(rawInput) && rawInput[0]?.cveId)) {
-    items = rawInput;
-  } else if (rawInput?.vulnerabilities && Array.isArray(rawInput.vulnerabilities)) {
-    // CycloneDX or custom sca-report.json
-    items = rawInput.vulnerabilities.map((v) => ({
-      cveId: v.id || v.cveId,
-      packageKey: v.packageKey || v.affects?.[0]?.ref || null,
-      installedVersion: v.installedVersion || null,
-      fixedVersions: v.fixedVersions || (v.fixedVersion ? [v.fixedVersion] : []),
-      cvss: v.cvss ?? v.ratings?.[0]?.score ?? null,
-      severity: v.severity || v.ratings?.[0]?.severity || null,
-      kev: v.kev ?? false,
-      epss: v.epss ?? null
-    }));
-  } else if (rawInput?.Results && Array.isArray(rawInput.Results)) {
+  // Safely unwrap single-key API envelopes (`{ data: ... }`, `{ report: ... }`, `{ payload: ... }`)
+  let src = rawInput;
+  if (src && typeof src === 'object' && !Array.isArray(src)) {
+    for (const envKey of ['data', 'payload', 'report', 'result']) {
+      if (
+        src[envKey] &&
+        typeof src[envKey] === 'object' &&
+        !src.vulnerabilities &&
+        !src.Results &&
+        !src.results &&
+        !src.vulns &&
+        !src.runs &&
+        !src.findings
+      ) {
+        src = src[envKey];
+        break;
+      }
+    }
+  }
+
+  const normalizeRowAliases = (row) => {
+    if (!row || typeof row !== 'object') return null;
+    const cveId = row.cveId || row.cve_id || row.cve || row.vulnerabilityId || row.vulnerability_id || row.id || null;
+    if (!cveId) return null;
+    const pkgKey =
+      row.packageKey ||
+      row.package_key ||
+      row.packageName ||
+      row.package_name ||
+      row.component ||
+      row.package?.name ||
+      row.affects?.[0]?.ref ||
+      null;
+    const instVer =
+      row.installedVersion ||
+      row.installed_version ||
+      row.currentVersion ||
+      row.current_version ||
+      row.package?.version ||
+      row.version ||
+      null;
+    const rawFixes = [];
+    for (const candidate of [
+      row.fixedVersions,
+      row.fixed_versions,
+      row.fixedVersion,
+      row.fixed_version,
+      row.suggestedVersionChange,
+      row.suggested_version_change,
+      row.iqSuggestedVersionChange,
+      row.recommendedVersion,
+      row.recommended_version
+    ]) {
+      if (Array.isArray(candidate)) {
+        for (const el of candidate) {
+          const val = typeof el === 'object' ? el?.version || el?.identifier : el;
+          if (isConcreteVersion(val)) rawFixes.push(String(val).trim());
+        }
+      } else if (typeof candidate === 'string') {
+        for (const part of candidate.split(/[;|,]\s*/)) {
+          if (isConcreteVersion(part)) rawFixes.push(part.trim());
+        }
+      } else if (candidate && typeof candidate === 'object') {
+        const val = candidate.version || candidate.identifier || candidate.data?.componentIdentifier?.coordinates?.version;
+        if (isConcreteVersion(val)) rawFixes.push(String(val).trim());
+      }
+    }
+    return {
+      ...row,
+      cveId,
+      packageKey: pkgKey,
+      installedVersion: instVer,
+      fixedVersions: Array.from(new Set(rawFixes)),
+      cvss: row.cvss ?? row.cvss_score ?? row.cvssScore ?? row.ratings?.[0]?.score ?? null,
+      severity: row.severity || row.risk_level || row.ratings?.[0]?.severity || null,
+      kev: Boolean(row.kev ?? row.cisa_kev ?? false),
+      epss: row.epss ?? row.epss_score ?? null
+    };
+  };
+
+  if (format === 'csv' || Array.isArray(src)) {
+    items = (Array.isArray(src) ? src : []).map(normalizeRowAliases).filter(Boolean);
+  } else if (src?.vulnerabilities && Array.isArray(src.vulnerabilities)) {
+    // CycloneDX 1.4–1.6 or custom sca-report.json
+    const compByRef = new Map();
+    for (const c of Array.isArray(src.components) ? src.components : []) {
+      if (!c || typeof c !== 'object') continue;
+      const key = c.group ? `${c.group}:${c.name}` : c.name || null;
+      if (c['bom-ref']) compByRef.set(c['bom-ref'], { packageKey: key, version: c.version || null });
+    }
+    for (const v of src.vulnerabilities) {
+      if (!v || typeof v !== 'object') continue;
+      const aff0 = Array.isArray(v.affects) ? v.affects[0] : null;
+      const compMeta = aff0?.ref ? compByRef.get(aff0.ref) : null;
+      const cdxFixed = (aff0?.versions || [])
+        .filter((x) => x && x.status === 'unaffected' && isConcreteVersion(x.version))
+        .map((x) => String(x.version).trim());
+      const norm = normalizeRowAliases({
+        ...v,
+        cveId: v.id || v.cveId || v.cve_id,
+        packageKey: v.packageKey || v.package_key || compMeta?.packageKey || aff0?.ref || null,
+        installedVersion: v.installedVersion || v.installed_version || compMeta?.version || null,
+        fixedVersions: Array.from(new Set([...(Array.isArray(v.fixedVersions) ? v.fixedVersions : v.fixedVersion ? [v.fixedVersion] : []), ...cdxFixed]))
+      });
+      if (norm) items.push(norm);
+    }
+  } else if (src?.Results && Array.isArray(src.Results)) {
     // Trivy JSON
-    for (const r of rawInput.Results) {
-      for (const v of r.Vulnerabilities || []) {
+    for (const r of src.Results) {
+      for (const v of r?.Vulnerabilities || []) {
+        if (!v || typeof v !== 'object') continue;
         items.push({
           cveId: v.VulnerabilityID,
           packageKey: v.PkgName,
           installedVersion: v.InstalledVersion,
-          fixedVersions: v.FixedVersion ? v.FixedVersion.split(',').map((s) => s.trim()) : [],
+          fixedVersions: v.FixedVersion ? String(v.FixedVersion).split(',').map((s) => s.trim()).filter(isConcreteVersion) : [],
           severity: v.Severity,
-          cvss: v.CVSS?.nvd?.V3Score ?? null
+          cvss: v.CVSS?.nvd?.V3Score ?? v.CVSS?.ghsa?.V3Score ?? null
         });
       }
     }
-  } else if (rawInput?.results && Array.isArray(rawInput.results)) {
+  } else if (src?.results && Array.isArray(src.results)) {
     // Google OSV-Scanner JSON output
-    for (const r of rawInput.results) {
-      for (const pkgEntry of r.packages || []) {
-        const pkgName = pkgEntry.package?.name || null;
-        const installedVersion = pkgEntry.package?.version || null;
-        for (const v of pkgEntry.vulnerabilities || []) {
+    for (const r of src.results) {
+      for (const pkgEntry of r?.packages || []) {
+        const pkgName = pkgEntry?.package?.name || null;
+        const installedVersion = pkgEntry?.package?.version || null;
+        for (const v of pkgEntry?.vulnerabilities || []) {
+          if (!v || typeof v !== 'object') continue;
           const cveAlias = (v.aliases || []).find((a) => /^CVE-\d{4}-\d+/i.test(a));
           const osvFixed = [];
           for (const aff of v.affected || []) {
-            for (const rng of aff.ranges || []) {
-              for (const ev of rng.events || []) {
-                if (ev.fixed) osvFixed.push(ev.fixed);
+            for (const rng of aff?.ranges || []) {
+              for (const ev of rng?.events || []) {
+                if (isConcreteVersion(ev?.fixed)) osvFixed.push(String(ev.fixed).trim());
               }
             }
           }
@@ -549,89 +661,99 @@ export function normalizeScaInput(rawInput, { format = 'auto', repoInventory = n
         }
       }
     }
-  } else if (rawInput?.vulns && Array.isArray(rawInput.vulns)) {
+  } else if (src?.vulns && Array.isArray(src.vulns)) {
     // Raw OSV API response
-    for (const v of rawInput.vulns) {
+    for (const v of src.vulns) {
+      if (!v || typeof v !== 'object') continue;
       const cveAlias = (v.aliases || []).find((a) => /^CVE-\d{4}-\d+/i.test(a));
       items.push({ cveId: cveAlias || v.id });
     }
-  } else if (rawInput?.runs && Array.isArray(rawInput.runs)) {
+  } else if (src?.runs && Array.isArray(src.runs)) {
     // SARIF
-    for (const run of rawInput.runs) {
-      for (const res of run.results || []) {
-        const match = String(res.ruleId || '').match(/CVE-\d{4}-\d+/i);
+    for (const run of src.runs) {
+      for (const res of run?.results || []) {
+        const match = String(res?.ruleId || res?.message?.text || '').match(/CVE-\d{4}-\d+/i);
         if (match) {
-          items.push({ cveId: match[0].toUpperCase(), notes: res.message?.text || '' });
+          items.push({ cveId: match[0].toUpperCase(), notes: res?.message?.text || '' });
         }
       }
     }
+  } else if (Array.isArray(src?.findings)) {
+    items = src.findings.map(normalizeRowAliases).filter(Boolean);
   }
 
-  const enriched = items.map((item) => {
-    const cveId = String(item.cveId || '').toUpperCase();
-    const cat = cveCatalog.cves?.[cveId] || {};
-    const sym = vulnerableSymbols.symbols?.[cveId] || {};
-    const iq = item.iqDetail || null;
-    const packageKey = item.packageKey || iq?.packageKey || cat.packageKey || null;
-    const inv = matchInventoryComponent(packageKey, cat.purlPrefix, repoInventory);
+  const enriched = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    try {
+      const cveId = String(item.cveId || '').trim().toUpperCase();
+      if (!cveId) continue;
+      const cat = cveCatalog.cves?.[cveId] || {};
+      const sym = vulnerableSymbols.symbols?.[cveId] || {};
+      const iq = item.iqDetail || null;
+      const packageKey = item.packageKey || iq?.packageKey || cat.packageKey || null;
+      const inv = matchInventoryComponent(packageKey, cat.purlPrefix, repoInventory);
 
-    const baseFixed =
-      item.fixedVersions?.length > 0
-        ? item.fixedVersions
-        : item.fixedVersion
-          ? String(item.fixedVersion)
-              .split(/[;|]/)
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : cat.fixedVersions || [];
-    const fixedVersions = Array.from(
-      new Set([...baseFixed, ...collectIqRecommendedVersions(iq)].filter((v) => isConcreteVersion(v)))
-    );
+      const baseFixed =
+        item.fixedVersions?.length > 0
+          ? item.fixedVersions
+          : item.fixedVersion
+            ? String(item.fixedVersion)
+                .split(/[;|,]/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : cat.fixedVersions || [];
+      const fixedVersions = Array.from(
+        new Set([...baseFixed, ...collectIqRecommendedVersions(iq)].filter((v) => isConcreteVersion(v)))
+      );
 
-    const cvss = item.cvss ?? iq?.cvss ?? cat.cvss ?? 0;
-    const kev = item.kev ?? cat.kev ?? false;
-    const epss = item.epss ?? cat.epss ?? 0;
+      const cvss = item.cvss ?? iq?.cvss ?? cat.cvss ?? 0;
+      const kev = item.kev ?? cat.kev ?? false;
+      const epss = item.epss ?? cat.epss ?? 0;
 
-    // Never allow placeholder 'managed'/'unknown' to mask a concrete version (would make parseVersion().major === 0
-    // and misclassify every same-major minor fix as a Track D / Tier 2 MAJOR jump!).
-    const resolvedInstalledVersion =
-      [item.installedVersion, iq?.installedVersion, inv?.version].find((v) => isConcreteVersion(v)) ||
-      item.installedVersion ||
-      iq?.installedVersion ||
-      inv?.version ||
-      null;
+      // Never allow placeholder 'managed'/'unknown' to mask a concrete version (would make parseVersion().major === 0
+      // and misclassify every same-major minor fix as a Track D / Tier 2 MAJOR jump!).
+      const resolvedInstalledVersion =
+        [item.installedVersion, iq?.installedVersion, inv?.version].find((v) => isConcreteVersion(v)) ||
+        item.installedVersion ||
+        iq?.installedVersion ||
+        inv?.version ||
+        null;
 
-    return {
-      cveId,
-      title: cat.title || item.title || cveId,
-      ecosystem: cat.ecosystem || null,
-      packageKey,
-      purl:
-        inv?.purl ||
-        iq?.purl ||
-        (cat.purlPrefix && isConcreteVersion(resolvedInstalledVersion)
-          ? `${cat.purlPrefix}@${resolvedInstalledVersion}`
-          : cat.purlPrefix || null),
-      installedVersion: resolvedInstalledVersion,
-      fixedVersions,
-      latestOverallVersion: cat.latestOverallVersion || null,
-      eol: cat.eol ?? false,
-      severity: (item.severity || iq?.severity || cat.severity || 'UNKNOWN').toUpperCase(),
-      cvss,
-      kev,
-      epss,
-      priorityScore: computePriorityScore({ kev, epss, cvss }),
-      breakingChanges: cat.breakingChanges || [],
-      recommendedAlternatives: cat.recommendedAlternatives || [],
-      remediationNotes: cat.remediationNotes || '',
-      importPrefixes: sym.importPrefixes || [],
-      vulnerableSymbols: item.vulnerableSymbols || sym.vulnerableSymbols || [],
-      reflectionSinks: sym.reflectionSinks || [],
-      repoUrl: item.repoUrl || null,
-      sonatypeIqReport: item.sonatypeIqReport || iq?.reportUrl || null,
-      iqDetail: iq
-    };
-  });
+      enriched.push({
+        cveId,
+        title: cat.title || item.title || cveId,
+        ecosystem: cat.ecosystem || null,
+        packageKey,
+        purl:
+          inv?.purl ||
+          iq?.purl ||
+          (cat.purlPrefix && isConcreteVersion(resolvedInstalledVersion)
+            ? `${cat.purlPrefix}@${resolvedInstalledVersion}`
+            : cat.purlPrefix || null),
+        installedVersion: resolvedInstalledVersion,
+        fixedVersions,
+        latestOverallVersion: cat.latestOverallVersion || null,
+        eol: cat.eol ?? false,
+        severity: String(item.severity || iq?.severity || cat.severity || 'UNKNOWN').toUpperCase(),
+        cvss,
+        kev,
+        epss,
+        priorityScore: computePriorityScore({ kev, epss, cvss }),
+        breakingChanges: cat.breakingChanges || [],
+        recommendedAlternatives: cat.recommendedAlternatives || [],
+        remediationNotes: cat.remediationNotes || '',
+        importPrefixes: sym.importPrefixes || [],
+        vulnerableSymbols: item.vulnerableSymbols || sym.vulnerableSymbols || [],
+        reflectionSinks: sym.reflectionSinks || [],
+        repoUrl: item.repoUrl || null,
+        sonatypeIqReport: item.sonatypeIqReport || iq?.reportUrl || null,
+        iqDetail: iq
+      });
+    } catch {
+      // Fault-tolerant isolation: skip single malformed item without aborting valid findings
+    }
+  }
 
   return enriched.sort((a, b) => b.priorityScore - a.priorityScore);
 }

@@ -5,6 +5,12 @@ import { compareVersions, evaluateEolHorizon, parseVersion } from './sca-normali
 import { readTtlDiskCache, withSingleFlight, writeTtlDiskCache } from './perf-cache.mjs';
 import { fetchWithResilience } from './resilience.mjs';
 import { loadRsiRuntimeTuningOverlay } from '../core/intelligence/rsi-overlay-loader.mjs';
+import {
+  extractAdaptiveRegistryItems,
+  getCanonicalProp,
+  isPlausiblePackageVersion,
+  safeJsonParse
+} from './payload-adapter.mjs';
 
 const NEXUS_TTL_MS = 6 * 60 * 60 * 1000; // 6h persistent disk TTL for Nexus/Artifactory availability snapshots
 const _originRestUnsupported = new Set(); // Remember Artifactory/raw mirror origins returning 404/405 for Nexus REST v1
@@ -270,39 +276,92 @@ function lookupOfflineNexusEntry(packageKey, { nexusVersionMap = {}, cacheDir = 
 }
 
 export function parseMavenMetadataXml(xmlText) {
-  const versions = [];
-  for (const m of String(xmlText || '').matchAll(/<version>\s*([^<\s]+)\s*<\/version>/gi)) {
-    versions.push(m[1].trim());
+  const versions = new Set();
+  const raw = String(xmlText || '');
+  for (const m of raw.matchAll(/<version>\s*([^<\s]+)\s*<\/version>/gi)) {
+    const v = m[1].trim();
+    if (isPlausiblePackageVersion(v)) versions.add(v);
   }
-  return Array.from(new Set(versions)).sort(compareVersions);
+  for (const tag of ['release', 'latest']) {
+    const m = raw.match(new RegExp(`<${tag}>\\s*([^<\\s]+)\\s*<\\/${tag}>`, 'i'));
+    if (m && isPlausiblePackageVersion(m[1].trim())) versions.add(m[1].trim());
+  }
+  return Array.from(versions).sort(compareVersions);
 }
 
 export function parseNpmRegistryMetadata(json) {
-  const versions = Object.keys(json?.versions || {}).sort(compareVersions);
-  const versionTimestamps = {};
-  for (const [ver, iso] of Object.entries(json?.time || {})) {
-    if (ver !== 'created' && ver !== 'modified' && typeof iso === 'string') {
-      versionTimestamps[ver] = iso;
+  if (!json || typeof json !== 'object') return { versions: [], versionTimestamps: {} };
+  const versionSet = new Set();
+  if (Array.isArray(json.versions)) {
+    for (const v of json.versions) {
+      const sv = typeof v === 'object' ? v?.version : v;
+      if (isPlausiblePackageVersion(sv)) versionSet.add(String(sv).trim());
+    }
+  } else if (json.versions && typeof json.versions === 'object') {
+    for (const k of Object.keys(json.versions)) {
+      if (isPlausiblePackageVersion(k)) versionSet.add(k.trim());
     }
   }
-  return { versions, versionTimestamps };
+  const distTags = json['dist-tags'] || json.distTags || null;
+  if (distTags && typeof distTags === 'object') {
+    for (const tv of Object.values(distTags)) {
+      if (isPlausiblePackageVersion(tv)) versionSet.add(String(tv).trim());
+    }
+  }
+  const versionTimestamps = {};
+  const timeObj = json.time || json.timestamps || json.versionTimestamps || {};
+  if (timeObj && typeof timeObj === 'object') {
+    for (const [ver, iso] of Object.entries(timeObj)) {
+      if (ver !== 'created' && ver !== 'modified' && typeof iso === 'string' && isPlausiblePackageVersion(ver)) {
+        versionTimestamps[ver] = iso;
+      }
+    }
+  }
+  return { versions: Array.from(versionSet).sort(compareVersions), versionTimestamps };
 }
 
 export function parsePypiRegistryMetadata(textOrJson) {
   const versionTimestamps = {};
-  if (typeof textOrJson === 'object' && textOrJson?.releases) {
-    const versions = [];
-    for (const [ver, files] of Object.entries(textOrJson.releases)) {
-      versions.push(ver);
-      const firstUpload = Array.isArray(files) ? files.find((f) => f.upload_time_iso_8601)?.upload_time_iso_8601 : null;
-      if (firstUpload) versionTimestamps[ver] = firstUpload;
+  const versions = new Set();
+  const extractVerFromWheelOrTar = (filename) => {
+    const m = String(filename || '').match(/-([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[a-z0-9._-]*)?)\.(?:whl|tar\.gz|zip|tgz)/i);
+    if (!m) return null;
+    const cleaned = m[1].replace(/-(?:py[23]|none|any|cp\d+|pp\d+).*$/i, '').trim();
+    return isPlausiblePackageVersion(cleaned) ? cleaned : null;
+  };
+  if (typeof textOrJson === 'object' && textOrJson !== null) {
+    if (textOrJson.releases && typeof textOrJson.releases === 'object') {
+      for (const [ver, files] of Object.entries(textOrJson.releases)) {
+        if (!isPlausiblePackageVersion(ver)) continue;
+        versions.add(ver);
+        const firstUpload = Array.isArray(files)
+          ? files.find((f) => f?.upload_time_iso_8601 || f?.upload_time || f?.['upload-time'])
+          : null;
+        const ts = firstUpload?.upload_time_iso_8601 || firstUpload?.upload_time || firstUpload?.['upload-time'] || null;
+        if (ts) versionTimestamps[ver] = String(ts);
+      }
     }
-    return { versions: Array.from(new Set(versions)).sort(compareVersions), versionTimestamps };
+    // PEP 691 JSON Simple Repository API (`{ meta, files: [{ filename, "upload-time" }] }`)
+    if (Array.isArray(textOrJson.files)) {
+      for (const f of textOrJson.files) {
+        const ver = extractVerFromWheelOrTar(f?.filename || f?.url || f?.name);
+        if (!ver) continue;
+        versions.add(ver);
+        const ts = f?.['upload-time'] || f?.upload_time_iso_8601 || f?.upload_time || null;
+        if (ts && !versionTimestamps[ver]) versionTimestamps[ver] = String(ts);
+      }
+    }
+    if (isPlausiblePackageVersion(textOrJson.info?.version)) {
+      versions.add(String(textOrJson.info.version).trim());
+    }
+    if (versions.size > 0) {
+      return { versions: Array.from(versions).sort(compareVersions), versionTimestamps };
+    }
   }
   // PEP 503 Simple HTML index fallback
-  const versions = new Set();
-  for (const m of String(textOrJson || '').matchAll(/-([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[a-z0-9._-]*)?)\.(?:whl|tar\.gz|zip)/gi)) {
-    versions.add(m[1].replace(/-(?:py[23]|none|any|cp\d+).*$/i, ''));
+  for (const m of String(textOrJson || '').matchAll(/-([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[a-z0-9._-]*)?)\.(?:whl|tar\.gz|zip|tgz)/gi)) {
+    const cleaned = m[1].replace(/-(?:py[23]|none|any|cp\d+|pp\d+).*$/i, '').trim();
+    if (isPlausiblePackageVersion(cleaned)) versions.add(cleaned);
   }
   return { versions: Array.from(versions).sort(compareVersions), versionTimestamps };
 }
@@ -657,28 +716,22 @@ async function querySingleRegistryUrl({
           }
         );
         if (resp.ok) {
-          restOk = true;
-          const json = JSON.parse(await resp.text());
-          for (const item of json.items || []) {
-            const ver = item.version;
-            if (!ver) continue;
-            const verStr = String(ver);
-            const isQuarantined = Boolean(
-              item.quarantined ||
-                String(item.repository || '').toLowerCase().includes('quarantine') ||
-                (item.assets || []).some((a) => a.quarantined || String(a.path || '').includes('-quarantine'))
-            );
-            for (const asset of item.assets || []) {
-              const lm = asset?.lastModified || asset?.blobCreated || null;
-              if (lm && (!versionTimestamps[verStr] || String(lm) > String(versionTimestamps[verStr]))) {
-                versionTimestamps[verStr] = String(lm);
-              }
-            }
-            if (isQuarantined) quarSet.add(verStr);
-            else availSet.add(verStr);
+          const parsedRest = safeJsonParse(await resp.text());
+          if (!parsedRest.ok || !parsedRest.data) {
+            errors.push(`Non-JSON response from ${pageUrl}: ${parsedRest.error}`);
+            break;
           }
-          pageUrl = json.continuationToken
-            ? `${searchUrl}&continuationToken=${encodeURIComponent(String(json.continuationToken))}`
+          restOk = true;
+          const adaptedPage = extractAdaptiveRegistryItems(parsedRest.data);
+          for (const qv of adaptedPage.quarantinedVersions) quarSet.add(qv);
+          for (const av of adaptedPage.availableVersions) availSet.add(av);
+          for (const [verStr, lm] of Object.entries(adaptedPage.versionTimestamps || {})) {
+            if (!versionTimestamps[verStr] || String(lm) > String(versionTimestamps[verStr])) {
+              versionTimestamps[verStr] = String(lm);
+            }
+          }
+          pageUrl = adaptedPage.continuationToken
+            ? `${searchUrl}&continuationToken=${encodeURIComponent(adaptedPage.continuationToken)}`
             : null;
         } else {
           if (pages === 1 && (resp.status === 404 || resp.status === 405)) {
@@ -728,6 +781,12 @@ async function querySingleRegistryUrl({
       kind: 'maven-xml',
       url: `${resolvedNexusUrl}/${g.replace(/\./g, '/')}/${a}/maven-metadata.xml`
     });
+    if (resolvedNexusUrl.includes('repo1.maven.org')) {
+      fallbackTargets.push({
+        kind: 'maven-central-solr',
+        url: `https://search.maven.org/solrsearch/select?q=${encodeURIComponent(`g:"${g}" AND a:"${a}"`)}&core=gav&rows=100&wt=json`
+      });
+    }
   } else if (ecosystem === 'node-npm') {
     fallbackTargets.push({ kind: 'npm-json', url: `${resolvedNexusUrl}/${encodeURIComponent(pkg)}` });
   } else if (ecosystem === 'python-pip') {
@@ -783,47 +842,103 @@ async function querySingleRegistryUrl({
       if (target.kind === 'maven-xml') {
         const versions = parseMavenMetadataXml(text);
         if (versions.length > 0) return mergeProtocolResult('maven-metadata-xml', versions);
+      } else if (target.kind === 'maven-central-solr') {
+        const parsedJson = safeJsonParse(text);
+        const docs = Array.isArray(parsedJson.data?.response?.docs) ? parsedJson.data.response.docs : [];
+        const tsMap = {};
+        const verSet = new Set();
+        for (const doc of docs) {
+          const v = doc?.v || doc?.latestVersion;
+          if (!isPlausiblePackageVersion(v)) continue;
+          const clean = String(v).trim();
+          verSet.add(clean);
+          if (doc?.timestamp && Number.isFinite(Number(doc.timestamp))) {
+            tsMap[clean] = new Date(Number(doc.timestamp)).toISOString();
+          }
+        }
+        const versions = Array.from(verSet).sort(compareVersions);
+        if (versions.length > 0) return mergeProtocolResult('maven-central-solr', versions, tsMap);
       } else if (target.kind === 'npm-json') {
-        const parsed = parseNpmRegistryMetadata(JSON.parse(text));
+        const parsedJson = safeJsonParse(text);
+        if (!parsedJson.ok) { errors.push(`Non-JSON npm response from ${target.url}`); continue; }
+        const parsed = parseNpmRegistryMetadata(parsedJson.data);
         if (parsed.versions.length > 0) return mergeProtocolResult('npm-registry-json', parsed.versions, parsed.versionTimestamps);
       } else if (target.kind === 'pypi-json' || target.kind === 'pypi-simple') {
-        const parsed = parsePypiRegistryMetadata(target.kind === 'pypi-json' ? JSON.parse(text) : text);
+        const parsedJson = safeJsonParse(text);
+        const input = parsedJson.ok ? parsedJson.data : text;
+        const parsed = parsePypiRegistryMetadata(input);
         if (parsed.versions.length > 0) return mergeProtocolResult(target.kind, parsed.versions, parsed.versionTimestamps);
       } else if (target.kind === 'go-proxy-list') {
-        const versions = Array.from(new Set(text.split(/\r?\n/).map((s) => s.trim().replace(/^v/, '')).filter(Boolean))).sort(compareVersions);
+        const versions = Array.from(
+          new Set(
+            text
+              .split(/\r?\n/)
+              .map((s) => s.trim().replace(/^v/, ''))
+              .filter((v) => isPlausiblePackageVersion(v))
+          )
+        ).sort(compareVersions);
         if (versions.length > 0) return mergeProtocolResult('go-proxy-list', versions);
       } else if (target.kind === 'nuget-flat') {
-        const json = JSON.parse(text);
-        const versions = Array.from(new Set((json.versions || []).map(String))).sort(compareVersions);
+        const parsedJson = safeJsonParse(text);
+        if (!parsedJson.ok || !parsedJson.data) { errors.push(`Non-JSON NuGet response from ${target.url}`); continue; }
+        const json = parsedJson.data;
+        const verSet = new Set();
+        for (const v of json.versions || []) {
+          if (isPlausiblePackageVersion(v)) verSet.add(String(v).trim());
+        }
+        // NuGet v3 Registration Index shape (`items[].items[].catalogEntry.version`)
+        for (const page of json.items || []) {
+          for (const leaf of page?.items || []) {
+            const cv = leaf?.catalogEntry?.version || leaf?.version;
+            if (isPlausiblePackageVersion(cv)) verSet.add(String(cv).trim());
+          }
+        }
+        const versions = Array.from(verSet).sort(compareVersions);
         if (versions.length > 0) return mergeProtocolResult('nuget-flatcontainer', versions);
       } else if (target.kind === 'crates-api') {
-        const json = JSON.parse(text);
+        const parsedJson = safeJsonParse(text);
+        if (!parsedJson.ok || !parsedJson.data) { errors.push(`Non-JSON crates response from ${target.url}`); continue; }
+        const json = parsedJson.data;
         const tsMap = {};
         const versions = [];
         for (const v of json.versions || []) {
-          if (!v?.num || v.yanked) continue;
-          versions.push(String(v.num));
-          if (v.created_at) tsMap[String(v.num)] = String(v.created_at);
+          if (!v || typeof v !== 'object') continue;
+          const yanked = Boolean(getCanonicalProp(v, ['yanked', 'is_yanked']).value);
+          const num = getCanonicalProp(v, ['num', 'version', 'number']).value;
+          if (!isPlausiblePackageVersion(num) || yanked) continue;
+          const clean = String(num).trim();
+          versions.push(clean);
+          const ts = getCanonicalProp(v, ['created_at', 'createdAt', 'published_at']).value;
+          if (ts) tsMap[clean] = String(ts);
         }
         if (versions.length > 0) return mergeProtocolResult('crates-api', versions, tsMap);
       } else if (target.kind === 'rubygems-api') {
-        const arr = JSON.parse(text);
+        const parsedJson = safeJsonParse(text);
+        if (!parsedJson.ok || !parsedJson.data) { errors.push(`Non-JSON rubygems response from ${target.url}`); continue; }
+        const arr = Array.isArray(parsedJson.data) ? parsedJson.data : parsedJson.data?.versions || [];
         const tsMap = {};
         const versions = [];
         for (const v of Array.isArray(arr) ? arr : []) {
-          if (!v?.number || v.yanked) continue;
-          versions.push(String(v.number));
-          if (v.created_at) tsMap[String(v.number)] = String(v.created_at);
+          if (!v || typeof v !== 'object') continue;
+          const yanked = Boolean(getCanonicalProp(v, ['yanked', 'is_yanked']).value);
+          const num = getCanonicalProp(v, ['number', 'version', 'num']).value;
+          if (!isPlausiblePackageVersion(num) || yanked) continue;
+          const clean = String(num).trim();
+          versions.push(clean);
+          const ts = getCanonicalProp(v, ['created_at', 'createdAt', 'built_at']).value;
+          if (ts) tsMap[clean] = String(ts);
         }
         if (versions.length > 0) return mergeProtocolResult('rubygems-api', versions, tsMap);
       } else if (target.kind === 'composer-p2') {
-        const json = JSON.parse(text);
+        const parsedJson = safeJsonParse(text);
+        if (!parsedJson.ok || !parsedJson.data) { errors.push(`Non-JSON composer response from ${target.url}`); continue; }
+        const json = parsedJson.data;
         const entries = json?.packages?.[pkg.toLowerCase()] || json?.packages?.[pkg] || [];
         const tsMap = {};
         const versions = [];
         for (const v of Array.isArray(entries) ? entries : []) {
-          const num = String(v?.version || '').replace(/^v/, '');
-          if (!num || /dev/i.test(num)) continue;
+          const num = String(v?.version || v?.version_normalized || '').replace(/^v/, '').trim();
+          if (!isPlausiblePackageVersion(num) || /dev/i.test(num)) continue;
           versions.push(num);
           if (v.time) tsMap[num] = String(v.time);
         }
@@ -1263,6 +1378,9 @@ export async function queryExternalPublicRegistryFix({
   packageKey,
   installedVersion = null,
   minFixFloor = null,
+  minEolMonths = 3,
+  referenceDate = null,
+  eolCatalog = null,
   allowNetwork = false,
   fetchImpl = globalThis.fetch,
   timeoutMs = 6000,
@@ -1344,7 +1462,10 @@ export async function queryExternalPublicRegistryFix({
       ecosystem: eco,
       pkg,
       resolvedNexusUrl: publicRegUrl,
-      headers: { Accept: 'application/json, application/xml, text/plain, */*' },
+      headers: {
+        Accept: 'application/json, application/xml, text/plain, */*',
+        'User-Agent': 'foss-remediator/1.0'
+      },
       fetchImpl,
       timeoutMs,
       circuitBreaker,
@@ -1355,34 +1476,28 @@ export async function queryExternalPublicRegistryFix({
 
   const avail = (res.availableVersions || []).filter((v) => !isPrereleaseVersion(v)).sort(compareVersions);
   const floor = minFixFloor;
-  const qualifies = avail.filter((v) => compareVersions(v, floor) >= 0 && (!installedVersion || compareVersions(v, installedVersion) > 0));
+  const rawQualifies = avail.filter((v) => compareVersions(v, floor) >= 0 && (!installedVersion || compareVersions(v, installedVersion) > 0));
+  const eolSafeQualifies = rawQualifies.filter(
+    (v) => evaluateEolHorizon(pkg, v, { referenceDate, minEolMonths, eolCatalog }).safe
+  );
+  // Honor GR-009 (>= 3-month EOL) on external versions: prefer EOL-safe qualifying versions,
+  // and NEVER return a still-vulnerable version (< minFixFloor) as an external fix!
+  const qualifies = eolSafeQualifies.length > 0 ? eolSafeQualifies : rawQualifies;
   const sameMajorQualifying = instP ? qualifies.filter((v) => parseVersion(v).major === instP.major) : [];
   const higherMajorQualifying = instP ? qualifies.filter((v) => parseVersion(v).major > instP.major) : [];
-  // Also track latest available same-major & higher-major externally (even if only one meets the advisory floor,
-  // record the exact latest external minor and latest external major + clickable URLs for full developer visibility!)
-  const allSameMajorExt = instP
-    ? avail.filter((v) => parseVersion(v).major === instP.major && (!installedVersion || compareVersions(v, installedVersion) > 0))
-    : [];
-  const allHigherMajorExt = instP
-    ? avail.filter((v) => parseVersion(v).major > instP.major)
-    : [];
 
   const externalLatestMinorVersion =
     sameMajorQualifying.length > 0
       ? sameMajorQualifying[sameMajorQualifying.length - 1]
-      : allSameMajorExt.length > 0
-        ? allSameMajorExt[allSameMajorExt.length - 1]
-        : fallbackIsSameMajor
-          ? minFixFloor
-          : null;
+      : fallbackIsSameMajor
+        ? minFixFloor
+        : null;
   const externalLatestMajorVersion =
     higherMajorQualifying.length > 0
       ? higherMajorQualifying[higherMajorQualifying.length - 1]
-      : allHigherMajorExt.length > 0
-        ? allHigherMajorExt[allHigherMajorExt.length - 1]
-        : fallbackIsHigherMajor
-          ? minFixFloor
-          : null;
+      : fallbackIsHigherMajor
+        ? minFixFloor
+        : null;
 
   const chosen =
     sameMajorQualifying.length > 0
@@ -1515,21 +1630,26 @@ export async function verifyVersionAcrossAllInternalNexus({
           { fetchImpl, timeoutMs, maxAttempts: 2, baseDelayMs: 150, maxDelayMs: 1000, circuitBreaker, signal }
         );
         if (resp.ok) {
-          sawReachableResponse = true;
-          const json = JSON.parse(await resp.text());
-          for (const item of json.items || []) {
-            const iv = item?.version ? String(item.version) : null;
-            if (!iv || (iv !== ver && compareVersions(iv, ver) !== 0)) continue;
-            const isQ = Boolean(
-              item.quarantined ||
-                String(item.repository || '').toLowerCase().includes('quarantine') ||
-                (item.assets || []).some((a) => a.quarantined || String(a.path || '').includes('-quarantine'))
-            );
-            if (isQ) quarantined = true;
-            else if (!foundVer) foundVer = iv;
-          }
-          if (quarantined || foundVer) {
-            return { regUrl: base, reachable: true, foundVer, quarantined, errors };
+          const parsedSearch = safeJsonParse(await resp.text());
+          if (parsedSearch.ok && parsedSearch.data) {
+            sawReachableResponse = true;
+            const adapted = extractAdaptiveRegistryItems(parsedSearch.data);
+            for (const qv of adapted.quarantinedVersions) {
+              if (qv === ver || compareVersions(qv, ver) === 0) quarantined = true;
+            }
+            if (!quarantined) {
+              for (const av of adapted.availableVersions) {
+                if (av === ver || compareVersions(av, ver) === 0) {
+                  foundVer = av;
+                  break;
+                }
+              }
+            }
+            if (quarantined || foundVer) {
+              return { regUrl: base, reachable: true, foundVer, quarantined, errors };
+            }
+          } else {
+            errors.push(`Non-JSON exact-rest response from ${exactSearchUrl}`);
           }
         } else if (resp.status === 404 || resp.status === 405) {
           _originRestUnsupported.add(base);
@@ -1556,6 +1676,9 @@ export async function verifyVersionAcrossAllInternalNexus({
     } else if (eco === 'node-npm') {
       const encPkg = pkg.startsWith('@') ? `@${pkg.slice(1).split('/').map(encodeURIComponent).join('/')}` : encodeURIComponent(pkg);
       directUrls.push({ kind: 'npm-ver', url: `${base}/${encPkg}/${encodeURIComponent(ver)}` });
+      if (pkg.startsWith('@')) {
+        directUrls.push({ kind: 'npm-packument', url: `${base}/${encodeURIComponent(pkg)}` });
+      }
     } else if (eco === 'python-pip') {
       directUrls.push({ kind: 'pypi-ver', url: `${base}/pypi/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}/json` });
     } else if (eco === 'dotnet-nuget') {
@@ -1564,13 +1687,19 @@ export async function verifyVersionAcrossAllInternalNexus({
       const escapedGo = pkg.replace(/[A-Z]/g, (c) => `!${c.toLowerCase()}`);
       const vTag = ver.startsWith('v') ? ver : `v${ver}`;
       directUrls.push({ kind: 'go-info', url: `${base}/${escapedGo}/@v/${encodeURIComponent(vTag)}.info` });
+    } else if (eco === 'rust-cargo') {
+      directUrls.push({ kind: 'crates-api', url: `${base}/api/v1/crates/${encodeURIComponent(pkg)}` });
+    } else if (eco === 'ruby-bundler') {
+      directUrls.push({ kind: 'rubygems-api', url: `${base}/api/v1/versions/${encodeURIComponent(pkg)}.json` });
+    } else if (eco === 'php-composer' && pkg.includes('/')) {
+      directUrls.push({ kind: 'composer-p2', url: `${base}/p2/${pkg.toLowerCase()}.json` });
     }
 
     for (const target of directUrls) {
       try {
         const resp = await fetchWithResilience(
           target.url,
-          { method: 'GET', headers },
+          { method: 'GET', headers: { ...headers, 'User-Agent': 'foss-remediator/1.0' } },
           { fetchImpl, timeoutMs, maxAttempts: 2, baseDelayMs: 150, maxDelayMs: 1000, circuitBreaker, signal }
         );
         if (resp.status === 404) {
@@ -1585,9 +1714,40 @@ export async function verifyVersionAcrossAllInternalNexus({
         if (resp.ok) {
           sawReachableResponse = true;
           if (target.kind === 'nuget-flat') {
-            const json = JSON.parse(await resp.text());
-            const hit = (json.versions || []).find((v) => String(v) === ver || compareVersions(String(v), ver) === 0);
-            if (hit) foundVer = String(hit);
+            const parsed = safeJsonParse(await resp.text());
+            if (parsed.ok && parsed.data) {
+              const allVers = [...(parsed.data.versions || [])];
+              for (const pg of parsed.data.items || []) {
+                for (const lf of pg?.items || []) {
+                  if (lf?.catalogEntry?.version) allVers.push(lf.catalogEntry.version);
+                }
+              }
+              const hit = allVers.find((v) => String(v) === ver || compareVersions(String(v), ver) === 0);
+              if (hit) foundVer = String(hit);
+            }
+          } else if (target.kind === 'npm-packument') {
+            const parsed = safeJsonParse(await resp.text());
+            if (parsed.ok && parsed.data) {
+              const meta = parseNpmRegistryMetadata(parsed.data);
+              const hit = meta.versions.find((v) => v === ver || compareVersions(v, ver) === 0);
+              if (hit) foundVer = hit;
+            }
+          } else if (target.kind === 'crates-api' || target.kind === 'rubygems-api' || target.kind === 'composer-p2') {
+            const parsed = safeJsonParse(await resp.text());
+            if (parsed.ok && parsed.data) {
+              const arr =
+                target.kind === 'composer-p2'
+                  ? parsed.data?.packages?.[pkg.toLowerCase()] || parsed.data?.packages?.[pkg] || []
+                  : Array.isArray(parsed.data)
+                    ? parsed.data
+                    : parsed.data?.versions || [];
+              const hit = (Array.isArray(arr) ? arr : []).find((entry) => {
+                if (!entry || entry.yanked || entry.is_yanked) return false;
+                const cand = String(entry.num || entry.number || entry.version || '').replace(/^v/, '').trim();
+                return cand && (cand === ver || compareVersions(cand, ver) === 0);
+              });
+              if (hit) foundVer = String(hit.num || hit.number || hit.version).replace(/^v/, '').trim();
+            }
           } else {
             foundVer = ver;
           }
@@ -1981,7 +2141,12 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
   const externalLookupReason = effectiveIqMin
     ? internalGapCheck.gapReason || 'INTERNAL_LATEST_BELOW_ADVISORY_MIN_REQUIREMENT'
     : 'NO_INTERNAL_FIX_AVAILABLE';
-  const confirmedFixFloor = reconciliation.minSameMajorFixFloor || effectiveIqMin || extFixVer || null;
+  const confirmedFixFloor =
+    reconciliation.minSameMajorFixFloor ||
+    effectiveIqMin ||
+    reconciliation.advisoryMinRequirement ||
+    extFixVer ||
+    null;
 
   if (!offline && confirmedFixFloor && allowExternalNetwork && !internalGapCheck.internalMeetsAdvisoryRequirement) {
     externalLookupTriggered = true;
@@ -1991,6 +2156,9 @@ export async function finalizeExternalFixWithAllNexusDoubleCheck({
         packageKey,
         installedVersion,
         minFixFloor: confirmedFixFloor,
+        minEolMonths,
+        referenceDate,
+        eolCatalog,
         allowNetwork: true,
         fetchImpl,
         circuitBreaker,
@@ -2299,7 +2467,11 @@ export function reconcileFixWithNexus({
   // within the same major (or >= min major fix floor for higher majors) so pruned/quarantined floor
   // versions do NOT falsely fail when newer safe minor/patch versions sit in internal Nexus!
   const nexusExpandedCandidates = [];
-  if (nexusQueried && (minSameMajorFixFloor || minMajorFixFloorByMajor.size > 0)) {
+  const lowestHigherMajorFloor =
+    minMajorFixFloorByMajor.size > 0
+      ? Array.from(minMajorFixFloorByMajor.values()).sort(compareVersions)[0]
+      : null;
+  if (nexusQueried && (minSameMajorFixFloor || lowestHigherMajorFloor)) {
     const sortedAvail = Array.from(nexusAvailSet).sort(compareVersions);
     for (const ver of sortedAvail) {
       if (matchedVersionSet.has(ver) || nexusQuarSet.has(ver)) continue;
@@ -2311,8 +2483,11 @@ export function reconcileFixWithNexus({
         Boolean(minSameMajorFixFloor) &&
         pv.major === installed.major &&
         compareVersions(ver, minSameMajorFixFloor) >= 0;
-      const majorFloor = minMajorFixFloorByMajor.get(pv.major);
-      const qualifiesHigherMajor = Boolean(majorFloor) && compareVersions(ver, majorFloor) >= 0;
+      const majorFloor = minMajorFixFloorByMajor.get(pv.major) || lowestHigherMajorFloor;
+      const qualifiesHigherMajor =
+        pv.major > installed.major &&
+        Boolean(majorFloor) &&
+        compareVersions(ver, majorFloor) >= 0;
       if (!qualifiesSameMajor && !qualifiesHigherMajor) continue;
 
       const eol = evaluateEolHorizon(packageKey, ver, { referenceDate, minEolMonths, eolCatalog });

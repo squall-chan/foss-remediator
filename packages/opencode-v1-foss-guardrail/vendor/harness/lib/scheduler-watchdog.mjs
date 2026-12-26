@@ -501,6 +501,14 @@ export function createSchedulerWatchdog({
 
   const memStore = ledger?.memory || null;
 
+  const selectNonAvoidedArm = (candidateArms = [], prior = null) => {
+    const avoidSet = new Set(Array.isArray(prior?.avoidActions) ? prior.avoidActions : []);
+    const eligible = (candidateArms || []).filter((a) => !avoidSet.has(a));
+    if (prior?.recommendedArm && !avoidSet.has(prior.recommendedArm)) return prior.recommendedArm;
+    if (eligible.length > 0) return eligible[0];
+    return prior?.recommendedArm || candidateArms?.[0] || null;
+  };
+
   const recallRuntimePrior = ({ incidentType, ecosystem = 'portfolio', candidateArms = [] } = {}) => {
     if (!memStore || typeof memStore.recallRuntimeMitigationPrior !== 'function') {
       return { recommendedArm: candidateArms[0] || null, avoidActions: [], recommendedCards: [], rankedArms: [] };
@@ -781,6 +789,7 @@ export function createSchedulerWatchdog({
         freeDiskMb: disk?.freeDiskMb ?? null
       },
       recentErrors: recentErrs,
+      avoidActions: memoryPrior.avoidActions || [],
       currentControlPlane: controlPlane.snapshotState(),
       priorInterventions: controlPlane.patchHistory.slice(-5),
       allowedDirectives: Object.values(WATCHDOG_DIRECTIVES),
@@ -938,24 +947,44 @@ export function createSchedulerWatchdog({
         }
       }
 
-      // ── 1. Tier-1 Pause-and-Probe Auto-Resume ──
-      if (controlPlane.launchPaused && !controlPlane.humanEscalationActive) {
-        let shouldResume = controlPlane.pauseUntilMs > 0 && now >= controlPlane.pauseUntilMs;
+      // ── 1. Tier-1 Pause-and-Probe Auto-Resume (Zero-HITL Autonomous Recovery) ──
+      if (controlPlane.launchPaused) {
+        let shouldResume =
+          !controlPlane.humanEscalationActive && controlPlane.pauseUntilMs > 0 && now >= controlPlane.pauseUntilMs;
+        let recoveredFromAuthEscalation = false;
         if (typeof onHealthProbe === 'function') {
           try {
-            const probe = await onHealthProbe({ origin: controlPlane.probeOrigin, reason: controlPlane.pauseReason });
-            if (probe?.healthy) shouldResume = true;
+            const probe = await onHealthProbe({
+              origin: controlPlane.probeOrigin,
+              reason: controlPlane.pauseReason,
+              humanEscalationActive: controlPlane.humanEscalationActive
+            });
+            if (probe?.healthy) {
+              shouldResume = true;
+              recoveredFromAuthEscalation = Boolean(controlPlane.humanEscalationActive);
+            }
           } catch {
             // stay paused until healthy or timeout
           }
         }
         if (shouldResume) {
           lastPauseEndedAtMs = now;
+          if (recoveredFromAuthEscalation) {
+            controlPlane.humanEscalationActive = false;
+            authAlertEmitted = false;
+          }
           applyGuardedPatch(
-            { directive: WATCHDOG_DIRECTIVES.RESUME_LAUNCHES, rationale: 'Health probe healthy or pause window elapsed — resuming launches.' },
+            {
+              directive: WATCHDOG_DIRECTIVES.RESUME_LAUNCHES,
+              rationale: recoveredFromAuthEscalation
+                ? 'Autonomous zero-HITL health probe confirmed auth/origin recovery — clearing escalation pause and resuming launches.'
+                : 'Health probe healthy or pause window elapsed — resuming launches.'
+            },
             { source: 'TIER1' }
           );
-          tickEvents.push({ type: 'TIER1_RESUMED_LAUNCHES' });
+          tickEvents.push({
+            type: recoveredFromAuthEscalation ? 'TIER1_AUTONOMOUS_AUTH_RECOVERED' : 'TIER1_RESUMED_LAUNCHES'
+          });
         }
       }
 
@@ -1152,12 +1181,13 @@ export function createSchedulerWatchdog({
         for (const hp of hungFound) {
           killedPids.add(hp.pid);
           const incidentType = hp.hangKind === 'OUTPUT_LIVELOCK' ? 'OUTPUT_LIVELOCK' : 'HUNG_PROCESS';
+          const hungArms = ['KILL_HUNG_PROCESS_TREE_AND_REQUEUE', 'KILL_AND_EXTEND_TIMEOUT_RETRY'];
           const prior = recallRuntimePrior({
             incidentType,
             ecosystem: hp.ecosystem || 'portfolio',
-            candidateArms: ['KILL_HUNG_PROCESS_TREE_AND_REQUEUE', 'KILL_AND_EXTEND_TIMEOUT_RETRY']
+            candidateArms: hungArms
           });
-          const chosenArm = prior.recommendedArm || 'KILL_HUNG_PROCESS_TREE_AND_REQUEUE';
+          const chosenArm = selectNonAvoidedArm(hungArms, prior) || 'KILL_HUNG_PROCESS_TREE_AND_REQUEUE';
           const reason = `Watchdog detected ${hp.hangKind} on pid=${hp.pid} (${hp.appName || hp.command}, silent=${Math.round(hp.silentForMs / 1000)}s, elapsed=${Math.round(hp.elapsedMs / 1000)}s)`;
           const detEv = emitEvent({
             type: 'WATCHDOG_HUNG_PROCESS_DETECTED',
@@ -1251,7 +1281,7 @@ export function createSchedulerWatchdog({
             ecosystem: sample.ecosystem || 'portfolio',
             candidateArms
           });
-          const chosenArm = prior.recommendedArm || candidateArms[0];
+          const chosenArm = selectNonAvoidedArm(candidateArms, prior) || candidateArms[0];
           let mitigationApplied = false;
 
           if (chosenArm === 'KICK_DISPATCHER_AND_REFRESH_HEADROOM') {
@@ -1455,7 +1485,7 @@ export function createSchedulerWatchdog({
               ecosystem: ws?.oldestQueuedEntry?.ecosystem || 'portfolio',
               candidateArms
             });
-            const chosenArm = prior.recommendedArm || candidateArms[0];
+            const chosenArm = selectNonAvoidedArm(candidateArms, prior) || candidateArms[0];
             const tier2CapCooling = lastTier2CallAtMs > 0 && now - lastTier2CallAtMs < supervisorCooldownMs;
             const relaxedCaps = {};
             if (!hasRecentInfraFailures && !tier2CapCooling && controlPlane.ecosystemCaps.size > 0) {
@@ -1691,7 +1721,10 @@ export function createSchedulerWatchdog({
 
           let appliedFirst = null;
           let appliedCount = 0;
-          for (const p of patches.slice(0, 8)) {
+          const avoidDirs = new Set(Array.isArray(packet.avoidActions) ? packet.avoidActions : []);
+          const nonAvoidedPatches = patches.filter((p) => p && !avoidDirs.has(String(p.directive || '').trim()));
+          const orderedPatches = nonAvoidedPatches.length > 0 ? nonAvoidedPatches : patches;
+          for (const p of orderedPatches.slice(0, 8)) {
             if (appliedCount >= 4) break;
             const res = applyGuardedPatch(p, { source: 'TIER2_SUPERVISOR' });
             if (res.applied) {

@@ -35,6 +35,7 @@ import { acquireRepo, acquireRepoAsync, slugifyRepoUrl } from './repo-manager.mj
 import { buildRepoMap, buildRepoMapAsync, createRepoScanContext, queryDependencySlice } from './repo-map.mjs';
 import { execFileAsync, resolveAdaptiveBuildTimeoutMs } from './exec-async.mjs';
 import { runSleepConsolidation } from '../core/intelligence/memory-consolidator.mjs';
+import { runAutonomousRsiCycle } from '../core/intelligence/rsi-evolver.mjs';
 import { buildMultiNexusBuildOverlay } from './build-accelerator.mjs';
 import {
   buildAdaptiveSandboxTestExclusions,
@@ -55,7 +56,9 @@ import {
 import {
   detectRuntimeMismatchFromBuildLog,
   discoverInstalledPolyglotRuntimes,
+  planRuntimeMismatchCandidates,
   resolveInternalToolchainSetup,
+  runtimeKindForEcosystem,
   selectBestMatchingRuntime
 } from './runtime-resolver.mjs';
 import { classifyTrack, compareVersions, evaluateEolHorizon, isConcreteVersion, loadCatalogData, normalizeScaInput, parseVersion } from './sca-normalizer.mjs';
@@ -388,31 +391,59 @@ export async function runAppBuildAndPatchPhase({
   let replayedSandboxExclusions = null;
   let discoveredWinningRuntime = null;
   let discoveredWinningSandboxFilter = null;
+  const runtimeSwitchHistory = [];
 
   const applyRepoDnaBuildOverrides = () => {
     replayedLearnedRuntime = null;
-    if (
-      repoDnaProfile?.learnedRuntime &&
-      resolvedToolchainSetup?.runtime?.precedenceSource !== 'USER_INSTRUCTION'
-    ) {
+    if (resolvedToolchainSetup?.runtime?.precedenceSource !== 'USER_INSTRUCTION') {
       try {
-        const rt = repoDnaProfile.learnedRuntime;
-        const availRts =
-          installedRuntimesByKind?.[rt.runtimeKind] ||
-          (rt.runtimeKind === 'jdk' ? installedJdks : null) ||
-          discoverInstalledPolyglotRuntimes({ runtimeKind: rt.runtimeKind });
-        const rtSel = selectBestMatchingRuntime({
-          runtimeKind: rt.runtimeKind,
-          requiredVersion: rt.version,
-          installedRuntimes: availRts
-        });
-        if (rtSel.matched && rtSel.selectedRuntime) {
-          activeRuntimeEnv = { ...activeRuntimeEnv, ...rtSel.scopedEnv };
-          replayedLearnedRuntime = {
-            runtimeKind: rt.runtimeKind,
-            version: rtSel.selectedRuntime.version || rt.version,
-            home: rtSel.selectedRuntime.home || null
-          };
+        const activeKind = runtimeKindForEcosystem(det.ecosystem);
+        let targetRt = repoDnaProfile?.learnedRuntime || null;
+        let targetSource = 'REPO_DNA';
+        // Cross-repo RSI Shoot-Straight Runtime Recall: when a repo has no Repo DNA and no explicit REPO_CONFIG pin,
+        // recall proven JDK 17/21 or Node 16/18/20/22 runtime from sibling parent-BOM/org trajectories & L3 RSI overlays!
+        if (
+          !targetRt &&
+          activeKind !== 'generic' &&
+          resolvedToolchainSetup?.runtime?.precedenceSource !== 'REPO_CONFIG' &&
+          typeof ledger?.memory?.recallToolchainRuntimePrior === 'function'
+        ) {
+          const availForRecall =
+            installedRuntimesByKind?.[activeKind] ||
+            (activeKind === 'jdk' ? installedJdks : null) ||
+            discoverInstalledPolyglotRuntimes({ runtimeKind: activeKind });
+          const prior = ledger.memory.recallToolchainRuntimePrior({
+            ecosystem: det.ecosystem,
+            runtimeKind: activeKind,
+            parentBomFamily: inv?.bomGraph?.parent?.packageKey || null,
+            orgUnit: orgUnit || 'default-org',
+            applicationId: applicationId || appName,
+            installedVersions: (availForRecall || []).map((r) => String(r.version ?? r.major)).filter(Boolean)
+          });
+          if (prior?.recommendedVersion) {
+            targetRt = { runtimeKind: activeKind, version: prior.recommendedVersion };
+            targetSource = prior.source || 'RSI_TOOLCHAIN_PRIOR';
+          }
+        }
+        if (targetRt?.runtimeKind && targetRt?.version) {
+          const availRts =
+            installedRuntimesByKind?.[targetRt.runtimeKind] ||
+            (targetRt.runtimeKind === 'jdk' ? installedJdks : null) ||
+            discoverInstalledPolyglotRuntimes({ runtimeKind: targetRt.runtimeKind });
+          const rtSel = selectBestMatchingRuntime({
+            runtimeKind: targetRt.runtimeKind,
+            requiredVersion: targetRt.version,
+            installedRuntimes: availRts
+          });
+          if (rtSel.matched && rtSel.selectedRuntime) {
+            activeRuntimeEnv = { ...activeRuntimeEnv, ...rtSel.scopedEnv };
+            replayedLearnedRuntime = {
+              runtimeKind: targetRt.runtimeKind,
+              version: rtSel.selectedRuntime.version || targetRt.version,
+              home: rtSel.selectedRuntime.home || null,
+              source: targetSource
+            };
+          }
         }
       } catch {
         // non-fatal fallback to standard toolchain selection
@@ -432,6 +463,153 @@ export async function runAppBuildAndPatchPhase({
     }
   };
   applyRepoDnaBuildOverrides();
+
+  /**
+   * Intelligent Trajectory-Guided Multi-Candidate Runtime Mismatch Recovery (0 LLM tokens, part of RSI):
+   * Never gives up after a single JDK 17/21 or Node 16/18/20/22 toolchain mismatch!
+   * Iterates across RSI-ranked non-repeating installed runtimes, records failed AND winning trajectories
+   * into SQLite (`memory_trajectories`, `memory_bandit_stats`, `negative_repair_memory`, Repo DNA)
+   * so future builds & sibling repos shoot straight to the right runtime automatically.
+   */
+  const attemptAdaptiveRuntimeRecovery = async ({ failedRes, probeFn, stageLabel = 'POST_BUILD', maxSwitches = 3 } = {}) => {
+    if (!failedRes || typeof probeFn !== 'function') {
+      return { recovered: false, res: failedRes, switchedRuntime: null, attemptedVersions: [] };
+    }
+    const initialMismatch = detectRuntimeMismatchFromBuildLog(`${failedRes?.error || ''}\n${failedRes?.output || ''}`);
+    if (!initialMismatch.mismatched || !initialMismatch.runtimeKind) {
+      return { recovered: false, res: failedRes, switchedRuntime: null, attemptedVersions: [] };
+    }
+    const rtKind = initialMismatch.runtimeKind;
+    const availRts =
+      installedRuntimesByKind?.[rtKind] ||
+      (rtKind === 'jdk' ? installedJdks : null) ||
+      discoverInstalledPolyglotRuntimes({ runtimeKind: rtKind });
+    const initialVersion =
+      replayedLearnedRuntime?.runtimeKind === rtKind
+        ? replayedLearnedRuntime.version
+        : resolvedToolchainSetup?.runtime?.selectedRuntime?.version ||
+          (initialMismatch.detectedCurrentMajor != null ? String(initialMismatch.detectedCurrentMajor) : null);
+
+    const failedVersions = [];
+    if (initialVersion) failedVersions.push(String(initialVersion));
+
+    const parentBomKey = inv?.bomGraph?.parent?.packageKey || null;
+    const learnedPrior =
+      typeof ledger?.memory?.recallToolchainRuntimePrior === 'function'
+        ? ledger.memory.recallToolchainRuntimePrior({
+            ecosystem: det.ecosystem,
+            runtimeKind: rtKind,
+            parentBomFamily: parentBomKey,
+            mismatchSignature: initialMismatch.mismatchSignature,
+            orgUnit: orgUnit || 'default-org',
+            applicationId: applicationId || appName,
+            installedVersions: (availRts || []).map((r) => String(r.version ?? r.major)).filter(Boolean)
+          })
+        : null;
+
+    const triedSet = new Set(failedVersions.map((v) => String(v)));
+    let curRes = failedRes;
+    let curMismatch = initialMismatch;
+    let winningCandidate = null;
+    const attemptedVersions = [];
+
+    for (let attempt = 0; attempt < Math.max(1, Number(maxSwitches) || 3); attempt++) {
+      const candidates = planRuntimeMismatchCandidates({
+        runtimeKind: rtKind,
+        mismatch: curMismatch,
+        installedRuntimes: availRts,
+        currentVersion: initialVersion,
+        learnedPrior,
+        avoidVersions: Array.from(triedSet),
+        maxCandidates: 1
+      });
+      const cand = candidates[0];
+      if (!cand || !cand.selectedRuntime) break;
+      const candVer = String(cand.version);
+      triedSet.add(candVer);
+      attemptedVersions.push(candVer);
+      const nextEnv = { ...activeRuntimeEnv, ...cand.scopedEnv };
+      progress?.appStage({
+        appName,
+        stage: 'RUNTIME_SWITCH',
+        detail: `${stageLabel}: switching scoped ${rtKind} runtime -> ${candVer} (${cand.source})`
+      });
+      const retryStart = Date.now();
+      const retryRes = await probeFn(nextEnv, cand);
+      const switchRecord = {
+        stage: stageLabel,
+        runtimeKind: rtKind,
+        fromVersion: initialVersion,
+        toVersion: candVer,
+        home: cand.selectedRuntime.home || null,
+        source: cand.source,
+        mismatchSignature: curMismatch.mismatchSignature,
+        passed: Boolean(retryRes?.passed),
+        durationMs: retryRes?.durationMs ?? Date.now() - retryStart
+      };
+      runtimeSwitchHistory.push(switchRecord);
+      curRes = retryRes || curRes;
+
+      if (retryRes?.passed) {
+        activeRuntimeEnv = nextEnv;
+        discoveredWinningRuntime = { runtimeKind: rtKind, version: candVer };
+        winningCandidate = cand;
+        if (typeof ledger?.memory?.recordToolchainMismatchTrajectory === 'function') {
+          try {
+            ledger.memory.recordToolchainMismatchTrajectory({
+              runId,
+              snapshotDate: referenceDate,
+              applicationId: applicationId || appName,
+              orgUnit: orgUnit || 'default-org',
+              ecosystem: det.ecosystem,
+              runtimeKind: rtKind,
+              parentBomFamily: parentBomKey,
+              mismatchSignature: initialMismatch.mismatchSignature,
+              failedVersions,
+              winningVersion: candVer,
+              recovered: true,
+              durationMs: switchRecord.durationMs,
+              detail: `${stageLabel}: switched ${rtKind} -> ${candVer} (${cand.source}) after "${initialMismatch.matchedSignal}"`
+            });
+          } catch {
+            // non-fatal trajectory write
+          }
+        }
+        return { recovered: true, res: retryRes, switchedRuntime: cand, attemptedVersions };
+      }
+
+      failedVersions.push(candVer);
+      const nextMismatch = detectRuntimeMismatchFromBuildLog(`${retryRes?.error || ''}\n${retryRes?.output || ''}`);
+      if (!nextMismatch.mismatched) {
+        // Build progressed past the toolchain mismatch to a different non-toolchain error — keep this runtime env and stop switching
+        activeRuntimeEnv = nextEnv;
+        break;
+      }
+      curMismatch = nextMismatch;
+    }
+
+    if (typeof ledger?.memory?.recordToolchainMismatchTrajectory === 'function') {
+      try {
+        ledger.memory.recordToolchainMismatchTrajectory({
+          runId,
+          snapshotDate: referenceDate,
+          applicationId: applicationId || appName,
+          orgUnit: orgUnit || 'default-org',
+          ecosystem: det.ecosystem,
+          runtimeKind: rtKind,
+          parentBomFamily: parentBomKey,
+          mismatchSignature: initialMismatch.mismatchSignature,
+          failedVersions,
+          winningVersion: null,
+          recovered: false,
+          detail: `${stageLabel}: toolchain mismatch "${initialMismatch.matchedSignal}" persisted after trying [${failedVersions.join(', ')}]`
+        });
+      } catch {
+        // non-fatal trajectory write
+      }
+    }
+    return { recovered: false, res: curRes, switchedRuntime: winningCandidate, attemptedVersions };
+  };
 
   if (repoDnaProfile?.learnedSandboxTestFilter?.stop003Verified === true) {
     try {
@@ -579,7 +757,16 @@ export async function runAppBuildAndPatchPhase({
     if (typeof effectiveBaselineProbe === 'function') {
       progress?.appStage({ appName, stage: 'BASELINE_BUILD', detail: `${det.ecosystem} baseline check` });
       try {
-        const probeRes = await effectiveBaselineProbe({ repoUrl, appName, repoDir, ecosystem: det.ecosystem, signal });
+        let probeRes = await effectiveBaselineProbe({ repoUrl, appName, repoDir, ecosystem: det.ecosystem, runtimeEnv: activeRuntimeEnv, signal });
+        if (probeRes && !probeRes.passed) {
+          const baseRtRec = await attemptAdaptiveRuntimeRecovery({
+            failedRes: probeRes,
+            stageLabel: 'BASELINE_BUILD',
+            probeFn: (nextEnv) =>
+              effectiveBaselineProbe({ repoUrl, appName, repoDir, ecosystem: det.ecosystem, runtimeEnv: nextEnv, signal })
+          });
+          if (baseRtRec.res) probeRes = baseRtRec.res;
+        }
         baselineLogPath = probeRes?.logPath || null;
         baselineBlueprintOnly = Boolean(probeRes?.blueprint && probeRes?.realBuildExecuted === false);
         if (probeRes && !probeRes.passed) {
@@ -2137,16 +2324,17 @@ export async function runAppBuildAndPatchPhase({
     }
   }
 
-  // Level-2 RSI Pre-Pass-1 Proactive Companion Alignment:
-  // When high-confidence (conf >= 0.90, n >= 3, consecutiveFailures === 0, ACTIVE) oracle-verified
-  // companion-alignment recipes exist in SQLite Memory for patched Quick-Win packages, apply validated
-  // same-major non-quarantined EOL-safe companion bumps BEFORE Pass 1 to prevent companion-skew failures!
+  // Level-2 RSI "Shoot Straight With the Most Effective Trajectory" + Pre-Pass-1 Proactive Companion Alignment:
+  // Resolves the highest-effectiveness verified trajectory at 0 LLM tokens, enforces the hard NEVER-REPEAT
+  // anti-repeat failure blocklist, and applies validated same-major non-quarantined EOL-safe companion bumps
+  // BEFORE Pass 1 so the harness jumps straight to the proven winning trajectory!
   const appliedProactiveRecipes = [];
+  let optimalTrajectoryFastPath = null;
   if (
     applyQuickWins &&
     manifestChangesCount > 0 &&
     patchedItems.length > 0 &&
-    ledger?.memory?.recallHighConfidenceProactiveRecipes
+    (ledger?.memory?.resolveOptimalTrajectoryFastPath || ledger?.memory?.recallHighConfidenceProactiveRecipes)
   ) {
     try {
       const patchedPkgs = Array.from(new Set(patchedItems.map((w) => w.finding.packageKey).filter(Boolean)));
@@ -2160,15 +2348,48 @@ export async function runAppBuildAndPatchPhase({
         const key = comp.group ? `${comp.group}:${comp.name}` : comp.name;
         if (key && isConcreteVersion(comp.version)) invVerByPkg.set(key.toLowerCase(), comp.version);
       }
-      const proactiveCandidates = ledger.memory.recallHighConfidenceProactiveRecipes({
-        ecosystem: det.ecosystem,
-        packageKeys: patchedPkgs,
-        orgUnit: orgUnit || sdlcContext?.orgUnit || 'default-org',
-        applicationId: applicationId || appName,
-        minConfidence: 0.90,
-        minSuccesses: 3,
-        maxRecipes: 3
-      });
+      const fastPath =
+        typeof ledger.memory.resolveOptimalTrajectoryFastPath === 'function'
+          ? ledger.memory.resolveOptimalTrajectoryFastPath({
+              ecosystem: det.ecosystem,
+              packageKeys: patchedPkgs,
+              orgUnit: orgUnit || sdlcContext?.orgUnit || 'default-org',
+              applicationId: applicationId || appName,
+              minConfidence: 0.90
+            })
+          : null;
+      const blockedPairsSet = new Set(
+        (fastPath?.antiRepeatBlocklist?.blockedVersionPairs || []).map((p) => String(p).toLowerCase())
+      );
+      if (fastPath) {
+        optimalTrajectoryFastPath = {
+          shootStraight: Boolean(fastPath.shootStraight),
+          bestStrategyId: fastPath.bestStrategy?.strategyId || null,
+          bestAction: fastPath.bestAction || null,
+          bestCodemodRuleId: fastPath.bestCodemod?.ruleId || null,
+          antiRepeatBlockedCount: fastPath.antiRepeatBlocklist?.totalBlocked || 0,
+          rationale: fastPath.rationale
+        };
+      }
+      const recalledProactive =
+        typeof ledger.memory.recallHighConfidenceProactiveRecipes === 'function'
+          ? ledger.memory.recallHighConfidenceProactiveRecipes({
+              ecosystem: det.ecosystem,
+              packageKeys: patchedPkgs,
+              orgUnit: orgUnit || sdlcContext?.orgUnit || 'default-org',
+              applicationId: applicationId || appName,
+              minConfidence: 0.90,
+              minSuccesses: 3,
+              maxRecipes: 3
+            })
+          : [];
+      const seenRecipeIds = new Set();
+      const proactiveCandidates = [];
+      for (const rec of [...(fastPath?.proactiveRecipes || []), ...recalledProactive]) {
+        if (!rec?.strategyId || seenRecipeIds.has(rec.strategyId)) continue;
+        seenRecipeIds.add(rec.strategyId);
+        proactiveCandidates.push(rec);
+      }
       for (const rec of proactiveCandidates) {
         const changes = rec.executableRecipe?.changes || [];
         const validatedChanges = [];
@@ -2178,6 +2399,10 @@ export async function runAppBuildAndPatchPhase({
           const ver = String(ch.targetVersion || '').trim();
           const normPkg = pkg.toLowerCase();
           if (!pkg || !isConcreteVersion(ver)) {
+            allSafe = false;
+            break;
+          }
+          if (blockedPairsSet.has(`${normPkg}@${ver}`)) {
             allSafe = false;
             break;
           }
@@ -2429,41 +2654,29 @@ export async function runAppBuildAndPatchPhase({
                 r?.exitCode === 124 ||
                 /timed?\s*out|stalled with no output|APP_TIMEOUT|exceeded hard ceiling/i.test(`${r?.error || ''}\n${r?.output || ''}`)
             );
-          const rtCheck = detectRuntimeMismatchFromBuildLog(`${effectivePostRes?.error || ''}\n${effectivePostRes?.output || ''}`);
-          const targetReqVer = rtCheck.requiredVersion || (rtCheck.requiredMajor != null ? String(rtCheck.requiredMajor) : null);
-          if (rtCheck.mismatched && rtCheck.runtimeKind && targetReqVer) {
-            const availRts =
-              installedRuntimesByKind?.[rtCheck.runtimeKind] ||
-              (rtCheck.runtimeKind === 'jdk' ? installedJdks : null) ||
-              discoverInstalledPolyglotRuntimes({ runtimeKind: rtCheck.runtimeKind });
-            const rtSel = selectBestMatchingRuntime({ runtimeKind: rtCheck.runtimeKind, requiredVersion: targetReqVer, installedRuntimes: availRts });
-            if (rtSel.matched && rtSel.selectedRuntime) {
-              activeRuntimeEnv = { ...activeRuntimeEnv, ...rtSel.scopedEnv };
-              progress?.appStage({ appName, stage: 'RUNTIME_SWITCH', detail: `Switching scoped ${rtCheck.runtimeKind} runtime to ${rtSel.selectedRuntime.version}` });
-              const rtRetry = await effectivePostBuildProbe({
+          const rtRec = await attemptAdaptiveRuntimeRecovery({
+            failedRes: effectivePostRes,
+            stageLabel: 'POST_BUILD',
+            probeFn: (nextEnv) =>
+              effectivePostBuildProbe({
                 repoUrl,
                 appName,
                 repoDir,
                 ecosystem: det.ecosystem,
                 cves: preliminaryCves,
-                runtimeEnv: activeRuntimeEnv,
+                runtimeEnv: nextEnv,
                 timeoutMs: effectiveBuildTimeoutMs,
                 signal
-              });
-              if (rtRetry?.passed) {
-                buildVerified = true;
-                buildStatus = 'BUILD_PASSED_AFTER_RUNTIME_SWITCH';
-                buildDetail = `Auto-switched scoped ${rtCheck.runtimeKind} runtime to ${rtSel.selectedRuntime.version} (${rtSel.selectedRuntime.home}) and passed native build & tests.`;
-                buildExitCode = 0;
-                discoveredWinningRuntime = {
-                  runtimeKind: rtCheck.runtimeKind,
-                  version: rtSel.selectedRuntime.version
-                };
-                effectivePostRes = rtRetry;
-              } else {
-                effectivePostRes = rtRetry;
-              }
-            }
+              })
+          });
+          if (rtRec.recovered && rtRec.switchedRuntime) {
+            buildVerified = true;
+            buildStatus = 'BUILD_PASSED_AFTER_RUNTIME_SWITCH';
+            buildDetail = `Auto-switched scoped ${rtRec.switchedRuntime.selectedRuntime.runtimeKind} runtime to ${rtRec.switchedRuntime.version} (${rtRec.switchedRuntime.selectedRuntime.home}; source=${rtRec.switchedRuntime.source}) and passed native build & tests.`;
+            buildExitCode = 0;
+            effectivePostRes = rtRec.res;
+          } else if (rtRec.res) {
+            effectivePostRes = rtRec.res;
           }
 
           if (!buildVerified && isBuildTimeout(effectivePostRes) && Number(maxAdaptiveTimeoutRetries) > 0) {
@@ -2899,7 +3112,8 @@ export async function runAppBuildAndPatchPhase({
       replayedSandboxTestFilter,
       appliedProactiveRecipes,
       discoveredWinningRuntime,
-      discoveredWinningSandboxFilter
+      discoveredWinningSandboxFilter,
+      runtimeSwitchHistory
     },
     reviewReportPath: expectedReviewReportPath,
     bomSummary,
@@ -2969,6 +3183,8 @@ export async function runAppBuildAndPatchPhase({
       plannedWorkItems,
       preliminaryCves,
       codemodResults: lane3CodemodResults,
+      appliedProactiveRecipes,
+      optimalTrajectoryFastPath,
       manifestChangesCount,
       playbookDir,
       ledger,
@@ -3052,6 +3268,8 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     plannedWorkItems,
     preliminaryCves,
     codemodResults = [],
+    appliedProactiveRecipes = [],
+    optimalTrajectoryFastPath = null,
     manifestChangesCount,
     playbookDir,
     ledger,
@@ -4496,6 +4714,8 @@ export async function finalizeAppPostRemediationPhase(ctx) {
     reachabilitySubgraph,
     structuredAnalysisId,
     codemodResults,
+    appliedProactiveRecipes,
+    optimalTrajectoryFastPath,
     cves: cveRecords
   };
 }
@@ -5859,7 +6079,9 @@ export async function runParallelPortfolio({
   workspaceOutputRoot = null,
   emitTieredPrPackages = false,
   compressTieredPackages = true,
-  removeOriginalAfterCompress = true
+  removeOriginalAfterCompress = true,
+  rsiOverlayDir = null,
+  enableAutonomousRsi = true
 }) {
   if (!csvPath) throw new Error('csvPath is required');
   const resolvedCsvPath = path.resolve(csvPath);
@@ -6539,6 +6761,7 @@ export async function runParallelPortfolio({
   prefetchAbortController.abort();
 
   let ledgerSnapshotPaths = null;
+  let rsiEvolution = null;
   if (portfolioLedger) {
     try {
       const fin = portfolioLedger.finalizeDailySnapshot({
@@ -6550,9 +6773,21 @@ export async function runParallelPortfolio({
       });
       ledgerSnapshotPaths = fin.paths;
       try {
-        await runSleepConsolidation(portfolioLedger, { maxEpisodes: 100 });
+        if (enableAutonomousRsi) {
+          const resolvedAutoRsiOverlayDir =
+            rsiOverlayDir ||
+            process.env.FOSS_RSI_OVERLAY_DIR ||
+            path.join(path.dirname(fin.paths?.dbPath || path.join(resolvedOutDir, 'foss-ledger.sqlite')), 'rsi-overlays');
+          rsiEvolution = await runAutonomousRsiCycle({
+            ledger: portfolioLedger,
+            overlayDir: resolvedAutoRsiOverlayDir,
+            maxEpisodes: 100
+          });
+        } else {
+          await runSleepConsolidation(portfolioLedger, { maxEpisodes: 100 });
+        }
       } catch {
-        // non-fatal post-run memory consolidation
+        // non-fatal post-run autonomous RSI cycle
       }
     } finally {
       portfolioLedger.close();
@@ -6631,6 +6866,7 @@ export async function runParallelPortfolio({
       evidenceBundlesDir: resolvedEvidenceRoot,
       perRepoEvidenceBundles,
       notifierStats: notifier.getStats(),
+      rsiEvolution,
       ...(ledgerSnapshotPaths ? { ledgerDbPath: ledgerSnapshotPaths.dbPath, ledgerPaths: ledgerSnapshotPaths } : {}),
       runLogPath: progress.logPath,
       executionPlan: enrichedExecutionPlan,
@@ -6689,6 +6925,7 @@ export async function runParallelPortfolio({
     perRepoEvidenceBundles,
     notifierStats: notifier.getStats(),
     watchdogSummary: dagExec.watchdogSummary || null,
+    rsiEvolution,
     runLogPath: progress.logPath,
     executionPlan: enrichedExecutionPlan,
     metrics,

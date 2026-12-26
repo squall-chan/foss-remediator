@@ -24,6 +24,7 @@ import { mapWithConcurrency } from './resilience.mjs';
 import {
   detectRuntimeMismatchFromBuildLog,
   discoverInstalledPolyglotRuntimes,
+  planRuntimeMismatchCandidates,
   runtimeKindForEcosystem,
   selectBestMatchingRuntime
 } from './runtime-resolver.mjs';
@@ -326,7 +327,8 @@ export function validateStrategyPivotDirective({
   minEolMonths = 3,
   referenceDate = new Date().toISOString().slice(0, 10),
   eolCatalog = null,
-  allowUnlistedVersion = false
+  allowUnlistedVersion = false,
+  antiRepeatBlocklist = null
 } = {}) {
   const violations = [];
   if (!directive || typeof directive !== 'object') {
@@ -381,16 +383,70 @@ export function validateStrategyPivotDirective({
     }
   }
 
-  // Validate version changes against verified Nexus menu (case-insensitive & fail-closed), EOL horizon (GR-009), and major-version boundary (GR-007)
+  // Validate version changes against verified Nexus menu (case-insensitive & fail-closed), EOL horizon (GR-009), major-version boundary (GR-007), and Hard NEVER-REPEAT Failure Enforcement
   const menu = packet?.verifiedCandidateMenu || {};
   const menuEntries = Object.entries(menu);
   const changes = Array.isArray(directive.changes) ? directive.changes : [];
+
+  const blockedVersionPairs = new Map();
+  const blockedPivots = new Map();
+  for (const neg of Array.isArray(packet?.negativeRepairMemory) ? packet.negativeRepairMemory : []) {
+    if (!neg || neg.isTransientInfra || String(neg.outcomeType || '').toUpperCase() === 'TRANSIENT_INFRA') continue;
+    const nPkg = String(neg.packageKey || '').trim().toLowerCase();
+    const nVer = String(neg.attemptedVersion || '').trim();
+    if (nPkg && nVer) {
+      blockedVersionPairs.set(
+        `${nPkg}@${nVer}`,
+        `${neg.outcomeType || 'FAILED'}: ${String(neg.rejectionReason || 'previously failed').slice(0, 140)}`
+      );
+    }
+  }
+  if (antiRepeatBlocklist && typeof antiRepeatBlocklist === 'object') {
+    for (const pair of antiRepeatBlocklist.blockedVersionPairs || []) {
+      const k = String(pair || '').trim().toLowerCase();
+      if (k) blockedVersionPairs.set(k, antiRepeatBlocklist.reasons?.[pair] || antiRepeatBlocklist.reasons?.[k] || 'blocked by anti-repeat failure memory');
+    }
+    for (const bp of [...(antiRepeatBlocklist.blockedPivots || []), ...(antiRepeatBlocklist.blockedActions || [])]) {
+      const pName = String(bp || '').trim();
+      if (pName && pName !== DYNAMIC_PIVOTS.TERMINATE_PARTIAL_OR_ESCALATE) {
+        blockedPivots.set(pName, antiRepeatBlocklist.reasons?.[pName] || 'previously failed pivot');
+      }
+    }
+  }
+  const curSig = packet?.errorSignatureId ? String(packet.errorSignatureId) : null;
+  if (pivot && pivot !== DYNAMIC_PIVOTS.TERMINATE_PARTIAL_OR_ESCALATE && changes.length === 0) {
+    if (blockedPivots.has(pivot)) {
+      violations.push(
+        `ANTI_REPEAT_FAILURE_BLOCKED: Refusing to repeat previously failed pivot "${pivot}" (${blockedPivots.get(pivot)}).`
+      );
+    } else if (curSig && Array.isArray(packet?.priorPassesSummary)) {
+      const repeatedPass = packet.priorPassesSummary.find(
+        (p) =>
+          p &&
+          p.pivotDirective === pivot &&
+          p.errorSignatureId === curSig &&
+          (p.reverted || p.policyFencePassed === false || String(p.buildStatus || '').startsWith('BUILD_FAILED'))
+      );
+      if (repeatedPass) {
+        violations.push(
+          `ANTI_REPEAT_FAILURE_BLOCKED: Refusing to repeat pivot "${pivot}" after it already failed under error signature ${curSig} (Pass #${repeatedPass.passNumber || '?'}).`
+        );
+      }
+    }
+  }
+
   for (const ch of changes) {
     const pkgKey = String(ch.packageKey || '').trim();
     const targetVer = String(ch.targetVersion || '').trim();
     if (!pkgKey || !targetVer) {
       violations.push('Every version change must include packageKey and targetVersion.');
       continue;
+    }
+    const pairKey = `${pkgKey.toLowerCase()}@${targetVer}`;
+    if (blockedVersionPairs.has(pairKey)) {
+      violations.push(
+        `ANTI_REPEAT_FAILURE_BLOCKED: Refusing to repeat previously failed version ${pkgKey}@${targetVer} (${blockedVersionPairs.get(pairKey)}).`
+      );
     }
     const menuEntry =
       menu[pkgKey] || menuEntries.find(([k]) => k.toLowerCase() === pkgKey.toLowerCase())?.[1] || null;
@@ -671,49 +727,87 @@ export async function runDynamicRemediationLoop({
         /timed?\s*out|stalled with no output|APP_TIMEOUT|exceeded hard ceiling/i.test(`${res?.error || ''}\n${res?.output || ''}`)
     );
 
-  // ── Pass 1.5A (0-Token Polyglot Dynamic Runtime Switch): auto-detect JDK/Node/Python/.NET/Go/Rust/Ruby/PHP mismatch & pivot scoped env! ──
+  // ── Pass 1.5A (0-Token Trajectory-Guided Multi-Candidate Polyglot Dynamic Runtime Switch — Part of RSI): ──
+  // Auto-detects JDK 8/11/17/21, Node 16/18/20/22/24, Python, .NET, Go, Rust, Ruby, and PHP toolchain mismatches,
+  // orders non-repeating installed runtime candidates using RSI Trajectory Memory + Bandit Priors + Log Diagnosis,
+  // iterates across candidates instead of giving up on 1 mismatch, and records every failed & winning switch into RSI!
   if (typeof buildProbe === 'function') {
-    const rtCheck = detectRuntimeMismatchFromBuildLog(`${curBuildRes?.error || ''}\n${curBuildRes?.output || ''}`);
-    const targetReqVer = rtCheck.requiredVersion || (rtCheck.requiredMajor != null ? String(rtCheck.requiredMajor) : null);
-    if (rtCheck.mismatched && rtCheck.runtimeKind && targetReqVer) {
+    const initialRtCheck = detectRuntimeMismatchFromBuildLog(`${curBuildRes?.error || ''}\n${curBuildRes?.output || ''}`);
+    if (initialRtCheck.mismatched && initialRtCheck.runtimeKind) {
+      const rtKind = initialRtCheck.runtimeKind;
       const availRts =
-        installedRuntimesByKind?.[rtCheck.runtimeKind] ||
-        (rtCheck.runtimeKind === 'jdk' ? installedJdks : null) ||
-        discoverInstalledPolyglotRuntimes({ runtimeKind: rtCheck.runtimeKind });
-      const rtSelection = selectBestMatchingRuntime({
-        runtimeKind: rtCheck.runtimeKind,
-        requiredVersion: targetReqVer,
-        installedRuntimes: availRts
-      });
-      if (rtSelection.matched && rtSelection.selectedRuntime) {
-        activeRuntimeEnv = { ...activeRuntimeEnv, ...rtSelection.scopedEnv };
-        selectedRuntimeInfo = {
-          runtimeKind: rtCheck.runtimeKind,
-          version: rtSelection.selectedRuntime.version,
-          home: rtSelection.selectedRuntime.home
-        };
-        if (rtCheck.runtimeKind === 'jdk') {
-          selectedJdkMajor = rtSelection.selectedRuntime.major ?? Number(rtSelection.selectedRuntime.version);
-        }
-        runtimeSwitchHistory.push({
-          runtimeKind: rtCheck.runtimeKind,
-          fromVersion: rtCheck.detectedCurrentMajor != null ? String(rtCheck.detectedCurrentMajor) : null,
-          toVersion: rtSelection.selectedRuntime.version,
-          signal: rtCheck.matchedSignal,
-          home: rtSelection.selectedRuntime.home
+        installedRuntimesByKind?.[rtKind] ||
+        (rtKind === 'jdk' ? installedJdks : null) ||
+        discoverInstalledPolyglotRuntimes({ runtimeKind: rtKind });
+      const initialVer =
+        selectedRuntimeInfo?.runtimeKind === rtKind
+          ? selectedRuntimeInfo.version
+          : initialRtCheck.detectedCurrentMajor != null
+            ? String(initialRtCheck.detectedCurrentMajor)
+            : null;
+      const failedRuntimeVersions = initialVer ? [String(initialVer)] : [];
+      const triedRtSet = new Set(failedRuntimeVersions);
+      const learnedPrior =
+        typeof ledger?.memory?.recallToolchainRuntimePrior === 'function'
+          ? ledger.memory.recallToolchainRuntimePrior({
+              ecosystem,
+              runtimeKind: rtKind,
+              mismatchSignature: initialRtCheck.mismatchSignature,
+              orgUnit: effectiveOrgUnit,
+              applicationId: effectiveAppId,
+              installedVersions: (availRts || []).map((r) => String(r.version ?? r.major)).filter(Boolean)
+            })
+          : null;
+
+      let curRtMismatch = initialRtCheck;
+      for (let swAttempt = 0; swAttempt < 3; swAttempt++) {
+        const cands = planRuntimeMismatchCandidates({
+          runtimeKind: rtKind,
+          mismatch: curRtMismatch,
+          installedRuntimes: availRts,
+          currentVersion: initialVer,
+          learnedPrior,
+          avoidVersions: Array.from(triedRtSet),
+          maxCandidates: 1
         });
+        const cand = cands[0];
+        if (!cand || !cand.selectedRuntime) break;
+        const candVer = String(cand.version);
+        triedRtSet.add(candVer);
+        const nextEnv = { ...activeRuntimeEnv, ...cand.scopedEnv };
+        const rtInfo = {
+          runtimeKind: rtKind,
+          version: candVer,
+          home: cand.selectedRuntime.home
+        };
+        const candJdkMaj = rtKind === 'jdk' ? cand.selectedRuntime.major ?? Number(candVer) : selectedJdkMajor;
         passNumber += 1;
+        const swStart = Date.now();
         const rtRetryRes = await buildProbe({
           passNumber,
           action: DYNAMIC_PIVOTS.PIVOT_SWITCH_BUILD_RUNTIME,
           timeoutMs: activeBuildTimeoutMs,
-          runtimeEnv: activeRuntimeEnv,
-          switchedRuntimeKind: rtCheck.runtimeKind,
-          switchedRuntimeVersion: rtSelection.selectedRuntime.version,
-          switchedJdkMajor: selectedJdkMajor
+          runtimeEnv: nextEnv,
+          switchedRuntimeKind: rtKind,
+          switchedRuntimeVersion: candVer,
+          switchedJdkMajor: candJdkMaj
+        });
+        const swDurationMs = rtRetryRes?.durationMs ?? Date.now() - swStart;
+        runtimeSwitchHistory.push({
+          runtimeKind: rtKind,
+          fromVersion: initialVer,
+          toVersion: candVer,
+          source: cand.source,
+          mismatchSignature: curRtMismatch.mismatchSignature,
+          signal: curRtMismatch.matchedSignal,
+          home: cand.selectedRuntime.home,
+          passed: Boolean(rtRetryRes?.passed)
         });
         if (rtRetryRes?.passed) {
-          const rtTag = `${String(rtCheck.runtimeKind).toUpperCase()}_${rtSelection.selectedRuntime.version}`;
+          activeRuntimeEnv = nextEnv;
+          selectedRuntimeInfo = rtInfo;
+          selectedJdkMajor = candJdkMaj;
+          const rtTag = `${String(rtKind).toUpperCase()}_${candVer}`;
           persistPass({
             passNumber,
             activeCves: currentActiveCves.map((c) => c.cveId),
@@ -723,9 +817,28 @@ export async function runDynamicRemediationLoop({
             buildExitCode: 0,
             buildStatus: 'BUILD_PASSED_AFTER_RUNTIME_SWITCH',
             pivotDirective: DYNAMIC_PIVOTS.PIVOT_SWITCH_BUILD_RUNTIME,
-            pivotRationale: `Auto-switched scoped per-subprocess ${rtCheck.runtimeKind} runtime to ${rtSelection.selectedRuntime.version} (${rtSelection.selectedRuntime.home}) after detecting "${rtCheck.matchedSignal}".`,
-            deltaSummary: `Polyglot runtime pivot to ${rtCheck.runtimeKind} ${rtSelection.selectedRuntime.version} resolved build cleanly at 0 LLM tokens!`
+            pivotRationale: `Auto-switched scoped per-subprocess ${rtKind} runtime to ${candVer} (${cand.selectedRuntime.home}; source=${cand.source}) after detecting "${curRtMismatch.matchedSignal}".`,
+            deltaSummary: `Polyglot runtime pivot to ${rtKind} ${candVer} resolved build cleanly at 0 LLM tokens!`
           });
+          if (typeof ledger?.memory?.recordToolchainMismatchTrajectory === 'function') {
+            try {
+              ledger.memory.recordToolchainMismatchTrajectory({
+                snapshotDate,
+                applicationId: effectiveAppId,
+                orgUnit: effectiveOrgUnit,
+                ecosystem,
+                runtimeKind: rtKind,
+                mismatchSignature: initialRtCheck.mismatchSignature,
+                failedVersions: failedRuntimeVersions,
+                winningVersion: candVer,
+                recovered: true,
+                durationMs: swDurationMs,
+                detail: `OODA Pass 1.5A switched ${rtKind} -> ${candVer} (${cand.source}) after "${initialRtCheck.matchedSignal}"`
+              });
+            } catch {
+              // non-fatal
+            }
+          }
           return {
             recovered: true,
             buildStatus: 'BUILD_PASSED_AFTER_RUNTIME_SWITCH',
@@ -746,7 +859,36 @@ export async function runDynamicRemediationLoop({
             dagMutations
           };
         }
+
+        failedRuntimeVersions.push(candVer);
         curBuildRes = rtRetryRes;
+        const nextMismatch = detectRuntimeMismatchFromBuildLog(`${rtRetryRes?.error || ''}\n${rtRetryRes?.output || ''}`);
+        if (!nextMismatch.mismatched) {
+          activeRuntimeEnv = nextEnv;
+          selectedRuntimeInfo = rtInfo;
+          selectedJdkMajor = candJdkMaj;
+          break;
+        }
+        curRtMismatch = nextMismatch;
+      }
+
+      if (typeof ledger?.memory?.recordToolchainMismatchTrajectory === 'function') {
+        try {
+          ledger.memory.recordToolchainMismatchTrajectory({
+            snapshotDate,
+            applicationId: effectiveAppId,
+            orgUnit: effectiveOrgUnit,
+            ecosystem,
+            runtimeKind: rtKind,
+            mismatchSignature: initialRtCheck.mismatchSignature,
+            failedVersions: failedRuntimeVersions,
+            winningVersion: null,
+            recovered: false,
+            detail: `OODA Pass 1.5A mismatch "${initialRtCheck.matchedSignal}" persisted after trying [${failedRuntimeVersions.join(', ')}]`
+          });
+        } catch {
+          // non-fatal
+        }
       }
     }
   }
@@ -1332,14 +1474,23 @@ export async function runDynamicRemediationLoop({
     }
     if (!directive) break;
 
-    // Validate through Deterministic Policy Fence before touching anything!
+    // Validate through Deterministic Policy Fence + Hard NEVER-REPEAT Failure Guard before touching anything!
+    const antiRepeatBlocklist =
+      ledger?.memory?.buildAntiRepeatFailureBlocklist?.({
+        ecosystem,
+        packageKeys: currentActiveCves.map((c) => c.packageKey).filter(Boolean),
+        errorSignatureId: curPacket?.errorSignatureId || null,
+        orgUnit: effectiveOrgUnit,
+        priorPasses: passRecords
+      }) || null;
     const fence = validateStrategyPivotDirective({
       directive,
       packet: curPacket,
       sealedBaselineFiles,
       minEolMonths,
       referenceDate,
-      eolCatalog
+      eolCatalog,
+      antiRepeatBlocklist
     });
     if (!fence.valid) {
       passNumber += 1;
@@ -1363,6 +1514,7 @@ export async function runDynamicRemediationLoop({
         reverted: true,
         deltaSummary: `Policy Fence blocked unsafe pivot: ${fence.violations.join('; ')}`
       });
+      const nextSameSig = (Number(curPacket.consecutiveSameSigCount) || 1) + 1;
       const violationBlock = [
         `Prior Policy Fence Rejection (Pass #${passNumber} — MUST FIX THESE VIOLATIONS):`,
         ...fence.violations.map((v) => `  - ${v}`)
@@ -1370,6 +1522,8 @@ export async function runDynamicRemediationLoop({
       curPacket = {
         ...curPacket,
         passNumber,
+        consecutiveSameSigCount: nextSameSig,
+        thrashDetected: nextSameSig >= 3,
         lastPolicyViolations: fence.violations,
         negativeRepairMemory: loadNegativeMemory(curPacket.errorSignatureId),
         priorPassesSummary: passRecords.slice(-4),

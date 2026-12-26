@@ -8,6 +8,7 @@ import { execFileAsync } from './exec-async.mjs';
 import { estimateTokensFromText, selectModelForTask } from './inference-router.mjs';
 import { openCyberLedger, resolveLedgerPaths } from './ledger-store.mjs';
 import { runSleepConsolidation } from '../core/intelligence/memory-consolidator.mjs';
+import { runAutonomousRsiCycle } from '../core/intelligence/rsi-evolver.mjs';
 import { buildExecutiveDashboardData, exportExecutiveDashboardHtml } from './executive-dashboard.mjs';
 import { exportExecutivePortfolioExcel } from './excel-exporter.mjs';
 import { resolveEffectivePomChain } from './maven-bom-resolver.mjs';
@@ -953,7 +954,9 @@ export async function runDailyCyberOrgScan({
   watchdogSupervisor = null,
   watchdogDiskProbe = null,
   watchdogHealthProbe = null,
-  onWatchdogEvent = null
+  onWatchdogEvent = null,
+  rsiOverlayDir = null,
+  enableAutonomousRsi = true
 }) {
   const driver = getCyberTask(taskId);
   if (!driver) {
@@ -1840,12 +1843,26 @@ export async function runDailyCyberOrgScan({
     await flushCoalescedHttpWakes({ wakeDir: effectiveWakeDir });
     await Promise.allSettled(pendingWakePromises);
 
-    // Level-2 Memory Sleep Consolidation (async post-run contrastive pairing, global FOSS promotion & decay hygiene)
+    // Zero-HITL Autonomous Post-Session RSI Cycle (Level-2 Sleep Consolidation + Level-3 Bounded Auto-Promotion & Rollback)
     let memoryConsolidation = null;
+    let rsiEvolution = null;
+    const resolvedAutoRsiOverlayDir =
+      rsiOverlayDir || process.env.FOSS_RSI_OVERLAY_DIR || path.join(resolvedDataDir, 'rsi-overlays');
     try {
-      memoryConsolidation = await runSleepConsolidation(ledger, { maxEpisodes: 200 });
+      if (enableAutonomousRsi) {
+        const rsiRes = await runAutonomousRsiCycle({
+          ledger,
+          overlayDir: resolvedAutoRsiOverlayDir,
+          maxEpisodes: 200
+        });
+        memoryConsolidation = rsiRes.consolidation;
+        rsiEvolution = rsiRes.evolution;
+      } else {
+        memoryConsolidation = await runSleepConsolidation(ledger, { maxEpisodes: 200 });
+      }
     } catch {
       memoryConsolidation = null;
+      rsiEvolution = null;
     }
 
     return {
@@ -1855,6 +1872,7 @@ export async function runDailyCyberOrgScan({
       prevSnapshotDate: finalized.prevSnapshotDate,
       taskId: driver.id,
       memoryConsolidation,
+      rsiEvolution,
       equippedSkills: equippedSkills.map((s) => ({
         name: s.name,
         cyberTask: s.cyberTask,

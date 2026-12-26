@@ -1519,20 +1519,33 @@ export function resolveInternalToolchainSetup({
 
 // Fast-path pre-filter regex so normal passing/compile-error logs short-circuit in < 0.01ms!
 const FAST_RUNTIME_MISMATCH_HINT_RE =
-  /class file|target release|source release|release version|requires\s+Java|engine\s+"?node|EBADENGINE|Unsupported\s+engine|requires\s+Node|using\s+Node\.js|requires\s+(?:a\s+different\s+)?Python|Python\s+3\.\d+|NETSDK1045|specified\s+SDK\s+version|requires\s+go\s|requires\s+rustc|rustc\s+1\.\d+.*not\s+supported|Gemfile\s+specified|requires\s+Ruby|php\s+version|requires\s+php/i;
+  /class file|target release|source release|release version|Source option\s+\d+|Target option\s+\d+|Detected JDK Version|Could not determine java version|patterns in switch|record patterns|SequencedCollection|Thread\.ofVirtual|InaccessibleObjectException|does not "opens|javax\.xml\.bind|requires\s+Java|engine\s+"?node|EBADENGINE|Unsupported\s+engine|requires\s+Node|using\s+Node\.js|ERR_OSSL_EVP_UNSUPPORTED|digital envelope routines::unsupported|NODE_MODULE_VERSION|ERR_REQUIRE_ESM|Cannot find module 'node:|structuredClone is not defined|Object\.hasOwn is not a function|fetch is not defined|node-sass|requires\s+(?:a\s+different\s+)?Python|Python\s+3\.\d+|NETSDK1045|specified\s+SDK\s+version|requires\s+go\s|requires\s+rustc|rustc\s+1\.\d+.*not\s+supported|Gemfile\s+specified|requires\s+Ruby|php\s+version|requires\s+php/i;
 
 /**
  * Deterministic Polyglot Runtime-Mismatch Classifier for build logs:
- * Detects JDK, Node.js/npm/pnpm/yarn, Python, .NET, Go, Rust, Ruby, and PHP runtime version mismatches
- * so the harness can immediately execute `PIVOT_SWITCH_BUILD_RUNTIME` at 0 LLM tokens!
+ * Detects explicit AND directional JDK (8/11/17/21), Node.js/npm/pnpm/yarn (16/18/20/22/24),
+ * Python, .NET, Go, Rust, Ruby, and PHP runtime version mismatches, emitting a canonical
+ * `mismatchSignature`, `direction` (`UPGRADE` | `DOWNGRADE` | `EXACT` | `ANY_ALTERNATE`),
+ * and `preferredFallbackVersions` so the harness can adapt intelligently via Trajectory Memory
+ * & RSI instead of giving up on a single mismatch!
  */
 export function detectRuntimeMismatchFromBuildLog(logText) {
   const text = String(logText || '');
   if (!text || !FAST_RUNTIME_MISMATCH_HINT_RE.test(text)) {
-    return { mismatched: false, runtimeKind: null, requiredMajor: null, requiredVersion: null, detectedCurrentMajor: null, matchedSignal: null };
+    return {
+      mismatched: false,
+      runtimeKind: null,
+      requiredMajor: null,
+      requiredVersion: null,
+      detectedCurrentMajor: null,
+      direction: null,
+      preferredFallbackVersions: [],
+      mismatchSignature: null,
+      matchedSignal: null
+    };
   }
 
-  // 1. Java / JDK bytecode & compiler release mismatches
+  // 1. Java / JDK bytecode, compiler release, enforcer & JDK 17 <-> JDK 21 compatibility mismatches
   const wrongVer = text.match(/class file has wrong version\s+(\d+)\.\d+,\s*should be\s+(\d+)\.\d+/i);
   if (wrongVer) {
     const reqClassVer = Number(wrongVer[1]);
@@ -1545,6 +1558,9 @@ export function detectRuntimeMismatchFromBuildLog(logText) {
       requiredMajor,
       requiredVersion: String(requiredMajor),
       detectedCurrentMajor,
+      direction: requiredMajor > detectedCurrentMajor ? 'UPGRADE' : 'DOWNGRADE',
+      preferredFallbackVersions: [String(requiredMajor)],
+      mismatchSignature: `jdk:classfile-${reqClassVer}-vs-${curClassVer}`,
       matchedSignal: wrongVer[0],
       recommendedAction: `Switch scoped per-subprocess JAVA_HOME from JDK ${detectedCurrentMajor} to JDK ${requiredMajor}.`
     };
@@ -1562,8 +1578,90 @@ export function detectRuntimeMismatchFromBuildLog(logText) {
       requiredMajor,
       requiredVersion: String(requiredMajor),
       detectedCurrentMajor,
+      direction: 'UPGRADE',
+      preferredFallbackVersions: [String(requiredMajor)],
+      mismatchSignature: `jdk:unsupported-classfile-${reqClassVer}-max-${curClassVer}`,
       matchedSignal: unsup[0],
       recommendedAction: `Switch scoped per-subprocess JAVA_HOME from JDK ${detectedCurrentMajor} to JDK ${requiredMajor}.`
+    };
+  }
+
+  // Maven Enforcer JDK range rule: e.g. "Detected JDK Version: 21.0.2 is not in the allowed range [17,21)"
+  const enforcerJdk = text.match(/Detected\s+JDK\s+Version:\s*([\d._]+)\s+is\s+not\s+in\s+the\s+allowed\s+range\s*([[(][^)\]]+[)\]])/i);
+  if (enforcerJdk) {
+    const curMaj = normalizeJavaMajor(enforcerJdk[1]);
+    const rangeStr = enforcerJdk[2];
+    const bounds = rangeStr.match(/(\d+(?:\.\d+)?)/g) || [];
+    const lowMaj = bounds[0] ? normalizeJavaMajor(bounds[0]) : null;
+    const requiredMajor = lowMaj || (curMaj && curMaj >= 21 ? 17 : 21);
+    return {
+      mismatched: true,
+      runtimeKind: 'jdk',
+      requiredMajor,
+      requiredVersion: String(requiredMajor),
+      detectedCurrentMajor: curMaj,
+      direction: curMaj != null && requiredMajor < curMaj ? 'DOWNGRADE' : 'UPGRADE',
+      preferredFallbackVersions: [String(requiredMajor), ...(requiredMajor === 17 ? ['11', '21'] : ['17'])],
+      mismatchSignature: `jdk:enforcer-range-${requiredMajor}`,
+      matchedSignal: enforcerJdk[0],
+      recommendedAction: `Switch scoped per-subprocess JAVA_HOME to JDK ${requiredMajor} to satisfy maven-enforcer-plugin range ${rangeStr}.`
+    };
+  }
+
+  // ASM / Gradle / ByteBuddy choking on newer JDK bytecode (e.g. "Unsupported class file major version 65" on JDK 21 -> step down to JDK 17!)
+  const asmUnsupported = text.match(/Unsupported\s+class\s+file\s+major\s+version\s+(\d+)/i);
+  if (asmUnsupported) {
+    const curClassVer = Number(asmUnsupported[1]);
+    const detectedCurrentMajor = CLASSFILE_MAJOR_TO_JDK[curClassVer] || Math.max(11, curClassVer - 44);
+    const fallbacks = detectedCurrentMajor >= 21 ? ['17', '11'] : detectedCurrentMajor >= 17 ? ['11', '8'] : ['8'];
+    return {
+      mismatched: true,
+      runtimeKind: 'jdk',
+      requiredMajor: Number(fallbacks[0]),
+      requiredVersion: fallbacks[0],
+      detectedCurrentMajor,
+      direction: 'DOWNGRADE',
+      preferredFallbackVersions: fallbacks,
+      mismatchSignature: `jdk:asm-unsupported-major-${curClassVer}`,
+      matchedSignal: asmUnsupported[0],
+      recommendedAction: `Tooling (ASM/Gradle/Lombok) cannot parse JDK ${detectedCurrentMajor} bytecode; step down scoped JAVA_HOME to JDK ${fallbacks.join(' or ')}.`
+    };
+  }
+
+  // Older Gradle wrapper failing on JDK 21+: "Could not determine java version from '21.0.2'"
+  const gradleJavaVer = text.match(/Could\s+not\s+determine\s+java\s+version\s+from\s+['"]?(\d+(?:\.\d+)*)['"]?/i);
+  if (gradleJavaVer) {
+    const curMaj = normalizeJavaMajor(gradleJavaVer[1]);
+    const fallbacks = curMaj && curMaj >= 21 ? ['17', '11', '8'] : ['11', '8', '17'];
+    return {
+      mismatched: true,
+      runtimeKind: 'jdk',
+      requiredMajor: Number(fallbacks[0]),
+      requiredVersion: fallbacks[0],
+      detectedCurrentMajor: curMaj,
+      direction: 'DOWNGRADE',
+      preferredFallbackVersions: fallbacks,
+      mismatchSignature: `jdk:gradle-parse-version-${curMaj || 'unknown'}`,
+      matchedSignal: gradleJavaVer[0],
+      recommendedAction: `Legacy Gradle wrapper cannot parse JDK ${curMaj || 'current'}; step down scoped JAVA_HOME to JDK ${fallbacks.join(' or ')}.`
+    };
+  }
+
+  // JDK 21 removed -source 8 / -target 8 support -> step down to JDK 17 or JDK 11
+  const sourceDropped = text.match(/(?:Source|Target)\s+option\s+(?:1\.)?(6|7|8)\s+is\s+no\s+longer\s+supported/i);
+  if (sourceDropped) {
+    const fallbacks = ['17', '11', '8'];
+    return {
+      mismatched: true,
+      runtimeKind: 'jdk',
+      requiredMajor: 17,
+      requiredVersion: '17',
+      detectedCurrentMajor: 21,
+      direction: 'DOWNGRADE',
+      preferredFallbackVersions: fallbacks,
+      mismatchSignature: `jdk:source-option-${sourceDropped[1]}-dropped`,
+      matchedSignal: sourceDropped[0],
+      recommendedAction: `JDK 21 dropped -source/-target ${sourceDropped[1]}; step down scoped JAVA_HOME to JDK 17/11/8.`
     };
   }
 
@@ -1579,12 +1677,50 @@ export function detectRuntimeMismatchFromBuildLog(logText) {
       requiredMajor,
       requiredVersion: String(requiredMajor),
       detectedCurrentMajor: null,
+      direction: 'EXACT',
+      preferredFallbackVersions: [String(requiredMajor)],
+      mismatchSignature: `jdk:release-${requiredMajor}`,
       matchedSignal: relErr[0],
       recommendedAction: `Switch scoped per-subprocess JAVA_HOME to JDK ${requiredMajor}.`
     };
   }
 
-  // 2. Node.js / npm / pnpm / yarn engine mismatches
+  // JDK 21 language/API features invoked under JDK 17 (patterns in switch, record patterns, SequencedCollection, Thread.ofVirtual)
+  const jdk21Feature = text.match(/(?:patterns\s+in\s+switch|record\s+patterns|SequencedCollection|Thread\.ofVirtual|StringTemplate)[^\n]{0,120}(?:not\s+supported|cannot\s+find\s+symbol|NoSuchMethodError|NoClassDefFoundError)/i) ||
+    text.match(/(?:cannot\s+find\s+symbol|not\s+supported\s+in\s+-source\s+17)[^\n]{0,120}(?:patterns\s+in\s+switch|record\s+patterns|SequencedCollection|ofVirtual)/i);
+  if (jdk21Feature) {
+    return {
+      mismatched: true,
+      runtimeKind: 'jdk',
+      requiredMajor: 21,
+      requiredVersion: '21',
+      detectedCurrentMajor: 17,
+      direction: 'UPGRADE',
+      preferredFallbackVersions: ['21', '22'],
+      mismatchSignature: 'jdk:java21-feature-on-older-jdk',
+      matchedSignal: jdk21Feature[0].slice(0, 140),
+      recommendedAction: 'Project uses JDK 21 language/API features; upgrade scoped per-subprocess JAVA_HOME to JDK 21.'
+    };
+  }
+
+  // JDK 17+ strong encapsulation / removed legacy JAXB modules
+  const jdkEncap = text.match(/(?:InaccessibleObjectException|module\s+java\.base\s+does\s+not\s+"opens|package\s+javax\.xml\.bind\s+does\s+not\s+exist)/i);
+  if (jdkEncap) {
+    return {
+      mismatched: true,
+      runtimeKind: 'jdk',
+      requiredMajor: 17,
+      requiredVersion: '17',
+      detectedCurrentMajor: null,
+      direction: 'DOWNGRADE',
+      preferredFallbackVersions: ['17', '11', '8'],
+      mismatchSignature: 'jdk:strong-encapsulation-or-legacy-module',
+      matchedSignal: jdkEncap[0],
+      recommendedAction: 'Detected JDK strong encapsulation / removed legacy module error; step down scoped JAVA_HOME to an older compatible JDK.'
+    };
+  }
+
+  // 2. Node.js / npm / pnpm / yarn engine & ABI/OpenSSL runtime mismatches
   const nodeMismatch =
     text.match(/The engine "node" is incompatible[^\n]*Expected version[^\d]*(\d{2})/i) ||
     text.match(/EBADENGINE[^\n]*wanted:\s*\{[^}]*node["']?\s*:\s*["'][^"'\d]*(\d{2})/i) ||
@@ -1593,14 +1729,84 @@ export function detectRuntimeMismatchFromBuildLog(logText) {
     text.match(/You are using Node\.js\s+\d+[^\n]*requires\s+Node\.js\s*(?:v|>=)?(\d{2})/i);
   if (nodeMismatch) {
     const requiredMajor = normalizeNodeMajor(nodeMismatch[1]);
+    const curNodeM = text.match(/(?:current:\s*\{[^}]*node["']?\s*:\s*["']v?(\d{2})|Got\s+["']v?(\d{2})|using\s+Node\.js\s+v?(\d{2}))/i);
+    const detectedCurrentMajor = curNodeM ? normalizeNodeMajor(curNodeM[1] || curNodeM[2] || curNodeM[3]) : null;
+    const altFallbacks = [String(requiredMajor)];
+    if (detectedCurrentMajor != null && requiredMajor < detectedCurrentMajor) {
+      for (const v of ['20', '18', '16']) if (!altFallbacks.includes(v) && Number(v) < detectedCurrentMajor) altFallbacks.push(v);
+    } else {
+      for (const v of ['20', '22', '18']) if (!altFallbacks.includes(v)) altFallbacks.push(v);
+    }
     return {
       mismatched: true,
       runtimeKind: 'node',
       requiredMajor,
       requiredVersion: String(requiredMajor),
-      detectedCurrentMajor: null,
+      detectedCurrentMajor,
+      direction: detectedCurrentMajor != null && requiredMajor < detectedCurrentMajor ? 'DOWNGRADE' : 'EXACT',
+      preferredFallbackVersions: altFallbacks,
+      mismatchSignature: `node:engine-${requiredMajor}`,
       matchedSignal: nodeMismatch[0],
       recommendedAction: `Switch scoped per-subprocess NODE_HOME/PATH to Node.js v${requiredMajor}.`
+    };
+  }
+
+  // OpenSSL 3 legacy Webpack 4 / CRA crash on Node 18/20/22 -> step down to Node 16 or 18
+  const osslErr = text.match(/(?:ERR_OSSL_EVP_UNSUPPORTED|digital\s+envelope\s+routines::unsupported)/i);
+  if (osslErr) {
+    return {
+      mismatched: true,
+      runtimeKind: 'node',
+      requiredMajor: 16,
+      requiredVersion: '16',
+      detectedCurrentMajor: null,
+      direction: 'DOWNGRADE',
+      preferredFallbackVersions: ['16', '18', '20'],
+      mismatchSignature: 'node:err-ossl-evp-unsupported',
+      matchedSignal: osslErr[0],
+      recommendedAction: 'Detected OpenSSL 3 legacy hash error (ERR_OSSL_EVP_UNSUPPORTED); step down scoped NODE_HOME/PATH to Node 16 or 18.'
+    };
+  }
+
+  // Native addon NODE_MODULE_VERSION ABI mismatch or node-sass/node-gyp failure
+  const nodeAbi = text.match(/NODE_MODULE_VERSION\s+(\d+)[^\n]{0,120}NODE_MODULE_VERSION\s+(\d+)/i) ||
+    text.match(/compiled\s+against\s+a\s+different\s+Node\.js\s+version\s+using[\s\S]{0,80}NODE_MODULE_VERSION/i) ||
+    text.match(/node-sass[^\n]{0,120}(?:not\s+yet\s+supported|Unsupported\s+environment|binding\s+for\s+your\s+current\s+environment)/i);
+  if (nodeAbi) {
+    return {
+      mismatched: true,
+      runtimeKind: 'node',
+      requiredMajor: 18,
+      requiredVersion: '18',
+      detectedCurrentMajor: null,
+      direction: 'DOWNGRADE',
+      preferredFallbackVersions: ['18', '16', '20', '22'],
+      mismatchSignature: 'node:native-abi-mismatch',
+      matchedSignal: nodeAbi[0].slice(0, 140),
+      recommendedAction: 'Native Node addon / node-sass ABI mismatch detected; switch scoped NODE_HOME/PATH to a compatible LTS runtime (Node 18/16/20).'
+    };
+  }
+
+  // Modern Node.js runtime APIs missing on older Node (node:test, structuredClone, Object.hasOwn, global fetch, ERR_REQUIRE_ESM)
+  const nodeModernMissing =
+    text.match(/Cannot\s+find\s+module\s+['"]node:(?:test|sqlite)['"]/i) ||
+    text.match(/(?:structuredClone|fetch)\s+is\s+not\s+defined/i) ||
+    text.match(/Object\.hasOwn\s+is\s+not\s+a\s+function/i) ||
+    text.match(/ERR_REQUIRE_ESM/i);
+  if (nodeModernMissing) {
+    const isEsmOrSqlite = /ERR_REQUIRE_ESM|node:sqlite/i.test(nodeModernMissing[0]);
+    const fallbacks = isEsmOrSqlite ? ['22', '24', '20'] : ['20', '22', '18'];
+    return {
+      mismatched: true,
+      runtimeKind: 'node',
+      requiredMajor: Number(fallbacks[0]),
+      requiredVersion: fallbacks[0],
+      detectedCurrentMajor: null,
+      direction: 'UPGRADE',
+      preferredFallbackVersions: fallbacks,
+      mismatchSignature: isEsmOrSqlite ? 'node:modern-esm-or-sqlite-22' : 'node:missing-modern-web-api',
+      matchedSignal: nodeModernMissing[0],
+      recommendedAction: `Detected missing modern Node.js built-in/ESM support (${nodeModernMissing[0]}); upgrade scoped NODE_HOME/PATH to Node ${fallbacks.join(' or ')}.`
     };
   }
 
@@ -1617,6 +1823,9 @@ export function detectRuntimeMismatchFromBuildLog(logText) {
       requiredMajor: 3,
       requiredVersion: reqVer,
       detectedCurrentMajor: null,
+      direction: 'EXACT',
+      preferredFallbackVersions: [reqVer],
+      mismatchSignature: `python:requires-${reqVer}`,
       matchedSignal: pyMismatch[0],
       recommendedAction: `Switch scoped per-subprocess PYTHON_HOME/PATH to Python ${reqVer}.`
     };
@@ -1634,6 +1843,9 @@ export function detectRuntimeMismatchFromBuildLog(logText) {
       requiredMajor: parseSemverParts(reqVer)?.major ?? null,
       requiredVersion: reqVer,
       detectedCurrentMajor: null,
+      direction: 'EXACT',
+      preferredFallbackVersions: [reqVer],
+      mismatchSignature: `dotnet:sdk-${reqVer}`,
       matchedSignal: dotnetMismatch[0],
       recommendedAction: `Switch scoped per-subprocess DOTNET_ROOT/PATH to .NET SDK ${reqVer}.`
     };
@@ -1651,6 +1863,9 @@ export function detectRuntimeMismatchFromBuildLog(logText) {
       requiredMajor: 1,
       requiredVersion: reqVer,
       detectedCurrentMajor: null,
+      direction: 'UPGRADE',
+      preferredFallbackVersions: [reqVer],
+      mismatchSignature: `go:requires-${reqVer}`,
       matchedSignal: goMismatch[0],
       recommendedAction: `Switch scoped per-subprocess GOROOT/PATH to Go ${reqVer}.`
     };
@@ -1668,6 +1883,9 @@ export function detectRuntimeMismatchFromBuildLog(logText) {
       requiredMajor: 1,
       requiredVersion: reqVer,
       detectedCurrentMajor: null,
+      direction: 'UPGRADE',
+      preferredFallbackVersions: [reqVer],
+      mismatchSignature: `rust:requires-${reqVer}`,
       matchedSignal: rustMismatch[0],
       recommendedAction: `Switch scoped per-subprocess RUSTUP_TOOLCHAIN=${reqVer}.`
     };
@@ -1685,6 +1903,9 @@ export function detectRuntimeMismatchFromBuildLog(logText) {
       requiredMajor: parseSemverParts(reqVer)?.major ?? null,
       requiredVersion: reqVer,
       detectedCurrentMajor: null,
+      direction: 'EXACT',
+      preferredFallbackVersions: [reqVer],
+      mismatchSignature: `ruby:requires-${reqVer}`,
       matchedSignal: rubyMismatch[0],
       recommendedAction: `Switch scoped per-subprocess RUBY_HOME/PATH to Ruby ${reqVer}.`
     };
@@ -1701,10 +1922,169 @@ export function detectRuntimeMismatchFromBuildLog(logText) {
       requiredMajor: parseSemverParts(reqVer)?.major ?? null,
       requiredVersion: reqVer,
       detectedCurrentMajor: null,
+      direction: 'EXACT',
+      preferredFallbackVersions: [reqVer],
+      mismatchSignature: `php:requires-${reqVer}`,
       matchedSignal: phpMismatch[0],
       recommendedAction: `Switch scoped per-subprocess PHP_HOME/PATH to PHP ${reqVer}.`
     };
   }
 
-  return { mismatched: false, runtimeKind: null, requiredMajor: null, requiredVersion: null, detectedCurrentMajor: null, matchedSignal: null };
+  return {
+    mismatched: false,
+    runtimeKind: null,
+    requiredMajor: null,
+    requiredVersion: null,
+    detectedCurrentMajor: null,
+    direction: null,
+    preferredFallbackVersions: [],
+    mismatchSignature: null,
+    matchedSignal: null
+  };
+}
+
+/**
+ * Intelligent Trajectory-Guided Multi-Candidate Runtime Mismatch Planner (0 LLM tokens):
+ * Never gives up on a single toolchain mismatch when alternate installed runtimes exist!
+ * Orders non-repeating candidate runtimes (JDK 8/11/17/21, Node 16/18/20/22/24, Python, .NET, Go, Rust, Ruby, PHP)
+ * using:
+ *   1. RSI Learned Trajectory / Bandit Prior (`learnedPrior.recommendedVersion` & `rankedVersions`)
+ *   2. Exact build-log diagnosis (`mismatch.requiredVersion`)
+ *   3. Directional fallback ladder (`mismatch.preferredFallbackVersions` + `UPGRADE`/`DOWNGRADE` proximity)
+ *   4. Remaining untried installed runtimes
+ * Strictly excludes `currentVersion` and EVERY version in `avoidVersions` (`NEVER_REPEAT`)!
+ */
+export function planRuntimeMismatchCandidates({
+  runtimeKind = 'jdk',
+  mismatch = null,
+  installedRuntimes = [],
+  currentVersion = null,
+  learnedPrior = null,
+  avoidVersions = [],
+  maxCandidates = 3,
+  baseEnv = process.env,
+  platform = process.platform
+} = {}) {
+  const normKey = (v) => {
+    if (v == null) return null;
+    const s = String(v).trim();
+    if (!s) return null;
+    if (runtimeKind === 'jdk' || runtimeKind === 'node') {
+      const p = parseSemverParts(s);
+      return p ? String(p.major) : s;
+    }
+    return s;
+  };
+
+  const avoidSet = new Set([
+    ...(Array.isArray(avoidVersions) ? avoidVersions : []),
+    ...(Array.isArray(learnedPrior?.avoidVersions) ? learnedPrior.avoidVersions : []),
+    currentVersion,
+    mismatch?.detectedCurrentMajor != null ? String(mismatch.detectedCurrentMajor) : null
+  ].map(normKey).filter(Boolean));
+
+  // Rust uses RUSTUP_TOOLCHAIN without local binary scanning
+  if (runtimeKind === 'rust') {
+    const rawOrder = [
+      learnedPrior?.recommendedVersion,
+      mismatch?.requiredVersion,
+      ...(mismatch?.preferredFallbackVersions || []),
+      'stable'
+    ].map(normKey).filter(Boolean);
+    const out = [];
+    const seen = new Set();
+    for (const ver of rawOrder) {
+      if (seen.has(ver) || avoidSet.has(ver)) continue;
+      seen.add(ver);
+      const sel = selectBestMatchingRuntime({ runtimeKind: 'rust', requiredVersion: ver, baseEnv, platform });
+      if (sel.matched && sel.selectedRuntime) {
+        out.push({
+          version: sel.selectedRuntime.version,
+          selectedRuntime: sel.selectedRuntime,
+          scopedEnv: sel.scopedEnv,
+          source: ver === normKey(learnedPrior?.recommendedVersion) ? 'RSI_TRAJECTORY_PRIOR' : 'LOG_DIAGNOSIS'
+        });
+      }
+      if (out.length >= maxCandidates) break;
+    }
+    return out;
+  }
+
+  if (!Array.isArray(installedRuntimes) || installedRuntimes.length === 0) return [];
+
+  const installedByKey = new Map();
+  for (const rt of installedRuntimes) {
+    const k = normKey(rt?.version ?? rt?.major);
+    if (k && !installedByKey.has(k)) installedByKey.set(k, rt);
+  }
+
+  const orderedRequests = [];
+  const pushReq = (v, source) => {
+    const k = normKey(v);
+    if (!k || avoidSet.has(k)) return;
+    if (!orderedRequests.some((r) => r.key === k)) {
+      orderedRequests.push({ key: k, raw: String(v), source });
+    }
+  };
+
+  // 1. RSI Learned Trajectory / Bandit Prior (shoot straight to proven runtime first!)
+  if (learnedPrior?.recommendedVersion) {
+    pushReq(learnedPrior.recommendedVersion, learnedPrior.source || 'RSI_TRAJECTORY_PRIOR');
+  }
+  for (const rv of learnedPrior?.rankedVersions || []) {
+    pushReq(rv?.version || rv, 'RSI_BANDIT_RANKED');
+  }
+
+  // 2. Exact version diagnosed from build log
+  if (mismatch?.requiredVersion) {
+    pushReq(mismatch.requiredVersion, 'LOG_EXACT_DIAGNOSIS');
+  }
+
+  // 3. Directional fallback ladder (e.g., JDK 21 -> 17 -> 11 or Node 22 -> 18 -> 16)
+  for (const fv of mismatch?.preferredFallbackVersions || []) {
+    pushReq(fv, 'LOG_DIRECTIONAL_FALLBACK');
+  }
+
+  // 4. Remaining untried installed runtimes ordered by mismatch direction
+  const sortedInstalled = [...installedRuntimes].sort((a, b) => compareRuntimeVersions(a.version, b.version));
+  const dir = String(mismatch?.direction || '').toUpperCase();
+  const remainingOrder = dir === 'DOWNGRADE' ? [...sortedInstalled].reverse() : sortedInstalled;
+  for (const rt of remainingOrder) {
+    pushReq(rt.version ?? rt.major, 'INSTALLED_ALTERNATE');
+  }
+
+  const candidates = [];
+  const chosenKeys = new Set();
+  for (const req of orderedRequests) {
+    if (candidates.length >= Math.max(1, Number(maxCandidates) || 3)) break;
+    // Prefer exact installed match for requested key so we don't accidentally jump over it
+    const exactRt = installedByKey.get(req.key);
+    const sel = exactRt
+      ? selectBestMatchingRuntime({
+          runtimeKind,
+          requiredVersion: exactRt.version,
+          installedRuntimes: [exactRt],
+          baseEnv,
+          platform
+        })
+      : selectBestMatchingRuntime({
+          runtimeKind,
+          requiredVersion: req.raw,
+          installedRuntimes: installedRuntimes.filter((r) => !avoidSet.has(normKey(r.version ?? r.major))),
+          baseEnv,
+          platform
+        });
+    if (!sel.matched || !sel.selectedRuntime) continue;
+    const pickedKey = normKey(sel.selectedRuntime.version ?? sel.selectedRuntime.major);
+    if (!pickedKey || avoidSet.has(pickedKey) || chosenKeys.has(pickedKey)) continue;
+    chosenKeys.add(pickedKey);
+    candidates.push({
+      version: sel.selectedRuntime.version,
+      selectedRuntime: sel.selectedRuntime,
+      scopedEnv: sel.scopedEnv,
+      source: req.source
+    });
+  }
+
+  return candidates;
 }

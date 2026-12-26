@@ -22,7 +22,13 @@ import {
   MEMORY_SCOPES,
   redactSecretsAndProprietaryIds
 } from './memory-sanitizer.mjs';
-import { RUNTIME_TUNING_BOUNDS, validateRuntimeTuningOverlay } from './rsi-overlay-loader.mjs';
+import {
+  clearRsiOverlayCache,
+  resolveRsiOverlayDir,
+  RUNTIME_TUNING_BOUNDS,
+  validateRuntimeTuningOverlay
+} from './rsi-overlay-loader.mjs';
+import { runSleepConsolidation } from './memory-consolidator.mjs';
 import { pathToFileURL } from 'node:url';
 
 async function loadEvalRunner(repoRoot) {
@@ -174,12 +180,14 @@ export function synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples = 
   let queueStarvationCount = 0;
   let faultyHandlingCount = 0;
   let timeoutChurnCount = 0;
+  let toolchainMismatchCount = 0;
   for (const rt of runtimeRows) {
     const a = String(rt.error_archetype || '').toUpperCase();
     if (a.includes('LIVELOCK')) livelockCount += 1;
     if (a.includes('HUNG_PROCESS') || a.includes('LIVELOCK')) hungProcessCount += 1;
     if (a.includes('QUEUE_IMBALANCE')) queueImbalanceCount += 1;
     if (a.includes('QUEUE_STARVATION')) queueStarvationCount += 1;
+    if (a.includes('TOOLCHAIN_MISMATCH')) toolchainMismatchCount += 1;
     if (a.includes('FAULTY_HANDLING') || a.includes('HANDLER_EXCEPTION') || a.includes('RETRY_THRASH') || a.includes('SCHEDULER_INVARIANT')) {
       faultyHandlingCount += 1;
     }
@@ -203,6 +211,13 @@ export function synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples = 
   const avgBuildPassesToGreen =
     totalSamples > 0 ? Number((weightedPassesNum / totalSamples).toFixed(3)) : null;
 
+  const passRate =
+    totalSamples > 0
+      ? Number((profileRows.reduce((a, r) => a + (Number(r.green_runs) || 0), 0) / Math.max(1, totalSamples)).toFixed(4))
+      : faultyHandlingCount > 0
+        ? 0.75
+        : 0.9;
+
   const telemetry = {
     sampleCount: effectiveSamples,
     repoRunSamples: totalSamples,
@@ -213,9 +228,11 @@ export function synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples = 
       queueImbalanceCount,
       queueStarvationCount,
       faultyHandlingCount,
-      timeoutChurnCount
+      timeoutChurnCount,
+      toolchainMismatchCount
     },
     repoProfilesCount: profileRows.length,
+    passRate,
     avgBuildPassesToGreen,
     p95DurationMs: fleetP95DurationMs
   };
@@ -233,12 +250,6 @@ export function synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples = 
     jvmProfiles.length > 0
       ? jvmProfiles.reduce((a, r) => a + (Number(r.build_duration_p95_ms) || 0), 0) / jvmProfiles.length
       : 0;
-  const passRate =
-    totalSamples > 0
-      ? profileRows.reduce((a, r) => a + (Number(r.green_runs) || 0), 0) / Math.max(1, totalSamples)
-      : faultyHandlingCount > 0
-        ? 0.75
-        : 0.9;
 
   // Fast-building / high-pass JVM fleets pack slightly tighter safely (1280 MB); heavy/faulty JVM fleets stay conservative (1792 MB)
   const jvmMemMb = clampBound(
@@ -425,8 +436,11 @@ export async function runOfflineRsiEvolution({
   repoRoot = process.cwd(),
   ledger = null,
   outDir = null,
+  overlayDir = null,
+  autoApplyOverlays = false,
   proposerCallback = null,
-  harvestedOutDir = null
+  harvestedOutDir = null,
+  minSamples = 5
 } = {}) {
   const evolutionId = `rsi-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const startedAt = new Date().toISOString();
@@ -445,10 +459,14 @@ export async function runOfflineRsiEvolution({
   const topStrategies = ledger?.memory?.getStrategyLeaderboard?.({ limit: 15, status: 'ACTIVE' }) || [];
   const banditRows = ledger?.db
     ? ledger.db
-        .prepare(`SELECT * FROM memory_bandit_stats WHERE pulls >= 3 ORDER BY pulls DESC LIMIT 40`)
+        .prepare(
+          `SELECT * FROM memory_bandit_stats
+           WHERE pulls >= 3 OR (arm_type = 'TOOLCHAIN_RUNTIME' AND pulls >= 1)
+           ORDER BY pulls DESC LIMIT 60`
+        )
         .all()
     : [];
-  const runtimeTuningSynthesis = synthesizeRuntimeTuningOverlayFromLedger(ledger, { generatedAt: startedAt });
+  const runtimeTuningSynthesis = synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples, generatedAt: startedAt });
 
   // 4. Synthesize Bounded Candidate Overlays (Data/Policy ONLY — ZERO JS code!)
   const failureModeEntries = harvested.fixtures.map((f) => ({
@@ -611,11 +629,73 @@ export async function runOfflineRsiEvolution({
   }
 
   const completedAt = new Date().toISOString();
+  let autoPromoted = false;
+  let promotedFiles = [];
+  let backupDir = null;
+
+  // 7.5. Zero-HITL Autonomous Bounded Data-Overlay Promotion (STRICTLY JSON overlays under evals/rsi-overlays/,
+  // NEVER Level-4 JS code or guardrails; gated by Constitutional SHA-256 + ASI06 + RUNTIME_TUNING_BOUNDS + Pareto!)
+  if (
+    autoApplyOverlays &&
+    validation.valid &&
+    constitutionalIntact &&
+    pareto.improved &&
+    Number(candidateScore.policyFenceViolationPct || 0) === 0 &&
+    Array.isArray(proposal.mutations) &&
+    proposal.mutations.length > 0
+  ) {
+    const targetOverlayRoot = resolveRsiOverlayDir(overlayDir || path.resolve(repoRoot, 'evals/rsi-overlays'));
+    fs.mkdirSync(targetOverlayRoot, { recursive: true });
+    backupDir = path.join(targetOverlayRoot, '.backups', evolutionId);
+    fs.mkdirSync(backupDir, { recursive: true });
+
+    for (const m of proposal.mutations) {
+      const rel = normalizeRel(m.targetPath);
+      if (!ALLOWED_MUTABLE_RSI_TARGETS.includes(rel)) continue;
+      const baseName = path.basename(rel);
+      const destPath = path.join(targetOverlayRoot, baseName);
+      const bakPath = path.join(backupDir, `${baseName}.bak.json`);
+      if (fs.existsSync(destPath)) {
+        fs.copyFileSync(destPath, bakPath);
+      } else {
+        fs.writeFileSync(bakPath, JSON.stringify({ __previouslyAbsent: true }, null, 2), 'utf8');
+      }
+      const tmpDest = `${destPath}.tmp-${process.pid}`;
+      fs.writeFileSync(tmpDest, JSON.stringify(m.payload, null, 2) + '\n', 'utf8');
+      fs.renameSync(tmpDest, destPath);
+      promotedFiles.push(destPath);
+    }
+
+    if (promotedFiles.length > 0) {
+      autoPromoted = true;
+      fs.writeFileSync(
+        path.join(targetOverlayRoot, 'overlay-promotion-manifest.json'),
+        JSON.stringify(
+          {
+            schemaVersion: '1.0',
+            evolutionId,
+            promotedAt: completedAt,
+            constitutionalSha256: postConst.combinedSha256,
+            backupDir,
+            baselineTelemetry: runtimeTuningSynthesis.telemetry,
+            promotedFiles: promotedFiles.map((f) => path.basename(f))
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+      clearRsiOverlayCache();
+    }
+  }
+
   const status = !validation.valid
     ? 'REJECTED_POLICY_FENCE'
-    : pareto.improved
-      ? 'PR_READY_AWAITING_HUMAN_APPROVAL'
-      : 'NO_IMPROVEMENT_DISCARDED';
+    : autoPromoted
+      ? 'AUTO_PROMOTED_LIVE'
+      : pareto.improved
+        ? 'PR_READY_AWAITING_HUMAN_APPROVAL'
+        : 'NO_IMPROVEMENT_DISCARDED';
 
   if (ledger?.db) {
     try {
@@ -626,7 +706,7 @@ export async function runOfflineRsiEvolution({
              target_artifacts_json, fixtures_evaluated, baseline_score_json,
              candidate_score_json, pareto_improved, policy_fence_breaches,
              pr_bundle_path, status, human_approved, notes
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           evolutionId,
@@ -641,6 +721,7 @@ export async function runOfflineRsiEvolution({
           validation.valid ? 0 : validation.violations.length,
           prBundlePath,
           status,
+          autoPromoted ? 1 : 0,
           validation.valid ? pareto.reason : validation.violations.join('; ')
         );
     } catch {
@@ -659,6 +740,144 @@ export async function runOfflineRsiEvolution({
     pareto,
     harvestedFixturesCount: harvested.harvestedCount,
     prBundlePath,
-    humanApprovalRequired: true
+    autoPromoted,
+    promotedFiles,
+    backupDir,
+    humanApprovalRequired: !autoPromoted
+  };
+}
+
+/**
+ * Automatic Zero-HITL Regression Rollback for auto-promoted Level-3 RSI JSON overlays:
+ * if a promoted overlay degrades fleet pass rate (> 10% drop) or spikes runtime incidents (>= 2x),
+ * atomically restores `.backups/<evolutionId>/*.bak.json`, clears cache, and records the failed overlay
+ * as a negative RSI trajectory so it is NEVER repeated!
+ */
+export function rollbackAutoPromotedOverlaysIfRegressed({
+  overlayDir = null,
+  baselineTelemetry = null,
+  currentTelemetry = null,
+  ledger = null
+} = {}) {
+  const targetOverlayRoot = resolveRsiOverlayDir(overlayDir);
+  const manifestPath = path.join(targetOverlayRoot, 'overlay-promotion-manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    return { rolledBack: false, reason: 'NO_PROMOTION_MANIFEST' };
+  }
+  let manifest = null;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch {
+    return { rolledBack: false, reason: 'INVALID_MANIFEST' };
+  }
+  const base = baselineTelemetry || manifest.baselineTelemetry || {};
+  const curr = currentTelemetry || {};
+  const basePassRate = base.passRate != null ? Number(base.passRate) : null;
+  const currPassRate = curr.passRate != null ? Number(curr.passRate) : null;
+  const baseFaults = Number(base.runtimeIncidentCount || 0);
+  const currFaults = Number(curr.runtimeIncidentCount || 0);
+
+  const passRateRegressed = basePassRate != null && currPassRate != null && currPassRate < basePassRate - 0.10;
+  const faultSpike = currFaults >= Math.max(2, baseFaults * 2) && currFaults > baseFaults;
+  if (!passRateRegressed && !faultSpike) {
+    return { rolledBack: false, reason: 'NO_REGRESSION_DETECTED', evolutionId: manifest.evolutionId };
+  }
+
+  const restoredFiles = [];
+  const bakDir = manifest.backupDir;
+  if (bakDir && fs.existsSync(bakDir)) {
+    for (const fileName of manifest.promotedFiles || []) {
+      const bakPath = path.join(bakDir, `${fileName}.bak.json`);
+      const destPath = path.join(targetOverlayRoot, fileName);
+      if (!fs.existsSync(bakPath)) continue;
+      try {
+        const bakRaw = fs.readFileSync(bakPath, 'utf8');
+        const parsed = JSON.parse(bakRaw);
+        if (parsed && parsed.__previouslyAbsent) {
+          if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+        } else {
+          fs.writeFileSync(destPath, bakRaw, 'utf8');
+        }
+        restoredFiles.push(fileName);
+      } catch {
+        // continue restoring remaining files
+      }
+    }
+  }
+  clearRsiOverlayCache();
+
+  const reason = passRateRegressed
+    ? `Pass rate regressed (${Math.round(basePassRate * 100)}% -> ${Math.round(currPassRate * 100)}%)`
+    : `Runtime incidents spiked (${baseFaults} -> ${currFaults})`;
+
+  if (ledger?.db) {
+    try {
+      ledger.db
+        .prepare(`UPDATE rsi_evolution_runs SET status = 'AUTO_ROLLED_BACK_REGRESSION', notes = ? WHERE evolution_id = ?`)
+        .run(reason, manifest.evolutionId);
+    } catch {
+      // non-fatal
+    }
+    ledger.memory?.recordRuntimeIncidentTrajectory?.({
+      incidentType: 'RSI_OVERLAY_REGRESSION',
+      signature: `OVERLAY_ROLLBACK:${manifest.evolutionId}`,
+      mitigationAction: `RSI_OVERLAY_${manifest.evolutionId}`,
+      failedMitigations: [`RSI_OVERLAY_${manifest.evolutionId}`],
+      recovered: false,
+      detail: `Auto-rolled back regressive RSI overlay ${manifest.evolutionId}: ${reason}`
+    });
+  }
+
+  return {
+    rolledBack: true,
+    evolutionId: manifest.evolutionId,
+    restoredFiles,
+    reason
+  };
+}
+
+/**
+ * Complete Zero-HITL Autonomous RSI Lifecycle (invoked automatically at session completion and
+ * periodically on large enterprise fleets — zero human intervention required once a session starts!):
+ *   1. Level-2 Sleep Consolidation (`runSleepConsolidation`): distills PASS vs FAIL trajectories &
+ *      runtime anomalies into Contrastive Strategy Cards (`DO` + `AVOID`), quarantines failing rules.
+ *   2. Level-3 Eval-Gated Auto-Promotion (`runOfflineRsiEvolution` with `autoApplyOverlays: true`):
+ *      verifies Constitutional SHA-256 + OWASP ASI06 + `RUNTIME_TUNING_BOUNDS` + Pareto dominance,
+ *      promotes JSON data overlays live with atomic `.bak.json` rollback anchor, and reloads cache.
+ */
+export async function runAutonomousRsiCycle({
+  repoRoot = process.cwd(),
+  ledger = null,
+  overlayDir = null,
+  outDir = null,
+  harvestedOutDir = null,
+  maxEpisodes = 200,
+  minSamples = 3
+} = {}) {
+  const consolidation = ledger ? await runSleepConsolidation(ledger, { maxEpisodes }) : null;
+  let rollback = { rolledBack: false, reason: 'NO_PROMOTION_MANIFEST' };
+  if (ledger && overlayDir) {
+    const curSynth = synthesizeRuntimeTuningOverlayFromLedger(ledger, { minSamples: 1 });
+    rollback = rollbackAutoPromotedOverlaysIfRegressed({
+      overlayDir,
+      currentTelemetry: curSynth?.telemetry || null,
+      ledger
+    });
+  }
+  const evolution = await runOfflineRsiEvolution({
+    repoRoot,
+    ledger,
+    overlayDir,
+    outDir,
+    harvestedOutDir,
+    autoApplyOverlays: true,
+    minSamples
+  });
+  return {
+    autonomous: true,
+    humanInterventionRequired: false,
+    rollback,
+    consolidation,
+    evolution
   };
 }

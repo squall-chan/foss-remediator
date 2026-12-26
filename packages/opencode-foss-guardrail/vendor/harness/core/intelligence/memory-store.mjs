@@ -20,6 +20,7 @@ import {
   STRATEGY_STATUS,
   validateMemoryAdmission
 } from './memory-sanitizer.mjs';
+import { loadRsiStrategyPriorsOverlay } from './rsi-overlay-loader.mjs';
 
 const _memStmtCaches = new WeakMap();
 function getMemStmtCache(db) {
@@ -1715,6 +1716,622 @@ export function createMemoryStore(db) {
         failedIncidents: total - recovered,
         recoveryRate: total > 0 ? Number((recovered / total).toFixed(4)) : 1,
         byType
+      };
+    },
+
+    /**
+     * Records a toolchain/runtime mismatch trajectory (e.g., JDK 17 vs JDK 21, Node 16/18/20/22,
+     * Python 3.10 vs 3.12, .NET, Go, Rust) into `memory_trajectories`, `memory_bandit_stats`
+     * (`armType: 'TOOLCHAIN_RUNTIME'`), `negative_repair_memory` (for failed runtimes), and
+     * `memory_repo_profiles` (Repo DNA `learnedRuntime` on win) so BOTH this repo and sibling
+     * repos sharing the same Parent BOM / org stack / mismatch signature learn automatically via RSI!
+     */
+    recordToolchainMismatchTrajectory({
+      runId = null,
+      snapshotDate = nowIso().slice(0, 10),
+      applicationId = 'unknown-app',
+      orgUnit = 'default-org',
+      ecosystem = 'unknown',
+      runtimeKind = 'jdk',
+      parentBomFamily = null,
+      mismatchSignature = 'toolchain-mismatch',
+      failedVersions = [],
+      winningVersion = null,
+      recovered = false,
+      durationMs = 0,
+      detail = ''
+    } = {}) {
+      const cleanEco = String(ecosystem || 'unknown').trim().toLowerCase() || 'unknown';
+      const cleanKind = String(runtimeKind || 'jdk').trim().toLowerCase() || 'jdk';
+      const cleanSig = String(mismatchSignature || `${cleanKind}:mismatch`).trim().slice(0, 96);
+      const cleanParent = parentBomFamily ? String(parentBomFamily).trim().slice(0, 120) : null;
+      const cleanFailed = Array.from(
+        new Set((Array.isArray(failedVersions) ? failedVersions : []).map((v) => String(v || '').trim()).filter(Boolean))
+      );
+      const cleanWin = winningVersion != null && String(winningVersion).trim() ? String(winningVersion).trim() : null;
+
+      const steps = [];
+      let passIdx = 1;
+      for (const fv of cleanFailed) {
+        steps.push({
+          pass: passIdx++,
+          action: `SWITCH_RUNTIME:${cleanKind}@${fv}`,
+          pivot: 'PIVOT_SWITCH_BUILD_RUNTIME',
+          succeeded: false,
+          deltaSummary: `Toolchain mismatch persisted under ${cleanKind}@${fv} (${cleanSig}).`
+        });
+      }
+      if (cleanWin) {
+        steps.push({
+          pass: passIdx++,
+          action: `SWITCH_RUNTIME:${cleanKind}@${cleanWin}`,
+          pivot: 'PIVOT_SWITCH_BUILD_RUNTIME',
+          succeeded: Boolean(recovered),
+          deltaSummary: String(detail || `Switched ${cleanKind} to ${cleanWin} (${recovered ? 'BUILD_PASSED' : 'FAILED'})`).slice(0, 220)
+        });
+      }
+
+      const trajRes = this.recordTrajectory({
+        runId,
+        snapshotDate,
+        applicationId: applicationId || 'unknown-app',
+        orgUnit: orgUnit || 'default-org',
+        ecosystem: cleanEco,
+        packageKey: null,
+        runtimeGen: cleanWin ? `${cleanKind}@${cleanWin}` : cleanFailed[0] ? `${cleanKind}@${cleanFailed[0]}` : null,
+        parentBomFamily: cleanParent,
+        errorArchetype: 'RUNTIME_TOOLCHAIN_MISMATCH',
+        errorSignatureId: cleanSig,
+        steps,
+        finalOutcome: recovered ? 'CLEARED' : 'FAILED',
+        oracleProof: {
+          oracleVerified: Boolean(recovered),
+          buildVerified: Boolean(recovered),
+          sealIntact: true,
+          blastWithinBudget: true
+        },
+        winningAction: recovered && cleanWin ? `SWITCH_RUNTIME:${cleanKind}@${cleanWin}` : null,
+        failedActions: cleanFailed.map((v) => `SWITCH_RUNTIME:${cleanKind}@${v}`),
+        durationMs
+      });
+
+      const sigBucket = `toolchain|${cleanEco}|${cleanSig}`;
+      const cohortKey = cleanParent || orgUnit || 'default-org';
+      const cohortBucket = `toolchain-cohort|${cleanEco}|${cohortKey}`;
+
+      for (const fv of cleanFailed) {
+        const armId = `${cleanKind}@${fv}`;
+        this.recordBanditOutcome({ contextBucket: sigBucket, armType: 'TOOLCHAIN_RUNTIME', armId, succeeded: false, durationMs });
+        this.recordBanditOutcome({ contextBucket: cohortBucket, armType: 'TOOLCHAIN_RUNTIME', armId, succeeded: false, durationMs });
+        try {
+          const expiresAt = new Date(Date.now() + 30 * 86_400_000).toISOString();
+          db.prepare(
+            `INSERT INTO negative_repair_memory (
+               snapshot_date, application_id, org_unit, ecosystem, error_signature_id,
+               package_key, attempted_version, attempted_action, rejection_reason,
+               outcome_type, is_transient_infra, expires_at, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'TOOLCHAIN_MISMATCH', 0, ?, ?)`
+          ).run(
+            snapshotDate,
+            applicationId || 'unknown-app',
+            orgUnit || 'default-org',
+            cleanEco,
+            cleanSig,
+            `runtime:${cleanKind}`,
+            fv,
+            'PIVOT_SWITCH_BUILD_RUNTIME',
+            `Toolchain mismatch (${cleanSig}) failed under ${cleanKind}@${fv}`,
+            expiresAt,
+            nowIso()
+          );
+        } catch {
+          // non-fatal on minimal schema
+        }
+      }
+
+      if (cleanWin) {
+        const winArm = `${cleanKind}@${cleanWin}`;
+        this.recordBanditOutcome({ contextBucket: sigBucket, armType: 'TOOLCHAIN_RUNTIME', armId: winArm, succeeded: Boolean(recovered), durationMs });
+        this.recordBanditOutcome({ contextBucket: cohortBucket, armType: 'TOOLCHAIN_RUNTIME', armId: winArm, succeeded: Boolean(recovered), durationMs });
+        if (recovered && applicationId && applicationId !== 'unknown-app') {
+          this.updateRepoProfile(applicationId, {
+            orgUnit: orgUnit || 'default-org',
+            ecosystem: cleanEco,
+            learnedRuntime: { runtimeKind: cleanKind, version: cleanWin },
+            knownParentBomKey: cleanParent,
+            buildDurationMs: durationMs > 0 ? durationMs : null,
+            buildPassed: true
+          });
+        }
+      }
+
+      return {
+        recorded: Boolean(trajRes?.saved || trajRes?.recorded),
+        trajectoryId: trajRes?.trajectoryId || null,
+        sigBucket,
+        cohortBucket,
+        winningArm: cleanWin ? `${cleanKind}@${cleanWin}` : null,
+        failedArms: cleanFailed.map((v) => `${cleanKind}@${v}`)
+      };
+    },
+
+    /**
+     * Recalls the highest-effectiveness learned build runtime (0 LLM tokens) from:
+     *   1. Exact repo Repo DNA (`memory_repo_profiles.learnedRuntime`)
+     *   2. Empirical Bandit posteriors (`TOOLCHAIN_RUNTIME`) on exact mismatch signature & parent/org cohort
+     *   3. Sibling Repo DNA sharing the same `known_parent_bom_key` + `ecosystem`
+     *   4. Level-3 Autonomous RSI Overlay (`evals/rsi-overlays/strategy-priors.json`)
+     * Also returns `avoidVersions` from `negative_repair_memory` + chronically failing bandit arms so
+     * a known-incompatible JDK/Node/Python runtime is NEVER repeated!
+     */
+    recallToolchainRuntimePrior({
+      ecosystem = 'unknown',
+      runtimeKind = 'jdk',
+      parentBomFamily = null,
+      mismatchSignature = null,
+      orgUnit = 'default-org',
+      applicationId = null,
+      installedVersions = [],
+      overlayDir = null,
+      nowMs = Date.now()
+    } = {}) {
+      const cleanEco = String(ecosystem || 'unknown').trim().toLowerCase() || 'unknown';
+      const cleanKind = String(runtimeKind || 'jdk').trim().toLowerCase() || 'jdk';
+      const cleanSig = mismatchSignature ? String(mismatchSignature).trim() : null;
+      const cleanParent = parentBomFamily ? String(parentBomFamily).trim() : null;
+      const nowStr = new Date(nowMs).toISOString();
+      const installedSet =
+        Array.isArray(installedVersions) && installedVersions.length > 0
+          ? new Set(installedVersions.map((v) => String(v).trim()))
+          : null;
+
+      const parseArmVersion = (armId) => {
+        const m = String(armId || '').match(new RegExp(`^${cleanKind}@(.+)$`, 'i'));
+        return m ? m[1].trim() : null;
+      };
+
+      const avoidSet = new Set();
+      // 1. Negative repair memory for this repo / signature on `runtime:<kind>`
+      try {
+        const negRows = db
+          .prepare(
+            `SELECT application_id, error_signature_id, attempted_version
+             FROM negative_repair_memory
+             WHERE LOWER(package_key) = ?
+               AND LOWER(ecosystem) = ?
+               AND COALESCE(is_transient_infra, 0) = 0
+               AND (expires_at IS NULL OR expires_at > ?)
+             ORDER BY created_at DESC
+             LIMIT 100`
+          )
+          .all(`runtime:${cleanKind}`, cleanEco, nowStr);
+        for (const r of negRows) {
+          const sameApp = Boolean(applicationId && r.application_id === applicationId);
+          const sameSig = Boolean(cleanSig && r.error_signature_id === cleanSig);
+          if ((sameApp || sameSig) && r.attempted_version) {
+            avoidSet.add(String(r.attempted_version).trim());
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+
+      const candidates = []; // { version, score, source, pulls, winRate }
+      const pushCand = (version, score, source, pulls = 1, winRate = 1.0) => {
+        const v = String(version || '').trim();
+        if (!v || avoidSet.has(v)) return;
+        if (installedSet && !installedSet.has(v)) return;
+        const existing = candidates.find((c) => c.version === v);
+        if (existing) {
+          if (score > existing.score) {
+            existing.score = score;
+            existing.source = source;
+            existing.pulls = pulls;
+            existing.winRate = winRate;
+          }
+        } else {
+          candidates.push({ version: v, score, source, pulls, winRate });
+        }
+      };
+
+      // 2. Exact Repo DNA (`memory_repo_profiles`)
+      if (applicationId && typeof this.getRepoProfile === 'function') {
+        const dna = this.getRepoProfile(applicationId);
+        if (dna?.learnedRuntime?.runtimeKind === cleanKind && dna?.learnedRuntime?.version) {
+          pushCand(dna.learnedRuntime.version, 1.35, 'REPO_DNA', Math.max(1, dna.greenRuns || 1), 1.0);
+        }
+      }
+
+      // 3. Empirical Bandit posteriors (signature bucket first, then parent-BOM / org cohort bucket)
+      const buckets = [
+        ...(cleanSig ? [{ bucket: `toolchain|${cleanEco}|${cleanSig}`, weight: 1.25, source: 'RSI_BANDIT_SIGNATURE' }] : []),
+        ...(cleanParent ? [{ bucket: `toolchain-cohort|${cleanEco}|${cleanParent}`, weight: 1.15, source: 'RSI_BANDIT_PARENT_COHORT' }] : []),
+        { bucket: `toolchain-cohort|${cleanEco}|${orgUnit || 'default-org'}`, weight: 1.0, source: 'RSI_BANDIT_ORG_COHORT' }
+      ];
+      for (const b of buckets) {
+        const stats = this.getBanditStats({ contextBucket: b.bucket, armType: 'TOOLCHAIN_RUNTIME' });
+        for (const st of stats) {
+          const ver = parseArmVersion(st.armId);
+          if (!ver) continue;
+          if (st.pulls >= 2 && st.winRate <= 0.25 && b.source !== 'RSI_BANDIT_ORG_COHORT') {
+            avoidSet.add(ver);
+            continue;
+          }
+          if (st.successes >= 1 && st.winRate >= 0.5) {
+            pushCand(ver, Number((b.weight * st.posteriorMean).toFixed(4)), b.source, st.pulls, st.winRate);
+          }
+        }
+      }
+
+      // 4. Sibling Repo DNA sharing the exact same Parent BOM family + ecosystem
+      if (cleanParent) {
+        try {
+          const sibRows = db
+            .prepare(
+              `SELECT learned_runtime_json, green_runs
+               FROM memory_repo_profiles
+               WHERE LOWER(ecosystem) = ?
+                 AND known_parent_bom_key = ?
+                 AND learned_runtime_json IS NOT NULL
+               ORDER BY green_runs DESC, updated_at DESC
+               LIMIT 25`
+            )
+            .all(cleanEco, cleanParent);
+          const votes = new Map();
+          for (const sr of sibRows) {
+            const rt = safeJsonParse(sr.learned_runtime_json, null);
+            if (rt?.runtimeKind === cleanKind && rt?.version) {
+              const v = String(rt.version).trim();
+              votes.set(v, (votes.get(v) || 0) + Math.max(1, Number(sr.green_runs) || 1));
+            }
+          }
+          for (const [ver, count] of votes.entries()) {
+            pushCand(ver, Number((1.05 + Math.min(0.15, count * 0.03)).toFixed(4)), 'SIBLING_PARENT_DNA', count, 1.0);
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
+      // 5. Level-3 Autonomous RSI Overlay (`evals/rsi-overlays/strategy-priors.json`)
+      try {
+        const overlayPriors = loadRsiStrategyPriorsOverlay({ armType: 'TOOLCHAIN_RUNTIME', overlayDir }) || [];
+        for (const b of buckets) {
+          for (const op of overlayPriors) {
+            if (op.contextBucket !== b.bucket) continue;
+            const ver = parseArmVersion(op.armId);
+            if (!ver) continue;
+            if (op.pulls >= 2 && op.winRate <= 0.25 && b.source !== 'RSI_BANDIT_ORG_COHORT') {
+              avoidSet.add(ver);
+              continue;
+            }
+            if (op.winRate >= 0.5) {
+              pushCand(ver, Number((b.weight * 0.9 * op.winRate).toFixed(4)), 'RSI_L3_OVERLAY_PRIOR', op.pulls, op.winRate);
+            }
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+
+      // Prune any version added to avoidSet by lower-level checks
+      const ranked = candidates
+        .filter((c) => !avoidSet.has(c.version))
+        .sort((a, b) => b.score - a.score || b.pulls - a.pulls);
+      const best = ranked[0] || null;
+      return {
+        recommendedVersion: best?.version || null,
+        source: best?.source || null,
+        confidence: best ? Number(Math.min(1, best.winRate).toFixed(4)) : 0,
+        avoidVersions: Array.from(avoidSet),
+        rankedVersions: ranked,
+        rationale: best
+          ? `RSI toolchain prior recommends ${cleanKind}@${best.version} (${best.source}, winRate=${Math.round(best.winRate * 100)}%, avoids=[${Array.from(avoidSet).join(', ')}]).`
+          : `No prior winning ${cleanKind} version yet (avoids=[${Array.from(avoidSet).join(', ')}]).`
+      };
+    },
+
+    /**
+     * Builds a hard deterministic `NEVER_REPEAT` blocklist of versions, actions, pivots, and codemods
+     * that have ALREADY FAILED (from `negative_repair_memory`, failed `memory_trajectories`,
+     * `QUARANTINED` strategies/codemods, and prior passes in the active session) so neither deterministic
+     * stages nor the LLM can EVER repeat a known failure!
+     */
+    buildAntiRepeatFailureBlocklist({
+      ecosystem = null,
+      packageKey = null,
+      packageKeys = [],
+      errorSignatureId = null,
+      orgUnit = 'default-org',
+      priorPasses = [],
+      currentFailedActions = [],
+      nowMs = Date.now()
+    } = {}) {
+      const blockedVersionPairs = new Set(); // "pkg@ver" (lowercased)
+      const blockedActions = new Set();
+      const blockedPivots = new Set();
+      const blockedCodemods = new Set();
+      const reasons = {};
+      const nowStr = new Date(nowMs).toISOString();
+      const cleanEco = ecosystem ? String(ecosystem).toLowerCase() : null;
+      const pkgList = Array.from(
+        new Set([packageKey, ...(Array.isArray(packageKeys) ? packageKeys : [])].filter(Boolean).map((p) => String(p).trim().toLowerCase()))
+      );
+
+      // 1. Non-expired, non-transient-infra negative repair memory rows
+      try {
+        const negRows = db
+          .prepare(
+            `SELECT ecosystem, package_key, attempted_version, attempted_action, error_signature_id, outcome_type, rejection_reason
+             FROM negative_repair_memory
+             WHERE COALESCE(is_transient_infra, 0) = 0
+               AND (expires_at IS NULL OR expires_at > ?)
+               AND (? IS NULL OR LOWER(ecosystem) = ?)
+             ORDER BY created_at DESC
+             LIMIT 300`
+          )
+          .all(nowStr, cleanEco, cleanEco);
+        for (const r of negRows) {
+          const rPkg = String(r.package_key || '').trim().toLowerCase();
+          const rSig = String(r.error_signature_id || '').trim();
+          const pkgMatches = pkgList.length === 0 || (rPkg && pkgList.includes(rPkg));
+          const sigMatches = Boolean(errorSignatureId && rSig && rSig === String(errorSignatureId));
+          if (!pkgMatches && !sigMatches) continue;
+          const reason = `${r.outcome_type || 'FAILED'}: ${String(r.rejection_reason || 'prior failed attempt').slice(0, 140)}`;
+          if (rPkg && r.attempted_version) {
+            const pair = `${rPkg}@${String(r.attempted_version).trim()}`;
+            blockedVersionPairs.add(pair);
+            reasons[pair] = reason;
+          } else if (r.attempted_action && (sigMatches || pkgMatches)) {
+            const act = String(r.attempted_action).trim();
+            blockedActions.add(act);
+            if (act.startsWith('PIVOT_')) blockedPivots.add(act);
+            reasons[act] = reason;
+          }
+        }
+      } catch {
+        // non-fatal if table absent on legacy DB
+      }
+
+      // 2. QUARANTINED strategies (`memory_strategies`) & failed trajectory decoys
+      try {
+        const qStrats = db
+          .prepare(
+            `SELECT strategy_id, package_key, error_signature_id, executable_recipe_json, anti_pattern_warning_text
+             FROM memory_strategies
+             WHERE status = 'QUARANTINED'
+               AND (scope = 'GLOBAL_LIB' OR scope_key = ?)
+               AND (? IS NULL OR LOWER(ecosystem) = ?)
+             LIMIT 100`
+          )
+          .all(orgUnit || 'default-org', cleanEco, cleanEco);
+        for (const s of qStrats) {
+          const sPkg = String(s.package_key || '').trim().toLowerCase();
+          const sigMatches = Boolean(errorSignatureId && s.error_signature_id === errorSignatureId);
+          if (pkgList.length > 0 && sPkg && !pkgList.includes(sPkg) && !sigMatches) continue;
+          const recipe = safeJsonParse(s.executable_recipe_json, null);
+          const qChanges = Array.isArray(recipe?.changes) ? recipe.changes : [];
+          if (qChanges.length > 0) {
+            for (const ch of qChanges) {
+              if (ch?.packageKey && ch?.targetVersion) {
+                const pair = `${String(ch.packageKey).toLowerCase()}@${String(ch.targetVersion).trim()}`;
+                blockedVersionPairs.add(pair);
+                reasons[pair] = `QUARANTINED strategy ${s.strategy_id}`;
+              }
+            }
+          } else if (recipe?.action) {
+            blockedActions.add(String(recipe.action));
+            if (String(recipe.action).startsWith('PIVOT_')) blockedPivots.add(String(recipe.action));
+            reasons[String(recipe.action)] = `QUARANTINED strategy ${s.strategy_id}`;
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+
+      // 3. QUARANTINED codemods (`verified_codemods`)
+      try {
+        const qMods = db
+          .prepare(`SELECT rule_id, package_key FROM verified_codemods WHERE status = 'QUARANTINED' LIMIT 100`)
+          .all();
+        for (const m of qMods) {
+          const mPkg = String(m.package_key || '').trim().toLowerCase();
+          if (pkgList.length === 0 || !mPkg || pkgList.includes(mPkg)) {
+            blockedCodemods.add(String(m.rule_id));
+            reasons[String(m.rule_id)] = 'QUARANTINED codemod';
+          }
+        }
+      } catch {
+        // non-fatal
+      }
+
+      // 4. Current-session failed passes & explicit failed actions
+      for (const p of Array.isArray(priorPasses) ? priorPasses : []) {
+        if (!p || (!p.reverted && p.buildPassed)) continue;
+        const pAction = p.pivotDirective || p.actionTaken || null;
+        if (pAction && (!errorSignatureId || !p.errorSignatureId || p.errorSignatureId === errorSignatureId)) {
+          blockedActions.add(String(pAction));
+          if (String(pAction).startsWith('PIVOT_')) blockedPivots.add(String(pAction));
+          reasons[String(pAction)] = `Already failed in current session (Pass #${p.passNumber || '?'})`;
+        }
+      }
+      for (const fa of Array.isArray(currentFailedActions) ? currentFailedActions : []) {
+        if (!fa) continue;
+        blockedActions.add(String(fa));
+        if (String(fa).startsWith('PIVOT_')) blockedPivots.add(String(fa));
+        reasons[String(fa)] = 'Failed in active session';
+      }
+
+      return {
+        blockedVersionPairs: Array.from(blockedVersionPairs),
+        blockedActions: Array.from(blockedActions),
+        blockedPivots: Array.from(blockedPivots),
+        blockedCodemods: Array.from(blockedCodemods),
+        reasons,
+        totalBlocked:
+          blockedVersionPairs.size + blockedActions.size + blockedCodemods.size
+      };
+    },
+
+    /**
+     * "Shoot Straight With the Most Effective Trajectory" Resolver (0 LLM tokens):
+     * Deterministically combines:
+     *   1. `buildAntiRepeatFailureBlocklist()` (hard NEVER-REPEAT filter)
+     *   2. Best `ACTIVE` oracle-verified Strategy Card (`memory_strategies` ranked by confidence * speed)
+     *   3. Verified `ACTIVE` codemods (`verified_codemods`) & proactive companion recipes
+     *   4. Empirical Bandit #1 arm (`memory_bandit_stats`, excluding blocked & <=25% failing arms)
+     *   5. Repo DNA (`learnedRuntime`, `preferredBuildFlags`, `learnedSandboxTestFilter`)
+     * Returns a direct executable fast-path so the harness jumps straight to the winning trajectory on Pass 1!
+     */
+    resolveOptimalTrajectoryFastPath({
+      ecosystem = 'unknown',
+      packageKey = null,
+      packageKeys = [],
+      fromMajor = null,
+      toMajor = null,
+      errorArchetype = null,
+      errorSignatureId = null,
+      orgUnit = 'default-org',
+      applicationId = null,
+      candidateArms = [],
+      priorPasses = [],
+      currentFailedActions = [],
+      minConfidence = 0.72,
+      nowMs = Date.now()
+    } = {}) {
+      const cleanEco = String(ecosystem || 'unknown').toLowerCase();
+      const allPkgs = Array.from(new Set([packageKey, ...(Array.isArray(packageKeys) ? packageKeys : [])].filter(Boolean)));
+      const antiRepeatBlocklist = this.buildAntiRepeatFailureBlocklist({
+        ecosystem: cleanEco,
+        packageKey,
+        packageKeys: allPkgs,
+        errorSignatureId,
+        orgUnit,
+        priorPasses,
+        currentFailedActions,
+        nowMs
+      });
+      const blockedActionsSet = new Set(antiRepeatBlocklist.blockedActions);
+      const blockedPairsSet = new Set(antiRepeatBlocklist.blockedVersionPairs);
+      const blockedCodemodsSet = new Set(antiRepeatBlocklist.blockedCodemods);
+
+      // 1. Recall ACTIVE oracle-verified strategies & filter out ANY blocked/anti-repeat actions or versions
+      const stratRows = db
+        .prepare(
+          `SELECT * FROM memory_strategies
+           WHERE status = 'ACTIVE'
+             AND consecutive_failures = 0
+             AND (scope = 'GLOBAL_LIB' OR scope_key = ?)
+             AND (LOWER(ecosystem) = ? OR LOWER(ecosystem) = 'portfolio')
+             AND (valid_until IS NULL OR valid_until > ?)
+           ORDER BY success_count DESC, updated_at DESC
+           LIMIT 30`
+        )
+        .all(orgUnit || 'default-org', cleanEco, new Date(nowMs).toISOString());
+
+      const pkgLowerSet = new Set(allPkgs.map((p) => String(p).toLowerCase()));
+      const scoredStrategies = [];
+      for (const s of stratRows) {
+        const sPkg = String(s.package_key || '').toLowerCase();
+        const pkgMatch = pkgLowerSet.size === 0 || (sPkg && pkgLowerSet.has(sPkg));
+        const sigMatch = Boolean(errorSignatureId && s.error_signature_id === errorSignatureId);
+        const archMatch = Boolean(errorArchetype && s.error_archetype === errorArchetype);
+        if (!pkgMatch && !sigMatch && !archMatch) continue;
+
+        const recipe = safeJsonParse(s.executable_recipe_json, null);
+        const recChanges = Array.isArray(recipe?.changes) ? recipe.changes : [];
+        if (recChanges.length === 0 && recipe?.action && blockedActionsSet.has(String(recipe.action))) continue;
+        const hasBlockedVer = recChanges.some(
+          (ch) => ch?.packageKey && ch?.targetVersion && blockedPairsSet.has(`${String(ch.packageKey).toLowerCase()}@${String(ch.targetVersion).trim()}`)
+        );
+        if (hasBlockedVer) continue;
+
+        const conf = computeDecayedConfidence({
+          alpha: s.alpha,
+          beta: s.beta,
+          lastVerifiedAt: s.last_verified_at,
+          halfLifeDays: s.half_life_days,
+          nowMs
+        });
+        if (conf < minConfidence) continue;
+        const matchBonus = (sigMatch ? 0.3 : 0) + (pkgMatch ? 0.2 : 0) + (archMatch ? 0.1 : 0);
+        scoredStrategies.push({
+          strategyId: s.strategy_id,
+          title: s.title,
+          packageKey: s.package_key,
+          errorArchetype: s.error_archetype,
+          winningPattern: s.winning_pattern_text,
+          antiPatternWarning: s.anti_pattern_warning_text,
+          executableRecipe: recipe,
+          confidence: conf,
+          successCount: s.success_count,
+          score: Number((conf + matchBonus).toFixed(4))
+        });
+      }
+      scoredStrategies.sort((a, b) => b.score - a.score);
+
+      // 2. Active verified codemods matching target package (excluding quarantined)
+      let bestCodemod = null;
+      if (allPkgs.length > 0) {
+        try {
+          const cmRows = db
+            .prepare(
+              `SELECT * FROM verified_codemods
+               WHERE COALESCE(status, 'ACTIVE') = 'ACTIVE'
+                 AND COALESCE(consecutive_failures, 0) = 0
+                 AND LOWER(ecosystem) = ?
+               ORDER BY hit_count DESC, updated_at DESC
+               LIMIT 20`
+            )
+            .all(cleanEco);
+          for (const cm of cmRows) {
+            if (blockedCodemodsSet.has(String(cm.rule_id))) continue;
+            if (!pkgLowerSet.has(String(cm.package_key || '').toLowerCase())) continue;
+            if (fromMajor != null && cm.from_major != null && Number(cm.from_major) !== Number(fromMajor)) continue;
+            if (toMajor != null && cm.to_major != null && Number(cm.to_major) !== Number(toMajor)) continue;
+            bestCodemod = {
+              ruleId: cm.rule_id,
+              packageKey: cm.package_key,
+              fromMajor: cm.from_major,
+              toMajor: cm.to_major,
+              hitCount: cm.hit_count || 0
+            };
+            break;
+          }
+        } catch {
+          // non-fatal
+        }
+      }
+
+      // 3. Empirical Bandit arm ranking strictly excluding blocked & failing (<= 25%) arms
+      const bucket = `${cleanEco}|${String(errorArchetype || 'ANY').toUpperCase()}`;
+      const rawRanked =
+        Array.isArray(candidateArms) && candidateArms.length > 0
+          ? this.rankBanditArms({ contextBucket: bucket, armType: 'OODA_PIVOT', candidateArms, minSamples: 2 })
+          : [];
+      const rankedArms = rawRanked.filter(
+        (a) => !blockedActionsSet.has(a.armId) && !(a.empirical && a.pulls >= 3 && a.winRate <= 0.25)
+      );
+
+      // 4. Repo DNA profile
+      const repoDna = applicationId && typeof this.getRepoProfile === 'function' ? this.getRepoProfile(applicationId) : null;
+
+      const bestStrategy = scoredStrategies[0] || null;
+      const bestAction = bestStrategy?.executableRecipe?.action || rankedArms[0]?.armId || null;
+      const shootStraight = Boolean(bestStrategy || bestCodemod || (rankedArms[0]?.empirical && rankedArms[0]?.winRate >= 0.75));
+
+      return {
+        shootStraight,
+        bestStrategy,
+        bestAction,
+        bestCodemod,
+        proactiveRecipes: scoredStrategies.filter((s) => Array.isArray(s.executableRecipe?.changes) && s.executableRecipe.changes.length > 0).slice(0, 3),
+        repoDna,
+        rankedArms,
+        antiRepeatBlocklist,
+        rationale: shootStraight
+          ? `Direct optimal trajectory resolved at 0 tokens: ${bestStrategy ? `strategy=${bestStrategy.strategyId} (conf=${bestStrategy.confidence})` : bestCodemod ? `codemod=${bestCodemod.ruleId}` : `bandit=${rankedArms[0]?.armId}`}; hard-blocking ${antiRepeatBlocklist.totalBlocked} prior failure(s).`
+          : `No verified direct fast-path yet; enforcing ${antiRepeatBlocklist.totalBlocked} hard anti-repeat failure guard(s).`
       };
     },
 

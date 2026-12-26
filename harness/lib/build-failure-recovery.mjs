@@ -622,7 +622,8 @@ export function validateRecoveryHypothesis({
   referenceDate = null,
   eolCatalog = null,
   allowUnlistedVersion = false,
-  majorApproved = false
+  majorApproved = false,
+  antiRepeatBlocklist = null
 } = {}) {
   const violations = [];
   if (!hypothesis || typeof hypothesis !== 'object') {
@@ -673,12 +674,51 @@ export function validateRecoveryHypothesis({
   const menu = packet?.verifiedCandidateMenu || {};
   const cveMap = new Map((packet?.appliedCves || []).map((c) => [String(c.packageKey || '').toLowerCase(), c]));
 
+  // Hard Deterministic NEVER-REPEAT Failure Enforcement (ignores transient infra blips)
+  const blockedVersionPairs = new Map();
+  const blockedActionsSet = new Set();
+  for (const neg of Array.isArray(packet?.negativeRepairMemory) ? packet.negativeRepairMemory : []) {
+    if (!neg || neg.isTransientInfra || String(neg.outcomeType || '').toUpperCase() === 'TRANSIENT_INFRA') continue;
+    const nPkg = String(neg.packageKey || '').trim().toLowerCase();
+    const nVer = String(neg.attemptedVersion || '').trim();
+    if (nPkg && nVer) {
+      blockedVersionPairs.set(
+        `${nPkg}@${nVer}`,
+        `${neg.outcomeType || 'FAILED'}: ${String(neg.rejectionReason || 'previously failed').slice(0, 140)}`
+      );
+    }
+  }
+  if (antiRepeatBlocklist && typeof antiRepeatBlocklist === 'object') {
+    for (const pair of antiRepeatBlocklist.blockedVersionPairs || []) {
+      const k = String(pair || '').trim().toLowerCase();
+      if (k) blockedVersionPairs.set(k, antiRepeatBlocklist.reasons?.[pair] || antiRepeatBlocklist.reasons?.[k] || 'blocked by anti-repeat failure memory');
+    }
+    for (const act of antiRepeatBlocklist.blockedActions || []) {
+      const a = String(act || '').trim();
+      if (a && a !== RECOVERY_ACTIONS.STOP_AND_ESCALATE && a !== RECOVERY_ACTIONS.ISOLATE_POISON_PILL_KEEP_CLEAN_QUICK_WINS) {
+        blockedActionsSet.add(a);
+      }
+    }
+  }
+  if (versionChanges.length === 0 && blockedActionsSet.has(action)) {
+    violations.push(
+      `ANTI_REPEAT_FAILURE_BLOCKED: Refusing to repeat previously failed recovery action "${action}" (${antiRepeatBlocklist?.reasons?.[action] || 'already failed for this signature'}).`
+    );
+  }
+
   for (const ch of versionChanges) {
     const pkg = String(ch.packageKey || '').trim();
     const ver = String(ch.targetVersion || '').trim();
     if (!pkg || !ver) {
       violations.push('Every recovery change must specify non-empty packageKey and targetVersion.');
       continue;
+    }
+
+    const pairKey = `${pkg.toLowerCase()}@${ver}`;
+    if (blockedVersionPairs.has(pairKey)) {
+      violations.push(
+        `ANTI_REPEAT_FAILURE_BLOCKED: Refusing to repeat previously failed version ${pkg}@${ver} (${blockedVersionPairs.get(pairKey)}).`
+      );
     }
 
     const menuEntry =
@@ -1640,12 +1680,19 @@ export async function runBestEffortBuildRecovery({
         hypothesesEvaluated += 1;
         const evalTag = candidateBatch.length > 1 ? `${attempt}_H${hIdx + 1}` : `${attempt}`;
 
+        const antiRepeatBlocklist =
+          ledger?.memory?.buildAntiRepeatFailureBlocklist?.({
+            ecosystem,
+            packageKeys: (appliedCves || []).map((c) => c.packageKey).filter(Boolean),
+            errorSignatureId: currentPacket?.errorSignature?.signatureId || null
+          }) || null;
         const fence = validateRecoveryHypothesis({
           hypothesis,
           packet: currentPacket,
           minEolMonths,
           referenceDate,
-          eolCatalog
+          eolCatalog,
+          antiRepeatBlocklist
         });
         if (!fence.valid) {
           lastFenceRejected = true;
